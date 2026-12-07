@@ -2949,6 +2949,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "procs-core"
+version = "0.1.0"
+source = "git+https://github.com/rityak/procs.git?tag=v0.1.0#803d6cb97398ecabf30d126a71df44cdc9193ea4"
+dependencies = [
+ "flate2",
+ "libc",
+ "serde",
+ "windows-sys 0.59.0",
+]
+
+[[package]]
 name = "pxfm"
 version = "0.1.30"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4679,13 +4690,15 @@ dependencies = [
 
 [[package]]
 name = "umiray"
-version = "1.10.0"
+version = "1.11.0"
 dependencies = [
  "base64 0.22.1",
  "flate2",
  "getrandom 0.3.4",
  "idna",
  "libc",
+ "png 0.17.16",
+ "procs-core",
  "reqwest",
  "ring",
  "rusqlite",

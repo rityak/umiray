@@ -1,9 +1,13 @@
 //! Команды раздела «Маршрутизация» (D-074). Диска здесь нет по той же причине,
 //! что и в `commands::groups`: форма правит черновик, а пишет его `config_write`.
 
+use tauri::Manager;
+
+use crate::app::state::AppState;
 use crate::config::rules::Routing;
 use crate::config::rules::RulesCodec;
-use crate::error::Result;
+use crate::error::{AppError, Result};
+use crate::system::process::ProcessItem;
 
 #[tauri::command]
 pub fn rules_parse(text: String) -> Result<Routing> {
@@ -16,6 +20,15 @@ pub fn rules_render(text: String, routing: Routing) -> Result<String> {
 }
 
 #[tauri::command]
-pub fn rules_processes() -> Result<Vec<crate::system::process::Process>> {
-    crate::system::process::ProcessTable::running()
+pub async fn rules_processes(app: tauri::AppHandle) -> Result<Vec<ProcessItem>> {
+    tauri::async_runtime::spawn_blocking(move || app.state::<AppState>().processes.running())
+        .await
+        .map_err(|e| AppError::io(e.to_string()))?
+}
+
+#[tauri::command]
+pub async fn rules_process_icon(app: tauri::AppHandle, key: String) -> Result<Option<String>> {
+    tauri::async_runtime::spawn_blocking(move || app.state::<AppState>().processes.icon(&key))
+        .await
+        .map_err(|e| AppError::io(e.to_string()))?
 }

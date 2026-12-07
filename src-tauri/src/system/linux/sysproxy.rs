@@ -1,12 +1,16 @@
 //! Системный прокси на Linux: настройки рабочего стола, которые читают браузеры и GLib/KIO
 //! (D-047, D-173). Единого места, как реестр Windows, здесь нет: GNOME (и всё на его
-//! настройках — Cinnamon, Budgie) держит прокси в `gsettings`, KDE — в `kioslaverc`.
-//! Другие окружения прокси не объявляют — там возможность выключена (D-174).
+//! настройках — Cinnamon, Budgie, MATE, XFCE и т.д.) держит прокси в `gsettings`, KDE —
+//! в `kioslaverc`. Другие окружения (Hyprland, Sway, Niri, i3) системный прокси не объявляют —
+//! там возможность выключена (D-174), иначе браузеры игнорировали бы dconf и пускали трафик мимо.
 //!
 //! Правило то же, что на Windows: помним, что стояло до нас, возвращаем именно это
 //! и чужое не трогаем.
 
+use std::collections::HashMap;
+use std::path::PathBuf;
 use std::process::Command;
+use std::sync::OnceLock;
 
 use serde::{Deserialize, Serialize};
 
@@ -41,6 +45,21 @@ const KDE: &[&str] = &[
     "httpsProxy",
     "socksProxy",
     "NoProxyFor",
+    "ReversedException",
+];
+
+/// Окружения, где приложения и браузеры действительно читают `org.gnome.system.proxy`.
+const GNOME_DESKTOPS: &[&str] = &[
+    "gnome",
+    "ubuntu",
+    "unity",
+    "x-cinnamon",
+    "cinnamon",
+    "budgie",
+    "mate",
+    "pantheon",
+    "xfce",
+    "lxde",
 ];
 
 /// Что стояло до нас и что записали мы (как на Windows).
@@ -59,7 +78,7 @@ pub struct Backup {
     pub saved: Vec<(String, String)>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Desktop {
     Gnome,
     Kde,
@@ -74,7 +93,11 @@ impl ProxySetting {
     }
 
     pub fn is_ours(address: &str) -> bool {
-        matches!(ProxySetting::read(), Ok(current) if current.enabled && current.server == address)
+        matches!(ProxySetting::current(), Ok(current) if current.enabled && current.server == address)
+    }
+
+    pub fn current() -> Result<Backup> {
+        ProxySetting::read()
     }
 
     pub fn read() -> Result<Backup> {
@@ -102,10 +125,11 @@ impl ProxySetting {
                 })
             }
             Desktop::Kde => {
+                let map = kde_read_kioslaverc();
                 let saved = KDE
                     .iter()
-                    .map(|key| Ok((key.to_string(), kde_get(key)?)))
-                    .collect::<Result<Vec<_>>>()?;
+                    .map(|key| (key.to_string(), map.get(*key).cloned().unwrap_or_default()))
+                    .collect::<Vec<_>>();
                 let value = |key: &str| {
                     saved
                         .iter()
@@ -152,22 +176,40 @@ impl ProxySetting {
 
 /// Окружение не меняется за жизнь процесса — узнаём один раз.
 fn desktop() -> Option<Desktop> {
-    static FOUND: std::sync::OnceLock<Option<Desktop>> = std::sync::OnceLock::new();
+    static FOUND: OnceLock<Option<Desktop>> = OnceLock::new();
     *FOUND.get_or_init(detect)
 }
 
 fn detect() -> Option<Desktop> {
     let current = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default();
-    if current
+    detect_with(
+        &current,
+        || kde_tool("kwriteconfig").is_some(),
+        || gsettings(&["get", "org.gnome.system.proxy", "mode"]).is_ok(),
+    )
+}
+
+fn detect_with(
+    xdg_current_desktop: &str,
+    has_kde_tool: impl FnOnce() -> bool,
+    has_gsettings: impl FnOnce() -> bool,
+) -> Option<Desktop> {
+    let entries: Vec<String> = xdg_current_desktop
         .split(':')
-        .any(|name| name.eq_ignore_ascii_case("KDE"))
-        && kde_tool("kwriteconfig").is_some()
-    {
+        .map(|name| name.trim().to_ascii_lowercase())
+        .filter(|name| !name.is_empty())
+        .collect();
+    if entries.iter().any(|name| name == "kde") && has_kde_tool() {
         return Some(Desktop::Kde);
     }
-    gsettings(&["get", "org.gnome.system.proxy", "mode"])
-        .is_ok()
-        .then_some(Desktop::Gnome)
+    if entries
+        .iter()
+        .any(|name| GNOME_DESKTOPS.contains(&name.as_str()))
+        && has_gsettings()
+    {
+        return Some(Desktop::Gnome);
+    }
+    None
 }
 
 fn need_desktop() -> Result<Desktop> {
@@ -206,6 +248,7 @@ fn write_kde(host: &str, port: &str) -> Result<()> {
     kde_set("httpsProxy", &format!("http://{host} {port}"))?;
     kde_set("socksProxy", &format!("socks://{host} {port}"))?;
     kde_set("NoProxyFor", &BYPASS.join(","))?;
+    kde_set("ReversedException", "false")?;
     kde_set("ProxyType", "1")?;
     kde_notify();
     Ok(())
@@ -257,35 +300,65 @@ fn gnome_values(listing: &str) -> Vec<(String, String)> {
         .collect()
 }
 
-/// `kwriteconfig6` в Plasma 6, `kwriteconfig5` — в пятой.
-fn kde_tool(base: &str) -> Option<String> {
-    ["6", "5"]
-        .iter()
-        .map(|version| format!("{base}{version}"))
+/// `kwriteconfig6` в Plasma 6, `kwriteconfig5` — в пятой. Кэшируем, чтобы не звать `--help`.
+fn kde_tool(base: &str) -> Option<&'static str> {
+    static WRITE: OnceLock<Option<&'static str>> = OnceLock::new();
+    if base == "kwriteconfig" {
+        return *WRITE.get_or_init(|| {
+            ["kwriteconfig6", "kwriteconfig5"]
+                .into_iter()
+                .find(|tool| Command::new(tool).arg("--help").output().is_ok())
+        });
+    }
+    ["kreadconfig6", "kreadconfig5"]
+        .into_iter()
         .find(|tool| Command::new(tool).arg("--help").output().is_ok())
 }
 
-fn kde_get(key: &str) -> Result<String> {
-    let tool =
-        kde_tool("kreadconfig").ok_or_else(|| AppError::io("kreadconfig не найден".to_string()))?;
-    run(
-        &tool,
-        &[
-            "--file",
-            "kioslaverc",
-            "--group",
-            "Proxy Settings",
-            "--key",
-            key,
-        ],
-    )
+fn kioslaverc_path() -> Option<PathBuf> {
+    std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .filter(|v| !v.is_empty())
+                .map(|home| PathBuf::from(home).join(".config"))
+        })
+        .map(|dir| dir.join("kioslaverc"))
+}
+
+fn kde_read_kioslaverc() -> HashMap<String, String> {
+    let Some(path) = kioslaverc_path() else {
+        return HashMap::new();
+    };
+    let text = std::fs::read_to_string(path).unwrap_or_default();
+    parse_kioslaverc(&text)
+}
+
+fn parse_kioslaverc(text: &str) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    let mut in_section = false;
+    for line in text.lines() {
+        let line = line.trim();
+        if line.starts_with('[') && line.ends_with(']') {
+            in_section = &line[1..line.len() - 1] == "Proxy Settings";
+            continue;
+        }
+        if !in_section || line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+        if let Some((k, v)) = line.split_once('=') {
+            map.insert(k.trim().to_string(), v.trim().to_string());
+        }
+    }
+    map
 }
 
 fn kde_set(key: &str, value: &str) -> Result<()> {
     let tool = kde_tool("kwriteconfig")
         .ok_or_else(|| AppError::io("kwriteconfig не найден".to_string()))?;
     run(
-        &tool,
+        tool,
         &[
             "--file",
             "kioslaverc",
@@ -354,6 +427,37 @@ mod tests {
                 ),
                 ("org.gnome.system.proxy.http port".into(), "7890".into()),
             ]
+        );
+    }
+
+    #[test]
+    fn wlroots_compositors_do_not_falsely_claim_gnome_system_proxy() {
+        for desktop in ["niri", "Hyprland", "sway", "i3", "river", ""] {
+            assert_eq!(
+                detect_with(desktop, || true, || true),
+                None,
+                "{desktop} must not expose GNOME gsettings proxy"
+            );
+        }
+        assert_eq!(
+            detect_with("ubuntu:GNOME", || false, || true),
+            Some(Desktop::Gnome)
+        );
+        assert_eq!(detect_with("KDE", || true, || true), Some(Desktop::Kde));
+    }
+
+    #[test]
+    fn parses_kioslaverc_proxy_settings_without_spawning() {
+        let ini = "[Other]\nFoo=bar\n\n[Proxy Settings]\nProxyType=1\nhttpProxy=http://127.0.0.1 7890\nReversedException=false\n";
+        let map = parse_kioslaverc(ini);
+        assert_eq!(map.get("ProxyType").map(String::as_str), Some("1"));
+        assert_eq!(
+            kde_address(map.get("httpProxy").map(String::as_str).unwrap_or("")),
+            "127.0.0.1:7890"
+        );
+        assert_eq!(
+            map.get("ReversedException").map(String::as_str),
+            Some("false")
         );
     }
 

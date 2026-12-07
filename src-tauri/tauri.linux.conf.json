@@ -7,14 +7,33 @@
     "longDescription": "umiray: subscriptions, nodes, routing and TUN on the mihomo core.",
     "linux": {
       "deb": {
-        "depends": ["pkexec | policykit-1", "util-linux", "nftables", "zenity"],
+        "depends": [
+          "pkexec | policykit-1",
+          "util-linux",
+          "nftables",
+          "zenity",
+          "libglib2.0-bin",
+          "iproute2",
+          "xdg-utils",
+          "dbus-bin | dbus-x11"
+        ],
+        "desktopTemplate": "linux/umiray.desktop.hbs",
         "preRemoveScript": "linux/prerm.sh",
         "files": {
           "/usr/share/polkit-1/actions/com.umiray.client.policy": "linux/com.umiray.client.policy"
         }
       },
       "rpm": {
-        "depends": ["polkit", "util-linux", "nftables", "zenity"],
+        "depends": [
+          "polkit",
+          "util-linux",
+          "nftables",
+          "zenity",
+          "iproute",
+          "xdg-utils",
+          "dbus-tools"
+        ],
+        "desktopTemplate": "linux/umiray.desktop.hbs",
         "preRemoveScript": "linux/prerm.sh",
         "files": {
           "/usr/share/polkit-1/actions/com.umiray.client.policy": "linux/com.umiray.client.policy"

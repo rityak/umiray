@@ -84,7 +84,7 @@ impl LogRing {
         self.pump_map_until(stream, prefix, Some)
     }
 
-    /// `format` отдаёт строку журнала; `None` — строка не для журнала (счётчики, D-188).
+    /// `format` отдаёт строку журнала; `None` — строка не для журнала (счётчики).
     pub fn pump_map_until(
         &self,
         stream: impl Read + Send + 'static,

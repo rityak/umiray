@@ -71,7 +71,14 @@ impl Paths {
             return PathBuf::from(".");
         }
         std::env::var_os("HOME")
-            .map(|home| PathBuf::from(home).join(".local/share"))
+            .map(|home| {
+                let home = PathBuf::from(home);
+                if cfg!(target_os = "macos") {
+                    home.join("Library/Application Support")
+                } else {
+                    home.join(".local/share")
+                }
+            })
             .unwrap_or_else(|| PathBuf::from("."))
     }
 

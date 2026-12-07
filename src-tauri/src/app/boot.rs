@@ -176,12 +176,13 @@ const STEPS: &[Step] = &[
 /// запуск» не мигал им по дороге в трей (D-088). Раньше всего остального: шаг, упавший
 /// до этого, оставил бы пользователя вообще без окна.
 fn window(app: &AppHandle) -> Done {
-    let shown = match app.state::<AppState>().settings.get().launch {
-        settings::Launch::Window => true,
-        settings::Launch::Tray => false,
-        // Ярлык — окном, вход в систему — в трей (D-129).
-        settings::Launch::Smart => !crate::system::autostart::Autostart::by_system(),
-    };
+    let shown = !crate::system::taskbar::Taskbar::has_tray()
+        || match app.state::<AppState>().settings.get().launch {
+            settings::Launch::Window => true,
+            settings::Launch::Tray => false,
+            // Ярлык — окном, вход в систему — в трей (D-129).
+            settings::Launch::Smart => !crate::system::autostart::Autostart::by_system(),
+        };
     let Some(window) = app.get_webview_window("main") else {
         return Err("окна main нет в конфиге приложения".into());
     };

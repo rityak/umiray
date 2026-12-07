@@ -76,7 +76,7 @@ export default function TitleBar({
             draggable={false}
             data-tauri-drag-region
           />
-          <span role="status" className="flex min-w-0 flex-col" data-tauri-drag-region>
+          <span role="status" className="pointer-events-none flex min-w-0 flex-col">
             <StatusDot
               tone={TONE[view.tone]}
               pulse={view.tone === "connecting"}

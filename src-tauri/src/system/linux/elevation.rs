@@ -41,4 +41,34 @@ impl Elevation {
     pub fn privileged(binary: &Path, device: &str) -> Command {
         Helper::command(&[OsStr::new("core"), OsStr::new(device), binary.as_os_str()])
     }
+
+    pub fn record_privileged(_pid: u32) {}
+
+    pub fn clear_privileged(_pid: u32) {}
+
+    /// Пока пользователь вводит пароль в окне polkit, сам `pkexec` уже запущен, но ещё
+    /// не породил ядро (`mihomo`/`miray` с нашим `CORE_NAME`/`MIRAY_NAME`).
+    pub fn waiting_for_auth(pid: u32) -> bool {
+        let root = Path::new("/proc").join(pid.to_string());
+        let Ok(comm) = std::fs::read_to_string(root.join("comm")) else {
+            return false;
+        };
+        if comm.trim() != "pkexec" {
+            return false;
+        }
+        let Ok(children) = std::fs::read_to_string(root.join(format!("task/{pid}/children")))
+        else {
+            return true;
+        };
+        !children.split_whitespace().any(|child| {
+            let exe = std::fs::read_link(format!("/proc/{child}/exe")).ok();
+            exe.as_deref()
+                .and_then(Path::file_name)
+                .and_then(OsStr::to_str)
+                .is_some_and(|name| {
+                    let clean = name.strip_suffix(" (deleted)").unwrap_or(name);
+                    clean == crate::paths::CORE_NAME || clean == crate::paths::MIRAY_NAME
+                })
+        })
+    }
 }

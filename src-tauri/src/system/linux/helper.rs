@@ -48,7 +48,7 @@ pub struct Helper;
 impl Helper {
     /// Команда, которая выполнит `args` от root. Клиент, сам запущенный от root, — без pkexec.
     pub fn command(args: &[&OsStr]) -> Command {
-        let me = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("umiray"));
+        let me = current_client_exe();
         let mut command = if is_root() {
             Command::new(me)
         } else {
@@ -122,6 +122,18 @@ impl Helper {
     }
 }
 
+fn current_client_exe() -> PathBuf {
+    let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("umiray"));
+    let raw = exe.to_string_lossy();
+    if let Some(clean) = raw.strip_suffix(" (deleted)") {
+        let candidate = PathBuf::from(clean);
+        if candidate.is_file() {
+            return candidate;
+        }
+    }
+    exe
+}
+
 fn is_root() -> bool {
     // SAFETY: только чтение идентификатора.
     unsafe { libc::geteuid() == 0 }
@@ -155,13 +167,23 @@ fn caller() -> std::result::Result<(u32, u32, PathBuf), String> {
 fn run_core(device: &str, core: &str, rest: &[String]) -> std::result::Result<(), String> {
     let device = checked_device(device)?;
     let (uid, gid, home) = caller()?;
-    let core = Path::new(core);
-    let meta = std::fs::metadata(core).map_err(|e| format!("ядро {}: {e}", core.display()))?;
+    let core_input = Path::new(core);
     let named = [crate::paths::CORE_NAME, crate::paths::MIRAY_NAME]
         .iter()
-        .any(|name| core.file_name() == Some(OsStr::new(name)));
-    if !named || !core.starts_with(&home) || meta.uid() != uid || !meta.is_file() {
-        return Err(format!("{} — не ядро клиента", core.display()));
+        .any(|name| core_input.file_name() == Some(OsStr::new(name)));
+    let canonical_core = std::fs::canonicalize(core_input)
+        .map_err(|e| format!("ядро {}: {e}", core_input.display()))?;
+    let meta = std::fs::metadata(&canonical_core)
+        .map_err(|e| format!("ядро {}: {e}", canonical_core.display()))?;
+    let parent_owned = canonical_core
+        .parent()
+        .and_then(|dir| std::fs::metadata(dir).ok())
+        .is_some_and(|dir_meta| dir_meta.uid() == uid);
+    let in_home = std::fs::canonicalize(&home)
+        .map(|h| canonical_core.starts_with(&h))
+        .unwrap_or_else(|_| canonical_core.starts_with(&home));
+    if !named || (!in_home && !parent_owned) || meta.uid() != uid || !meta.is_file() {
+        return Err(format!("{} — не ядро клиента", core_input.display()));
     }
     tell_resolved_later(device);
     // exec возвращается только с ошибкой: на успехе этот процесс уже стал ядром.
@@ -172,9 +194,13 @@ fn run_core(device: &str, core: &str, rest: &[String]) -> std::result::Result<()
         .arg("--inh-caps=+net_admin,+net_bind_service")
         .arg("--ambient-caps=+net_admin,+net_bind_service")
         .arg("--pdeathsig=TERM")
-        .arg(core)
+        .arg(&canonical_core)
         .args(rest)
         .env("HOME", &home)
+        // `miray`/`mihomo` (`sing-tun`) сам зовёт `resolvectl` от имени пользователя и будит
+        // polkit 4 окнами пароля (`org.freedesktop.resolve1.*`). DNS туннеля уже прописывает
+        // `tell_resolved_later` от root до сброса прав — ядру системный D-Bus не нужен.
+        .env("DBUS_SYSTEM_BUS_ADDRESS", "unix:path=/dev/null")
         .exec();
     Err(format!("setpriv не запустился: {error}"))
 }
@@ -203,11 +229,17 @@ fn tell_resolved_later(device: &str) {
     if unsafe { libc::fork() } != 0 {
         return;
     }
-    // SAFETY: в ребёнке — только перенаправление своих дескрипторов на /dev/null.
+    // SAFETY: в ребёнке — перенаправление дескрипторов на /dev/null и смерть при уходе родителя.
     unsafe {
+        libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
         let null = libc::open(c"/dev/null".as_ptr(), libc::O_RDWR);
-        libc::dup2(null, 1);
-        libc::dup2(null, 2);
+        if null >= 0 {
+            libc::dup2(null, 1);
+            libc::dup2(null, 2);
+            if null > 2 {
+                libc::close(null);
+            }
+        }
     }
     let began = Instant::now();
     // SAFETY: access только проверяет путь.
@@ -217,9 +249,11 @@ fn tell_resolved_later(device: &str) {
         }
         std::thread::sleep(Duration::from_millis(100));
     }
+    allow_tun_input(device);
     for args in [
         ["dns", device, TUN_DNS],
         ["domain", device, "~."],
+        ["dnsovertls", device, "no"],
         ["default-route", device, "yes"],
     ] {
         // Без systemd-resolved (Debian по умолчанию) прописывать некому, и не нужно:
@@ -229,6 +263,82 @@ fn tell_resolved_later(device: &str) {
         }
     }
     std::process::exit(0);
+}
+
+/// Разрешить входящий локальный трафик на TUN-адаптере (`mixed`/`system` стек возвращает
+/// TCP/UDP через цепочку `INPUT` адаптера, и UFW/firewalld с `INPUT DROP` его режут),
+/// а также ослабить `rp_filter` только на самом адаптере туннеля.
+fn allow_tun_input(device: &str) {
+    let _ = std::fs::write(
+        format!("/proc/sys/net/ipv4/conf/{device}/rp_filter"),
+        b"2\n",
+    );
+    if let Some(iptables) = tool("iptables") {
+        let needs_rule = Command::new(&iptables)
+            .args(["-S", "INPUT"])
+            .output()
+            .ok()
+            .is_some_and(|out| {
+                let text = String::from_utf8_lossy(&out.stdout);
+                iptables_input_is_filtering(&text)
+            });
+        if needs_rule {
+            let check = [
+                "-C",
+                "INPUT",
+                "-i",
+                device,
+                "-m",
+                "comment",
+                "--comment",
+                "umiray-tun",
+                "-j",
+                "ACCEPT",
+            ];
+            let present = Command::new(&iptables)
+                .args(check)
+                .status()
+                .is_ok_and(|s| s.success());
+            if !present {
+                let _ = Command::new(&iptables)
+                    .args([
+                        "-I",
+                        "INPUT",
+                        "1",
+                        "-i",
+                        device,
+                        "-m",
+                        "comment",
+                        "--comment",
+                        "umiray-tun",
+                        "-j",
+                        "ACCEPT",
+                    ])
+                    .status();
+            }
+        }
+    }
+    if let Some(firewall_cmd) = tool("firewall-cmd") {
+        let running = Command::new(&firewall_cmd)
+            .arg("--state")
+            .status()
+            .is_ok_and(|s| s.success());
+        if running {
+            let _ = Command::new(&firewall_cmd)
+                .args(["--zone=trusted", &format!("--add-interface={device}")])
+                .status();
+        }
+    }
+}
+
+fn iptables_input_is_filtering(rules: &str) -> bool {
+    rules.lines().any(|line| {
+        let trimmed = line.trim();
+        trimmed.starts_with("-P INPUT DROP")
+            || trimmed.starts_with("-P INPUT REJECT")
+            || trimmed.contains("ufw-")
+            || trimmed.contains("IN_")
+    })
 }
 
 /// Имя адаптера пишет человек (`tun.device`), а уходит оно в команды от root.
@@ -335,5 +445,16 @@ mod tests {
             Helper::serve(&["umiray".into(), FLAG.into(), "rm".into()]),
             Some(1)
         );
+    }
+
+    #[test]
+    fn detects_filtering_iptables_input_chain() {
+        assert!(!iptables_input_is_filtering("-P INPUT ACCEPT\n"));
+        assert!(iptables_input_is_filtering(
+            "-P INPUT DROP\n-A INPUT -j ufw-before-input\n"
+        ));
+        assert!(iptables_input_is_filtering(
+            "-P INPUT ACCEPT\n-A INPUT -j ufw-user-input\n"
+        ));
     }
 }

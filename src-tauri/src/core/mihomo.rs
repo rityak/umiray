@@ -49,6 +49,9 @@ pub struct GeoFile {
 
 /// Сколько ждём, пока ядро начнёт отвечать: большой конфиг грузится небыстро.
 const READY_TIMEOUT: Duration = Duration::from_secs(10);
+/// Сколько ждём интерактивного ввода пароля (polkit / macOS Touch ID), прежде чем
+/// считать запуск зависшим. Таймер готовности ядра запускается уже после входа.
+const AUTH_TIMEOUT: Duration = Duration::from_secs(90);
 /// Сколько ждём, пока ядро выйдет само после Ctrl+Break. Замер даёт около ста
 /// миллисекунд (S-021); полсекунды — потолок на медленную машину, после него гасим.
 const GRACE: Duration = Duration::from_millis(500);
@@ -111,10 +114,13 @@ impl Mihomo {
     /// Живо ли ядро. Заодно подчищает состояние, если процесс умер сам.
     pub fn status(&self) -> Status {
         let mut running = self.running.lock().unwrap();
-        let alive = match running.child.as_mut() {
-            Some(child) => matches!(child.try_wait(), Ok(None)),
-            None => false,
-        };
+        if let Some(child) = running.child.as_mut() {
+            if let Ok(Some(_)) = child.try_wait() {
+                Elevation::clear_privileged(child.id());
+                running.child = None;
+            }
+        }
+        let alive = running.child.is_some();
         if !alive {
             running.child = None;
             running.mode = None;
@@ -313,9 +319,25 @@ impl Mihomo {
         let mut child = self.spawn(&core, &controller, effective.device.as_deref())?;
 
         if let Err(why) = wait_ready(&mut child, &controller).await {
-            // Не оставляем висеть ядро, которое запустилось, но так и не заработало.
-            let _ = child.kill();
-            let _ = child.wait();
+            let pid = child.id();
+            let _ = crate::system::console::Console::interrupt(pid);
+            Elevation::clear_privileged(pid);
+            // Не блокируем async-мьютекс вечным `child.wait()`: на Linux SUID `pkexec`
+            // не принимает `SIGKILL` от пользователя (`EPERM`). Ждём недолго, затем
+            // добираем статус в фоновой нити.
+            if child.kill().is_ok() {
+                for _ in 0..10 {
+                    if !matches!(child.try_wait(), Ok(None)) {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            }
+            if matches!(child.try_wait(), Ok(None)) {
+                std::thread::spawn(move || {
+                    let _ = child.wait();
+                });
+            }
             return Err(AppError::CoreFailed {
                 message: why,
                 log: self.log.tail(6),
@@ -345,8 +367,10 @@ impl Mihomo {
     pub fn stop(&self) {
         let mut running = self.running.lock().unwrap();
         if let Some(mut child) = running.child.take() {
-            let asked = crate::system::console::Console::interrupt(child.id());
+            let pid = child.id();
+            let asked = crate::system::console::Console::interrupt(pid);
             CoreProcess::finish(&mut child, if asked { GRACE } else { Duration::ZERO });
+            Elevation::clear_privileged(pid);
         }
         running.wanted = false;
         running.mode = None;
@@ -394,6 +418,9 @@ impl Mihomo {
             .file_stem()
             .map_or("mihomo".into(), |stem| stem.to_string_lossy());
         let mut child = CoreProcess::spawn(command, true, &name)?;
+        if device.is_some() {
+            Elevation::record_privileged(child.id());
+        }
         if let Some(out) = child.stdout.take() {
             self.log.pump(out);
         }
@@ -460,7 +487,9 @@ impl Mihomo {
 /// поэтому `CoreFailed` собирается у вызывающего. Возвращать отсюда `AppError` без лога значило
 /// бы отдавать наружу заведомо неполную ошибку.
 async fn wait_ready(child: &mut Child, controller: &Controller) -> std::result::Result<(), String> {
-    let deadline = Instant::now() + READY_TIMEOUT;
+    let pid = child.id();
+    let auth_deadline = Instant::now() + AUTH_TIMEOUT;
+    let mut ready_deadline: Option<Instant> = None;
     loop {
         if let Ok(Some(code)) = child.try_wait() {
             return Err(Elevation::refused(code).unwrap_or(format!("Ядро завершилось ({code}).")));
@@ -468,8 +497,15 @@ async fn wait_ready(child: &mut Child, controller: &Controller) -> std::result::
         if controller.ready().await {
             return Ok(());
         }
-        if Instant::now() >= deadline {
-            return Err("Ядро не ответило за 10 с.".into());
+        if Elevation::waiting_for_auth(pid) {
+            if Instant::now() >= auth_deadline {
+                return Err("Запрос прав администратора не завершился за 90 с.".into());
+            }
+        } else {
+            let deadline = *ready_deadline.get_or_insert_with(|| Instant::now() + READY_TIMEOUT);
+            if Instant::now() >= deadline {
+                return Err("Ядро не ответило за 10 с.".into());
+            }
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }

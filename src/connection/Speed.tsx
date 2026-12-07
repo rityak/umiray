@@ -66,7 +66,12 @@ export default function Speed({ running, history, current, totals, connections }
         .join(" · ")
     : undefined;
   return (
-    <Card padding="sm" title={t("Traffic")} description={summary} className="min-h-0 flex-1">
+    <Card
+      padding="sm"
+      title={t("Traffic")}
+      description={summary}
+      className="min-h-0 max-h-[280px] flex-1"
+    >
       <div ref={body.ref} className="h-full overflow-hidden">
         {running
           ? stats && (

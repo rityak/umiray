@@ -58,7 +58,11 @@ impl ProxySetting {
     /// Наш ли адрес сейчас в реестре. По этому признаку и убираем за собой после падения:
     /// чужой прокси трогать нельзя, свой — обязаны.
     pub fn is_ours(address: &str) -> bool {
-        matches!(ProxySetting::read(), Ok(current) if current.enabled && current.server == address)
+        matches!(ProxySetting::current(), Ok(current) if current.enabled && current.server == address)
+    }
+
+    pub fn current() -> Result<Backup> {
+        ProxySetting::read()
     }
 
     /// Прочитать текущее состояние — чтобы потом было к чему вернуться.

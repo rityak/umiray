@@ -26,7 +26,7 @@ export default function ReleaseNotes({ notes }: { notes: string }) {
             <Inline text={block.text} />
           </h4>
         ) : block.kind === "list" ? (
-          // `list-disc`: Tailwind's reset takes the markers, Prose doesn't return them (ROOTIK §5).
+          // `list-disc`: Tailwind's reset takes the markers, Prose doesn't return them (ROOTIK §3).
           // biome-ignore lint/suspicious/noArrayIndexKey: notes are read once and never reordered
           <ul key={at} className="list-disc">
             {block.items.map((item, i) => (

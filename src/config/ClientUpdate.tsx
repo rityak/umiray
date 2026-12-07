@@ -34,7 +34,7 @@ export default function ClientUpdate({
             <Button icon={<RefreshCw />} loading={checking} disabled={busy} onClick={onCheck}>
               {t("Check for updates")}
             </Button>
-            {/* Поставленный чужим менеджером пакетов (Arch) обновляет он же (D-174). */}
+            {/* Поставленный вручную без поддерживаемого пакетного менеджера обновляет его сам (D-174). */}
             {info?.version && has("selfUpdate") && (
               <ConfirmButton
                 icon={<Download />}

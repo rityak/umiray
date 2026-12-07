@@ -21,6 +21,7 @@ use crate::app::settings::SettingsStore;
 use crate::app::sources::Sources;
 use crate::core::mihomo::Mihomo;
 use crate::core::qd::Qd;
+use crate::system::process::ProcessCatalog;
 
 pub struct AppState {
     /// Настройки клиента: единственный, кто знает, где они лежат.
@@ -54,6 +55,8 @@ pub struct AppState {
     /// Ядра (D-154): реестр — `AppState::engine`.
     pub mihomo: Mihomo,
     pub qd: Qd,
+    /// Каталог запущенных процессов и кэш их иконок для `PROCESS-NAME`.
+    pub processes: ProcessCatalog,
 }
 
 impl AppState {
@@ -76,6 +79,7 @@ impl AppState {
             qd_panel: QdPanel,
             mihomo: Mihomo::new(),
             qd: Qd::new(),
+            processes: ProcessCatalog::new(),
         }
     }
 }

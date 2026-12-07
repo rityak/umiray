@@ -12,6 +12,7 @@ import {
   Toaster,
 } from "rootik";
 import * as api from "./api";
+import ResizeHandles from "./chrome/ResizeHandles";
 import TitleBar from "./chrome/TitleBar";
 import ClientUpdate from "./config/ClientUpdate";
 import ConfigEditor from "./config/ConfigEditor";
@@ -294,216 +295,219 @@ export default function App() {
     );
 
   return (
-    // Раскладку (islands / inset), материал и тему решает оформление rootik (D-142).
-    <AppShell
-      className="um-shell"
-      headerShape="none"
-      dimWhenInactive
-      header={
-        <TitleBar
-          headline={header}
-          engine={viewed}
-          engines={status.qdPresent ? ["mihomo", "qd"] : ["mihomo"]}
-          onEngine={chooseEngine}
-          onAdd={adding.pick}
-          adds={engine.adds}
-          onSetup={() => setSetupOpen(true)}
-          onSettings={() => {
-            opener.current = document.activeElement as HTMLElement | null;
-            setSettingsOpen(true);
-          }}
-          dev={dev}
-          onDev={import.meta.env.DEV ? () => setDev((was) => !was) : undefined}
-        />
-      }
-      dock={
-        <Dock
-          aria-label={t("Sections")}
-          mode="tabs"
-          variant="labels"
-          items={tabs.map((item) => ({
-            ...item,
-            id: `tab-${item.value}`,
-            controls: "section-panel",
-          }))}
-          value={current ?? undefined}
-          onChange={navigate}
-        />
-      }
-    >
-      {/* Тосты живут в верхнем слое. Пока открыт мастер, их показывает он сам: вне модального
-          окна тост инертен и не закрывается (ROOTIK §2). */}
-      {!setupOpen && <Toaster position="bottom-right" />}
-      <ConfirmHost />
-      {/* Окна добавления — одни на все кнопки «+» (D-160). */}
-      {adding.open === "link" && (
-        <LinkDialog onSubmit={adding.submit} onClose={adding.close} qdOnly={viewed === "qd"} />
-      )}
-      {adding.open === "warp" && <WarpDialog onDone={adding.done} onClose={adding.close} />}
-      {adding.open === "node" && <NodeDialog onDone={adding.done} onClose={adding.close} />}
-      {setupOpen && (
-        <Setup
-          again={settings.setup}
-          status={status}
-          sources={sources}
-          mode={connection.mode}
-          onLink={adding.link}
-          onFile={adding.file}
-          onElevate={system.elevate}
-          onMode={async (mode) => {
-            const refused = await connection.choose(mode);
-            if (refused) throw refused;
-          }}
-          onStatus={setStatus}
-          onDone={setupDone}
-          // Уже работает — не гасим: мастер, открытый снова, правит живое соединение.
-          onConnect={async () => {
-            if (status.active === null) await connection.power();
-          }}
-          onClose={() => {
-            setSetupOpen(false);
-            update({ setup: true });
-          }}
-        />
-      )}
-      {(updates.open || updates.progress) && (
-        <Dialog
-          title={t("Client updates")}
-          onClose={() => {
-            if (!updates.progress) updates.setOpen(false);
-          }}
-          dismissible={!updates.progress}
-          hideClose={updates.progress !== null}
-        >
-          <ClientUpdate
-            info={updates.info}
-            checking={updates.checking}
-            progress={updates.progress}
-            busy={busy}
-            onCheck={updates.check}
-            onInstall={updates.install}
+    <>
+      <ResizeHandles />
+      {/* Раскладку (islands / inset), материал и тему решает оформление rootik (D-142). */}
+      <AppShell
+        className="um-shell"
+        headerShape="none"
+        dimWhenInactive
+        header={
+          <TitleBar
+            headline={header}
+            engine={viewed}
+            engines={status.qdPresent ? ["mihomo", "qd"] : ["mihomo"]}
+            onEngine={chooseEngine}
+            onAdd={adding.pick}
+            adds={engine.adds}
+            onSetup={() => setSetupOpen(true)}
+            onSettings={() => {
+              opener.current = document.activeElement as HTMLElement | null;
+              setSettingsOpen(true);
+            }}
+            dev={dev}
+            onDev={import.meta.env.DEV ? () => setDev((was) => !was) : undefined}
           />
-        </Dialog>
-      )}
-      {/* Один столбец с зазором: сообщения и раздел — отдельные блоки, а не впритык. */}
-      {/* Раздел занимает ровно окно между шапкой и dock и прокручивает свои карточки сам:
+        }
+        dock={
+          <Dock
+            aria-label={t("Sections")}
+            mode="tabs"
+            variant="labels"
+            items={tabs.map((item) => ({
+              ...item,
+              id: `tab-${item.value}`,
+              controls: "section-panel",
+            }))}
+            value={current ?? undefined}
+            onChange={navigate}
+          />
+        }
+      >
+        <Toaster position="bottom-right" />
+        <ConfirmHost />
+        {/* Окна добавления — одни на все кнопки «+» (D-160). */}
+        {adding.open === "link" && (
+          <LinkDialog onSubmit={adding.submit} onClose={adding.close} qdOnly={viewed === "qd"} />
+        )}
+        {adding.open === "warp" && <WarpDialog onDone={adding.done} onClose={adding.close} />}
+        {adding.open === "node" && <NodeDialog onDone={adding.done} onClose={adding.close} />}
+        {setupOpen && (
+          <Setup
+            again={settings.setup}
+            status={status}
+            sources={sources}
+            mode={connection.mode}
+            onLink={adding.link}
+            onFile={adding.file}
+            onElevate={system.elevate}
+            onMode={async (mode) => {
+              const refused = await connection.choose(mode);
+              if (refused) throw refused;
+            }}
+            onStatus={setStatus}
+            onDone={setupDone}
+            // Уже работает — не гасим: мастер, открытый снова, правит живое соединение.
+            onConnect={async () => {
+              if (status.active === null) await connection.power();
+            }}
+            onClose={() => {
+              setSetupOpen(false);
+              update({ setup: true });
+            }}
+          />
+        )}
+        {(updates.open || updates.progress) && (
+          <Dialog
+            title={t("Client updates")}
+            onClose={() => {
+              if (!updates.progress) updates.setOpen(false);
+            }}
+            dismissible={!updates.progress}
+            hideClose={updates.progress !== null}
+          >
+            <ClientUpdate
+              info={updates.info}
+              checking={updates.checking}
+              progress={updates.progress}
+              busy={busy}
+              onCheck={updates.check}
+              onInstall={updates.install}
+            />
+          </Dialog>
+        )}
+        {/* Один столбец с зазором: сообщения и раздел — отдельные блоки, а не впритык. */}
+        {/* Раздел занимает ровно окно между шапкой и dock и прокручивает свои карточки сам:
           страница не прокручивается никогда, и dock ничего не перекрывает (STYLEGUIDE).
           `pb-1.5`: отступ набора под dock на 6 px меньше зазора между карточками. */}
-      <div className="flex min-h-0 flex-1 flex-col gap-3 pb-1.5">
-        {/* Предложение закрепить права. Всплывает ровно тогда, когда оно уместно:
+        <div className="flex min-h-0 flex-1 flex-col gap-3 pb-1.5">
+          {/* Предложение закрепить права. Всплывает ровно тогда, когда оно уместно:
               клиент запущен с правами, задачи ещё нет и от неё ещё не отказывались
               (D-087). Отказ помнится — предложение, возвращающееся каждый запуск,
               это уже не предложение. И не поверх мастера: два вопроса разом —
               ни на один не ответят. */}
-        {has("alwaysAdmin") &&
-          status.elevated &&
-          !status.alwaysAdmin &&
-          settings.adminOffer &&
-          !setupOpen && (
-            <AdminOffer
-              onAccept={() => system.alwaysAdmin(true)}
-              onDismiss={() => update({ adminOffer: false })}
+          {has("alwaysAdmin") &&
+            status.elevated &&
+            !status.alwaysAdmin &&
+            settings.adminOffer &&
+            !setupOpen && (
+              <AdminOffer
+                onAccept={() => system.alwaysAdmin(true)}
+                onDismiss={() => update({ adminOffer: false })}
+              />
+            )}
+
+          <Banner
+            message={banner}
+            onInstall={connection.install}
+            onElevate={system.elevate}
+            onRestart={connection.restart}
+            onDismiss={message ? () => setMessage(null) : undefined}
+          />
+
+          {updates.info?.version && job !== "update" && (
+            <Callout
+              tone="info"
+              title={t("umiray {version} is available", { version: updates.info.version })}
+              actions={
+                <Button size="sm" onClick={() => updates.setOpen(true)}>
+                  {t("Client updates")}
+                </Button>
+              }
             />
           )}
 
-        <Banner
-          message={banner}
-          onInstall={connection.install}
-          onElevate={system.elevate}
-          onRestart={connection.restart}
-          onDismiss={message ? () => setMessage(null) : undefined}
-        />
-
-        {updates.info?.version && job !== "update" && (
-          <Callout
-            tone="info"
-            title={t("umiray {version} is available", { version: updates.info.version })}
-            actions={
-              <Button size="sm" onClick={() => updates.setOpen(true)}>
-                {t("Client updates")}
-              </Button>
-            }
-          />
-        )}
-
-        {/* Оформление и отладка занимают место раздела целиком; шапка и dock остаются. */}
-        {dev ? (
-          <Debug />
-        ) : settingsOpen ? (
-          <SectionGuard>
-            <Settings
-              onClose={() => {
-                setSettingsOpen(false);
-                opener.current?.focus();
-              }}
-            />
-          </SectionGuard>
-        ) : (
-          <>
-            {/* Подложку несёт каждая карточка раздела сама (D-142): листа под разделом нет. */}
-            <section
-              key={tab}
-              id="section-panel"
-              role="tabpanel"
-              aria-labelledby={`tab-${tab}`}
-              className="um-section flex min-h-0 flex-1 flex-col gap-3"
-            >
-              {/* Исключение в разделе остаётся в разделе: шапка и dock живы (B-054). */}
-              <SectionGuard>
-                {/* Одна точка выбора ядра (D-154): свои разделы у каждого, общие — ниже. */}
-                {viewed === "qd" ? (
-                  <QdSection
-                    tab={tab}
-                    section={section}
-                    qd={qd}
-                    status={status}
-                    powering={job === "power"}
-                    onPower={connection.power}
-                    hidden={settings.private}
-                    onHidden={() => update({ private: !settings.private })}
-                    onAdd={adding.pick}
-                    onElevate={system.elevate}
-                    onMessage={setMessage}
-                    config={config}
-                  />
-                ) : (
-                  <>
-                    {tab === "connection" && (
-                      <Connection
-                        status={status}
-                        mode={connection.mode}
-                        busy={busy}
-                        powering={job === "power"}
-                        onMode={connection.choose}
-                        onPower={connection.power}
-                        sources={sources}
-                        hidden={settings.private}
-                        onHidden={() => update({ private: !settings.private })}
-                        onStatus={setStatus}
-                        onAdd={adding.pick}
-                        onMessage={setMessage}
-                        schedule={settings.refresh}
-                        drafts={drafts.sources}
-                        onDraft={drafts.onSourceDraft}
-                        onDisk={drafts.onSourceDisk}
-                        onSourcesChanged={reloadSources}
-                        icons={settings.groupIcons}
-                        onIcons={(groupIcons) => update({ groupIcons })}
-                        onCreateGroup={() => {
-                          requestNewGroup();
-                          navigate("groups");
-                        }}
-                      />
-                    )}
-                    {config()}
-                  </>
-                )}
-                {tab === "logs" && <Logs key={viewed} engine={viewed} hidden={settings.private} />}
-              </SectionGuard>
-            </section>
-          </>
-        )}
-      </div>
-    </AppShell>
+          {/* Оформление и отладка занимают место раздела целиком; шапка и dock остаются. */}
+          {dev ? (
+            <Debug />
+          ) : settingsOpen ? (
+            <SectionGuard>
+              <Settings
+                onClose={() => {
+                  setSettingsOpen(false);
+                  opener.current?.focus();
+                }}
+              />
+            </SectionGuard>
+          ) : (
+            <>
+              {/* Подложку несёт каждая карточка раздела сама (D-142): листа под разделом нет. */}
+              <section
+                key={tab}
+                id="section-panel"
+                role="tabpanel"
+                aria-labelledby={`tab-${tab}`}
+                className="um-section flex min-h-0 flex-1 flex-col gap-3"
+              >
+                {/* Исключение в разделе остаётся в разделе: шапка и dock живы (B-054). */}
+                <SectionGuard>
+                  {/* Одна точка выбора ядра (D-154): свои разделы у каждого, общие — ниже. */}
+                  {viewed === "qd" ? (
+                    <QdSection
+                      tab={tab}
+                      section={section}
+                      qd={qd}
+                      status={status}
+                      powering={job === "power"}
+                      onPower={connection.power}
+                      hidden={settings.private}
+                      onHidden={() => update({ private: !settings.private })}
+                      onAdd={adding.pick}
+                      onElevate={system.elevate}
+                      onMessage={setMessage}
+                      config={config}
+                    />
+                  ) : (
+                    <>
+                      {tab === "connection" && (
+                        <Connection
+                          status={status}
+                          mode={connection.mode}
+                          busy={busy}
+                          powering={job === "power"}
+                          onMode={connection.choose}
+                          onPower={connection.power}
+                          sources={sources}
+                          hidden={settings.private}
+                          onHidden={() => update({ private: !settings.private })}
+                          onStatus={setStatus}
+                          onAdd={adding.pick}
+                          onMessage={setMessage}
+                          schedule={settings.refresh}
+                          drafts={drafts.sources}
+                          onDraft={drafts.onSourceDraft}
+                          onDisk={drafts.onSourceDisk}
+                          onSourcesChanged={reloadSources}
+                          icons={settings.groupIcons}
+                          onIcons={(groupIcons) => update({ groupIcons })}
+                          onCreateGroup={() => {
+                            requestNewGroup();
+                            navigate("groups");
+                          }}
+                        />
+                      )}
+                      {config()}
+                    </>
+                  )}
+                  {tab === "logs" && (
+                    <Logs key={viewed} engine={viewed} hidden={settings.private} />
+                  )}
+                </SectionGuard>
+              </section>
+            </>
+          )}
+        </div>
+      </AppShell>
+    </>
   );
 }

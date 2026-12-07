@@ -147,8 +147,19 @@ export const groupsRender = (text: string, groups: Group[]) =>
 export const rulesParse = (text: string) => call(Routing, "rules_parse", { text });
 export const rulesRender = (text: string, routing: Routing) =>
   call(z.string(), "rules_render", { text, routing });
-export const rulesProcesses = () =>
-  call(z.array(z.object({ name: z.string() })), "rules_processes");
+export const Process = z.object({
+  name: z.string(),
+  title: z.string().optional(),
+  path: z.string().optional(),
+  isGui: z.boolean().optional(),
+  instances: z.number().optional(),
+  iconKey: z.string().optional(),
+});
+export type Process = z.infer<typeof Process>;
+
+export const rulesProcesses = () => call(z.array(Process), "rules_processes");
+export const rulesProcessIcon = (key: string) =>
+  call(z.string().nullable(), "rules_process_icon", { key });
 
 export const configList = () => call(z.array(ConfigSection), "config_list");
 export const configRead = (id: string) => call(z.string(), "config_read", { id });

@@ -4,7 +4,7 @@ import { pkgbuild, srcinfo, withLinux } from "./linux-release.mjs";
 
 const template = readFileSync(new URL("../src-tauri/linux/arch/PKGBUILD", import.meta.url), "utf8");
 
-test("deb and rpm join latest.json under the keys the updater asks for", () => {
+test("deb, rpm and arch join latest.json under the keys the updater asks for", () => {
   const windows = { url: "https://x/umiray_1.5.0_x64-setup.exe", signature: "W" };
   const latest = withLinux(
     { version: "1.5.0", platforms: { "windows-x86_64": windows } },
@@ -17,6 +17,10 @@ test("deb and rpm join latest.json under the keys the updater asks for", () => {
     url: "https://github.com/rityak/umiray/releases/download/v1.5.0/umiray_1.5.0_amd64.deb",
   });
   expect(latest.platforms["linux-x86_64-rpm"].url).toMatch(/umiray-1\.5\.0-1\.x86_64\.rpm$/);
+  expect(latest.platforms["linux-x86_64-arch"]).toEqual({
+    signature: "sig of umiray-bin-1.5.0-1-x86_64.pkg.tar.zst",
+    url: "https://github.com/rityak/umiray/releases/download/v1.5.0/umiray-bin-1.5.0-1-x86_64.pkg.tar.zst",
+  });
   expect(() => withLinux({ version: "1.4.0", platforms: {} }, "1.5.0", () => "")).toThrow();
 });
 

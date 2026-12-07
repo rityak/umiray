@@ -97,6 +97,7 @@ export default function NodesView({
           variant="outline"
           padding="sm"
           selected={selected === "DIRECT"}
+          interactive
           onAction={() => onChoose("DIRECT")}
           icon={<direct.Icon />}
           title="DIRECT"
@@ -108,6 +109,7 @@ export default function NodesView({
           variant="outline"
           padding="sm"
           selected={selected === "AUTO"}
+          interactive={live.length > 0}
           onAction={live.length > 0 ? () => onChoose("AUTO") : undefined}
           icon={<globe.Icon />}
           iconTone="accent"

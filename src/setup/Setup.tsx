@@ -1,6 +1,6 @@
 import { Gauge, SlidersHorizontal } from "lucide-react";
 import { useEffect, useState } from "react";
-import { Button, Callout, ChoiceCards, Dialog, Stepper, Toaster, toast } from "rootik";
+import { Button, Callout, ChoiceCards, Dialog, Stepper, toast } from "rootik";
 import * as api from "../api";
 import { MODES } from "../connection/ConnectionPath";
 import { available, has } from "../features";
@@ -318,9 +318,6 @@ export default function Setup({
         </>
       }
     >
-      {/* Свои тосты на время мастера: модальное окно делает всё вне себя инертным, и тост
-          из App, хоть и виден поверх, не закрывается крестиком (ROOTIK §2). */}
-      <Toaster position="bottom-right" />
       <div className="flex min-h-0 flex-col gap-4">
         <Stepper
           size="sm"

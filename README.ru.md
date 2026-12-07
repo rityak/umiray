@@ -5,11 +5,11 @@
 <h1 align="center">Umiray</h1>
 
 <p align="center">
-  Прокси-клиент для Windows и Linux на ядре <a href="https://github.com/MetaCubeX/mihomo">Mihomo</a>.<br>
+  Прокси-клиент для Windows, Linux и macOS на ядре <a href="https://github.com/MetaCubeX/mihomo">Mihomo</a>.<br>
   Tauri 2 · Rust · React · <a href="https://github.com/rityak/rootik">Rootik</a>
 </p>
 
-<p align="center">1.10.0 · <a href="README.md">English</a></p>
+<p align="center">1.11.0 · <a href="README.md">English</a></p>
 
 > **Umiray — прокси-клиент для Windows и Linux на базе Mihomo.** Программа работает только на том компьютере, где установлена, и только по инициативе владельца. Она предоставляет режимы локального прокси, системного прокси и TUN. Клиент не включает собственные серверы, самостоятельно не выполняет шифрование или туннелирование трафика и не предоставляет доступ ни к каким сторонним сервисам. Код и сборки предоставляются «как есть». Пользователь самостоятельно отвечает за соответствие использования законодательству своей страны и условиям договора с сетевым провайдером. Авторы не поощряют нарушения и не несут ответственности за любое применение программы.
 
@@ -37,8 +37,12 @@
   `sudo apt install ./umiray_<версия>_amd64.deb`.
 - **Fedora** и другие системы с rpm — `umiray-<версия>-1.x86_64.rpm`:
   `sudo dnf install ./umiray-<версия>-1.x86_64.rpm`.
-- **Arch** и производные — `umiray-bin` из AUR (`yay -S umiray-bin`) или `PKGBUILD`
-  и `umiray.install` из релиза: `makepkg -si`.
+- **Arch** и производные — `umiray-bin-<версия>-1-x86_64.pkg.tar.zst`:
+  `sudo pacman -U ./umiray-bin-<версия>-1-x86_64.pkg.tar.zst` (работают подписанные
+  автообновления из окна; `PKGBUILD` и `umiray.install` также приложены к релизам для `makepkg -si`).
+- **macOS Apple Silicon** — откройте DMG и перенесите `umiray.app` в «Программы».
+  Локальная сборка без цифровой подписи разработчика может потребовать подтверждения
+  в «Системных настройках» → «Конфиденциальность и безопасность».
 
 Ядро mihomo клиент скачает с официальной страницы релизов при первом запуске.
 Добавьте подписку, ссылку на прокси или файл конфигурации, выберите узел и нажмите подключение.
@@ -48,8 +52,10 @@ TUN перехватывает трафик через виртуальный и
 Для TUN нужны дополнительные права. На Windows клиент может создать задачу в планировщике,
 чтобы запускаться с правами без подтверждения UAC каждый раз. На Linux клиент работает
 от вас, а права на сеть через polkit получает только ядро; в своём сеансе пароль не спрашивается.
+На macOS система запрашивает пароль администратора или Touch ID при запуске ядра в TUN.
 
-Данные хранятся в `%LOCALAPPDATA%\umiray` на Windows и в `~/.local/share/umiray` на Linux.
+Данные хранятся в `%LOCALAPPDATA%\umiray` на Windows, в `~/.local/share/umiray` на Linux
+и в `~/Library/Application Support/umiray` на macOS.
 
 Если установлена русская раскладка клавиатуры, интерфейс выбирает русский язык.
 В остальных случаях — английский.
@@ -71,8 +77,16 @@ npm run tauri dev
 npm run tauri build -- --no-bundle
 ```
 
-Бинарник: `src-tauri/target/release/umiray.exe` (`umiray` на Linux). Пакеты Linux:
-`npx tauri build --bundles deb,rpm`; собирайте на Ubuntu 22.04 — тогда они встанут и на старые системы.
+Приложение и DMG для macOS Apple Silicon:
+
+```sh
+npm run build:macos
+```
+
+Результат — `src-tauri/target/aarch64-apple-darwin/release/bundle/macos/umiray.app`
+и образ в соседнем каталоге `dmg`. Бинарник без установщика: `src-tauri/target/release/umiray.exe`
+(`umiray` на Linux). Пакеты Linux: `npx tauri build --bundles deb,rpm`; собирайте на Ubuntu 22.04 —
+тогда они встанут и на старые системы.
 
 Проверки: `npm run lint`, `npm test`, `npx tsc --noEmit` и `cargo test` в `src-tauri`.
 `npm run dev` открывает интерфейс в браузере с демонстрационными данными.

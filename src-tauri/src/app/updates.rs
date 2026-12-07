@@ -44,9 +44,11 @@ impl Updates {
         }
         let updates = app.state::<Updates>();
         let mut pending = updates.0.lock().await;
-        let mut update = app
-            .updater_builder()
-            .timeout(Duration::from_secs(20))
+        let mut builder = app.updater_builder().timeout(Duration::from_secs(20));
+        if let Some(target) = crate::system::install::Installation::updater_target() {
+            builder = builder.target(target);
+        }
+        let mut update = builder
             .build()
             .map_err(|error| AppError::network(error.to_string()))?
             .check()
@@ -102,9 +104,17 @@ impl Updates {
             downloaded,
             total: Some(downloaded),
         });
-        update
-            .install(bytes)
-            .map_err(|error| AppError::io(error.to_string()))?;
+        if crate::system::install::Installation::updater_target().is_some() {
+            tokio::task::spawn_blocking(move || {
+                crate::system::install::Installation::install_update(&bytes)
+            })
+            .await
+            .map_err(|error| AppError::io(error.to_string()))??;
+        } else {
+            update
+                .install(bytes)
+                .map_err(|error| AppError::io(error.to_string()))?;
+        }
         // Установщик Windows закрывает клиента сам и сюда не возвращается; пакет deb или rpm
         // меняет файл под работающим процессом — новую версию поднимает перезапуск. Замок
         // перехода — до него: выход гасит ядра под тем же замком и ждал бы его вечно.

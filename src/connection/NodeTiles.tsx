@@ -106,6 +106,7 @@ const Tile = memo(function Tile({
       variant="outline"
       padding="sm"
       selected={selected}
+      interactive={pick !== undefined}
       // While AUTO's make-up is edited the tile holds a switch and picks nothing.
       onAction={pick}
       title={

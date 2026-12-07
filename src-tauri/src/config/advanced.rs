@@ -307,7 +307,7 @@ mod tests {
     #[test]
     fn a_missing_field_is_the_default_and_nonsense_is_an_error() {
         let empty = defaults();
-        assert_eq!(empty.stack, Stack::Mixed);
+        assert_eq!(empty.stack, Stack::default());
         assert_eq!(empty.log_level, LogLevel::Info);
         assert_eq!(empty.enhanced_mode, Enhanced::FakeIp);
         assert_eq!(
@@ -341,7 +341,7 @@ mod tests {
     fn the_template_reads_back_through_the_form() {
         let map = Yaml::top_mapping(Documents::template(files::ADVANCED).unwrap()).unwrap();
         let options = of(&map).unwrap();
-        assert_eq!(options.stack, Stack::Mixed);
+        assert_eq!(options.stack, Stack::default());
         assert_eq!(options.mixed_port, LOCAL_PROXY_PORT);
         assert_eq!(options.log_level, LogLevel::Info);
         assert_eq!(options.nameserver, vec!["https://1.1.1.1/dns-query"]);
