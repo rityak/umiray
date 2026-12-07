@@ -1,6 +1,6 @@
 [package]
 name = "umiray"
-version = "1.11.0"
+version = "1.11.1"
 edition = "2021"
 autobins = false
 
@@ -37,6 +37,9 @@ ring = "0.17"
 idna = "1"
 tauri-plugin-updater = "2"
 rusqlite = { version = "0.40.2", features = ["bundled"] }
+
+# Каталог процессов и иконок на Windows и Linux (D-195). На macOS используется `/bin/ps`.
+[target.'cfg(not(target_os = "macos"))'.dependencies]
 procs-core = { git = "https://github.com/rityak/procs.git", tag = "v0.1.0" }
 
 # Linux: сигналы ядру, время, netlink, ICMP без прав (D-173). Уже в дереве через tokio.

@@ -3,6 +3,7 @@
 
 use std::collections::HashMap;
 use std::path::Path;
+#[cfg(any(windows, target_os = "linux"))]
 use std::sync::Mutex;
 
 use serde::Serialize;

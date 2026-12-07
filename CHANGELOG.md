@@ -3,6 +3,20 @@
 The version comes from `package.json`, is mirrored in `Cargo.toml`, and appears in
 the subscription User-Agent as `umiray/<version>`.
 
+## 1.11.1
+
+### Changes
+
+- Fix: macOS build warnings and E0283 in sysproxy
+
+Install from this release's assets:
+- Windows x64: `umiray_1.11.1_x64-setup.exe`
+- Debian, Ubuntu: `umiray_1.11.1_amd64.deb` (`sudo apt install ./umiray_1.11.1_amd64.deb`)
+- Fedora: `umiray-1.11.1-1.x86_64.rpm` (`sudo dnf install ./umiray-1.11.1-1.x86_64.rpm`)
+- Arch: `umiray-bin-1.11.1-1-x86_64.pkg.tar.zst` (`sudo pacman -U ./umiray-bin-1.11.1-1-x86_64.pkg.tar.zst`)
+
+Existing installations update from within the client.
+
 ## 1.11.0
 
 ### New

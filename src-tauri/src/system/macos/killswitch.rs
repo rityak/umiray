@@ -254,7 +254,7 @@ pub fn release(previous: &Backup) -> Result<()> {
         .iter()
         .any(|p| p.name == "pf" && p.enabled.eq_ignore_ascii_case("false"));
 
-    let disable_cmd = if let Some(ref tok) = token {
+    let disable_cmd = if let Some(tok) = &token {
         format!("/sbin/pfctl -X {tok} 2>/dev/null || true")
     } else if legacy_was_disabled {
         "/sbin/pfctl -d 2>/dev/null || true".to_string()

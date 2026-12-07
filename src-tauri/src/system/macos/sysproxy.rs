@@ -73,7 +73,7 @@ impl ProxySetting {
             .output()
             .map_err(|e| AppError::io(format!("scutil не запустился: {e}")))?;
         if !out.status.success() {
-            return Err(AppError::io("scutil --proxy завершился с ошибкой".into()));
+            return Err(AppError::io("scutil --proxy завершился с ошибкой"));
         }
         Ok(parse_scutil_proxy(&String::from_utf8_lossy(&out.stdout)))
     }
