@@ -59,9 +59,13 @@ impl Elevation {
             stop_file: stop_file.clone(),
         });
 
-        let mut command = Command::new("/usr/bin/osascript");
+        let mut command = Command::new("/bin/sh");
         command
-            .arg("-e")
+            .arg("-c")
+            .arg(
+                r#"script="$1"; pid="$2"; started="$3"; stop="$4"; shift 4; /usr/bin/osascript -e "$script" -- "$pid" "$started" "$stop" "$@"; rc=$?; if [ "$rc" -ne 0 ] && [ -e "$stop" ] && [ ! -e "$started" ]; then rm -f "$stop"; exit 126; fi; exit "$rc""#,
+            )
+            .arg("_")
             .arg(
                 r#"on run argv
 set appPID to item 1 of argv
@@ -75,20 +79,18 @@ repeat with argumentIndex from 4 to count of argv
 end repeat
 set firewallCommand to "if [ -x /usr/libexec/ApplicationFirewall/socketfilterfw ] && /usr/libexec/ApplicationFirewall/socketfilterfw --getglobalstate 2>/dev/null | grep -qi enabled; then /usr/libexec/ApplicationFirewall/socketfilterfw --add " & quoted form of (binaryPath as text) & " --unblockapp " & quoted form of (binaryPath as text) & " >/dev/null 2>&1 || true; fi; "
 set cleanupCommand to "rm -f " & quoted form of startedFile & " " & quoted form of stopFile
-set monitorCommand to "(while kill -0 $core_pid 2>/dev/null && kill -0 " & appPID & " 2>/dev/null && [ ! -e " & quoted form of stopFile & " ]; do sleep 0.2; done; if kill -0 $core_pid 2>/dev/null; then kill -TERM $core_pid 2>/dev/null; for _ in 1 2 3 4; do kill -0 $core_pid 2>/dev/null || break; sleep 0.1; done; kill -0 $core_pid 2>/dev/null && kill -KILL $core_pid 2>/dev/null; fi; " & cleanupCommand & ") >/dev/null 2>&1 & "
+set monitorCommand to "(while kill -0 $core_pid 2>/dev/null && kill -0 " & appPID & " 2>/dev/null && [ ! -e " & quoted form of stopFile & " ]; do sleep 0.2; done; if kill -0 $core_pid 2>/dev/null; then kill -TERM $core_pid 2>/dev/null; for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do kill -0 $core_pid 2>/dev/null || break; sleep 0.1; done; kill -0 $core_pid 2>/dev/null && kill -KILL $core_pid 2>/dev/null; fi; " & cleanupCommand & ") >/dev/null 2>&1 & "
 set commandToRun to "core_pid=$$; rm -f " & quoted form of stopFile & "; touch " & quoted form of startedFile & "; " & firewallCommand & monitorCommand & "exec " & commandLine
 try
     do shell script commandToRun with administrator privileges
 on error errMsg number errNum
     if errNum is -128 then
-        do shell script "exit 126"
-    else
-        error errMsg number errNum
+        do shell script "touch " & quoted form of stopFile
     end if
+    error errMsg number errNum
 end try
 end run"#,
             )
-            .arg("--")
             .arg(pid.to_string())
             .arg(started_file)
             .arg(stop_file)

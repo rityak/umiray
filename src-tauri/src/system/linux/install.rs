@@ -3,7 +3,7 @@
 
 use std::fs::{DirBuilder, OpenOptions};
 use std::io::Write;
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -61,13 +61,19 @@ impl Installation {
             .ok_or_else(|| AppError::io("Не найден pkexec для запроса прав при обновлении."))?;
 
         let seq = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("umiray-update-{}-{seq}", std::process::id()));
+        let base_tmp = if Path::new("/tmp").is_dir() {
+            PathBuf::from("/tmp")
+        } else {
+            std::env::temp_dir()
+        };
+        let dir = base_tmp.join(format!("umiray-update-{}-{seq}", std::process::id()));
         DirBuilder::new()
             .mode(0o755)
             .create(&dir)
             .map_err(|error| {
                 AppError::io(format!("Не удалось создать временный каталог: {error}"))
             })?;
+        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755));
         let _guard = TempUpdateDir(dir.clone());
 
         let pkg_path = dir.join("umiray.pkg.tar.zst");
@@ -85,6 +91,7 @@ impl Installation {
                 AppError::io(format!("Не удалось записать пакет обновления: {error}"))
             })?;
         drop(file);
+        let _ = std::fs::set_permissions(&pkg_path, std::fs::Permissions::from_mode(0o644));
 
         let output = Command::new(pkexec)
             .arg(&pacman)

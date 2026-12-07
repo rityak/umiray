@@ -3,6 +3,21 @@
 The version comes from `package.json`, is mirrored in `Cargo.toml`, and appears in
 the subscription User-Agent as `umiray/<version>`.
 
+## 1.11.3
+
+### Changes
+
+- Fix: harden Linux/macOS TUN helpers, PF kill switch, and release CI
+
+Install from this release's assets:
+- Windows x64: `umiray_1.11.3_x64-setup.exe`
+- Debian, Ubuntu: `umiray_1.11.3_amd64.deb` (`sudo apt install ./umiray_1.11.3_amd64.deb`)
+- Fedora: `umiray-1.11.3-1.x86_64.rpm` (`sudo dnf install ./umiray-1.11.3-1.x86_64.rpm`)
+- Arch: `umiray-bin-1.11.3-1-x86_64.pkg.tar.zst` (`sudo pacman -U ./umiray-bin-1.11.3-1-x86_64.pkg.tar.zst`)
+- macOS (Apple Silicon): `umiray_1.11.3_aarch64.dmg`
+
+Existing installations update from within the client.
+
 ## 1.11.2
 
 ### Changes

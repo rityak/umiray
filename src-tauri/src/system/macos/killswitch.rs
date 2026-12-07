@@ -166,6 +166,48 @@ pub(crate) fn parse_pf_token(output: &str) -> Option<String> {
     None
 }
 
+/// Найти активный нумерованный `utunN` с адресом туннеля `198.18.*` в выводе `ifconfig`.
+pub(crate) fn find_utun_in_ifconfig(ifconfig: &str) -> Option<String> {
+    let mut current: Option<&str> = None;
+    for line in ifconfig.lines() {
+        if !line.starts_with(char::is_whitespace) {
+            current = line
+                .split_once(':')
+                .map(|(name, _)| name.trim())
+                .filter(|name| name.starts_with("utun"));
+        } else if let Some(iface) = current {
+            let trimmed = line.trim();
+            if trimmed.starts_with("inet 198.18.") {
+                return Some(iface.to_string());
+            }
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "macos")]
+fn resolve_device(device: &str) -> String {
+    if !device.eq_ignore_ascii_case("utun") {
+        return device.to_string();
+    }
+    if let Ok(routes) = crate::system::net::NetInfo::default_routes() {
+        if let Some(route) = routes
+            .iter()
+            .find(|route| crate::system::net::NetInfo::is_tun_route(device, route))
+        {
+            return route.adapter.clone();
+        }
+    }
+    if let Ok(out) = Command::new("/sbin/ifconfig").output() {
+        if out.status.success() {
+            if let Some(iface) = find_utun_in_ifconfig(&String::from_utf8_lossy(&out.stdout)) {
+                return iface;
+            }
+        }
+    }
+    device.to_string()
+}
+
 #[cfg(target_os = "macos")]
 fn run_privileged_shell(script: &str, cancelled_message: &str) -> Result<String> {
     let out = Command::new("/usr/bin/osascript")
@@ -173,15 +215,7 @@ fn run_privileged_shell(script: &str, cancelled_message: &str) -> Result<String>
         .arg(
             r#"on run argv
 set shellCommand to item 1 of argv
-try
-    return do shell script shellCommand with administrator privileges
-on error errMsg number errNum
-    if errNum is -128 then
-        do shell script "exit 126"
-    else
-        error errMsg number errNum
-    end if
-end try
+return do shell script shellCommand with administrator privileges
 end run"#,
         )
         .arg("--")
@@ -189,11 +223,11 @@ end run"#,
         .output()
         .map_err(|why| AppError::io(format!("Не удалось вызвать osascript для PF: {why}")))?;
 
-    if out.status.code() == Some(126) {
-        return Err(AppError::io(cancelled_message.to_string()));
-    }
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        if stderr.contains("(-128)") {
+            return Err(AppError::io(cancelled_message.to_string()));
+        }
         return Err(AppError::io(format!(
             "PF не принял команду: {}",
             if stderr.is_empty() {
@@ -216,7 +250,8 @@ pub fn profiles() -> Result<Vec<Profile>> {
 /// Поставить или атомарно обновить якорь PF за один запрос прав администратора.
 #[cfg(target_os = "macos")]
 pub fn apply(allowed: &Allowed) -> Result<()> {
-    let anchor_text = ruleset(&allowed.device)?;
+    let resolved = resolve_device(&allowed.device);
+    let anchor_text = ruleset(&resolved)?;
     let base_pf = std::fs::read_to_string(Path::new("/etc/pf.conf")).unwrap_or_default();
     let main_text = main_config(&base_pf);
 
@@ -236,7 +271,7 @@ pub fn apply(allowed: &Allowed) -> Result<()> {
     };
 
     let script = format!(
-        "/sbin/pfctl -f {main_q} && /sbin/pfctl -a {ANCHOR_NAME} -f {anchor_q} && {enable_cmd}"
+        "{{ /sbin/pfctl -f {main_q} && /sbin/pfctl -a {ANCHOR_NAME} -f {anchor_q} && {enable_cmd}; }} || {{ /sbin/pfctl -a {ANCHOR_NAME} -F all 2>/dev/null; /sbin/pfctl -f /etc/pf.conf 2>/dev/null; exit 1; }}"
     );
     let output = run_privileged_shell(&script, "Запрос прав отклонён — kill switch не применён.")?;
     if let Some(token) = parse_pf_token(&output) {
@@ -254,12 +289,14 @@ pub fn release(previous: &Backup) -> Result<()> {
         .iter()
         .any(|p| p.name == "pf" && p.enabled.eq_ignore_ascii_case("false"));
 
+    if token.is_none() && !legacy_was_disabled {
+        return Ok(());
+    }
+
     let disable_cmd = if let Some(tok) = &token {
         format!("/sbin/pfctl -X {tok} 2>/dev/null || true")
-    } else if legacy_was_disabled {
-        "/sbin/pfctl -d 2>/dev/null || true".to_string()
     } else {
-        "true".to_string()
+        "/sbin/pfctl -d 2>/dev/null || true".to_string()
     };
 
     let script = format!(
@@ -329,5 +366,17 @@ mod tests {
                       Token : 14829304812930481\n";
         assert_eq!(parse_pf_token(sample).as_deref(), Some("14829304812930481"));
         assert_eq!(parse_pf_token("pf already enabled\n"), None);
+    }
+
+    #[test]
+    fn finds_active_utun_in_ifconfig_output() {
+        let sample = "lo0: flags=8049<UP,LOOPBACK,RUNNING,MULTICAST> mtu 16384\n\
+                      \tinet 127.0.0.1 netmask 0xff000000\n\
+                      utun0: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1380\n\
+                      \tinet6 fe80::1%utun0 prefixlen 64 scopeid 0x11\n\
+                      utun7: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 9000\n\
+                      \tinet 198.18.0.1 --> 198.18.0.2 netmask 0xfffffffc\n";
+        assert_eq!(find_utun_in_ifconfig(sample).as_deref(), Some("utun7"));
+        assert_eq!(find_utun_in_ifconfig("lo0: flags=8049\n"), None);
     }
 }
