@@ -40,6 +40,7 @@ const MIRAY_VARIANT: &str = "linux-amd64-v1";
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 const MIRAY_VARIANT: &str = "linux-arm64";
 /// Журнал аномалий `-diag` — разработке, не людям (D-194). Под arm64 его не выпускают.
+#[cfg(not(target_os = "macos"))]
 const MIRAY_DIAG: bool = cfg!(debug_assertions) && !cfg!(target_arch = "aarch64");
 const PACKED: &str = if cfg!(windows) { "zip" } else { "gz" };
 const MAX_ARCHIVE: usize = 128 * 1024 * 1024;

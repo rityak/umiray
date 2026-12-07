@@ -218,20 +218,32 @@ pub fn tool(name: &str) -> Option<PathBuf> {
         .find(|path| path.is_file())
 }
 
-/// Прописать DNS туннеля, когда адаптер появится, — отдельным процессом: этот через миг
-/// станет ядром. Ребёнок сразу отпускает вывод, иначе клиент ждал бы конца лога ядра, пока
-/// ребёнок жив. Адаптер исчезнет вместе с ядром — resolved забудет и его DNS: снимать нечего.
+/// Прописать DNS туннеля и правила файервола, когда адаптер появится и поднимется (`IFF_UP`), —
+/// отдельным процессом: этот через миг станет ядром. Двойной `fork` отвязывает внука от процесса
+/// ядра (чтобы не висел зомби `<defunct>`), а вывод уходит в `/dev/null`, чтобы не держать пайп.
 fn tell_resolved_later(device: &str) {
     let Ok(path) = CString::new(format!("/sys/class/net/{device}")) else {
         return;
     };
+    let flags_path = format!("/sys/class/net/{device}/flags");
     // SAFETY: до fork процесс однонитевой — помощник не поднимает ни Tauri, ни рантайм.
-    if unsafe { libc::fork() } != 0 {
+    let pid = unsafe { libc::fork() };
+    if pid < 0 {
         return;
     }
-    // SAFETY: в ребёнке — перенаправление дескрипторов на /dev/null и смерть при уходе родителя.
+    if pid != 0 {
+        // Собираем промежуточного ребёнка сразу, чтобы он не остался зомби у ядра.
+        let mut status: libc::c_int = 0;
+        unsafe { libc::waitpid(pid, &mut status, 0) };
+        return;
+    }
+    // Второй fork: внук переходит к PID 1 / subreaper и чисто убирается ядром после выхода.
+    let grandchild = unsafe { libc::fork() };
+    if grandchild != 0 {
+        std::process::exit(0);
+    }
+    // SAFETY: во внуке — перенаправление дескрипторов на /dev/null.
     unsafe {
-        libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
         let null = libc::open(c"/dev/null".as_ptr(), libc::O_RDWR);
         if null >= 0 {
             libc::dup2(null, 1);
@@ -242,8 +254,13 @@ fn tell_resolved_later(device: &str) {
         }
     }
     let began = Instant::now();
-    // SAFETY: access только проверяет путь.
-    while unsafe { libc::access(path.as_ptr(), libc::F_OK) } != 0 {
+    // Ждём появления адаптера и флага IFF_UP (0x1), чтобы не гоняться с RTM_NEWLINK в resolved.
+    loop {
+        // SAFETY: access только проверяет путь.
+        let exists = unsafe { libc::access(path.as_ptr(), libc::F_OK) } == 0;
+        if exists && interface_is_up(&flags_path) {
+            break;
+        }
         if began.elapsed() > DEVICE_WAIT {
             std::process::exit(1);
         }
@@ -265,6 +282,14 @@ fn tell_resolved_later(device: &str) {
     std::process::exit(0);
 }
 
+fn interface_is_up(flags_path: &str) -> bool {
+    let Ok(raw) = std::fs::read_to_string(flags_path) else {
+        return true;
+    };
+    let hex = raw.trim().trim_start_matches("0x").trim_start_matches("0X");
+    u32::from_str_radix(hex, 16).is_ok_and(|flags| flags & 0x1 != 0)
+}
+
 /// Разрешить входящий локальный трафик на TUN-адаптере (`mixed`/`system` стек возвращает
 /// TCP/UDP через цепочку `INPUT` адаптера, и UFW/firewalld с `INPUT DROP` его режут),
 /// а также ослабить `rp_filter` только на самом адаптере туннеля.
@@ -273,49 +298,9 @@ fn allow_tun_input(device: &str) {
         format!("/proc/sys/net/ipv4/conf/{device}/rp_filter"),
         b"2\n",
     );
-    if let Some(iptables) = tool("iptables") {
-        let needs_rule = Command::new(&iptables)
-            .args(["-S", "INPUT"])
-            .output()
-            .ok()
-            .is_some_and(|out| {
-                let text = String::from_utf8_lossy(&out.stdout);
-                iptables_input_is_filtering(&text)
-            });
-        if needs_rule {
-            let check = [
-                "-C",
-                "INPUT",
-                "-i",
-                device,
-                "-m",
-                "comment",
-                "--comment",
-                "umiray-tun",
-                "-j",
-                "ACCEPT",
-            ];
-            let present = Command::new(&iptables)
-                .args(check)
-                .status()
-                .is_ok_and(|s| s.success());
-            if !present {
-                let _ = Command::new(&iptables)
-                    .args([
-                        "-I",
-                        "INPUT",
-                        "1",
-                        "-i",
-                        device,
-                        "-m",
-                        "comment",
-                        "--comment",
-                        "umiray-tun",
-                        "-j",
-                        "ACCEPT",
-                    ])
-                    .status();
-            }
+    for bin in ["iptables", "ip6tables"] {
+        if let Some(path) = tool(bin) {
+            allow_iptables_input(&path, device);
         }
     }
     if let Some(firewall_cmd) = tool("firewall-cmd") {
@@ -324,10 +309,63 @@ fn allow_tun_input(device: &str) {
             .status()
             .is_ok_and(|s| s.success());
         if running {
+            // `--change-interface` работает и для непривязанного адаптера, и если NetworkManager
+            // уже поместил его в зону по умолчанию (избегает ошибки ZONE_CONFLICT).
             let _ = Command::new(&firewall_cmd)
-                .args(["--zone=trusted", &format!("--add-interface={device}")])
+                .args(["--zone=trusted", &format!("--change-interface={device}")])
                 .status();
         }
+    }
+}
+
+fn allow_iptables_input(binary: &Path, device: &str) {
+    let needs_rule = Command::new(binary)
+        .args(["-w", "5", "-S", "INPUT"])
+        .output()
+        .ok()
+        .is_some_and(|out| {
+            let text = String::from_utf8_lossy(&out.stdout);
+            iptables_input_is_filtering(&text)
+        });
+    if !needs_rule {
+        return;
+    }
+    let check = [
+        "-w",
+        "5",
+        "-C",
+        "INPUT",
+        "-i",
+        device,
+        "-m",
+        "comment",
+        "--comment",
+        "umiray-tun",
+        "-j",
+        "ACCEPT",
+    ];
+    let present = Command::new(binary)
+        .args(check)
+        .status()
+        .is_ok_and(|s| s.success());
+    if !present {
+        let _ = Command::new(binary)
+            .args([
+                "-w",
+                "5",
+                "-I",
+                "INPUT",
+                "1",
+                "-i",
+                device,
+                "-m",
+                "comment",
+                "--comment",
+                "umiray-tun",
+                "-j",
+                "ACCEPT",
+            ])
+            .status();
     }
 }
 

@@ -120,8 +120,7 @@ jobs:
           mkdir -p arch-pkg
           cp "src-tauri/target/release/bundle/deb/umiray_${ver}_amd64.deb" arch-pkg/
           node tools/linux-release.mjs --pkgbuild "$ver" arch-pkg
-          docker run --rm -v "$PWD/arch-pkg:/build" archlinux:latest bash -euxc '
-            pacman -Sy --noconfirm fakeroot
+          docker run --rm -v "$PWD/arch-pkg:/build" archlinux:base-devel bash -euxc '
             useradd -m builder
             mkdir -p /tmp/work
             cp /build/* /tmp/work/
@@ -215,7 +214,9 @@ jobs:
           cp out/PKGBUILD out/.SRCINFO out/umiray.install aur/
           cd aur
           git add PKGBUILD .SRCINFO umiray.install
-          git -c user.name="umiray release" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" commit -m "umiray-bin ${TAG#v}"
-          git push origin HEAD:master
+          if ! git diff --cached --quiet; then
+            git -c user.name="umiray release" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" commit -m "umiray-bin ${TAG#v}"
+            git push origin HEAD:master
+          fi
       - name: Publish complete release
         run: gh release edit "$TAG" --draft=false --latest --repo "$GITHUB_REPOSITORY"
