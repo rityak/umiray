@@ -732,18 +732,25 @@ mod tests {
             let theirs = dir.join("theirs");
             std::fs::create_dir_all(&ours).unwrap();
             std::fs::create_dir_all(&theirs).unwrap();
-            let ping = std::path::Path::new(r"C:\Windows\System32\PING.EXE");
-            let (a, b) = (ours.join("PING.EXE"), theirs.join("PING.EXE"));
-            std::fs::copy(ping, &a).unwrap();
-            std::fs::copy(ping, &b).unwrap();
+            let cmd = std::path::Path::new(r"C:\Windows\System32\cmd.exe");
+            let (a, b) = (ours.join("cmd.exe"), theirs.join("cmd.exe"));
+            std::fs::copy(cmd, &a).unwrap();
+            std::fs::copy(cmd, &b).unwrap();
             let spawn = |exe: &std::path::Path| {
                 std::process::Command::new(exe)
-                    .args(["-n", "30", "127.0.0.1"])
+                    .args(["/D", "/Q"])
+                    .stdin(std::process::Stdio::piped())
                     .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
                     .spawn()
                     .unwrap()
             };
             let (mut mine, mut other) = (spawn(&a), spawn(&b));
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            assert!(
+                other.try_wait().unwrap().is_none(),
+                "чужой процесс завершился сам ещё до уборки"
+            );
 
             super::super::ProcessTable::kill_by_path(&a);
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
