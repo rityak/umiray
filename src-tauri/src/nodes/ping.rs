@@ -254,7 +254,31 @@ fn icmp(host: IpAddr) -> Option<u32> {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+fn icmp(host: IpAddr) -> Option<u32> {
+    let IpAddr::V4(host) = host else {
+        return None;
+    };
+    let out = std::process::Command::new("/sbin/ping")
+        .args(["-c", "1", "-n", "-W", "1500"])
+        .arg(host.to_string())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    parse_macos_ping(&String::from_utf8_lossy(&out.stdout))
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn parse_macos_ping(raw: &str) -> Option<u32> {
+    raw.split_whitespace()
+        .find_map(|word| word.strip_prefix("time="))
+        .and_then(|time| time.parse::<f64>().ok())
+        .map(|time| time as u32)
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 fn icmp(_host: IpAddr) -> Option<u32> {
     None
 }
@@ -315,5 +339,14 @@ mod tests {
 
         let dead = resolve("127.0.0.1:1").unwrap();
         assert_eq!(tcp(dead), None, "закрытый порт — не замер");
+    }
+
+    #[test]
+    fn macos_ping_output_is_parsed() {
+        let sample = "PING 1.1.1.1 (1.1.1.1): 56 data bytes\n\
+                      64 bytes from 1.1.1.1: icmp_seq=0 ttl=57 time=12.345 ms\n\n\
+                      --- 1.1.1.1 ping statistics ---\n";
+        assert_eq!(parse_macos_ping(sample), Some(12));
+        assert_eq!(parse_macos_ping("Request timeout for icmp_seq 0"), None);
     }
 }

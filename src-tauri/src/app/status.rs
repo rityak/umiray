@@ -87,7 +87,7 @@ impl Status {
         let running = state.running();
         // Один поход в реестр на весь статус: он опрашивается раз в 1.5 с, и читать
         // одно и то же дважды незачем.
-        let registry = ProxySetting::read().unwrap_or_default();
+        let registry = ProxySetting::current().unwrap_or_default();
         let ours = SystemProxy::address(
             running
                 .as_ref()

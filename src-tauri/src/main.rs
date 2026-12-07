@@ -69,7 +69,10 @@ fn main() {
                 app.exit(0);
                 return;
             }
-            tray::Tray::show(app);
+            let token = args
+                .iter()
+                .find_map(|arg| arg.strip_prefix("--activation-token="));
+            tray::Tray::show_with_token(app, token);
         }))
         .setup(|app| {
             // Порядок шагов запуска — список, а не порядок строк здесь (D-101).
@@ -82,11 +85,15 @@ fn main() {
             match event {
                 tauri::WindowEvent::CloseRequested { api, .. } => {
                     api.prevent_close();
-                    // Трея нет (GNOME без AppIndicator) — спрятанное окно было бы не вернуть.
+                    // Трея нет (GNOME без AppIndicator / чистый Wayland) — спрятанное окно было бы не вернуть.
                     if system::taskbar::Taskbar::has_tray() {
                         let _ = window.hide();
-                    } else {
+                    } else if system::taskbar::Taskbar::can_minimize() {
                         let _ = window.minimize();
+                    } else {
+                        // В тайлинговых композиторах Wayland `minimize` ничего не делает: выходим штатно.
+                        window.app_handle().exit(0);
+                        return;
                     }
                 }
                 // Свернули или развернули обратно — ниже решится, видно ли страницу.
@@ -150,6 +157,7 @@ fn main() {
             commands::rules::rules_parse,
             commands::rules::rules_render,
             commands::rules::rules_processes,
+            commands::rules::rules_process_icon,
             commands::core::core_install,
             commands::core::core_build_set,
             commands::sources::sources_list,

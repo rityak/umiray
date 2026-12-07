@@ -38,6 +38,14 @@
 //! `drop`, разрешены адаптер ядра, метка исходящих самого ядра (`CORE_MARK`) и локальные
 //! сети. Ставит и снимает её помощник с правами; снимок брандмауэра там не нужен —
 //! таблица наша целиком, и снятие удаляет её всю.
+//!
+//! На macOS — якорь PF `com.umiray` (D-196) с `pfctl -E`/`-X`: сначала разрешения
+//! (`lo0`, `in/out` на адаптере ядра, локальные сети, `user root`), в самом конце
+//! `block out quick all`.
+
+#[cfg(any(target_os = "macos", test))]
+#[path = "macos/killswitch.rs"]
+mod macos;
 
 use serde::{Deserialize, Serialize};
 
@@ -150,8 +158,10 @@ impl Firewall {
     pub fn profiles() -> Result<Vec<Profile>> {
         #[cfg(windows)]
         return read_profiles();
-        // Профилей у nftables нет, а своя таблица исполняется всегда.
-        #[cfg(not(windows))]
+        #[cfg(target_os = "macos")]
+        return macos::profiles();
+        // Профилей у nftables нет.
+        #[cfg(not(any(windows, target_os = "macos")))]
         Ok(Vec::new())
     }
 
@@ -194,6 +204,10 @@ impl Firewall {
         powershell(&script(&allowed.core, &allowed.device))?;
         #[cfg(target_os = "linux")]
         linux_apply(allowed)?;
+        #[cfg(target_os = "macos")]
+        macos::apply(allowed)?;
+        #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+        let _ = allowed;
         Ok(())
     }
 
@@ -203,9 +217,13 @@ impl Firewall {
     pub fn renew(allowed: &Allowed) -> Result<()> {
         #[cfg(windows)]
         powershell(&renew_script(allowed))?;
-        // Таблица nftables заменяется одним файлом — это уже замена без окна.
+        // Таблица nftables и якорь PF заменяются одним файлом — это уже замена без окна.
         #[cfg(target_os = "linux")]
         linux_apply(allowed)?;
+        #[cfg(target_os = "macos")]
+        macos::apply(allowed)?;
+        #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+        let _ = allowed;
         Ok(())
     }
 
@@ -224,6 +242,10 @@ impl Firewall {
             let _ = previous;
             crate::system::helper::Helper::run(&["killswitch", "release"])?;
         }
+        #[cfg(target_os = "macos")]
+        macos::release(previous)?;
+        #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+        let _ = previous;
         Ok(())
     }
 }

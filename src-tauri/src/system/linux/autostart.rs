@@ -64,7 +64,13 @@ fn put(suffix: &str, on: bool, flag: &str) -> Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    let exe = std::env::current_exe()?;
+    let raw_exe = std::env::current_exe()?;
+    let exe = raw_exe
+        .to_string_lossy()
+        .strip_suffix(" (deleted)")
+        .map(PathBuf::from)
+        .filter(|candidate| candidate.is_file())
+        .unwrap_or(raw_exe);
     std::fs::write(
         path,
         entry(

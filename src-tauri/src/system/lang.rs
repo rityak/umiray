@@ -25,8 +25,30 @@ impl Lang {
         }
     }
 
-    /// Linux: раскладки рабочего стола (GNOME), системные (`localectl`) и язык сеанса.
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    pub fn detect() -> Lang {
+        let said = |args: &[&str]| {
+            std::process::Command::new("/usr/bin/defaults")
+                .args(args)
+                .output()
+                .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
+                .unwrap_or_default()
+        };
+        let inputs = said(&["read", "com.apple.HIToolbox", "AppleEnabledInputSources"]);
+        let history = said(&["read", "NSGlobalDomain", "AppleInputSourceHistory"]);
+        let languages = said(&["read", "NSGlobalDomain", "AppleLanguages"]);
+        if [inputs, history, languages]
+            .iter()
+            .any(|text| text.contains("Russian") || text.contains("ru_RU") || text.contains("\"ru"))
+        {
+            Lang::Ru
+        } else {
+            Lang::En
+        }
+    }
+
+    /// Linux: раскладки рабочего стола (GNOME, KDE), системные (`localectl`) и язык сеанса.
+    #[cfg(target_os = "linux")]
     pub fn detect() -> Lang {
         let locale = ["LC_ALL", "LC_MESSAGES", "LANG"]
             .iter()
@@ -43,8 +65,9 @@ impl Lang {
             "gsettings",
             &["get", "org.gnome.desktop.input-sources", "sources"],
         );
+        let kde = read_kde_kxkbrc();
         let system = said("localectl", &["status"]);
-        if russian_unix(&locale, &gnome, &system) {
+        if russian_unix(&locale, &gnome, &kde, &system) {
             Lang::Ru
         } else {
             Lang::En
@@ -52,13 +75,33 @@ impl Lang {
     }
 }
 
-/// Русская раскладка у GNOME — `('xkb', 'ru')`, у `localectl` — `ru` в списке
-/// `X11 Layout: us,ru`.
-#[cfg(not(windows))]
-fn russian_unix(locale: &str, gnome: &str, system: &str) -> bool {
+#[cfg(target_os = "linux")]
+fn read_kde_kxkbrc() -> String {
+    let config_dir = std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .filter(|v| !v.is_empty())
+                .map(|home| std::path::PathBuf::from(home).join(".config"))
+        });
+    let Some(path) = config_dir.map(|dir| dir.join("kxkbrc")) else {
+        return String::new();
+    };
+    std::fs::read_to_string(path).unwrap_or_default()
+}
+
+/// Русская раскладка у GNOME — `('xkb', 'ru')`, у KDE `kxkbrc` — `LayoutList=us,ru`,
+/// у `localectl` — `ru` в списке `X11 Layout: us,ru`.
+#[cfg(target_os = "linux")]
+fn russian_unix(locale: &str, gnome: &str, kde: &str, system: &str) -> bool {
     locale.starts_with("ru")
         || gnome.contains("'ru'")
         || gnome.contains("'ru+")
+        || kde
+            .lines()
+            .filter_map(|line| line.trim().strip_prefix("LayoutList="))
+            .any(|layouts| layouts.split(',').any(|layout| layout.trim() == "ru"))
         || system
             .lines()
             .filter_map(|line| line.trim().strip_prefix("X11 Layout:"))
@@ -89,21 +132,30 @@ fn is_russian(lang_id: u16) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(any(windows, target_os = "linux"))]
     use super::*;
 
     #[test]
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
     fn a_russian_layout_or_locale_means_russian() {
-        assert!(russian_unix("ru_RU.UTF-8", "", ""));
+        assert!(russian_unix("ru_RU.UTF-8", "", "", ""));
         assert!(russian_unix(
             "en_US.UTF-8",
             "[('xkb', 'us'), ('xkb', 'ru')]",
+            "",
             ""
         ));
-        assert!(russian_unix("", "", "   X11 Layout: us,ru\n"));
+        assert!(russian_unix(
+            "en_US.UTF-8",
+            "",
+            "[Layout]\nLayoutList=us,ru\n",
+            ""
+        ));
+        assert!(russian_unix("", "", "", "   X11 Layout: us,ru\n"));
         assert!(!russian_unix(
             "en_US.UTF-8",
             "[('xkb', 'us')]",
+            "[Layout]\nLayoutList=us\n",
             "X11 Layout: us,ua"
         ));
     }

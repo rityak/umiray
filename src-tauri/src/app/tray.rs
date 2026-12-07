@@ -42,7 +42,7 @@ impl Look {
             Look::Off => "отключено",
             Look::Local => "Proxy",
             Look::Tun => "TUN",
-            Look::System => "System: прокси прописан в Windows",
+            Look::System => "System: системный прокси включён",
             Look::Divert => "по приложениям",
         };
         format!("{} — {state}", crate::paths::APP_NAME)
@@ -133,7 +133,11 @@ impl Tray {
         // Свой значок, а не иконка окна: он меняется по режиму, и форма у всех четырёх
         // одна — различается только цвет луча (D-051).
         let light = light_taskbar();
-        tray = tray.icon(Image::from_bytes(Look::Off.png(light))?);
+        tray = crate::system::taskbar::Taskbar::build_tray_icon(
+            tray,
+            Image::from_bytes(Look::Off.png(light))?,
+            true,
+        );
 
         tray.build(app)?;
         *SHOWN.lock().unwrap() = Some((Look::Off, light));
@@ -143,11 +147,12 @@ impl Tray {
     /// Показать окно и поднять его наверх. Спрятанное окно ещё и свёрнутым может быть —
     /// одного `show` тогда мало.
     pub fn show<R: Runtime>(app: &AppHandle<R>) {
+        Tray::show_with_token(app, None);
+    }
+
+    pub fn show_with_token<R: Runtime>(app: &AppHandle<R>, token: Option<&str>) {
         if let Some(window) = app.get_webview_window("main") {
-            let _ = window.show();
-            let _ = window.unminimize();
-            let _ = window.set_focus();
-            crate::system::webview::Webview::set_visible(&window, true);
+            crate::system::webview::Webview::present(&window, token);
         }
     }
 
@@ -157,13 +162,13 @@ impl Tray {
     /// запуск или остановку ядра.
     pub fn refresh<R: Runtime>(app: &AppHandle<R>, look: Look) {
         let handle = app.clone();
-        let _ = app.run_on_main_thread(move || apply(&handle, look));
+        let light = light_taskbar();
+        let _ = app.run_on_main_thread(move || apply(&handle, look, light));
     }
 }
 
-fn apply<R: Runtime>(app: &AppHandle<R>, look: Look) {
+fn apply<R: Runtime>(app: &AppHandle<R>, look: Look, light: bool) {
     let mut shown = SHOWN.lock().unwrap();
-    let light = light_taskbar();
     if *shown == Some((look, light)) {
         return;
     }
@@ -171,7 +176,7 @@ fn apply<R: Runtime>(app: &AppHandle<R>, look: Look) {
         return;
     };
     if let Ok(icon) = Image::from_bytes(look.png(light)) {
-        let _ = tray.set_icon(Some(icon));
+        crate::system::taskbar::Taskbar::set_tray_icon(&tray, icon, look == Look::Off);
     }
     let _ = tray.set_tooltip(Some(look.tooltip()));
     // Подпись питания — часть состояния: «Подключить» при работающем ядре врала бы

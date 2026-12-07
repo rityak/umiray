@@ -606,7 +606,44 @@ const HANDLERS: Record<string, (args: Args) => unknown> = {
   groups_render: ({ groups: list }) => text(list),
   rules_parse: ({ text: body }) => JSON.parse(String(body)),
   rules_render: ({ routing: value }) => text(value),
-  rules_processes: () => [{ name: "chrome.exe" }, { name: "notepad.exe" }],
+  rules_processes: () => [
+    {
+      name: linux ? "google-chrome" : "chrome.exe",
+      title: "Google Chrome",
+      path: linux
+        ? "/opt/google/chrome/chrome"
+        : "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
+      isGui: true,
+      instances: 6,
+      iconKey: "mock-chrome",
+    },
+    {
+      name: linux ? "Telegram" : "Telegram.exe",
+      title: "Telegram Desktop",
+      path: linux
+        ? "/app/bin/Telegram"
+        : "C:\\Users\\user\\AppData\\Roaming\\Telegram Desktop\\Telegram.exe",
+      isGui: true,
+      instances: 1,
+      iconKey: "mock-telegram",
+    },
+    {
+      name: linux ? "python3" : "python.exe",
+      path: linux ? "/usr/bin/python3" : "C:\\Python312\\python.exe",
+      isGui: false,
+      instances: 2,
+    },
+    {
+      name: linux ? "notepadqq" : "notepad.exe",
+      isGui: true,
+      instances: 1,
+    },
+  ],
+  rules_process_icon: ({ key }) => {
+    const color = key === "mock-chrome" ? "#4285F4" : "#229ED9";
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><rect width="24" height="24" rx="6" fill="${color}"/><circle cx="12" cy="12" r="5" fill="#fff"/></svg>`;
+    return `data:image/svg+xml;base64,${btoa(svg)}`;
+  },
   sources_list: () => sources,
   sources_add: ({ input }) => {
     if (!String(input).includes("://"))
@@ -877,9 +914,10 @@ const HANDLERS: Record<string, (args: Args) => unknown> = {
   system_language: () => (navigator.language.startsWith("ru") ? "ru" : "en"),
   system_features: () =>
     linux
-      ? ["systemProxy", "killSwitch", "autostart"]
+      ? ["mirayCore", "systemProxy", "killSwitch", "autostart"]
       : [
           "qd",
+          "mirayCore",
           "alwaysAdmin",
           "systemProxy",
           "killSwitch",

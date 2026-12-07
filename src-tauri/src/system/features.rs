@@ -1,4 +1,4 @@
-//! Что эта ОС умеет хорошо (D-174). Окно прячет всё, чего нет в списке, — одним хуком,
+//! Что эта ОС умеет хорошо (D-174, D-196). Окно прячет всё, чего нет в списке, — одним хуком,
 //! а не ветками по имени системы.
 //!
 //! Возможность, которую здесь нельзя сделать хорошо и которая не кор, не делается
@@ -11,6 +11,8 @@ use serde::Serialize;
 pub enum Feature {
     /// Второе ядро. Его сборка — только под Windows (WinDivert).
     Qd,
+    /// Форк ядра miray выпускается только для Windows и Linux.
+    MirayCore,
     /// «Всегда от администратора» — задача планировщика (D-087).
     AlwaysAdmin,
     /// Прописать адрес ядра системе (D-047).
@@ -23,8 +25,7 @@ pub enum Feature {
     MtuProbe,
     /// Автозапуск при входе (D-049).
     Autostart,
-    /// Обновление клиента из окна (D-149). На Linux — только где есть менеджер пакетов того
-    /// формата, из которого клиент поставлен: Arch ставит его из deb и обновляет сам (D-173).
+    /// Обновление клиента из окна (D-149). На Linux — через dpkg, rpm или pacman (D-173, D-197).
     SelfUpdate,
 }
 
@@ -33,6 +34,17 @@ pub struct Features;
 impl Features {
     pub fn supported() -> Vec<Feature> {
         let mut features = vec![Feature::Autostart];
+        if !cfg!(target_os = "macos") {
+            features.push(Feature::MirayCore);
+        }
+        if cfg!(target_os = "macos") {
+            features.extend([
+                Feature::KillSwitch,
+                Feature::IcmpPing,
+                Feature::MtuProbe,
+                Feature::SelfUpdate,
+            ]);
+        }
         if cfg!(windows) {
             features.extend([
                 Feature::Qd,
@@ -49,12 +61,7 @@ impl Features {
             if tool("nft").is_some() {
                 features.push(Feature::KillSwitch);
             }
-            let manager = match tauri::utils::platform::bundle_type() {
-                Some(tauri::utils::config::BundleType::Deb) => tool("dpkg"),
-                Some(tauri::utils::config::BundleType::Rpm) => tool("rpm"),
-                _ => None,
-            };
-            if manager.is_some() {
+            if crate::system::install::Installation::can_self_update() {
                 features.push(Feature::SelfUpdate);
             }
         }

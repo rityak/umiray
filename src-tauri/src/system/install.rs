@@ -51,6 +51,14 @@ impl Installation {
             }
         }
     }
+
+    pub fn updater_target() -> Option<&'static str> {
+        None
+    }
+
+    pub fn install_update(_bytes: &[u8]) -> crate::error::Result<()> {
+        Ok(())
+    }
 }
 
 fn launch_installed(identifier: &str) -> io::Result<bool> {

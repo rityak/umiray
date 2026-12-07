@@ -3,6 +3,28 @@
 The version comes from `package.json`, is mirrored in `Cargo.toml`, and appears in
 the subscription User-Agent as `umiray/<version>`.
 
+## 1.11.0
+
+### New
+
+- Feat: add macOS kill switch and updater
+- Feat: add macOS Apple Silicon support
+
+### Changes
+
+- Feat: auto TUN firewall helper on Linux/macOS and hardened macOS PF kill switch
+- Feat: procs picker, macOS support, Linux/Wayland & Arch self-update
+- Fix: keep IPv6 disabled on macOS
+- Fix: use template tray icons on macOS
+
+Install from this release's assets:
+- Windows x64: `umiray_1.11.0_x64-setup.exe`
+- Debian, Ubuntu: `umiray_1.11.0_amd64.deb` (`sudo apt install ./umiray_1.11.0_amd64.deb`)
+- Fedora: `umiray-1.11.0-1.x86_64.rpm` (`sudo dnf install ./umiray-1.11.0-1.x86_64.rpm`)
+- Arch: `umiray-bin-1.11.0-1-x86_64.pkg.tar.zst` (`sudo pacman -U ./umiray-bin-1.11.0-1-x86_64.pkg.tar.zst`)
+
+Existing installations update from within the client.
+
 ## 1.10.0
 
 ### Changes

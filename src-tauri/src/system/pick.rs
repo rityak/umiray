@@ -57,21 +57,27 @@ impl FileDialog {
 
     /// Linux: окно рабочего стола — `kdialog` в KDE, `zenity` в остальных (пакет тянет
     /// его зависимостью, D-173).
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
     pub fn file(title: &str, filter: &[(&str, &str)]) -> Option<std::path::PathBuf> {
+        let start = linux_home_dir().unwrap_or_else(|| std::path::PathBuf::from("."));
         if kde() {
+            let start_str = start.to_string_lossy();
             return ask(
                 "kdialog",
                 &[
                     "--title",
                     title,
                     "--getopenfilename",
-                    ".",
+                    &start_str,
                     &kde_filter(filter),
                 ],
             );
         }
-        let mut args = vec!["--file-selection".to_string(), format!("--title={title}")];
+        let mut args = vec![
+            "--file-selection".to_string(),
+            format!("--title={title}"),
+            format!("--filename={}/", start.display()),
+        ];
         args.extend(zenity_filter(filter));
         ask(
             "zenity",
@@ -119,13 +125,17 @@ impl FileDialog {
         )))
     }
 
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
     pub fn save(
         title: &str,
         filter: &[(&str, &str)],
         name: &str,
         extension: &str,
     ) -> Option<std::path::PathBuf> {
+        let start = linux_home_dir()
+            .map(|dir| dir.join(name))
+            .unwrap_or_else(|| std::path::PathBuf::from(name));
+        let start_str = start.to_string_lossy().into_owned();
         let picked = if kde() {
             ask(
                 "kdialog",
@@ -133,7 +143,7 @@ impl FileDialog {
                     "--title",
                     title,
                     "--getsavefilename",
-                    name,
+                    &start_str,
                     &kde_filter(filter),
                 ],
             )
@@ -141,9 +151,8 @@ impl FileDialog {
             let mut args = vec![
                 "--file-selection".to_string(),
                 "--save".to_string(),
-                "--confirm-overwrite".to_string(),
                 format!("--title={title}"),
-                format!("--filename={name}"),
+                format!("--filename={start_str}"),
             ];
             args.extend(zenity_filter(filter));
             ask(
@@ -158,9 +167,57 @@ impl FileDialog {
             picked
         })
     }
+
+    #[cfg(target_os = "macos")]
+    pub fn file(title: &str, _filter: &[(&str, &str)]) -> Option<std::path::PathBuf> {
+        ask_mac(
+            "on run argv\nPOSIX path of (choose file with prompt (item 1 of argv))\nend run",
+            &[title],
+        )
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn save(
+        title: &str,
+        _filter: &[(&str, &str)],
+        name: &str,
+        extension: &str,
+    ) -> Option<std::path::PathBuf> {
+        let picked = ask_mac(
+            "on run argv\nPOSIX path of (choose file name with prompt (item 1 of argv) default name (item 2 of argv))\nend run",
+            &[title, name],
+        )?;
+        Some(if picked.extension().is_none() {
+            picked.with_extension(extension)
+        } else {
+            picked
+        })
+    }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+fn ask_mac(script: &str, args: &[&str]) -> Option<std::path::PathBuf> {
+    let out = std::process::Command::new("/usr/bin/osascript")
+        .arg("-e")
+        .arg(script)
+        .arg("--")
+        .args(args)
+        .output()
+        .ok()?;
+    let path = String::from_utf8_lossy(&out.stdout)
+        .trim_end_matches('\n')
+        .to_string();
+    (out.status.success() && !path.is_empty()).then(|| path.into())
+}
+
+#[cfg(target_os = "linux")]
+fn linux_home_dir() -> Option<std::path::PathBuf> {
+    std::env::var_os("HOME")
+        .filter(|home| !home.is_empty())
+        .map(std::path::PathBuf::from)
+}
+
+#[cfg(target_os = "linux")]
 /// KDE и в нём есть `kdialog`. Без него и в KDE — `zenity`: пакеты тянут его зависимостью.
 fn kde() -> bool {
     std::env::var("XDG_CURRENT_DESKTOP")
@@ -174,7 +231,7 @@ fn kde() -> bool {
 }
 
 /// Ответ окна — путь строкой; закрыли окно — пусто и ненулевой код.
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
 fn ask(program: &str, args: &[&str]) -> Option<std::path::PathBuf> {
     let out = std::process::Command::new(program)
         .args(args)
@@ -187,7 +244,7 @@ fn ask(program: &str, args: &[&str]) -> Option<std::path::PathBuf> {
 }
 
 /// Маски Windows `*.yaml;*.yml` у zenity — `подпись | *.yaml *.yml`.
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
 fn zenity_filter(filter: &[(&str, &str)]) -> Vec<String> {
     filter
         .iter()
@@ -196,7 +253,7 @@ fn zenity_filter(filter: &[(&str, &str)]) -> Vec<String> {
 }
 
 /// У kdialog — `*.yaml *.yml|подпись`, фильтры через перевод строки.
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
 fn kde_filter(filter: &[(&str, &str)]) -> String {
     filter
         .iter()
@@ -205,7 +262,7 @@ fn kde_filter(filter: &[(&str, &str)]) -> String {
         .join("\n")
 }
 
-#[cfg(all(test, not(windows)))]
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
 

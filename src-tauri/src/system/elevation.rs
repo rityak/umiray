@@ -72,6 +72,14 @@ impl Elevation {
     pub fn privileged(binary: &std::path::Path, _device: &str) -> std::process::Command {
         std::process::Command::new(binary)
     }
+
+    pub fn record_privileged(_pid: u32) {}
+
+    pub fn clear_privileged(_pid: u32) {}
+
+    pub fn waiting_for_auth(_pid: u32) -> bool {
+        false
+    }
 }
 
 fn query_elevation() -> bool {

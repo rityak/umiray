@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use crate::db::{Db, Table};
 use crate::error::Result;
 use crate::paths::Paths;
+use crate::system::features::{Feature, Features};
 
 const ROW: &str = "core-build";
 
@@ -50,20 +51,32 @@ impl Build {
         }
     }
 
-    /// Что выбрал человек. Нет записи или она незнакома — умолчание, miray.
+    /// Что выбрал человек. Если miray на ОС не поддерживается — всегда mihomo.
     pub fn chosen() -> Build {
+        if !Features::has(Feature::MirayCore) {
+            return Build::Mihomo;
+        }
         match Db::get(Table::State, ROW, "").ok().flatten().as_deref() {
             Some("mihomo") => Build::Mihomo,
+            Some("miray") => Build::Miray,
             _ => Build::Miray,
         }
     }
 
     pub fn choose(self) -> Result<()> {
+        if self == Build::Miray && !Features::has(Feature::MirayCore) {
+            return Err(crate::error::AppError::invalid(
+                "Miray не публикует сборок для этой ОС — используйте mihomo",
+            ));
+        }
         Db::put(Table::State, ROW, "", self.name())
     }
 
     /// Какой сборкой запускать сейчас.
     pub fn current() -> Build {
+        if !Features::has(Feature::MirayCore) {
+            return Build::Mihomo;
+        }
         pick(Build::chosen(), Build::present)
     }
 }
@@ -93,9 +106,14 @@ mod tests {
     }
 
     #[test]
-    fn the_choice_survives_and_miray_is_the_default() {
+    fn the_choice_survives_and_the_default_has_a_native_release() {
         let _sandbox = crate::paths::Sandbox::new("core-build");
-        assert_eq!(Build::chosen(), Build::Miray);
+        let fallback = if Features::has(Feature::MirayCore) {
+            Build::Miray
+        } else {
+            Build::Mihomo
+        };
+        assert_eq!(Build::chosen(), fallback);
         Build::Mihomo.choose().unwrap();
         assert_eq!(Build::chosen(), Build::Mihomo);
     }

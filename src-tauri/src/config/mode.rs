@@ -27,7 +27,10 @@ use crate::yaml::Yaml;
 
 /// Записать режим, не тронув ничего лишнего.
 /// Как ядро называет свой адаптер, если `tun.device` не задан.
+#[cfg(not(target_os = "macos"))]
 pub const DEFAULT_DEVICE: &str = "Meta";
+#[cfg(target_os = "macos")]
+pub const DEFAULT_DEVICE: &str = "utun";
 
 impl Mode {
     pub fn write(mode: Mode) -> Result<()> {
@@ -85,6 +88,10 @@ impl Mode {
 /// Правило записи: `set` — только то, что и есть режим (`tun.enable`, а для TUN ещё и
 /// разрешение имён, без которого он ловит трафик и не может его разрезолвить). Всё
 /// остальное `fill`: свой стек или свой порт переживают переключение.
+/// Стек TUN по умолчанию (`mixed`). На Linux `helper::allow_tun_input` автоматически
+/// пропускает входящий трафик TUN-адаптера через UFW/iptables/firewalld.
+pub const DEFAULT_STACK: &str = "mixed";
+
 fn apply(map: &mut Mapping, mode: Mode) {
     match mode {
         Mode::Local => {
@@ -94,11 +101,15 @@ fn apply(map: &mut Mapping, mode: Mode) {
         Mode::Tun => {
             let tun = Yaml::sub(map, "tun");
             Yaml::set(tun, "enable", Value::from(true));
-            Yaml::fill(tun, "stack", Value::from("mixed"));
+            Yaml::fill(tun, "stack", Value::from(DEFAULT_STACK));
             Yaml::fill(tun, "auto-route", Value::from(true));
             Yaml::fill(tun, "auto-detect-interface", Value::from(true));
             // Windows-default закрывает обход DNS через физический адаптер (D-139).
             Yaml::fill(tun, "strict-route", Value::from(true));
+            #[cfg(target_os = "macos")]
+            {
+                tun.remove("inet6-address");
+            }
             Yaml::fill(
                 tun,
                 "dns-hijack",
@@ -162,6 +173,10 @@ rules:
             out["tun"]["dns-hijack"],
             Value::Sequence(vec![Value::from("any:53"), Value::from("tcp://any:53")])
         );
+        #[cfg(target_os = "macos")]
+        {
+            assert!(out["tun"].get("inet6-address").is_none());
+        }
     }
 
     #[test]

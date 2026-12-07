@@ -10,7 +10,7 @@ arch=('x86_64')
 url="https://github.com/rityak/umiray"
 license=('LicenseRef-umiray')
 depends=('webkit2gtk-4.1' 'gtk3' 'libayatana-appindicator' 'polkit' 'util-linux' 'nftables'
-         'zenity')
+         'zenity' 'iproute2' 'xdg-utils')
 optdepends=('kdialog: окно выбора файла в стиле KDE')
 provides=('umiray')
 conflicts=('umiray')

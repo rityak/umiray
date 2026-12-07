@@ -119,6 +119,7 @@ export default function GroupCard({
         </span>
       }
       // A click picks the group as the exit; one on a node tile picks the node (D-172).
+      interactive
       onAction={() => onChoose(entry.name)}
     >
       {open ? (

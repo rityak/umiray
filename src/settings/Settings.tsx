@@ -5,7 +5,7 @@ import { getLang, t } from "../i18n";
 import { APPEARANCE_RU } from "../locales/appearance-ru";
 import Scroll from "../shell/Scroll";
 
-/// The kit translates first; ours only fills what it lacks (ROOTIK §3).
+/// The kit translates first; ours only fills what it lacks (ROOTIK §1).
 const translateRu = (key: string, fallback: ReactNode) =>
   ruTranslate(key, APPEARANCE_RU[key] ?? fallback);
 

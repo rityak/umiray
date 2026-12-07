@@ -275,6 +275,7 @@ export default function RuleRow({
           }}
           onClose={() => setPicking(false)}
           load={api.rulesProcesses}
+          loadIcon={api.rulesProcessIcon}
           cacheKey="rules.processes"
           title={t("Choose running process")}
           searchLabel={t("Search by name")}

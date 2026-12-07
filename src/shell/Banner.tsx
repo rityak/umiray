@@ -1,5 +1,6 @@
 import { Button, Callout } from "rootik";
 import { type AppError, asAppError } from "../api";
+import { has } from "../features";
 import { t, tk } from "../i18n";
 
 /// A message to the user: a line and, as a separate list, the reasons — core log lines or
@@ -44,7 +45,12 @@ const ACTIONS: Record<string, { label: string; pick: (props: Props) => () => voi
 export default function Banner(props: Props) {
   const { message, onDismiss } = props;
   if (!message) return null;
-  const action = message.kind ? ACTIONS[message.kind] : undefined;
+  const action =
+    message.kind === "needsElevation" && !has("alwaysAdmin")
+      ? undefined
+      : message.kind
+        ? ACTIONS[message.kind]
+        : undefined;
 
   return (
     <Callout
