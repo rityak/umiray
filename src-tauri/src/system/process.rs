@@ -34,7 +34,7 @@ pub struct ProcessItem {
     pub path: Option<String>,
     pub is_gui: bool,
     pub instances: usize,
-    /// Opaque 16-hex identifier mapped server-side to a `procs_core` icon key.
+    /// Opaque 16-hex identifier mapped server-side to the platform icon source.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub icon_key: Option<String>,
 }
@@ -159,7 +159,11 @@ impl ProcessCatalog {
             cache.uris.insert(key.to_string(), (clock, encoded.clone()));
             Ok(encoded)
         }
-        #[cfg(not(any(windows, target_os = "linux")))]
+        #[cfg(target_os = "macos")]
+        {
+            Ok(crate::system::icons::icon(key))
+        }
+        #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
         {
             let _ = key;
             Ok(None)
@@ -429,6 +433,7 @@ fn macos_running() -> Result<Vec<ProcessItem>> {
         if let Some(existing) = by_key.get_mut(&key) {
             existing.instances += 1;
         } else {
+            let icon_key = crate::system::icons::key(&path);
             by_key.insert(
                 key,
                 ProcessItem {
@@ -437,7 +442,7 @@ fn macos_running() -> Result<Vec<ProcessItem>> {
                     path: Some(path),
                     is_gui,
                     instances: 1,
-                    icon_key: None,
+                    icon_key,
                 },
             );
         }

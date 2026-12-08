@@ -19,6 +19,9 @@ pub mod features;
 #[cfg(target_os = "linux")]
 #[path = "system/linux/helper.rs"]
 mod helper;
+#[cfg(target_os = "macos")]
+#[path = "system/macos/icons.rs"]
+pub mod icons;
 #[cfg_attr(target_os = "linux", path = "system/linux/install.rs")]
 #[cfg_attr(target_os = "macos", path = "system/macos/install.rs")]
 pub mod install;
