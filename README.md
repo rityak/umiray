@@ -6,7 +6,7 @@
 
 <p align="center">
   A proxy client for Windows, Linux and macOS powered by <a href="https://github.com/MetaCubeX/mihomo">Mihomo</a>.<br>
-  Tauri&nbsp;2 · Rust · React · <a href="https://github.com/rityak/rootik">Rootik 2.0</a>
+  Tauri&nbsp;2 · Rust · React · <a href="https://github.com/rityak/rootik">Rootik 2.2</a>
 </p>
 
 <p align="center"><b>1.12.0</b> · <a href="README.ru.md">Русская версия</a></p>
