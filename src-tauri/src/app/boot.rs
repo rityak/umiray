@@ -280,6 +280,7 @@ fn proxy(app: &AppHandle) -> Done {
 /// без интернета вовсе, и «починить» для пользователя означает просто открыть umiray
 /// ещё раз (D-073).
 fn unlock(app: &AppHandle) -> Done {
+    let _ = crate::app::killswitch::KillSwitch::write_guide();
     let state = app.state::<AppState>();
     let released = state.kill_switch.release(&state);
     // Запись возврата при входе могла пережить свои снимки (D-175).

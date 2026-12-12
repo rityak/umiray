@@ -1,6 +1,6 @@
 import { Plus } from "lucide-react";
 import { useState } from "react";
-import { Button, Dialog, Field, Input } from "rootik";
+import { Button, Field, Input, Modal } from "rootik";
 import { t } from "../i18n";
 import { isLink } from "../qd/api";
 import { failure } from "../shell/Banner";
@@ -40,7 +40,7 @@ export default function LinkDialog({ onSubmit, onClose, qdOnly = false }: Props)
   };
 
   return (
-    <Dialog
+    <Modal
       open
       size="sm"
       title={t("Link")}
@@ -51,7 +51,6 @@ export default function LinkDialog({ onSubmit, onClose, qdOnly = false }: Props)
               "A subscription address, a link to one server, or a qd:// link — qd is downloaded if needed.",
             )
       }
-      onClose={onClose}
       footer={
         <>
           <Button variant="ghost" onClick={onClose}>
@@ -59,29 +58,39 @@ export default function LinkDialog({ onSubmit, onClose, qdOnly = false }: Props)
           </Button>
           <Button
             variant="primary"
-            icon={<Plus />}
             loading={busy}
             disabled={!input.trim()}
             onClick={add}
+            leadingIcon={<Plus />}
           >
             {t("Add")}
           </Button>
         </>
       }
+      onOpenChange={(open) => {
+        if (!open) onClose();
+      }}
+      closeLabel={t("Close")}
     >
       <Field label={t("Subscription address")} error={failed ?? undefined}>
-        <Input
-          type="url"
-          mono
-          value={input}
-          placeholder={qdOnly ? "qd://…" : t("https://… or vless://…")}
-          spellCheck={false}
-          onChange={(event) => setInput(event.target.value)}
-          onKeyDown={(event) => {
-            if (event.key === "Enter" && input.trim() && !busy) add();
-          }}
-        />
+        {(field) => (
+          <Input
+            {...field}
+            ref={(input) => {
+              if (input) input.autofocus = true;
+            }}
+            type="url"
+            mono
+            value={input}
+            placeholder={qdOnly ? "qd://…" : t("https://… or vless://…")}
+            spellCheck={false}
+            onChange={(event) => setInput(event.target.value)}
+            onKeyDown={(event) => {
+              if (event.key === "Enter" && input.trim() && !busy) add();
+            }}
+          />
+        )}
       </Field>
-    </Dialog>
+    </Modal>
   );
 }

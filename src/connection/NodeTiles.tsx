@@ -1,5 +1,5 @@
 import { memo } from "react";
-import { Badge, Card, Progress, RollingNumber, StatusDot, Switch, Text } from "rootik";
+import { Badge, Button, Progress, RollingNumber, StatusDot, Surface, Text } from "rootik";
 import type { Node } from "../api";
 import { targetLook } from "../config/kinds";
 import type { NodeSpeed } from "../hooks/useTraffic";
@@ -9,14 +9,6 @@ import { hide } from "../shell/secret";
 import { isExit } from "./exits";
 import { plainName, share } from "./groups";
 import NodeDelay from "./NodeDelay";
-
-/// Who is in AUTO while its make-up is edited (D-172): a switch on every tile.
-export type AutoPick = {
-  has: (node: Node) => boolean;
-  /// The source is out as a whole: its nodes cannot be switched one by one.
-  locked: (node: Node) => boolean;
-  onToggle: (node: Node, on: boolean) => void;
-};
 
 type Props = {
   nodes: Node[];
@@ -28,7 +20,6 @@ type Props = {
   plain?: boolean;
   onSelect: (node: string) => void;
   onEdit?: (node: string) => void;
-  auto?: AutoPick;
 };
 
 /// Nodes as tiles: "pick a server with the mouse" (D-079, D-172).
@@ -40,10 +31,9 @@ export default function NodeTiles({
   plain,
   onSelect,
   onEdit,
-  auto,
 }: Props) {
   return (
-    <div className="grid grid-cols-[repeat(auto-fill,minmax(240px,1fr))] content-start gap-3">
+    <div className="grid grid-cols-[repeat(auto-fill,minmax(min(100%,17em),1fr))] content-start gap-2">
       {nodes.map((node) => (
         <Tile
           key={`${node.source}/${node.name}`}
@@ -54,11 +44,7 @@ export default function NodeTiles({
           load={share(node.name, rates)}
           plain={plain}
           onSelect={onSelect}
-          // DIRECT and AUTO are the client's, not a source's: nothing to edit (D-166).
           onEdit={isExit(node) ? undefined : onEdit}
-          inAuto={auto?.has(node)}
-          locked={auto?.locked(node)}
-          onAuto={auto?.onToggle}
         />
       ))}
     </div>
@@ -75,9 +61,6 @@ type TileProps = {
   plain?: boolean;
   onSelect: (node: string) => void;
   onEdit?: (node: string) => void;
-  inAuto?: boolean;
-  locked?: boolean;
-  onAuto?: (node: Node, on: boolean) => void;
 };
 
 /// One tile. Separate and under `memo`: rates arrive every poll tick but change for one or
@@ -91,47 +74,16 @@ const Tile = memo(function Tile({
   plain,
   onSelect,
   onEdit,
-  inAuto,
-  locked,
-  onAuto,
 }: TileProps) {
   // Значок выхода — тот же, что у цели правила в «Маршрутизации»: одно имя, один облик.
   const look = isExit(node) ? targetLook(node.name, []) : null;
   // A node the core will not bring up cannot be selected (D-063).
-  const pick = node.supported && !onAuto ? () => onSelect(node.name) : undefined;
+  const pick = node.supported ? () => onSelect(node.name) : undefined;
   const connections = rate?.connections ?? 0;
   return (
-    <Card
+    <Surface
       data-node={node.name}
-      variant="outline"
-      padding="sm"
-      selected={selected}
-      interactive={pick !== undefined}
-      // While AUTO's make-up is edited the tile holds a switch and picks nothing.
-      onAction={pick}
-      title={
-        <span className="flex min-w-0 items-center gap-2">
-          {look ? <look.Icon className="size-4 shrink-0" /> : <Flag country={node.country} />}
-          <span className="truncate">{plainName(node.name)}</span>
-        </span>
-      }
-      actions={
-        <span className="flex items-center gap-1.5">
-          {/* До DIRECT и AUTO мерить нечего: прочерк стоял бы там всегда. */}
-          {!isExit(node) && <NodeDelay node={node} />}
-          {onAuto && inAuto !== undefined && (
-            <Switch
-              size="sm"
-              aria-label={t("{name} in AUTO", { name: node.name })}
-              checked={inAuto}
-              disabled={locked || !node.supported}
-              onChange={(event) => onAuto(node, event.target.checked)}
-            />
-          )}
-        </span>
-      }
-      dense
-      className="select-none"
+      padding="md"
       onContextMenu={
         onEdit &&
         ((event) => {
@@ -139,57 +91,81 @@ const Tile = memo(function Tile({
           onEdit(node.name);
         })
       }
+      material={selected ? "raised" : "surface"}
+      border
+      radius="sm"
+      className="um-node-tile flex min-w-0 flex-col gap-2"
+      data-selected={selected}
     >
-      {!plain && (
-        <div className="flex flex-col gap-2">
-          <Text tone="muted" size="xs" truncate>
-            {node.address === null ? node.kind : hide(node.address, hidden)}
-          </Text>
-          {!isExit(node) && (
-            // One line, one centre line: the badges and the count share it.
-            <div className="flex items-center justify-between gap-2">
-              <span className="flex min-w-0 flex-wrap items-center gap-1">
-                <Badge size="sm" variant="outline">
-                  {node.kind}
-                </Badge>
-                {!node.supported && (
-                  <Badge size="sm" tone="danger">
-                    {t("not supported")}
-                  </Badge>
-                )}
-                {node.edited && (
-                  <Badge size="sm" variant="outline">
-                    {t("edited")}
-                  </Badge>
-                )}
-              </span>
-              <span className="flex shrink-0 items-center gap-1.5">
-                <StatusDot
-                  tone={connections > 0 ? "success" : "neutral"}
-                  pulse={connections > 0}
-                  label={connections > 0 ? t("Traffic") : t("Idle")}
-                  hideLabel
-                />
-                <Text size="xs">
-                  <RollingNumber value={connections} />{" "}
-                  <Text tone="muted" size="xs">
-                    {t("conn.")}
+      <div className="flex min-w-0 items-center justify-between gap-2">
+        <Button
+          variant="ghost"
+          onClick={pick}
+          disabled={!pick}
+          aria-pressed={selected}
+          className="um-node-select static min-h-0 min-w-0 flex-1 justify-start px-0 py-0 after:absolute after:inset-0 after:content-['']"
+        >
+          <span className="flex min-w-0 items-center gap-2">
+            {look ? <look.Icon className="size-4 shrink-0" /> : <Flag country={node.country} />}
+            <Text size="sm" weight="semibold" truncate>
+              {plainName(node.name)}
+            </Text>
+          </span>
+        </Button>
+        <span className="relative z-10 flex shrink-0 items-center gap-2">
+          {!isExit(node) && <NodeDelay node={node} />}
+        </span>
+      </div>
+      <div className="um-panel-body">
+        {!plain && (
+          <div className="flex flex-col gap-2">
+            <Text tone="muted" size="xs" mono truncate>
+              {node.address === null ? node.kind : hide(node.address, hidden)}
+            </Text>
+            {!isExit(node) && (
+              // One line, one centre line: the badges and the count share it.
+              <div className="flex items-center justify-between gap-2">
+                <span className="flex min-w-0 flex-wrap items-center gap-1">
+                  <Text size="xs" tone="secondary">
+                    {node.kind}
                   </Text>
-                </Text>
-              </span>
-            </div>
-          )}
-        </div>
-      )}
-      {load > 0 && (
-        // The node's share of the load: under the tile, the wider the busier (D-172).
-        <Progress
-          variant="edge"
-          tone="accent"
-          value={Math.round(load * 100)}
-          aria-label={t("Load")}
-        />
-      )}
-    </Card>
+                  {!node.supported && (
+                    <Badge size="sm" tone="danger">
+                      {t("not supported")}
+                    </Badge>
+                  )}
+                  {node.edited && (
+                    <Badge size="sm" variant="outline">
+                      {t("edited")}
+                    </Badge>
+                  )}
+                </span>
+                <span className="flex shrink-0 items-center gap-1.5">
+                  {connections > 0 && <StatusDot tone="success" pulse label={t("Traffic")} />}
+                  <Text size="xs" tone={connections > 0 ? "secondary" : "muted"}>
+                    <RollingNumber value={connections} />{" "}
+                    <Text tone="muted" size="xs">
+                      {t("conn.")}
+                    </Text>
+                  </Text>
+                </span>
+              </div>
+            )}
+          </div>
+        )}
+        {!plain && !isExit(node) && (
+          <div className="mt-1 h-1">
+            {load > 0 && (
+              <Progress
+                className="h-1"
+                tone="accent"
+                value={Math.round(load * 100)}
+                aria-label={t("Load")}
+              />
+            )}
+          </div>
+        )}
+      </div>
+    </Surface>
   );
 });

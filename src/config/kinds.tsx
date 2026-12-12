@@ -11,7 +11,7 @@ import {
   Scale,
   Server,
 } from "lucide-react";
-import type { Tone } from "rootik";
+import type { BadgeTone as Tone } from "rootik";
 import { t, tk } from "../i18n";
 
 /// A group's type is a kind, not a meaning: the icon carries it, it has no colour (STYLEGUIDE,
@@ -30,7 +30,7 @@ export const UNKNOWN_KIND = { Icon: Layers, word: tk("no type") };
 export function lostLook(): { Icon: LucideIcon; tone: Tone; word: string } {
   return {
     Icon: CircleAlert,
-    tone: "warn",
+    tone: "warning",
     word: t("not found · goes to the exit chosen in Connection"),
   };
 }

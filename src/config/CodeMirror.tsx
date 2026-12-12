@@ -12,24 +12,33 @@ import { t, tk } from "../i18n";
 /// explicitly while the host supplies the background (D-142).
 const theme = EditorView.theme(
   {
-    "&": { height: "100%" },
+    "&": {
+      height: "100%",
+      backgroundColor: "var(--rk-bg-recessed)",
+      color: "var(--rk-fg-primary)",
+    },
+    ".cm-panels, .cm-tooltip": {
+      backgroundColor: "var(--rk-bg-elevated)",
+      color: "var(--rk-fg-primary)",
+      borderColor: "var(--rk-hairline)",
+    },
     ".cm-gutters": {
-      backgroundColor: "var(--rk-well-soft)",
-      color: "var(--rk-text-3)",
+      backgroundColor: "var(--rk-bg-recessed)",
+      color: "var(--rk-fg-muted)",
       border: "none",
     },
     ".cm-activeLine, .cm-activeLineGutter": {
-      backgroundColor: "var(--rk-editor-active-line)",
+      backgroundColor: "var(--rk-bg-surface-raised)",
     },
-    ".cm-cursor": { borderLeftColor: "var(--rk-accent-text)", borderLeftWidth: "2px" },
+    ".cm-cursor": { borderLeftColor: "var(--rk-primary)", borderLeftWidth: "2px" },
     ".cm-selectionBackground, &.cm-focused .cm-selectionBackground, ::selection": {
-      backgroundColor: "var(--rk-editor-selection)",
+      backgroundColor: "var(--rk-primary-container)",
     },
     ".cm-content": { fontFamily: "var(--rk-font-mono)", padding: "8px 0" },
     ".cm-scroller": { fontFamily: "var(--rk-font-mono)", lineHeight: "1.55" },
     "&.cm-focused": { outline: "none" },
     ".cm-searchMatch": {
-      backgroundColor: "color-mix(in oklab, var(--rk-warn) 30%, transparent)",
+      backgroundColor: "color-mix(in oklab, var(--rk-warning) 30%, transparent)",
     },
   },
   { dark: true },
@@ -40,20 +49,20 @@ const theme = EditorView.theme(
  * Its fallback style yields to these kit-token colors regardless of extension order.
  */
 const highlight = HighlightStyle.define([
-  { tag: tags.comment, color: "var(--rk-text-2)", fontStyle: "italic" },
+  { tag: tags.comment, color: "var(--rk-fg-muted)", fontStyle: "italic" },
   {
     tag: [tags.propertyName, tags.definition(tags.propertyName), tags.attributeName],
-    color: "var(--rk-accent)",
+    color: "var(--rk-primary)",
   },
   // YAML's unquoted scalars use content, including most values in our files (S-014).
   { tag: [tags.string, tags.special(tags.string), tags.content], color: "var(--rk-success)" },
-  { tag: [tags.number, tags.bool, tags.null, tags.atom], color: "var(--rk-warn)" },
+  { tag: [tags.number, tags.bool, tags.null, tags.atom], color: "var(--rk-warning)" },
   // Make anchors and references immediately recognizable.
-  { tag: [tags.labelName, tags.variableName], color: "var(--rk-warn)" },
-  { tag: [tags.typeName, tags.meta], color: "var(--rk-text-2)" },
+  { tag: [tags.labelName, tags.variableName], color: "var(--rk-warning)" },
+  { tag: [tags.typeName, tags.meta], color: "var(--rk-fg-muted)" },
   {
     tag: [tags.keyword, tags.operator, tags.punctuation, tags.separator],
-    color: "var(--rk-text-2)",
+    color: "var(--rk-fg-muted)",
   },
   { tag: tags.invalid, color: "var(--rk-danger)" },
 ]);
@@ -142,5 +151,5 @@ export default function CodeMirror({ value, onChange, readOnly = false, plain = 
     });
   }, [value]);
 
-  return <div ref={host} className="rk-code-editor-theme selectable h-full overflow-hidden" />;
+  return <div ref={host} className="selectable h-full overflow-hidden" />;
 }

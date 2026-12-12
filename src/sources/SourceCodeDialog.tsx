@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { Dialog } from "rootik";
+import { Modal } from "rootik";
 import * as api from "../api";
 import type { Drafts } from "../config/draft";
 import { t } from "../i18n";
@@ -50,14 +50,13 @@ export default function SourceCodeDialog({
   };
 
   return (
-    <Dialog
+    <Modal
       open
-      size="xl"
+      size="lg"
       title={hide(source.name, hidden)}
       description={t(
         "The provider's response as is. Names in your edits are cleaned up the same way a refresh does.",
       )}
-      onClose={onClose}
       footer={
         draft !== undefined &&
         !hidden && (
@@ -69,6 +68,10 @@ export default function SourceCodeDialog({
           />
         )
       }
+      onOpenChange={(open) => {
+        if (!open) onClose();
+      }}
+      closeLabel={t("Close")}
     >
       <div className="flex h-[60vh] min-h-0 flex-col">
         <SourceCode
@@ -80,6 +83,6 @@ export default function SourceCodeDialog({
           onMessage={onMessage}
         />
       </div>
-    </Dialog>
+    </Modal>
   );
 }

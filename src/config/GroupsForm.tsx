@@ -1,6 +1,6 @@
 import { Layers, Plus } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { Button, Card, EmptyState } from "rootik";
+import { Button, EmptyState, Surface } from "rootik";
 import * as api from "../api";
 import { useCached } from "../hooks/useCached";
 import { t } from "../i18n";
@@ -10,6 +10,7 @@ import GroupRow from "./GroupRow";
 import { type Choices, read, type Selection } from "./groups";
 
 type Props = {
+  hidden: boolean;
   /// Form and code share one draft and one Save action (D-074).
   text: string;
   onDraft: (text: string) => void;
@@ -40,7 +41,10 @@ const key = () => {
 
 /// "Create" on the Groups tab of Connection (D-172): the next form that opens starts a new
 /// group, unfolded. A flag, not a prop: the request crosses sections, the form is mounted later.
-let wanted = false;
+let wanted: boolean | string = false;
+export function requestEditGroup(name: string) {
+  wanted = name;
+}
 export function requestNewGroup() {
   wanted = true;
 }
@@ -68,7 +72,7 @@ function fresh(key: number): Row {
 /**
  * Edits update the shared draft; Save, Revert and Ctrl+S also serve code view.
  */
-export default function GroupsForm({ text, onDraft, onMessage, icons, onIcons }: Props) {
+export default function GroupsForm({ hidden, text, onDraft, onMessage, icons, onIcons }: Props) {
   const setIcon = (name: string, id: string | null) => {
     const next = { ...icons };
     if (id === null) delete next[name];
@@ -77,6 +81,7 @@ export default function GroupsForm({ text, onDraft, onMessage, icons, onIcons }:
   };
   const [resumed] = useState(() => (kept?.text === text ? kept : null));
   const [rows, setRows] = useState<Row[]>(() => resumed?.rows ?? []);
+  const [built, setBuilt] = useState<api.BuiltGroup[]>([]);
   const [choices, setChoices] = useCached<Choices>("groups.choices", EMPTY);
   const [open, setOpen] = useState<number | null>(null);
   const [refused, setRefused] = useState<string | null>(null);
@@ -93,8 +98,11 @@ export default function GroupsForm({ text, onDraft, onMessage, icons, onIcons }:
   choicesRef.current = choices;
 
   useEffect(() => {
-    Promise.all([api.sourcesList(), api.nodesList()]).then(
-      ([sources, nodes]) => setChoices({ sources, nodes }),
+    Promise.all([api.sourcesList(), api.connectionSnapshot()]).then(
+      ([sources, snapshot]) => {
+        setBuilt(snapshot.groups);
+        setChoices({ sources, nodes: snapshot.nodes });
+      },
       (e) => onMessage(failure(e)),
     );
   }, [onMessage]);
@@ -149,21 +157,34 @@ export default function GroupsForm({ text, onDraft, onMessage, icons, onIcons }:
 
   useEffect(() => {
     if (!ready || !wanted) return;
+    if (typeof wanted === "string") {
+      const index = rows.findIndex((row) => row.group.name === wanted);
+      wanted = false;
+      if (index >= 0) {
+        setOpen(rows[index].key);
+        requestAnimationFrame(() =>
+          document.getElementById(`group-${rows[index].key}`)?.scrollIntoView({ block: "start" }),
+        );
+      }
+      return;
+    }
     wanted = false;
     const row = fresh(key());
     setOpen(row.key);
     commit([...rows, row]);
+    requestAnimationFrame(() =>
+      document.getElementById(`group-${row.key}`)?.scrollIntoView({ block: "start" }),
+    );
   }, [ready, rows, commit]);
 
   if (refused !== null) {
     return (
-      <Card>
+      <Surface material="surface" border radius="none" padding="sm" className={"um-panel"}>
         <EmptyState
-          tone="warn"
           title={t("This document can only be edited as code")}
-          hint={`${refused} ${t("Open Code to edit the document without losing anything.")}`}
+          description={`${refused} ${t("Open Code to edit the document without losing anything.")}`}
         />
-      </Card>
+      </Surface>
     );
   }
 
@@ -173,7 +194,7 @@ export default function GroupsForm({ text, onDraft, onMessage, icons, onIcons }:
         <EmptyState
           icon={<Layers />}
           title={t("No custom groups")}
-          hint={
+          description={
             choices.sources.length === 0
               ? t("Add a subscription or a link in Sources first.")
               : t(
@@ -183,39 +204,55 @@ export default function GroupsForm({ text, onDraft, onMessage, icons, onIcons }:
         />
       )}
       {rows.map((row) => (
-        <GroupRow
-          key={row.key}
-          group={row.group}
-          selection={row.selection}
-          taken={rows.filter((item) => item.key !== row.key).map((item) => item.group.name.trim())}
-          choices={choices}
-          open={open === row.key}
-          onToggle={() => setOpen(open === row.key ? null : row.key)}
-          icon={icons[row.group.name] ?? null}
-          onIcon={(id) => setIcon(row.group.name, id)}
-          onChange={(group, selection) =>
-            commit(
-              rows.map((item) => (item.key === row.key ? { ...item, group, selection } : item)),
-            )
-          }
-          onRemove={() => commit(rows.filter((item) => item.key !== row.key))}
-        />
+        <div key={row.key} id={`group-${row.key}`}>
+          <GroupRow
+            hidden={hidden}
+            group={row.group}
+            selection={row.selection}
+            taken={rows
+              .filter((item) => item.key !== row.key)
+              .map((item) => item.group.name.trim())}
+            peers={
+              open === row.key
+                ? rows.filter((item) => item.key !== row.key).map((item) => item.group)
+                : []
+            }
+            built={built}
+            choices={
+              hidden
+                ? { ...choices, sources: choices.sources.map((s) => ({ ...s, name: "••••" })) }
+                : choices
+            }
+            open={open === row.key}
+            onToggle={() => setOpen(open === row.key ? null : row.key)}
+            icon={icons[row.group.name] ?? null}
+            onIcon={(id) => setIcon(row.group.name, id)}
+            onChange={(group, selection) =>
+              commit(
+                rows.map((item) => (item.key === row.key ? { ...item, group, selection } : item)),
+              )
+            }
+            onRemove={() => commit(rows.filter((item) => item.key !== row.key))}
+          />
+        </div>
       ))}
-
       <Button
         className="self-start"
-        icon={<Plus />}
         onClick={() => {
           const row = fresh(key());
           setOpen(row.key);
           commit([...rows, row]);
         }}
+        leadingIcon={<Plus />}
       >
         {t("Group")}
       </Button>
-
       <BuiltinGroups
-        choices={choices}
+        choices={
+          hidden
+            ? { ...choices, sources: choices.sources.map((s) => ({ ...s, name: "••••" })) }
+            : choices
+        }
         mine={rows.map((row) => row.group.name)}
         icons={icons}
         onIcon={setIcon}

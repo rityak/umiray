@@ -1,17 +1,18 @@
 import { ChevronDown, ChevronUp, Trash2 } from "lucide-react";
 import {
   Badge,
+  Button,
   Callout,
-  Card,
-  ChoiceCards,
-  ConfirmButton,
   Field,
   IconButton,
   Input,
+  Label,
+  MotionLayer,
   NumberInput,
-  SectionLabel,
   Select,
+  Surface,
   Text,
+  useConfirm,
 } from "rootik";
 import type * as api from "../api";
 import IconPicker from "../connection/IconPicker";
@@ -62,10 +63,13 @@ function nameError(name: string, taken: string[]): string | undefined {
 }
 
 type Props = {
+  hidden: boolean;
   group: api.Group;
   selection: Selection;
   /// Names of the other groups: two groups with one name break the whole config.
   taken: string[];
+  peers: api.Group[];
+  built: api.BuiltGroup[];
   choices: Choices;
   open: boolean;
   onToggle: () => void;
@@ -97,9 +101,12 @@ function pickedParts(choices: Choices, picked: Set<string>): string[] {
  * список в простыню, в которой не видно, что с чем рядом.
  */
 export default function GroupRow({
+  hidden,
   group,
   selection,
   taken,
+  peers,
+  built,
   choices,
   open,
   onToggle,
@@ -108,6 +115,8 @@ export default function GroupRow({
   onChange,
   onRemove,
 }: Props) {
+  const { confirm } = useConfirm();
+
   const set = (patch: Partial<api.Group>) => onChange({ ...group, ...patch }, selection);
   const pick = (next: Selection) => onChange(write(group, next, choices), next);
 
@@ -151,228 +160,303 @@ export default function GroupRow({
   return (
     // Не `collapsible`: его заголовок — одна кнопка, и выбор значка в нём был бы кнопкой
     // в кнопке. Раскрывает шеврон, как у карточки группы в «Соединении».
-    <Card
-      headingLevel={3}
-      media={
-        <IconPicker
-          value={icon}
-          fallback={look.Icon}
-          label={t("Icon of {name}", { name: group.name || t("unnamed") })}
-          onChange={onIcon}
-        />
-      }
-      title={group.name || t("unnamed")}
-      description={`${t(look.word)} · ${
-        parts.length > 0
-          ? parts.join(" · ")
-          : selection.others.length > 0
-            ? t("by name: {n}", { n: selection.others.length })
-            : t("nothing selected")
-      }`}
-      actions={
-        <span className="flex items-center gap-2">
-          {/* Свёрнутая группа тоже говорит, что с ней ядро не поднимется. */}
-          {badName && (
-            <Badge tone="danger" size="sm">
-              {t("check the name")}
-            </Badge>
-          )}
-          <span className="flex items-center gap-1" aria-hidden="true">
-            {flags.map((code) => (
-              <Flag key={code} country={code} />
-            ))}
-          </span>
-          {/* Имена, записанные руками (другие группы, DIRECT), — тоже состав группы. */}
-          <Badge tone={inside + selection.others.length === 0 ? "warn" : "neutral"}>
-            {t("{n} members", { n: inside + selection.others.length })}
-          </Badge>
-          <IconButton
-            size="sm"
-            variant="ghost"
-            icon={open ? <ChevronUp /> : <ChevronDown />}
-            label={open ? t("Fold") : t("Edit group")}
-            aria-expanded={open}
-            onClick={onToggle}
-          />
-        </span>
-      }
-    >
-      {open && (
-        // Between sections twice the space inside one: the form reads as blocks, not a list.
-        <div className="um-swap flex flex-col gap-6">
-          <Field label={t("Group name")} error={badName}>
-            <Input value={group.name} onChange={(event) => set({ name: event.target.value })} />
-          </Field>
-
-          <section className="flex flex-col gap-2">
-            <SectionLabel>{t("Node selection")}</SectionLabel>
-            <ChoiceCards
-              aria-label={t("How the group selects a node")}
-              minWidth={150}
-              value={group.kind}
-              onChange={kind}
-              options={KINDS.map((item) => ({
-                value: item.id,
-                label: item.id,
-                description: t(item.about),
-                icon: (() => {
-                  const { Icon } = GROUP_KIND[item.id] ?? UNKNOWN_KIND;
-                  return <Icon />;
-                })(),
-              }))}
-            />
-          </section>
-
-          {checks && (
-            <section className="flex flex-col gap-2">
-              <SectionLabel>{t("Health check")}</SectionLabel>
-              <div className="grid grid-cols-[minmax(0,1fr)_120px_180px] items-start gap-2 max-[640px]:grid-cols-1">
-                <Field label={t("Check URL")}>
-                  <Input
-                    mono
-                    value={group.url ?? ""}
-                    placeholder={HEALTH}
-                    onChange={(event) => set({ url: event.target.value || null })}
+    <Surface material="surface" border radius="sm" padding="sm" className={"um-panel"}>
+      <div className="flex min-w-0 flex-wrap items-center justify-between gap-3">
+        <div className="min-w-0">
+          {
+            <div className="flex min-w-0 items-center gap-2">
+              <span className="flex shrink-0 items-center gap-2">
+                {
+                  <IconPicker
+                    value={icon}
+                    fallback={look.Icon}
+                    label={t("Icon of {name}", { name: group.name || t("unnamed") })}
+                    onChange={onIcon}
                   />
-                </Field>
-                <Field label={t("Interval, s")}>
-                  <NumberInput
-                    allowEmpty
-                    min={1}
-                    value={group.interval}
-                    placeholder={String(INTERVAL)}
-                    onChange={(interval) => set({ interval })}
-                  />
-                </Field>
-                {tolerance && (
-                  <Field
-                    label={t("Tolerance, ms")}
-                    hint={t("Switch only when the difference exceeds the tolerance")}
-                  >
-                    <NumberInput
-                      allowEmpty
-                      min={0}
-                      value={group.tolerance}
-                      placeholder={String(TOLERANCE)}
-                      onChange={(tolerance) => set({ tolerance })}
-                    />
-                  </Field>
-                )}
-                {balance && (
-                  <Field label={t("Strategy")}>
-                    <Select
-                      value={group.strategy ?? STRATEGIES[0].id}
-                      onChange={(value) => set({ strategy: value })}
-                      options={STRATEGIES.map((item) => ({
-                        value: item.id,
-                        label: item.id,
-                        hint: t(item.about),
-                      }))}
-                    />
-                  </Field>
-                )}
+                }
+              </span>
+              <div className="min-w-0">
+                <span className="font-semibold">{group.name || t("unnamed")}</span>
+                <Text as="div" tone="muted" size="xs">{`${t(look.word)} · ${
+                  parts.length > 0
+                    ? parts.join(" · ")
+                    : selection.others.length > 0
+                      ? t("by name: {n}", { n: selection.others.length })
+                      : t("nothing selected")
+                }`}</Text>
               </div>
-              {balance && (
-                <Text tone="muted" size="xs" className="block">
-                  {t("Strategy: {strategy}", {
-                    strategy: t(strategy?.about ?? STRATEGIES[0].about),
-                  })}
-                </Text>
+            </div>
+          }
+        </div>
+        <div className="flex shrink-0 flex-wrap items-center gap-2">
+          {
+            <span className="flex items-center gap-2">
+              {/* Свёрнутая группа тоже говорит, что с ней ядро не поднимется. */}
+              {badName && (
+                <Badge tone="danger" size="sm">
+                  {t("check the name")}
+                </Badge>
               )}
-            </section>
-          )}
-
-          <section className="flex flex-col gap-2">
-            <SectionLabel>{t("Members")}</SectionLabel>
-            <NodeTree
-              choices={choices}
-              picked={selection.picked}
-              disabled={!selection.understood}
-              onPicked={(next) => pick({ ...selection, picked: next })}
-            />
-            {selection.others.length > 0 && (
-              <Text tone="muted" size="xs" className="block">
-                {t(
-                  "Also in the group: {names} — other groups, DIRECT or names typed by hand. Edit them in Code.",
-                  { names: selection.others.join(" · ") },
-                )}
-              </Text>
-            )}
-            {selection.understood && isLive && parts.length > 0 && (
-              <Field label={t("Keep only nodes whose names contain this text")}>
-                <Input
-                  value={selection.substring}
-                  placeholder={t("e.g. Poland — leave empty to include all")}
-                  onChange={(event) => pick({ ...selection, substring: event.target.value })}
-                />
-              </Field>
-            )}
-          </section>
-
-          <Card
-            variant="sunken"
-            padding="sm"
-            title={t("The group includes {n} of {total}", { n: inside, total: rows.length })}
-            actions={
-              <Badge tone={isLive ? "success" : "warn"} dot>
-                {isLive ? t("live list") : t("fixed list")}
-              </Badge>
-            }
-          >
-            <div className="flex flex-col gap-2">
-              <div className="flex flex-wrap gap-1">
-                {rows.map((row) => (
-                  // Флаг — в слоте `media`: квадратный `icon` сплющил бы его. Входящий — обычный
-                  // бейдж, срезанный — контур и зачёркнут.
-                  <Badge
-                    key={row.name}
-                    size="sm"
-                    variant={row.out ? "outline" : "soft"}
-                    className={row.out ? "line-through" : undefined}
-                    media={country(row.name) && <Flag country={country(row.name)} />}
-                  >
-                    {row.name}
-                  </Badge>
+              <span className="flex items-center gap-1" aria-hidden="true">
+                {flags.map((code) => (
+                  <Flag key={code} country={code} />
                 ))}
-              </div>
-              {inside === 0 && (
-                <Callout tone="warn">
-                  {t("No nodes matched — the core will reject this group.")}
-                </Callout>
-              )}
-              {!isLive && parts.length > 0 && (
+              </span>
+              {/* Имена, записанные руками (другие группы, DIRECT), — тоже состав группы. */}
+              <Badge tone={inside + selection.others.length === 0 ? "warning" : "neutral"}>
+                {t("{n} members", { n: inside + selection.others.length })}
+              </Badge>
+              <IconButton
+                size="sm"
+                variant="ghost"
+                aria-expanded={open}
+                onClick={onToggle}
+                aria-label={open ? t("Fold") : t("Edit group")}
+              >
+                {open ? <ChevronUp /> : <ChevronDown />}
+              </IconButton>
+            </span>
+          }
+        </div>
+      </div>
+      <div className="um-panel-body">
+        {open && (
+          // Between sections twice the space inside one: the form reads as blocks, not a list.
+          <MotionLayer className="flex flex-col gap-3" animate>
+            <div className="um-group-fields">
+              <Field label={t("Group name")} error={badName}>
+                {(field) => (
+                  <Input
+                    {...field}
+                    value={group.name}
+                    onChange={(event) => set({ name: event.target.value })}
+                  />
+                )}
+              </Field>
+              <Field label={t("Node selection")}>
+                {(field) => (
+                  <Select
+                    {...field}
+                    aria-label={t("How the group selects a node")}
+                    value={group.kind}
+                    onChange={(e) => kind(e.target.value)}
+                  >
+                    {!KINDS.some((k) => k.id === group.kind) && (
+                      <option value={group.kind}>{group.kind}</option>
+                    )}
+                    {KINDS.map((item) => (
+                      <option key={item.id} value={item.id}>
+                        {t(item.about)} · {item.id}
+                      </option>
+                    ))}
+                  </Select>
+                )}
+              </Field>
+            </div>
+            {checks && (
+              <details>
+                <summary className="cursor-pointer">{t("Health check")}</summary>
+                <div className="um-group-fields py-2">
+                  <Field label={t("Check URL")}>
+                    {(field) => (
+                      <Input
+                        {...field}
+                        mono
+                        value={group.url ?? ""}
+                        placeholder={HEALTH}
+                        onChange={(event) => set({ url: event.target.value || null })}
+                      />
+                    )}
+                  </Field>
+                  <Field label={t("Interval, s")}>
+                    {(field) => (
+                      <NumberInput
+                        {...field}
+                        min={1}
+                        value={group.interval}
+                        placeholder={String(INTERVAL)}
+                        onValueChange={(interval) => set({ interval })}
+                        incrementLabel={t("Increase")}
+                        decrementLabel={t("Decrease")}
+                      />
+                    )}
+                  </Field>
+                  {tolerance && (
+                    <Field
+                      label={t("Tolerance, ms")}
+                      description={t("Switch only when the difference exceeds the tolerance")}
+                    >
+                      {(field) => (
+                        <NumberInput
+                          {...field}
+                          min={0}
+                          value={group.tolerance}
+                          placeholder={String(TOLERANCE)}
+                          onValueChange={(tolerance) => set({ tolerance })}
+                          incrementLabel={t("Increase")}
+                          decrementLabel={t("Decrease")}
+                        />
+                      )}
+                    </Field>
+                  )}
+                  {balance && (
+                    <Field label={t("Strategy")}>
+                      {(field) => (
+                        <Select
+                          {...field}
+                          value={group.strategy ?? STRATEGIES[0].id}
+                          onChange={(event) =>
+                            ((value) => set({ strategy: value }))(event.currentTarget.value)
+                          }
+                        >
+                          {STRATEGIES.map((item) => ({
+                            value: item.id,
+                            label: item.id,
+                            hint: t(item.about),
+                          })).map((option) => (
+                            <option
+                              key={option.value}
+                              value={option.value}
+                              title={"hint" in option ? String(option.hint ?? "") : undefined}
+                            >
+                              {option.label}
+                            </option>
+                          ))}
+                        </Select>
+                      )}
+                    </Field>
+                  )}
+                </div>
+                {balance && (
+                  <Text tone="muted" size="xs" className="block">
+                    {t("Strategy: {strategy}", {
+                      strategy: t(strategy?.about ?? STRATEGIES[0].about),
+                    })}
+                  </Text>
+                )}
+              </details>
+            )}
+            <section className="flex flex-col gap-2">
+              <Label>{t("Members")}</Label>
+              <NodeTree
+                hidden={hidden}
+                peers={peers}
+                built={built}
+                choices={choices}
+                picked={selection.picked}
+                disabled={!selection.understood}
+                onPicked={(next) => pick({ ...selection, picked: next })}
+              />
+              {selection.others.length > 0 && (
                 <Text tone="muted" size="xs" className="block">
                   {t(
-                    "Part of a source is saved as exact names, so new subscription nodes won't join. Check the whole source to keep the list live.",
+                    "Also in the group: {names} — other groups, DIRECT or names typed by hand. Edit them in Code.",
+                    { names: selection.others.join(" · ") },
                   )}
                 </Text>
               )}
-            </div>
-          </Card>
-
-          {coded.length > 0 && (
-            <Callout tone="warn">
-              {t(
-                "The form doesn't know these fields and keeps them as is: {fields}. Edit them in Code.",
-                {
-                  fields: coded.join(", "),
-                },
+              {selection.understood && isLive && parts.length > 0 && (
+                <Field label={t("Keep only nodes whose names contain this text")}>
+                  {(field) => (
+                    <Input
+                      {...field}
+                      value={selection.substring}
+                      placeholder={t("e.g. Poland — leave empty to include all")}
+                      onChange={(event) => pick({ ...selection, substring: event.target.value })}
+                    />
+                  )}
+                </Field>
               )}
-            </Callout>
-          )}
-
-          <div className="flex justify-end">
-            <ConfirmButton
-              variant="danger"
-              icon={<Trash2 />}
-              confirmLabel={t("Delete for sure?")}
-              onConfirm={onRemove}
-            >
-              {t("Delete group")}
-            </ConfirmButton>
-          </div>
-        </div>
-      )}
-    </Card>
+            </section>
+            <Surface padding="sm" material="recessed" border radius="sm" className={"um-panel"}>
+              <div className="flex min-w-0 flex-wrap items-center justify-between gap-3">
+                <div className="min-w-0">
+                  {
+                    <div className="flex min-w-0 items-center gap-2">
+                      <div className="min-w-0">
+                        <span className="font-semibold">
+                          {t("The group includes {n} of {total}", {
+                            n: inside,
+                            total: rows.length,
+                          })}
+                        </span>
+                      </div>
+                    </div>
+                  }
+                </div>
+                <div className="flex shrink-0 flex-wrap items-center gap-2">
+                  {
+                    <Badge tone={isLive ? "success" : "warning"}>
+                      {isLive ? t("live list") : t("fixed list")}
+                    </Badge>
+                  }
+                </div>
+              </div>
+              <div className="um-panel-body">
+                <div className="flex flex-col gap-2">
+                  {rows.some((row) => row.out) && (
+                    <div className="flex flex-wrap gap-1">
+                      {rows
+                        .filter((row) => row.out)
+                        .map((row) => (
+                          <Badge
+                            key={row.name}
+                            size="sm"
+                            variant="outline"
+                            className="line-through"
+                          >
+                            {row.name}
+                          </Badge>
+                        ))}
+                    </div>
+                  )}
+                  {inside === 0 && (
+                    <Callout tone="warning">
+                      {t("No nodes matched — the core will reject this group.")}
+                    </Callout>
+                  )}
+                  {!isLive && parts.length > 0 && (
+                    <Text tone="muted" size="xs" className="block">
+                      {t(
+                        "Part of a source is saved as exact names, so new subscription nodes won't join. Check the whole source to keep the list live.",
+                      )}
+                    </Text>
+                  )}
+                </div>
+              </div>
+            </Surface>
+            {coded.length > 0 && (
+              <Callout tone="warning">
+                {t(
+                  "The form doesn't know these fields and keeps them as is: {fields}. Edit them in Code.",
+                  {
+                    fields: coded.join(", "),
+                  },
+                )}
+              </Callout>
+            )}
+            <div className="flex justify-end">
+              <Button
+                variant="danger"
+                leadingIcon={<Trash2 />}
+                onClick={async () => {
+                  if (
+                    await confirm({
+                      title: t("Delete group «{name}»?", { name: group.name }),
+                      description: t("The group will be removed when you save. Its nodes stay."),
+                      confirmLabel: t("Delete group"),
+                      tone: "danger",
+                    })
+                  )
+                    await onRemove();
+                }}
+              >
+                {t("Delete group")}
+              </Button>
+            </div>
+          </MotionLayer>
+        )}
+      </div>
+    </Surface>
   );
 }

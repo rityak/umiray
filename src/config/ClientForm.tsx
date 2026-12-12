@@ -11,7 +11,7 @@ import {
   Zap,
 } from "lucide-react";
 import { useEffect, useState } from "react";
-import { Button, ChoiceCards, Code, ConfirmButton, Select, Switch, Tooltip } from "rootik";
+import { Button, Code, RadioGroup, Select, Switch, Tooltip, useConfirm } from "rootik";
 import * as api from "../api";
 import { ENGINES } from "../engines";
 import { has, unsupportedRows } from "../features";
@@ -162,7 +162,7 @@ const check = (label: string, on: boolean, act: (on: boolean) => void, off = fal
     aria-label={label}
     checked={on}
     disabled={off}
-    onChange={(event) => act(event.target.checked)}
+    onCheckedChange={(checked) => act(checked)}
   />
 );
 
@@ -217,6 +217,8 @@ export default function ClientForm({
   start,
   hint,
 }: Props) {
+  const { confirm } = useConfirm();
+
   const [method, setMethod] = useCached<api.PingMethod | null>("client.ping", null);
   const [health, setHealth] = useCached<string | null>("client.health", null);
   const [udp, setUdp] = useCached<api.Udp | null>("client.udp", null);
@@ -350,13 +352,30 @@ export default function ClientForm({
                 <Select
                   aria-label={t("Interface language")}
                   value={languagePreference()}
-                  onChange={onLanguageChange}
-                  options={[
+                  onChange={(event) =>
+                    onLanguageChange(
+                      event.currentTarget.value === "ru"
+                        ? "ru"
+                        : event.currentTarget.value === "en"
+                          ? "en"
+                          : "auto",
+                    )
+                  }
+                >
+                  {[
                     { value: "auto", label: t("Automatic") },
                     { value: "en", label: "English" },
                     { value: "ru", label: t("Russian") },
-                  ]}
-                />
+                  ].map((option) => (
+                    <option
+                      key={option.value}
+                      value={option.value}
+                      title={"hint" in option ? String(option.hint ?? "") : undefined}
+                    >
+                      {option.label}
+                    </option>
+                  ))}
+                </Select>
               ),
             },
             {
@@ -372,11 +391,21 @@ export default function ClientForm({
               id: "launch-mode",
               label: t("Launch behavior"),
               control: (
-                <ChoiceCards
+                <RadioGroup
                   aria-label={t("Window behavior on launch")}
                   value={settings.launch}
-                  options={cards(LAUNCHES)}
-                  onChange={(launch) => onChange({ launch })}
+                  options={cards(LAUNCHES).map(({ value, label, description, ...rest }) => ({
+                    value,
+                    label,
+                    description: (
+                      <>
+                        {description}
+                        {"note" in rest ? rest.note : null}
+                      </>
+                    ),
+                  }))}
+                  onValueChange={(launch) => onChange({ launch })}
+                  name={t("Window behavior on launch")}
                 />
               ),
             },
@@ -450,12 +479,24 @@ export default function ClientForm({
             {
               id: "ping",
               control: (
-                <ChoiceCards
+                <RadioGroup
                   aria-label={t("Latency check method")}
                   value={method ?? undefined}
-                  options={cards(PINGS.filter((ping) => ping.id !== "icmp" || has("icmpPing")))}
+                  options={cards(PINGS.filter((ping) => ping.id !== "icmp" || has("icmpPing"))).map(
+                    ({ value, label, description, ...rest }) => ({
+                      value,
+                      label,
+                      description: (
+                        <>
+                          {description}
+                          {"note" in rest ? rest.note : null}
+                        </>
+                      ),
+                    }),
+                  )}
                   disabled={method === null}
-                  onChange={choose}
+                  onValueChange={choose}
+                  name={t("Latency check method")}
                 />
               ),
             },
@@ -474,8 +515,9 @@ export default function ClientForm({
                   aria-label={t("Availability check URL")}
                   value={health ?? undefined}
                   disabled={health === null}
-                  onChange={setTarget}
-                  options={[
+                  onChange={(event) => setTarget(event.currentTarget.value)}
+                >
+                  {[
                     ...api.HEALTH_TARGETS.map((target) => ({
                       value: target.url,
                       label: target.label,
@@ -484,8 +526,16 @@ export default function ClientForm({
                     !api.HEALTH_TARGETS.some((target) => target.url === health)
                       ? [{ value: health, label: t("Custom URL") }]
                       : []),
-                  ]}
-                />
+                  ].map((option) => (
+                    <option
+                      key={option.value}
+                      value={option.value}
+                      title={"hint" in option ? String(option.hint ?? "") : undefined}
+                    >
+                      {option.label}
+                    </option>
+                  ))}
+                </Select>
               ),
             },
           ],
@@ -545,8 +595,11 @@ export default function ClientForm({
                   aria-label={t("Group re-check interval")}
                   value={String(recheck ?? 300)}
                   disabled={recheck === null}
-                  onChange={(value) => setRecheck(Number(value))}
-                  options={[
+                  onChange={(event) =>
+                    ((value) => setRecheck(Number(value)))(event.currentTarget.value)
+                  }
+                >
+                  {[
                     ...RECHECK.map((item) => ({
                       value: String(item.seconds),
                       label: t(item.label),
@@ -554,8 +607,16 @@ export default function ClientForm({
                     ...(recheck !== null && !RECHECK.some((item) => item.seconds === recheck)
                       ? [{ value: String(recheck), label: t("{n} s", { n: recheck }) }]
                       : []),
-                  ]}
-                />
+                  ].map((option) => (
+                    <option
+                      key={option.value}
+                      value={option.value}
+                      title={"hint" in option ? String(option.hint ?? "") : undefined}
+                    >
+                      {option.label}
+                    </option>
+                  ))}
+                </Select>
               ),
             },
             {
@@ -572,9 +633,22 @@ export default function ClientForm({
                   aria-label={t("Country lookup interval")}
                   value={String(geo ?? 168)}
                   disabled={geo === null}
-                  onChange={(value) => setGeoHours(Number(value))}
-                  options={GEO.map((item) => ({ value: String(item.hours), label: t(item.label) }))}
-                />
+                  onChange={(event) =>
+                    ((value) => setGeoHours(Number(value)))(event.currentTarget.value)
+                  }
+                >
+                  {GEO.map((item) => ({ value: String(item.hours), label: t(item.label) })).map(
+                    (option) => (
+                      <option
+                        key={option.value}
+                        value={option.value}
+                        title={"hint" in option ? String(option.hint ?? "") : undefined}
+                      >
+                        {option.label}
+                      </option>
+                    ),
+                  )}
+                </Select>
               ),
             },
           ],
@@ -614,7 +688,7 @@ export default function ClientForm({
               label: t("Setup wizard"),
               hint: t("Subscription, capture and route, step by step. Your sources stay"),
               control: (
-                <Button icon={<Wand2 />} disabled={busy} onClick={onSetup}>
+                <Button disabled={busy} onClick={onSetup} leadingIcon={<Wand2 />}>
                   {t("Open")}
                 </Button>
               ),
@@ -655,9 +729,22 @@ export default function ClientForm({
                   aria-label={t("Core build")}
                   value={status.coreBuild}
                   disabled={busy}
-                  onChange={(value) => onBuild(api.CoreBuild.parse(value))}
-                  options={api.CoreBuild.options.map((build) => ({ value: build, label: build }))}
-                />
+                  onChange={(event) =>
+                    ((value) => onBuild(api.CoreBuild.parse(value)))(event.currentTarget.value)
+                  }
+                >
+                  {api.CoreBuild.options
+                    .map((build) => ({ value: build, label: build }))
+                    .map((option) => (
+                      <option
+                        key={option.value}
+                        value={option.value}
+                        title={"hint" in option ? String(option.hint ?? "") : undefined}
+                      >
+                        {option.label}
+                      </option>
+                    ))}
+                </Select>
               ),
             },
             {
@@ -666,10 +753,10 @@ export default function ClientForm({
               hint: t("From the official GitHub release. Disconnect before replacing the core"),
               control: (
                 <Button
-                  icon={<Download />}
                   loading={installing}
                   disabled={busy}
                   onClick={onInstall}
+                  leadingIcon={<Download />}
                 >
                   {t("Update")}
                 </Button>
@@ -705,10 +792,10 @@ export default function ClientForm({
                   ),
               control: (
                 <Button
-                  icon={<Eraser />}
                   loading={flushing}
                   disabled={busy || !status.running}
                   onClick={flush}
+                  leadingIcon={<Eraser />}
                 >
                   {t("Clear")}
                 </Button>
@@ -721,7 +808,7 @@ export default function ClientForm({
                 "A copy of the database with documents, sources and presets. Subscription addresses are inside; HWID is not",
               ),
               control: (
-                <Button icon={<Database />} disabled={busy} onClick={onExport}>
+                <Button disabled={busy} onClick={onExport} leadingIcon={<Database />}>
                   {t("Export")}
                 </Button>
               ),
@@ -732,15 +819,17 @@ export default function ClientForm({
               hint: t("Deletes sources, rules, groups and settings. The core and HWID are kept"),
               control: (
                 // Двойное подтверждение: действие необратимое и уносит источники.
-                <ConfirmButton
+                <Button
                   variant="danger"
-                  icon={<RotateCcw />}
                   disabled={busy}
-                  confirmLabel={t("Reset everything?")}
-                  onConfirm={onReset}
+                  leadingIcon={<RotateCcw />}
+                  onClick={async () => {
+                    if (await confirm({ title: t("Reset everything?"), tone: "danger" }))
+                      await onReset();
+                  }}
                 >
                   {t("Reset")}
-                </ConfirmButton>
+                </Button>
               ),
             },
           ],
@@ -755,7 +844,6 @@ export default function ClientForm({
         groups,
         new Set([...ENGINES[settings.engine].hiddenClientSettings, ...unsupportedRows()]),
       )}
-      // Кнопок записи нет: каждая настройка клиента пишется сразу (D-117).
       bar={<SectionBar start={start} hint={hint} />}
     />
   );

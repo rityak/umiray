@@ -1,6 +1,6 @@
 import { Globe, RefreshCw } from "lucide-react";
 import { useEffect, useState } from "react";
-import { Button, Card, KeyValue, Tooltip } from "rootik";
+import { Button, KeyValue, SectionHeader, Surface, Text, Tooltip } from "rootik";
 import * as api from "../api";
 import { useCached } from "../hooks/useCached";
 import { locale, t } from "../i18n";
@@ -56,38 +56,52 @@ export default function GeoBases({ running, onMessage }: Props) {
 
   if (geo.length === 0) return null;
   return (
-    <Card
-      padding="sm"
-      icon={<Globe />}
-      title="GeoIP · GeoSite"
-      description={t("what GEOIP and GEOSITE rules read")}
-      actions={
-        <Tooltip
-          content={
-            running
-              ? t("The core downloads them from its geox-url.")
-              : t("Connect — the core updates its databases itself.")
-          }
-        >
-          <Button
-            size="sm"
-            variant="ghost"
-            icon={<RefreshCw />}
-            loading={busy}
-            disabled={!running || busy}
-            onClick={update}
+    <Surface padding="none" material="surface" border radius="none" className={"um-panel"}>
+      <SectionHeader
+        start={
+          <div className="flex min-w-0 items-center gap-2">
+            <span className="flex shrink-0 items-center gap-2">{<Globe />}</span>
+            <div className="min-w-0">
+              <span className="font-semibold">{"GeoIP · GeoSite"}</span>
+              <Text as="div" tone="muted" size="xs">
+                {t("what GEOIP and GEOSITE rules read")}
+              </Text>
+            </div>
+          </div>
+        }
+        end={
+          <Tooltip
+            content={
+              running
+                ? t("The core downloads them from its geox-url.")
+                : t("Connect — the core updates its databases itself.")
+            }
           >
-            {t("Update")}
-          </Button>
-        </Tooltip>
-      }
-    >
-      <KeyValue
-        items={geo.map((file) => ({
-          label: file.name,
-          value: file.modified ? date(file.modified) : "—",
-        }))}
+            <Button
+              size="sm"
+              variant="ghost"
+              loading={busy}
+              disabled={!running || busy}
+              onClick={update}
+              leadingIcon={<RefreshCw />}
+            >
+              {t("Update")}
+            </Button>
+          </Tooltip>
+        }
       />
-    </Card>
+      <div className="um-panel-body" style={{ padding: "var(--rk-space-4)" }}>
+        <div className="flex flex-col gap-2">
+          {geo
+            .map((file) => ({
+              label: file.name,
+              value: file.modified ? date(file.modified) : "—",
+            }))
+            .map((item) => (
+              <KeyValue key={item.label} label={item.label} value={item.value} />
+            ))}
+        </div>
+      </div>
+    </Surface>
   );
 }

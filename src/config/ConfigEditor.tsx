@@ -1,6 +1,6 @@
 import { Cpu, Sparkles } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
-import { Callout, Card, EmptyState, Select, Spinner, Switch } from "rootik";
+import { Callout, EmptyState, Select, Spinner, Surface, Switch } from "rootik";
 import * as api from "../api";
 import { t } from "../i18n";
 import { failure, type Message, notice } from "../shell/Banner";
@@ -17,6 +17,8 @@ import PresetPicker from "./PresetPicker";
 import RulesForm from "./RulesForm";
 
 type Props = {
+  onRuleConsumed: (rule: null) => void;
+  processRule?: { name: string; target: string } | null;
   /// Раздел окна вместе с документами внутри (D-070). В «Настройках» их два: конфиг ядра
   /// и настройки клиента (D-068), в остальных разделах — по одному.
   section: api.ConfigSection;
@@ -82,6 +84,8 @@ function savedText(doc: api.ConfigDoc, presets: boolean, running: boolean): stri
  * с «Сохранить», которая ничего не сохраняет и гасит всё соседнее, читалась непонятной.
  */
 export default function ConfigEditor({
+  processRule,
+  onRuleConsumed,
   section,
   drafts,
   onDraft,
@@ -91,7 +95,11 @@ export default function ConfigEditor({
   client,
   own,
 }: Props) {
-  const [docId, setDocId] = useState(section.docs[0].id);
+  const [docId, setDocId] = useState(
+    () =>
+      (processRule ? section.docs.find((item) => item.applied) : undefined)?.id ??
+      section.docs[0].id,
+  );
   /// Вид — один на раздел, а не на документ (решение пользователя): переключатель стоит
   /// на своём месте в полосе и означает «как смотреть этот раздел», а не «как смотреть
   /// вот этот документ».
@@ -132,7 +140,10 @@ export default function ConfigEditor({
   // в никуда. Подтверждение сброса относится к открытому документу.
   // biome-ignore lint/correctness/useExhaustiveDependencies: сброс по смене раздела
   useEffect(() => {
-    setDocId(section.docs[0].id);
+    setDocId(
+      (processRule ? section.docs.find((item) => item.applied) : undefined)?.id ??
+        section.docs[0].id,
+    );
     setView("visual");
   }, [section.id]);
 
@@ -246,19 +257,30 @@ export default function ConfigEditor({
   const docSwitch =
     section.docs.length > 1 && !section.presets ? (
       <Select
-        className="w-[220px]"
+        wrapperClassName="w-[220px]"
         aria-label={t("Settings document")}
         value={doc.id}
-        onChange={setDocId}
-        options={section.docs.map((item) => {
-          const Icon = ICONS[item.id] ?? Cpu;
-          return {
-            value: item.id,
-            label: `${item.label}${isDirty(drafts[item.id]) ? " •" : ""}`,
-            icon: <Icon />,
-          };
-        })}
-      />
+        onChange={(event) => setDocId(event.currentTarget.value)}
+      >
+        {section.docs
+          .map((item) => {
+            const Icon = ICONS[item.id] ?? Cpu;
+            return {
+              value: item.id,
+              label: `${item.label}${isDirty(drafts[item.id]) ? " •" : ""}`,
+              icon: <Icon />,
+            };
+          })
+          .map((option) => (
+            <option
+              key={option.value}
+              value={option.value}
+              title={"hint" in option ? String(option.hint ?? "") : undefined}
+            >
+              {option.label}
+            </option>
+          ))}
+      </Select>
     ) : null;
 
   // Слева — что и как смотрим, справа — что сделать (`SectionBar`). Вид первым: он стоит
@@ -271,7 +293,7 @@ export default function ConfigEditor({
           label={t("Routing")}
           checked={client.settings.routing}
           disabled={client.busy}
-          onChange={(event) => client.onRouting(event.target.checked)}
+          onCheckedChange={(checked) => client.onRouting(checked)}
         />
       )}
       {section.presets ? (
@@ -312,11 +334,11 @@ export default function ConfigEditor({
     return doc.id === CLIENT ? (
       // Форма пишет в тот же документ, что открыт в коде, — после записи его перечитать (D-052).
       <ClientForm
-        {...client}
         onMessage={onMessage}
         onSaved={reload}
         start={start}
         hint={doc.hint}
+        {...client}
       />
     ) : (
       <CoreForm
@@ -333,12 +355,13 @@ export default function ConfigEditor({
     return (
       <>
         <SectionBar start={start} end={drafted && actions} hint={doc.hint} />
-        <Scroll>
+        <Scroll className="p-4">
           {routingOff}
           {draft === undefined ? (
             <Spinner label={t("Loading")} />
           ) : section.id === GROUPS ? (
             <GroupsForm
+              hidden={client.settings.private}
               text={draft.text}
               onDraft={(text) => onDraft(doc.id, text)}
               onMessage={onMessage}
@@ -347,6 +370,8 @@ export default function ConfigEditor({
             />
           ) : section.id === RULES ? (
             <RulesForm
+              processRule={processRule}
+              onRuleConsumed={onRuleConsumed}
               text={draft.text}
               onDraft={(text) => onDraft(doc.id, text)}
               onMessage={onMessage}
@@ -354,12 +379,12 @@ export default function ConfigEditor({
               running={client.status.running}
             />
           ) : (
-            <Card>
+            <Surface material="surface" border radius="none" padding="sm" className={"um-panel"}>
               <EmptyState
                 title={t("«{name}» as a form", { name: doc.label })}
-                hint={t("This document can only be edited as text — select Code.")}
+                description={t("This document can only be edited as text — select Code.")}
               />
-            </Card>
+            </Surface>
           )}
         </Scroll>
       </>
@@ -371,7 +396,13 @@ export default function ConfigEditor({
       <SectionBar start={start} end={actions} hint={doc.hint} />
       {routingOff}
       {/* Редактор — во всю оставшуюся высоту и со своей прокруткой. */}
-      <Card className="min-h-0 flex-1" padding="sm">
+      <Surface
+        padding="sm"
+        material="surface"
+        border
+        radius="none"
+        className={"um-panel min-h-0 flex-1"}
+      >
         {draft === undefined ? (
           <Spinner label={t("Loading")} />
         ) : (
@@ -380,7 +411,7 @@ export default function ConfigEditor({
             <Editor key={doc.id} value={draft.text} onChange={(text) => onDraft(doc.id, text)} />
           </div>
         )}
-      </Card>
+      </Surface>
     </>
   );
 }

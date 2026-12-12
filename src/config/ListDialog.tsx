@@ -1,15 +1,6 @@
 import { Plus } from "lucide-react";
 import { useEffect, useState } from "react";
-import {
-  Button,
-  Dialog,
-  EmptyState,
-  Field,
-  Input,
-  SegmentedControl,
-  Select,
-  Spinner,
-} from "rootik";
+import { Button, EmptyState, Field, Input, Modal, SegmentedControl, Select, Spinner } from "rootik";
 import * as api from "../api";
 import { getLang, t, tk } from "../i18n";
 import { failure } from "../shell/Banner";
@@ -124,86 +115,121 @@ export default function ListDialog({ onCatalog, onUrl, onClose, taken }: Props) 
   const chosen = offers?.find((offer) => offer.id === picked);
 
   return (
-    <Dialog
+    <Modal
       open
       size="md"
       title={t("Rule set")}
       description={t("A list of domains and subnets. Use it in a rule as RULE-SET.")}
-      onClose={onClose}
       footer={
         <>
           <Button variant="ghost" onClick={onClose}>
             {t("Cancel")}
           </Button>
-          <Button variant="primary" icon={<Plus />} loading={busy} disabled={!ready} onClick={add}>
+          <Button
+            variant="primary"
+            loading={busy}
+            disabled={!ready}
+            onClick={add}
+            leadingIcon={<Plus />}
+          >
             {t("Add")}
           </Button>
         </>
       }
+      onOpenChange={(open) => {
+        if (!open) onClose();
+      }}
+      closeLabel={t("Close")}
     >
       <div className="flex flex-col gap-4">
         <SegmentedControl
           aria-label={t("Where from")}
-          fill
           options={[
             { value: "catalog", label: t("Catalog") },
             { value: "url", label: t("By address") },
           ]}
           value={source}
-          onChange={(next) => {
+          onValueChange={(next) => {
             setSource(next as Source);
             setFailed(null);
           }}
+          fullWidth
         />
         {source === "catalog" ? (
           offers === null ? (
             loadError ? (
-              <EmptyState tone="danger" title={t("The catalog did not open")} hint={loadError} />
+              <EmptyState title={t("The catalog did not open")} description={loadError} />
             ) : (
               <Spinner label={t("Loading")} />
             )
           ) : (
             <Field
               label={t("List")}
-              hint={
+              error={failed ?? undefined}
+              description={
                 chosen && !failed
                   ? [localized(chosen).note, ...new Set(chosen.urls.map(host))]
                       .filter(Boolean)
                       .join(" · ")
                   : undefined
               }
-              error={failed ?? undefined}
             >
-              <Select
-                aria-label={t("List")}
-                value={picked ?? undefined}
-                placeholder={t("Everything is already added")}
-                options={groups}
-                onChange={(next) => setPicked(next)}
-              />
+              {(field) => (
+                <Select
+                  {...field}
+                  aria-label={t("List")}
+                  value={picked ?? undefined}
+                  onChange={(event) => ((next) => setPicked(next))(event.currentTarget.value)}
+                >
+                  <option value="">{t("Everything is already added")}</option>
+                  {groups.map((group) => (
+                    <optgroup key={group.label} label={group.label}>
+                      {group.options.map((option) => (
+                        <option
+                          key={option.value}
+                          value={option.value}
+                          disabled={option.disabled}
+                          title={option.hint}
+                        >
+                          {option.label}
+                        </option>
+                      ))}
+                    </optgroup>
+                  ))}
+                </Select>
+              )}
             </Field>
           )
         ) : (
           <>
             <Field label={t("Address")} error={failed ?? undefined}>
-              <Input
-                type="url"
-                mono
-                value={url}
-                placeholder="https://…/list.txt"
-                spellCheck={false}
-                onChange={(event) => setUrl(event.target.value)}
-                onKeyDown={(event) => {
-                  if (event.key === "Enter" && ready && !busy) add();
-                }}
-              />
+              {(field) => (
+                <Input
+                  {...field}
+                  type="url"
+                  mono
+                  value={url}
+                  placeholder="https://…/list.txt"
+                  spellCheck={false}
+                  onChange={(event) => setUrl(event.target.value)}
+                  onKeyDown={(event) => {
+                    if (event.key === "Enter" && ready && !busy) add();
+                  }}
+                />
+              )}
             </Field>
-            <Field label={t("Name")} hint={t("Empty — the file name from the address.")}>
-              <Input value={title} onChange={(event) => setTitle(event.target.value)} />
+            <Field label={t("Name")} description={t("Empty — the file name from the address.")}>
+              {(field) => (
+                <Input
+                  {...field}
+                  value={title}
+                  onChange={(event) => setTitle(event.target.value)}
+                />
+              )}
             </Field>
           </>
         )}
       </div>
-    </Dialog>
+    </Modal>
   );
 }

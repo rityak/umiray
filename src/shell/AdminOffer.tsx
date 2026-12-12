@@ -13,24 +13,22 @@ type Props = {
  */
 export default function AdminOffer({ onAccept, onDismiss }: Props) {
   return (
-    <Callout
-      tone="accent"
-      icon={<ShieldCheck />}
-      title={t("Always run umiray as administrator?")}
-      actions={
-        <>
-          <Button size="sm" variant="ghost" onClick={onDismiss}>
-            {t("Not now")}
-          </Button>
-          <Button size="sm" variant="primary" onClick={onAccept}>
-            {t("Create task")}
-          </Button>
-        </>
-      }
-    >
+    <Callout tone="note" icon={<ShieldCheck />} title={t("Always run umiray as administrator?")}>
       {t(
         "You have admin rights now, so the scheduler task can be created right away. Then TUN starts at once, with no UAC prompt at launch or sign-in. Remove it in Settings → Umiray Settings.",
       )}
+      <div className="flex flex-wrap gap-2">
+        {
+          <>
+            <Button size="sm" variant="ghost" onClick={onDismiss}>
+              {t("Not now")}
+            </Button>
+            <Button size="sm" variant="primary" onClick={onAccept}>
+              {t("Create task")}
+            </Button>
+          </>
+        }
+      </div>
     </Callout>
   );
 }

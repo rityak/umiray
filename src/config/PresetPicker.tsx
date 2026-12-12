@@ -63,20 +63,33 @@ export default function PresetPicker({
     <>
       {name === null ? (
         <Select
-          className="w-[220px]"
+          size="sm"
+          variant="soft"
+          fitContent
           aria-label={t("Routing preset")}
           value={doc.id}
-          onChange={onChange}
-          options={docs.map((item) => ({
-            value: item.id,
-            label: `${item.label}${dirty(item.id) ? " •" : ""}`,
-            hint: item.applied ? t("in use") : undefined,
-          }))}
-        />
+          onChange={(event) => onChange(event.currentTarget.value)}
+        >
+          {docs
+            .map((item) => ({
+              value: item.id,
+              label: `${item.label}${dirty(item.id) ? " •" : ""}`,
+              hint: item.applied ? t("in use") : undefined,
+            }))
+            .map((option) => (
+              <option
+                key={option.value}
+                value={option.value}
+                title={"hint" in option ? String(option.hint ?? "") : undefined}
+              >
+                {option.label}
+              </option>
+            ))}
+        </Select>
       ) : (
         // Renaming in place: the field takes the list's spot.
         <Input
-          className="w-[220px]"
+          wrapperClassName="w-[220px]"
           aria-label={t("Preset name")}
           autoFocus
           value={name}
@@ -90,24 +103,28 @@ export default function PresetPicker({
       )}
       <Menu
         onOpenChange={(open) => !open && setArmed(false)}
-        trigger={<IconButton variant="ghost" icon={<Ellipsis />} label={t("Preset actions")} />}
+        trigger={(props) => (
+          <IconButton {...props} variant="ghost" aria-label={t("Preset actions")}>
+            {<Ellipsis />}
+          </IconButton>
+        )}
       >
         <MenuItem icon={<Pencil />} onSelect={() => setName(doc.label)}>
           {t("Rename")}
         </MenuItem>
         <MenuItem
           icon={<Plus />}
-          hint={t("a copy of what the client builds itself")}
           onSelect={onCreate}
+          title={t("a copy of what the client builds itself")}
         >
           {t("New preset")}
         </MenuItem>
         <MenuSeparator />
         <MenuItem
           icon={<Trash2 />}
-          danger
-          keepOpen={!armed}
           onSelect={() => (armed ? onDelete() : setArmed(true))}
+          tone="danger"
+          closeOnSelect={!!armed}
         >
           {armed ? t("Delete for sure?") : t("Delete preset")}
         </MenuItem>

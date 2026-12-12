@@ -54,17 +54,9 @@ export default function Banner(props: Props) {
 
   return (
     <Callout
-      live
       tone={message.tone === "error" ? "danger" : "info"}
       title={message.text}
-      onDismiss={onDismiss}
-      actions={
-        action && (
-          <Button size="sm" variant="primary" onClick={action.pick(props)}>
-            {t(action.label)}
-          </Button>
-        )
-      }
+      role={message.tone === "error" ? "alert" : "status"}
     >
       {message.details.length > 0 && (
         <ul className="selectable m-0 list-disc pl-4">
@@ -73,6 +65,18 @@ export default function Banner(props: Props) {
           ))}
         </ul>
       )}
+      <div className="flex flex-wrap gap-2">
+        {onDismiss && (
+          <Button size="sm" variant="ghost" onClick={onDismiss}>
+            {t("Close")}
+          </Button>
+        )}
+        {action && (
+          <Button size="sm" variant="primary" onClick={action.pick(props)}>
+            {t(action.label)}
+          </Button>
+        )}
+      </div>
     </Callout>
   );
 }

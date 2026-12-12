@@ -35,43 +35,67 @@ export default function RefreshSchedule({ schedule, onSchedule }: Props) {
     <>
       <Select
         size="sm"
-        className="w-44"
+        wrapperClassName="w-44"
         aria-label={t("Subscription refresh schedule")}
         value={String(custom ? -1 : preset)}
-        onChange={(value) => {
-          const index = Number(value);
-          setCustom(index < 0);
-          if (index >= 0) onSchedule(api.REFRESH_PRESETS[index].value);
-        }}
-        options={[
+        onChange={(event) =>
+          ((value) => {
+            const index = Number(value);
+            setCustom(index < 0);
+            if (index >= 0) onSchedule(api.REFRESH_PRESETS[index].value);
+          })(event.currentTarget.value)
+        }
+      >
+        {[
           ...api.REFRESH_PRESETS.map((item, index) => ({
             value: String(index),
             label: t(item.label),
           })),
           { value: "-1", label: t("Custom…") },
-        ]}
-      />
+        ].map((option) => (
+          <option
+            key={option.value}
+            value={option.value}
+            title={"hint" in option ? String(option.hint ?? "") : undefined}
+          >
+            {option.label}
+          </option>
+        ))}
+      </Select>
       {(custom || preset < 0) && (
         <>
           <NumberInput
             size="sm"
-            className="w-20"
+            wrapperClassName="w-20"
             aria-label={t("Refresh interval")}
             min={1}
             value={amount}
-            onChange={setAmount}
+            onValueChange={setAmount}
+            incrementLabel={t("Increase")}
+            decrementLabel={t("Decrease")}
           />
           <Select
             size="sm"
-            className="w-28"
+            wrapperClassName="w-28"
             aria-label={t("Interval unit")}
             value={unit}
-            onChange={setUnit}
-            options={[
+            onChange={(event) =>
+              setUnit(event.currentTarget.value === "hours" ? "hours" : "minutes")
+            }
+          >
+            {[
               { value: "minutes", label: t("minutes") },
               { value: "hours", label: t("hours") },
-            ]}
-          />
+            ].map((option) => (
+              <option
+                key={option.value}
+                value={option.value}
+                title={"hint" in option ? String(option.hint ?? "") : undefined}
+              >
+                {option.label}
+              </option>
+            ))}
+          </Select>
           <Button
             size="sm"
             onClick={() => {

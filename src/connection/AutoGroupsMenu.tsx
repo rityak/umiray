@@ -47,37 +47,32 @@ export default function AutoGroupsMenu({ onStatus, onChanged, onMessage }: Props
     <Popover
       title={t("Auto groups")}
       onOpenChange={(open) => open && read()}
-      trigger={
-        <Button size="sm" icon={<Sparkles />}>
+      trigger={(props) => (
+        <Button {...props} size="sm" leadingIcon={<Sparkles />}>
           {t("Auto groups")}
         </Button>
-      }
+      )}
     >
       <div className="flex w-72 flex-col gap-3">
         <Switch
-          labelPosition="start"
           label={t("By location")}
           description={t("A group for every country with two or more nodes")}
           checked={grouping?.location ?? false}
           disabled={grouping === undefined || busy}
-          onChange={(event) =>
-            grouping &&
-            apply(() => api.groupsAutoSet({ ...grouping, location: event.target.checked }))
+          onCheckedChange={(checked) =>
+            grouping && apply(() => api.groupsAutoSet({ ...grouping, location: checked }))
           }
         />
         <Switch
-          labelPosition="start"
           label={t("By protocol")}
           description={t("A group for every protocol with two or more nodes")}
           checked={grouping?.protocol ?? false}
           disabled={grouping === undefined || busy}
-          onChange={(event) =>
-            grouping &&
-            apply(() => api.groupsAutoSet({ ...grouping, protocol: event.target.checked }))
+          onCheckedChange={(checked) =>
+            grouping && apply(() => api.groupsAutoSet({ ...grouping, protocol: checked }))
           }
         />
         <Switch
-          labelPosition="start"
           label={t("UDP over UDP")}
           description={
             state?.udp.nodes === 0
@@ -90,8 +85,8 @@ export default function AutoGroupsMenu({ onStatus, onChanged, onMessage }: Props
           }
           checked={grouping?.udp ?? false}
           disabled={grouping === undefined || state?.udp.nodes === 0 || busy}
-          onChange={(event) =>
-            grouping && apply(() => api.groupsAutoSet({ ...grouping, udp: event.target.checked }))
+          onCheckedChange={(checked) =>
+            grouping && apply(() => api.groupsAutoSet({ ...grouping, udp: checked }))
           }
         />
       </div>

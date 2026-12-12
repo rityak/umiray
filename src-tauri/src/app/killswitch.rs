@@ -12,11 +12,25 @@ use crate::app::settings::Patch;
 use crate::app::state::AppState;
 use crate::app::status::Status;
 use crate::error::Result;
+use crate::paths::Paths;
 use crate::system::killswitch::{Allowed, Backup, Firewall};
+
+const GUIDE: &str = include_str!("../../../KILLSWITCH.txt");
 
 pub struct KillSwitch;
 
 impl KillSwitch {
+    /// Положить аварийную инструкцию `KILLSWITCH.txt` в корень каталога клиента
+    /// (`%LOCALAPPDATA%\umiray`, `~/.local/share/umiray`, `~/Library/Application Support/umiray`).
+    /// Пишется только если файла нет или его текст обновился.
+    pub fn write_guide() -> std::io::Result<()> {
+        Paths::ensure_root()?;
+        let path = Paths::killswitch_guide();
+        if std::fs::read_to_string(&path).ok().as_deref() == Some(GUIDE) {
+            return Ok(());
+        }
+        std::fs::write(path, GUIDE)
+    }
     /// Привести запрет к ядру, которое сейчас держит трафик (D-073). Зовётся, когда ядро
     /// поднялось, и тумблером.
     ///
@@ -195,5 +209,16 @@ mod tests {
             Step::Renew(tun.clone()),
             "снимок прошлой сборки не знает, кого выпускал, — обновить"
         );
+    }
+
+    #[test]
+    fn emergency_guide_is_written_to_client_root_for_all_platforms() {
+        let _sandbox = crate::paths::Sandbox::new("killswitch-guide");
+        KillSwitch::write_guide().expect("инструкция пишется в корень каталога клиента");
+        let text = std::fs::read_to_string(Paths::killswitch_guide()).unwrap();
+        assert!(text.contains("--killswitch-off"));
+        assert!(text.contains("Set-NetFirewallProfile"));
+        assert!(text.contains("nft delete table inet umiray"));
+        assert!(text.contains("pfctl -a com.umiray -F all"));
     }
 }

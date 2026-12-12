@@ -1,5 +1,5 @@
 import { Download, RefreshCw } from "lucide-react";
-import { Button, Code, ConfirmButton, Progress, Text } from "rootik";
+import { Button, Code, Progress, Text, useConfirm } from "rootik";
 import type { UpdateInfo, UpdateProgress } from "../api";
 import { formatBytes, VERSION } from "../api";
 import { has } from "../features";
@@ -23,6 +23,8 @@ export default function ClientUpdate({
   onCheck,
   onInstall,
 }: Props) {
+  const { confirm } = useConfirm();
+
   return (
     <div className="flex flex-col gap-2" aria-live="polite">
       <div className="flex flex-wrap items-center gap-2">
@@ -31,20 +33,27 @@ export default function ClientUpdate({
         </Code>
         {!progress && (
           <div className="flex flex-wrap gap-2">
-            <Button icon={<RefreshCw />} loading={checking} disabled={busy} onClick={onCheck}>
+            <Button
+              loading={checking}
+              disabled={busy}
+              onClick={onCheck}
+              leadingIcon={<RefreshCw />}
+            >
               {t("Check for updates")}
             </Button>
             {/* Поставленный вручную без поддерживаемого пакетного менеджера обновляет его сам (D-174). */}
             {info?.version && has("selfUpdate") && (
-              <ConfirmButton
-                icon={<Download />}
+              <Button
                 variant="primary"
                 disabled={busy || checking}
-                confirmLabel={t("Disconnect and install?")}
-                onConfirm={onInstall}
+                leadingIcon={<Download />}
+                onClick={async () => {
+                  if (await confirm({ title: t("Disconnect and install?"), tone: "accent" }))
+                    await onInstall();
+                }}
               >
                 {t("Install update")}
-              </ConfirmButton>
+              </Button>
             )}
           </div>
         )}
@@ -67,12 +76,16 @@ export default function ClientUpdate({
                   : t("Checks on launch; installs only when you say so.")}
       </Text>
       {progress && (
-        <Progress
-          aria-label={t("Client updates")}
-          value={progress.total ? progress.downloaded : undefined}
-          max={progress.total ?? undefined}
-          showValue={formatBytes(progress.downloaded)}
-        />
+        <div className="flex flex-col gap-1">
+          <Progress
+            aria-label={t("Client updates")}
+            value={progress.total ? progress.downloaded : undefined}
+            max={progress.total ?? undefined}
+          />
+          <Text size="xs" tone="muted">
+            {formatBytes(progress.downloaded)}
+          </Text>
+        </div>
       )}
       {info?.notes && <ReleaseNotes notes={info.notes} />}
     </div>

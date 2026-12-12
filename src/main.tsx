@@ -1,20 +1,25 @@
 import React from "react";
 import ReactDOM from "react-dom/client";
-import { en, RootikProvider, ru } from "rootik";
+import { ConfirmHost, ToastProvider } from "rootik";
 import App from "./App";
 import { systemFeatures, systemLanguage } from "./api";
 import { setFeatures } from "./features";
-import { getLang, setLang, t } from "./i18n";
+import { setLang, t } from "./i18n";
+import AppearanceProvider from "./settings/AppearanceProvider";
 import * as splash from "./splash";
 import "./styles.css";
 
-// The kit owns the look entirely (D-142): the provider stores it itself, the window only reads.
+// Rootik owns the look; the application owns persistence and local UI services (D-198).
 const render = () =>
   ReactDOM.createRoot(document.getElementById("root") as HTMLElement).render(
     <React.StrictMode>
-      <RootikProvider storageKey="umiray:appearance" labels={getLang() === "ru" ? ru : en}>
-        <App />
-      </RootikProvider>
+      <AppearanceProvider>
+        <ToastProvider closeLabel={t("Close")} regionLabel={t("Notifications")}>
+          <ConfirmHost confirmLabel={t("Confirm")} cancelLabel={t("Cancel")}>
+            <App />
+          </ConfirmHost>
+        </ToastProvider>
+      </AppearanceProvider>
     </React.StrictMode>,
   );
 

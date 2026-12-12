@@ -351,6 +351,7 @@ macro_rules! advanced_default {
 
 # Как ядро выбирает выход: rule — по правилам из раздела «Маршрутизация».
 mode: rule
+find-process-mode: always
 log-level: info
 
 # Выключенное написано явно, а не опущено: опущенное поле означает «решает ядро»,

@@ -33,5 +33,21 @@ export default function TargetPicker({ value, groups, nodes, label, lost, onChan
       icon: <look.Icon className="um-tone" data-tone={look.tone} />,
     };
   });
-  return <Select aria-label={label} value={value} onChange={onChange} options={options} />;
+  return (
+    <Select
+      aria-label={label}
+      value={value}
+      onChange={(event) => onChange(event.currentTarget.value)}
+    >
+      {options.map((option) => (
+        <option
+          key={option.value}
+          value={option.value}
+          title={"hint" in option ? String(option.hint ?? "") : undefined}
+        >
+          {option.label}
+        </option>
+      ))}
+    </Select>
+  );
 }

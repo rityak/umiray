@@ -135,3 +135,19 @@ export function share(name: string, rates: Record<string, NodeSpeed>): number {
 export function inAuto(node: api.Node, exclude: api.Exclude): boolean {
   return !exclude.sources.includes(node.source) && !exclude.nodes.includes(node.name);
 }
+
+export function nodeSearchIndex(nodes: api.Node[]) {
+  const countries = new Map<string, string>();
+  return new Map(
+    nodes.map((node) => {
+      if (node.country && !countries.has(node.country))
+        countries.set(node.country, regionName(node.country));
+      return [
+        node,
+        [node.name, node.kind, node.country, node.country && countries.get(node.country)]
+          .join(" ")
+          .toLowerCase(),
+      ];
+    }),
+  );
+}

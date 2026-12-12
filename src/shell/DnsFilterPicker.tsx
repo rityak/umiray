@@ -34,11 +34,11 @@ export default function DnsFilterPicker({ value, onChange, disabled }: Props) {
     <div className="flex flex-col gap-1">
       <SegmentedControl<api.DnsFilter>
         aria-label={t("DNS filtering")}
-        fill
         disabled={disabled}
         options={FILTERS.map((item) => ({ value: item.value, label: t(item.label) }))}
         value={value}
-        onChange={onChange}
+        onValueChange={onChange}
+        fullWidth
       />
       <Text size="xs" tone="muted">
         {t(chosen.hint)}

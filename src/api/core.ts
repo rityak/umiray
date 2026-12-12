@@ -89,6 +89,18 @@ export const Traffic = z.object({
   /// Закрытое соединение из ответа ядра пропадает — поэтому это «кто везёт сейчас»,
   /// а не «кто вёз всего».
   nodes: z.array(NodeTraffic),
+  processes: z
+    .array(
+      z.object({
+        name: z.string(),
+        path: z.string().optional(),
+        connections: z.number(),
+        up: z.number(),
+        down: z.number(),
+        hosts: z.array(z.string()),
+      }),
+    )
+    .optional(),
 });
 export type Traffic = z.infer<typeof Traffic>;
 

@@ -1,6 +1,6 @@
 import { Code2, Plus, SlidersHorizontal } from "lucide-react";
 import { useState } from "react";
-import { Button, Callout, Dialog, Spacer, Text } from "rootik";
+import { Button, Callout, Modal, Text } from "rootik";
 import * as api from "../api";
 import Editor from "../config/Editor";
 import { t } from "../i18n";
@@ -66,12 +66,11 @@ export default function NodeDialog({ onDone, onClose }: Props) {
   };
 
   return (
-    <Dialog
+    <Modal
       open
       size="lg"
       title={t("Custom node")}
       description={t("Fields use mihomo's names. Empty ones aren't written.")}
-      onClose={onClose}
       footer={
         <>
           <Button
@@ -79,18 +78,17 @@ export default function NodeDialog({ onDone, onClose }: Props) {
             size="sm"
             disabled={busy}
             data-view={coding ? "code" : "visual"}
-            icon={coding ? <SlidersHorizontal /> : <Code2 />}
             onClick={() => (coding ? setText(null) : toCode())}
+            leadingIcon={coding ? <SlidersHorizontal /> : <Code2 />}
           >
             {coding ? t("Fields") : t("Code")}
           </Button>
-          <Spacer />
+          <span className="flex-1" />
           <Button variant="ghost" onClick={onClose}>
             {t("Cancel")}
           </Button>
           <Button
             variant="primary"
-            icon={<Plus />}
             loading={busy}
             disabled={blocked}
             title={
@@ -101,11 +99,16 @@ export default function NodeDialog({ onDone, onClose }: Props) {
                   : undefined
             }
             onClick={add}
+            leadingIcon={<Plus />}
           >
             {t("Add")}
           </Button>
         </>
       }
+      onOpenChange={(open) => {
+        if (!open) onClose();
+      }}
+      closeLabel={t("Close")}
     >
       <div className="flex flex-col gap-2">
         {failed && <Callout tone="danger" title={failed} />}
@@ -129,12 +132,12 @@ export default function NodeDialog({ onDone, onClose }: Props) {
               onChange={(key, value) => setValues((was) => ({ ...was, [key]: value }))}
             />
             {gaps.length > 0 && (
-              <Callout tone="warn">
+              <Callout tone="warning">
                 {t("The node won't come up without: {fields}.", { fields: gaps.join(", ") })}
               </Callout>
             )}
             {bad.length > 0 && (
-              <Callout tone="warn">
+              <Callout tone="warning">
                 {t("The node won't come up with these values: {fields}.", {
                   fields: bad.join(", "),
                 })}
@@ -148,6 +151,6 @@ export default function NodeDialog({ onDone, onClose }: Props) {
           </>
         )}
       </div>
-    </Dialog>
+    </Modal>
   );
 }

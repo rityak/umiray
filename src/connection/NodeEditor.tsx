@@ -1,6 +1,6 @@
 import { Code2, RotateCcw, Save, SlidersHorizontal, Trash2 } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
-import { Button, Callout, ConfirmButton, Dialog, Spacer, Text, Tooltip } from "rootik";
+import { Button, Callout, Modal, Text, Tooltip, useConfirm } from "rootik";
 import * as api from "../api";
 import Editor from "../config/Editor";
 import { t } from "../i18n";
@@ -53,6 +53,8 @@ const ADDRESS = [
  * пересчитывает их вслух — молчащая потеря хуже отказа.
  */
 export default function NodeEditor({ node, onClose, onChanged }: Props) {
+  const { confirm } = useConfirm();
+
   const [code, setCode] = useState<api.NodeCode | null>(null);
   const [text, setText] = useState<string | null>(null);
   /// Текст, с которого начался вид кода. Правка кода — отличие от него, а не от файла:
@@ -161,64 +163,69 @@ export default function NodeEditor({ node, onClose, onChanged }: Props) {
   const showingCode = coding || (!form && text !== null);
 
   return (
-    <Dialog
+    <Modal
       open
       size={form ? "lg" : "md"}
       title={plainName(node.name)}
       description={`${node.kind} · ${node.address ?? t("address unknown")}${node.edited ? ` · ${t("edited")}` : ""}`}
-      onClose={onClose}
       footer={
         <>
           {/* Без формы переключать не на что: остаётся только код. */}
           {form &&
             (coding && recoded ? (
-              <ConfirmButton
+              <Button
                 variant="ghost"
                 size="sm"
                 disabled={saving}
                 data-view="code"
-                icon={<SlidersHorizontal />}
-                confirmLabel={t("Drop code changes?")}
-                onConfirm={() => show(false)}
+                leadingIcon={<SlidersHorizontal />}
+                onClick={async () => {
+                  if (await confirm({ title: t("Drop code changes?"), tone: "accent" }))
+                    await (() => show(false))();
+                }}
               >
                 {t("Fields")}
-              </ConfirmButton>
+              </Button>
             ) : (
               <Button
                 variant="ghost"
                 size="sm"
                 disabled={saving}
                 data-view={showingCode ? "code" : "visual"}
-                icon={showingCode ? <SlidersHorizontal /> : <Code2 />}
                 onClick={() => show(!coding)}
+                leadingIcon={showingCode ? <SlidersHorizontal /> : <Code2 />}
               >
                 {showingCode ? t("Fields") : t("Code")}
               </Button>
             ))}
-          <Spacer />
+          <span className="flex-1" />
           {mine && (
-            <ConfirmButton
+            <Button
               variant="danger"
               size="sm"
               disabled={saving}
-              icon={<Trash2 />}
-              confirmLabel={t("Remove for sure?")}
-              onConfirm={() => apply("delete")}
+              leadingIcon={<Trash2 />}
+              onClick={async () => {
+                if (await confirm({ title: t("Remove for sure?"), tone: "danger" }))
+                  await (() => apply("delete"))();
+              }}
             >
               {t("Remove")}
-            </ConfirmButton>
+            </Button>
           )}
           {/* Откат стирает правки насовсем — как и удаление, вторым нажатием. */}
           <Tooltip content={t("Restore the node as its source sent it")}>
-            <ConfirmButton
+            <Button
               size="sm"
               disabled={saving || !node.edited}
-              icon={<RotateCcw />}
-              confirmLabel={t("Drop your changes?")}
-              onConfirm={() => apply("rollback")}
+              leadingIcon={<RotateCcw />}
+              onClick={async () => {
+                if (await confirm({ title: t("Drop your changes?"), tone: "accent" }))
+                  await (() => apply("rollback"))();
+              }}
             >
               {t("Revert")}
-            </ConfirmButton>
+            </Button>
           </Tooltip>
           <Tooltip
             content={
@@ -232,14 +239,18 @@ export default function NodeEditor({ node, onClose, onChanged }: Props) {
               size="sm"
               loading={saving}
               disabled={!dirty || (!coding && (gaps.length > 0 || bad.length > 0))}
-              icon={<Save />}
               onClick={() => apply("save")}
+              leadingIcon={<Save />}
             >
               {t("Save")}
             </Button>
           </Tooltip>
         </>
       }
+      onOpenChange={(open) => {
+        if (!open) onClose();
+      }}
+      closeLabel={t("Close")}
     >
       <div className="flex flex-col gap-2">
         {failed && <Callout tone="danger" title={failed} />}
@@ -286,14 +297,14 @@ export default function NodeEditor({ node, onClose, onChanged }: Props) {
               onChange={(key, value) => setValues((was) => ({ ...was, [key]: value }))}
             />
             {gaps.length > 0 && (
-              <Callout tone="warn">
+              <Callout tone="warning">
                 {t("The node won't come up without: {fields}.", {
                   fields: gaps.map((field) => t(field)).join(", "),
                 })}
               </Callout>
             )}
             {bad.length > 0 && (
-              <Callout tone="warn">
+              <Callout tone="warning">
                 {t("The node won't come up with these values: {fields}.", {
                   fields: bad.map((field) => t(field)).join(", "),
                 })}
@@ -311,9 +322,9 @@ export default function NodeEditor({ node, onClose, onChanged }: Props) {
           </>
         ) : (
           // Формы нет — вместо неё причина, а не пустая панель (D-121, D-122).
-          <Callout tone="neutral">{code?.why ?? t("Reading node…")}</Callout>
+          <Callout tone="note">{code?.why ?? t("Reading node…")}</Callout>
         )}
       </div>
-    </Dialog>
+    </Modal>
   );
 }

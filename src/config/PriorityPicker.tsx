@@ -24,12 +24,25 @@ export default function PriorityPicker({ value, label, onChange }: Props) {
     <Select
       aria-label={label}
       value={value ?? "medium"}
-      onChange={(next) => onChange(next === "medium" ? undefined : (next as api.Priority))}
-      options={LEVELS.map((level) => ({
+      onChange={(event) =>
+        ((next) => onChange(next === "medium" ? undefined : (next as api.Priority)))(
+          event.currentTarget.value,
+        )
+      }
+    >
+      {LEVELS.map((level) => ({
         value: level.value,
         label: t(level.label),
         hint: t(level.hint),
-      }))}
-    />
+      })).map((option) => (
+        <option
+          key={option.value}
+          value={option.value}
+          title={"hint" in option ? String(option.hint ?? "") : undefined}
+        >
+          {option.label}
+        </option>
+      ))}
+    </Select>
   );
 }

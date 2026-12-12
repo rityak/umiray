@@ -1,6 +1,6 @@
 import { FilePlus2, Plus, Rss } from "lucide-react";
 import { useState } from "react";
-import { Button, Callout, Field, Input, InputGroup, Item, ItemGroup, Text } from "rootik";
+import { Button, Callout, Field, Input, InputGroup, List, ListRow, Text } from "rootik";
 import type * as api from "../api";
 import { t, tn } from "../i18n";
 import { failure, type Message } from "../shell/Banner";
@@ -45,12 +45,13 @@ export default function SourceStep({ sources, qd, onLink, onFile, onElevate }: P
     <div className="flex flex-col gap-3">
       <Field
         label={t("Subscription or link")}
-        hint={t("https://, vless://, hysteria2://… or qd:// — several can be added")}
         error={failed ?? undefined}
+        description={t("https://, vless://, hysteria2://… or qd:// — several can be added")}
       >
-        <InputGroup block>
+        <InputGroup>
           <Input
             type="url"
+            variant="soft"
             mono
             aria-label={t("Subscription or link")}
             value={input}
@@ -63,33 +64,28 @@ export default function SourceStep({ sources, qd, onLink, onFile, onElevate }: P
           />
           <Button
             variant="primary"
-            icon={<Plus />}
             loading={busy}
             disabled={!input.trim()}
             onClick={add}
+            leadingIcon={<Plus />}
           >
             {t("Add")}
           </Button>
         </InputGroup>
       </Field>
       <div>
-        <Button variant="ghost" icon={<FilePlus2 />} disabled={busy} onClick={() => run(onFile)}>
+        <Button
+          variant="soft"
+          size="sm"
+          disabled={busy}
+          onClick={() => run(onFile)}
+          leadingIcon={<FilePlus2 />}
+        >
           {t("From file")}
         </Button>
       </div>
-
       {said && (
-        <Callout
-          tone="info"
-          title={said.text}
-          actions={
-            said.kind === "needsElevation" && (
-              <Button size="sm" variant="primary" onClick={onElevate}>
-                {t("Restart as admin")}
-              </Button>
-            )
-          }
-        >
+        <Callout tone="info" title={said.text}>
           {said.details.length > 0 && (
             <ul className="selectable m-0 list-disc pl-4">
               {said.details.map((line) => (
@@ -97,22 +93,27 @@ export default function SourceStep({ sources, qd, onLink, onFile, onElevate }: P
               ))}
             </ul>
           )}
+          <div className="flex flex-wrap gap-2">
+            {said.kind === "needsElevation" && (
+              <Button size="sm" variant="primary" onClick={onElevate}>
+                {t("Restart as admin")}
+              </Button>
+            )}
+          </div>
         </Callout>
       )}
-
       {sources.length > 0 || qd ? (
-        <ItemGroup variant="divided">
+        <List variant="inset">
           {sources.map((source) => (
-            <Item
+            <ListRow
               key={source.id}
-              size="sm"
-              icon={<Rss />}
               title={source.name}
               description={tn(source.nodes, "{n} node", "{n} nodes")}
+              leading={<Rss />}
             />
           ))}
-          {qd && <Item size="sm" icon={<Rss />} title="qd" description={t("qd link")} />}
-        </ItemGroup>
+          {qd && <ListRow title="qd" description={t("qd link")} leading={<Rss />} />}
+        </List>
       ) : (
         <Text tone="muted" size="xs">
           {t("No sources yet. You can skip this step and add them later with +.")}

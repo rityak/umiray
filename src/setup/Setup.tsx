@@ -1,6 +1,6 @@
 import { Gauge, SlidersHorizontal } from "lucide-react";
 import { useEffect, useState } from "react";
-import { Button, Callout, ChoiceCards, Dialog, Stepper, toast } from "rootik";
+import { Button, Callout, Modal, RadioGroup, Stepper, useToast } from "rootik";
 import * as api from "../api";
 import { MODES } from "../connection/ConnectionPath";
 import { available, has } from "../features";
@@ -51,7 +51,7 @@ type Props = {
 };
 
 /**
- * Мастер первого запуска (D-162). Каждый шаг применяет своё на «Далее»: подбор мерит и пишет,
+ * Мастер первого запуска (D-162, D-202). Каждый шаг применяет своё на «Далее»: подбор мерит и пишет,
  * перехват ставится, маршрут выбирается и подключает. Брошенный на середине мастер оставляет
  * пройденное — базовый конфиг клиент кладёт ещё под заставкой, и он рабочий сам по себе.
  */
@@ -69,6 +69,7 @@ export default function Setup({
   onConnect,
   onClose,
 }: Props) {
+  const { toast } = useToast();
   const [way, setWay] = useState<Way>(again ? "manual" : "recommended");
   /// Блокировать рекламу (D-169): DNS только из блокирующих и готовый набор правил. Три
   /// категории фильтра остаются в «Настройках mihomo» — мастеру хватает «да» или «нет».
@@ -168,7 +169,7 @@ export default function Setup({
     const failed = told.filter((report) => report.verdict !== "ok");
     toast({
       title: failed.length === 0 ? t("Settings picked") : t("Not everything was picked"),
-      tone: failed.length === 0 ? "success" : "warn",
+      tone: failed.length === 0 ? "success" : "warning",
       description:
         failed.length === 0
           ? told.map(name).join(" · ")
@@ -215,16 +216,12 @@ export default function Setup({
   const body: Record<StepId, React.ReactNode> = {
     way: (
       <div className="flex flex-col gap-4">
-        <ChoiceCards<Way>
-          // Два варианта на всю ширину: при умолчании в 200 px сетка заводила третью,
-          // пустую колонку, и пара карточек жалась к левому краю.
-          minWidth={280}
+        <RadioGroup<Way>
           aria-label={t("How to set up")}
           value={way}
-          onChange={setWay}
           options={[
             {
-              value: "recommended",
+              value: "recommended" as const,
               label: t("Recommended"),
               icon: <Gauge />,
               // Подбора MTU на этой ОС нет (D-174) — и обещать его нечего.
@@ -233,12 +230,23 @@ export default function Setup({
                 : t("Sets up the core for every mode and picks DNS for this computer."),
             },
             {
-              value: "manual",
+              value: "manual" as const,
               label: t("I'll set it up myself"),
               icon: <SlidersHorizontal />,
               description: t("Changes nothing. You can set everything up later in Settings."),
             },
-          ]}
+          ].map(({ value, label, description, ...rest }) => ({
+            value,
+            label,
+            description: (
+              <>
+                {description}
+                {"note" in rest ? rest.note : null}
+              </>
+            ),
+          }))}
+          onValueChange={setWay}
+          name={t("How to set up")}
         />
         {way === "recommended" && <Tuning ads={ads} onAds={setAds} />}
         {/* «Ничего не меняет» — про этот выбор, а не про уже записанный подбор: отменить
@@ -262,18 +270,32 @@ export default function Setup({
       />
     ),
     capture: (
-      <ChoiceCards<api.Choice>
+      <RadioGroup<api.Choice>
         aria-label={t("Capture")}
         value={mode}
-        onChange={setMode}
-        options={MODES.filter(available).map((item) => ({
-          value: item.value,
-          label: item.label,
-          icon: item.icon,
-          description: t(item.about),
-          note:
-            item.value === "tun" && !status.elevated ? t("Needs administrator rights") : undefined,
-        }))}
+        options={MODES.filter(available)
+          .map((item) => ({
+            value: item.value,
+            label: item.label,
+            icon: item.icon,
+            description: t(item.about),
+            note:
+              item.value === "tun" && !status.elevated
+                ? t("Needs administrator rights")
+                : undefined,
+          }))
+          .map(({ value, label, description, ...rest }) => ({
+            value,
+            label,
+            description: (
+              <>
+                {description}
+                {"note" in rest ? rest.note : null}
+              </>
+            ),
+          }))}
+        onValueChange={setMode}
+        name={t("Capture")}
       />
     ),
     route: (
@@ -289,14 +311,10 @@ export default function Setup({
   };
 
   return (
-    <Dialog
+    <Modal
       open
       size="lg"
       title={t("umiray setup")}
-      dismissible={false}
-      // Esc и крестик закрывают мастер, как «Пропустить» (D-162), — и, как она, не посреди
-      // замера: закрытый на середине подбор дописал бы своё уже после «настрою сам».
-      onClose={() => doing === null && onClose()}
       footer={
         <>
           <Button variant="ghost" className="mr-auto" disabled={doing !== null} onClick={onClose}>
@@ -317,18 +335,33 @@ export default function Setup({
           </Button>
         </>
       }
+      onOpenChange={(open) => {
+        if (!open) (() => doing === null && onClose())();
+      }}
+      closeOnBackdropClick={false}
+      onCancel={(event) => {
+        event.preventDefault();
+      }}
+      closeLabel={t("Close")}
     >
       <div className="flex min-h-0 flex-col gap-4">
         <Stepper
-          size="sm"
-          steps={steps.map((item) => ({ id: item.id, label: t(item.label) }))}
-          current={steps.indexOf(step)}
-          linear
-          onStepClick={(index) => doing === null && setAt(index)}
+          label={t("Setup steps")}
+          currentLabel={t("Current step")}
+          completedLabel={t("Completed step")}
+          pendingLabel={t("Upcoming step")}
+          errorLabel={t("Failed step")}
+          steps={steps.map((item) => ({
+            id: item.id,
+            label: t(item.label),
+            disabled: doing !== null,
+          }))}
+          activeStep={steps.indexOf(step)}
+          onStepChange={(index) => doing === null && setAt(index)}
         />
         {failed && <Callout tone="danger" title={failed} />}
         {body[step.id]}
       </div>
-    </Dialog>
+    </Modal>
   );
 }

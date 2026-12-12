@@ -12,7 +12,6 @@ import {
 import { useEffect, useId, useState } from "react";
 import {
   Button,
-  Card,
   Checkbox,
   Field,
   IconButton,
@@ -20,6 +19,7 @@ import {
   MenuItem,
   MenuSeparator,
   Select,
+  Surface,
   Text,
   Textarea,
   Tooltip,
@@ -119,7 +119,7 @@ export default function RuleRow({
   }, [rule.values]);
   const preview = rule.values.slice(0, 2).join(" · ");
   return (
-    <Card padding="sm" className="um-rule">
+    <Surface padding="sm" material="surface" border radius="sm" className={"um-panel um-rule"}>
       <div className="um-rule-header grid grid-cols-[24px_170px_minmax(0,1fr)_16px_210px_32px_32px] items-center gap-2">
         {/* The number in the outcome's tone: order and "where" read at a glance. */}
         <Tooltip content={look.word}>
@@ -130,9 +130,20 @@ export default function RuleRow({
         <Select
           aria-label={t("Rule {no} kind", { no })}
           value={rule.kind}
-          onChange={(kind) => onChange(retyped(rule, kind))}
-          options={kinds.map((kind) => ({ value: kind, label: kind }))}
-        />
+          onChange={(event) => ((kind) => onChange(retyped(rule, kind)))(event.currentTarget.value)}
+        >
+          {kinds
+            .map((kind) => ({ value: kind, label: kind }))
+            .map((option) => (
+              <option
+                key={option.value}
+                value={option.value}
+                title={"hint" in option ? String(option.hint ?? "") : undefined}
+              >
+                {option.label}
+              </option>
+            ))}
+        </Select>
         <button
           type="button"
           className="um-rule-summary min-w-0 text-left"
@@ -162,23 +173,26 @@ export default function RuleRow({
         <IconButton
           size="sm"
           variant="ghost"
-          icon={open ? <ChevronUp /> : <ChevronDown />}
-          label={open ? t("Collapse rule {no}", { no }) : t("Edit rule {no} values", { no })}
           aria-expanded={open}
           aria-controls={panelId}
           onClick={onToggle}
-        />
+          aria-label={open ? t("Collapse rule {no}", { no }) : t("Edit rule {no} values", { no })}
+        >
+          {open ? <ChevronUp /> : <ChevronDown />}
+        </IconButton>
         <Menu
           onOpenChange={(next) => !next && setArmed(false)}
-          trigger={
+          trigger={(props) => (
             <IconButton
+              {...props}
               size="sm"
               variant="ghost"
               data-focus={`${no}:menu`}
-              icon={<Ellipsis />}
-              label={t("Rule {no} actions", { no })}
-            />
-          }
+              aria-label={t("Rule {no} actions", { no })}
+            >
+              {<Ellipsis />}
+            </IconButton>
+          )}
         >
           <MenuItem icon={<ArrowUp />} disabled={first} onSelect={() => onMove(-1)}>
             {t("Move rule {no} up", { no })}
@@ -188,20 +202,20 @@ export default function RuleRow({
           </MenuItem>
           <MenuSeparator />
           <MenuItem
-            danger
             icon={<Trash2 />}
-            keepOpen={!armed}
             onSelect={() => (armed ? onRemove() : setArmed(true))}
+            tone="danger"
+            closeOnSelect={!!armed}
           >
             {armed ? t("Delete this rule?") : t("Delete rule {no}", { no })}
           </MenuItem>
         </Menu>
       </div>
-      <div id={panelId} hidden={!open}>
+      <div id={panelId} hidden={!open} className="border-t border-(--rk-hairline-subtle) pt-3">
         {open && (
           <Field
             label={valuesLabel(rule.kind)}
-            hint={t("One value per line. You can paste a whole list.")}
+            description={t("One value per line. You can paste a whole list.")}
           >
             <div className="flex flex-col items-start gap-2">
               <Textarea
@@ -234,7 +248,7 @@ export default function RuleRow({
                 />
               )}
               {rule.kind === "PROCESS-NAME" && (
-                <Button size="sm" icon={<AppWindow />} onClick={() => setPicking(true)}>
+                <Button size="sm" onClick={() => setPicking(true)} leadingIcon={<AppWindow />}>
                   {t("Choose running process")}
                 </Button>
               )}
@@ -247,12 +261,12 @@ export default function RuleRow({
                         key={id}
                         size="sm"
                         variant="ghost"
-                        icon={<Plus />}
                         onClick={() => {
                           const next = [...ruleValues(text), id];
                           setText(next.join("\n"));
                           onChange({ ...rule, values: next });
                         }}
+                        leadingIcon={<Plus />}
                       >
                         {id}
                       </Button>
@@ -265,11 +279,19 @@ export default function RuleRow({
       </div>
       {picking && rule.kind === "PROCESS-NAME" && (
         <ProcessPicker
+          supportsModes
           taken={new Set(rule.values.map((value) => value.toLowerCase()))}
-          onPick={({ process }) => {
+          onPick={({ processes }) => {
             const values = ruleValues(text);
-            if (values.some((value) => value.toLowerCase() === process.toLowerCase())) return;
-            const next = [...values, process];
+            const existing = new Set(values.map((value) => value.toLowerCase()));
+            const added = processes.filter((name) => {
+              const key = name.toLowerCase();
+              if (existing.has(key)) return false;
+              existing.add(key);
+              return true;
+            });
+            if (added.length === 0) return;
+            const next = [...values, ...added];
             setText(next.join("\n"));
             onChange({ ...rule, values: next });
           }}
@@ -281,6 +303,6 @@ export default function RuleRow({
           searchLabel={t("Search by name")}
         />
       )}
-    </Card>
+    </Surface>
   );
 }

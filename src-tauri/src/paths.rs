@@ -145,6 +145,11 @@ impl Paths {
         Paths::root().join(MIRAY_NAME)
     }
 
+    /// Аварийная инструкция по отключению Kill Switch рядом с бинарём/базой клиента.
+    pub fn killswitch_guide() -> PathBuf {
+        Paths::root().join("KILLSWITCH.txt")
+    }
+
     pub fn ensure_root() -> io::Result<()> {
         std::fs::create_dir_all(Paths::root())
     }
@@ -204,6 +209,7 @@ mod tests {
         ("effective_config", &["core/mihomo.rs"]),
         ("qd", &["core/qd.rs"]),
         ("qd_dir", &["core/qd.rs"]),
+        ("killswitch_guide", &["app/killswitch.rs"]),
     ];
     /// Сам каталог данных общий: «убедиться, что он есть» — не знание о чужих данных.
     const SHARED: &[&str] = &["root", "ensure_root"];

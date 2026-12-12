@@ -34,6 +34,11 @@ use app::tray;
 fn main() {
     system::webview::Webview::prepare();
     let context = app::boot::Boot::context();
+    // Аварийное снятие kill switch из командной строки (без окна и без копирования бинаря):
+    // работает даже если интерфейс/WebView сломались или включён автозапуск.
+    if app::leftovers::Leftovers::asked_killswitch_off() {
+        std::process::exit(app::leftovers::Leftovers::force_killswitch_off());
+    }
     // Удаление зовёт клиента прибраться (B-044) — и только: ни переноса, ни задачи, ни окна.
     if std::env::args().any(|arg| arg == app::maintenance::UNINSTALL) {
         app::maintenance::Maintenance::uninstall(&context.config().identifier);
@@ -158,6 +163,7 @@ fn main() {
             commands::rules::rules_render,
             commands::rules::rules_processes,
             commands::rules::rules_process_icon,
+            commands::rules::rules_process_icon_for,
             commands::core::core_install,
             commands::core::core_build_set,
             commands::sources::sources_list,

@@ -1,6 +1,15 @@
 import { ChevronDown, ChevronUp, Globe, Lock } from "lucide-react";
 import { useEffect, useState } from "react";
-import { Badge, Card, Divider, IconButton, KeyValue, Text, type Tone } from "rootik";
+import {
+  Badge,
+  Divider,
+  IconButton,
+  KeyValue,
+  MotionLayer,
+  Surface,
+  Text,
+  type BadgeTone as Tone,
+} from "rootik";
 import * as api from "../api";
 import { groupName, iconOf } from "../connection/groups";
 import IconPicker from "../connection/IconPicker";
@@ -108,75 +117,104 @@ export default function BuiltinGroups({ choices, mine, icons, onIcon }: Props) {
 
   return (
     <>
-      <Divider label={t("assembled by the client")} />
+      <div className="flex items-center gap-3">
+        <Text size="xs" tone="muted">
+          {t("assembled by the client")}
+        </Text>
+        <Divider className="min-w-0 flex-1" />
+      </div>
       {groups.map((group) => {
         const look = GROUP_KIND[group.kind] ?? UNKNOWN_KIND;
         const label = groupName(group.id, choices.nodes);
         const shown = open === group.id;
         return (
-          <Card
+          <Surface
             key={group.id}
-            variant="outline"
-            headingLevel={3}
-            media={
-              group.pickable ? (
-                <IconPicker
-                  value={iconOf(
-                    { name: group.id, kind: group.kind, members: [], own: false },
-                    icons,
-                  )}
-                  fallback={look.Icon}
-                  label={t("Icon of {name}", { name: label })}
-                  onChange={(id) => onIcon(group.id, id)}
-                />
-              ) : undefined
-            }
-            icon={group.pickable ? undefined : <Globe />}
-            title={label}
-            description={`${group.kind} · ${group.summary}`}
-            actions={
-              <span className="flex items-center gap-2">
-                <Badge size="sm" variant="outline" icon={<Lock />}>
-                  {t("assembled by the client")}
-                </Badge>
-                <IconButton
-                  size="sm"
-                  variant="ghost"
-                  icon={shown ? <ChevronUp /> : <ChevronDown />}
-                  label={shown ? t("Fold") : t("Show details")}
-                  aria-expanded={shown}
-                  onClick={() => setOpen(shown ? null : group.id)}
-                />
-              </span>
-            }
+            material="surface"
+            border
+            radius="sm"
+            padding="sm"
+            className={"um-panel"}
           >
-            {shown && (
-              <div className="um-swap flex flex-col gap-3">
-                <KeyValue
-                  items={[
-                    { label: t("name in the core config"), value: group.id },
-                    { label: t("type"), value: group.kind },
-                    ...group.spec.map(([label, value]) => ({ label, value })),
-                    ...(group.kind !== "select" && checkLine
-                      ? [{ label: t("check"), value: checkLine }]
-                      : []),
-                  ]}
-                />
-                {group.order.length > 0 && (
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    {group.order.map((item) => (
-                      <Badge key={item.name} size="sm" variant="outline" tone={item.tone}>
-                        {item.name}
-                      </Badge>
+            <div className="flex min-w-0 flex-wrap items-center justify-between gap-3">
+              <div className="min-w-0">
+                {
+                  <div className="flex min-w-0 items-center gap-2">
+                    <span className="flex shrink-0 items-center gap-2">
+                      {group.pickable ? (
+                        <IconPicker
+                          value={iconOf(
+                            { name: group.id, kind: group.kind, members: [], own: false },
+                            icons,
+                          )}
+                          fallback={look.Icon}
+                          label={t("Icon of {name}", { name: label })}
+                          onChange={(id) => onIcon(group.id, id)}
+                        />
+                      ) : undefined}
+                      {group.pickable ? undefined : <Globe />}
+                    </span>
+                    <div className="min-w-0">
+                      <span className="font-semibold">{label}</span>
+                      <Text
+                        as="div"
+                        tone="muted"
+                        size="xs"
+                      >{`${group.kind} · ${group.summary}`}</Text>
+                    </div>
+                  </div>
+                }
+              </div>
+              <div className="flex shrink-0 flex-wrap items-center gap-2">
+                {
+                  <span className="flex items-center gap-2">
+                    <Badge size="sm" variant="outline" icon={<Lock />}>
+                      {t("assembled by the client")}
+                    </Badge>
+                    <IconButton
+                      size="sm"
+                      variant="ghost"
+                      aria-expanded={shown}
+                      onClick={() => setOpen(shown ? null : group.id)}
+                      aria-label={shown ? t("Fold") : t("Show details")}
+                    >
+                      {shown ? <ChevronUp /> : <ChevronDown />}
+                    </IconButton>
+                  </span>
+                }
+              </div>
+            </div>
+            <div className="um-panel-body">
+              {shown && (
+                <MotionLayer className="flex flex-col gap-3" animate>
+                  <div className="flex flex-col gap-2">
+                    {[
+                      { label: t("name in the core config"), value: group.id },
+                      { label: t("type"), value: group.kind },
+                      ...group.spec.map(([label, value]) => ({ label, value })),
+                      ...(group.kind !== "select" && checkLine
+                        ? [{ label: t("check"), value: checkLine }]
+                        : []),
+                    ].map((item) => (
+                      <KeyValue key={item.label} label={item.label} value={item.value} />
                     ))}
                   </div>
-                )}
-                <Text tone="muted" size="xs" className="block">
-                  {t("The name is taken by the client: a group of yours can't use it.")}
-                </Text>
-              </div>
-            )}
-          </Card>
+                  {group.order.length > 0 && (
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {group.order.map((item) => (
+                        <Badge key={item.name} size="sm" variant="outline" tone={item.tone}>
+                          {item.name}
+                        </Badge>
+                      ))}
+                    </div>
+                  )}
+                  <Text tone="muted" size="xs" className="block">
+                    {t("The name is taken by the client: a group of yours can't use it.")}
+                  </Text>
+                </MotionLayer>
+              )}
+            </div>
+          </Surface>
         );
       })}
     </>

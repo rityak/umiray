@@ -59,7 +59,9 @@ export default function QdSettings({ live, start, onInstall, onMessage }: Props)
                   unit={t("Mbit/s")}
                   disabled={!settings}
                   value={settings?.fixedRate ?? 0}
-                  onChange={(value) => save({ fixedRate: value ?? 0 })}
+                  onValueChange={(value) => save({ fixedRate: value ?? 0 })}
+                  incrementLabel={t("Increase")}
+                  decrementLabel={t("Decrease")}
                 />
               ),
             },
@@ -83,7 +85,6 @@ export default function QdSettings({ live, start, onInstall, onMessage }: Props)
               ),
               control: (
                 <Button
-                  icon={<Download />}
                   loading={updating}
                   onClick={async () => {
                     setUpdating(true);
@@ -94,6 +95,7 @@ export default function QdSettings({ live, start, onInstall, onMessage }: Props)
                       setUpdating(false);
                     }
                   }}
+                  leadingIcon={<Download />}
                 >
                   {t("Update")}
                 </Button>
