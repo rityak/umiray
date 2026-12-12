@@ -17,8 +17,8 @@
         "title": "umiray",
         "width": 1000,
         "height": 700,
-        "minWidth": 820,
-        "minHeight": 620,
+        "minWidth": 680,
+        "minHeight": 540,
         "decorations": false,
         "transparent": false,
         "visible": false

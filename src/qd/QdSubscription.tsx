@@ -1,6 +1,16 @@
 import { Eye, EyeOff, Plus, RefreshCw, Rss, Trash2 } from "lucide-react";
 import { useCallback, useState } from "react";
-import { Badge, Button, Card, ConfirmButton, EmptyState, IconButton, Select, Text } from "rootik";
+import {
+  Badge,
+  Button,
+  EmptyState,
+  IconButton,
+  SectionHeader,
+  Select,
+  Surface,
+  Text,
+  useConfirm,
+} from "rootik";
 import { formatBytes } from "../api";
 import { useCached } from "../hooks/useCached";
 import { useNow } from "../hooks/useNow";
@@ -47,6 +57,8 @@ export default function QdSubscription({
   onAdd,
   onMessage,
 }: Props) {
+  const { confirm } = useConfirm();
+
   const [about, setAbout] = useCached<qd.About | null>("qd.about", null);
   const [settings, setSettings] = useCached<qd.Settings | null>("qd.settings", null);
   const [busy, setBusy] = useState(false);
@@ -99,27 +111,41 @@ export default function QdSubscription({
     <IconButton
       size="sm"
       variant="ghost"
-      icon={<Plus />}
-      label={t("Add source")}
       onClick={() => onAdd("link")}
-    />
+      aria-label={t("Add source")}
+    >
+      {<Plus />}
+    </IconButton>
   );
 
   if (!imported) {
     return (
-      <Card padding="sm" title={t("Subscription")} actions={add}>
-        <EmptyState
-          size="sm"
-          icon={<Rss />}
-          title={t("No sources")}
-          hint={t("Add the qd:// link from your provider. A new link replaces the current one.")}
-          action={
-            <Button variant="primary" onClick={() => onAdd("link")}>
-              {t("Add source")}
-            </Button>
+      <Surface padding="sm" material="surface" border radius="none" className={"um-panel"}>
+        <SectionHeader
+          start={
+            <div className="flex min-w-0 items-center gap-2">
+              <div className="min-w-0">
+                <span className="font-semibold">{t("Subscription")}</span>
+              </div>
+            </div>
           }
+          end={add}
         />
-      </Card>
+        <div className="um-panel-body">
+          <EmptyState
+            icon={<Rss />}
+            title={t("No sources")}
+            action={
+              <Button variant="primary" onClick={() => onAdd("link")}>
+                {t("Add source")}
+              </Button>
+            }
+            description={t(
+              "Add the qd:// link from your provider. A new link replaces the current one.",
+            )}
+          />
+        </div>
+      </Surface>
     );
   }
 
@@ -136,66 +162,103 @@ export default function QdSubscription({
     .join(" · ");
 
   return (
-    <Card
-      padding="sm"
-      title={
-        <span className="inline-flex items-center gap-2">
-          {hide(about?.tag || "qd", hidden)}
-          <Badge size="sm" variant="outline">
-            {t("subscription")}
-          </Badge>
-        </span>
-      }
-      description={note}
-      actions={
-        <>
-          <Button size="sm" icon={<RefreshCw />} loading={busy} onClick={refresh}>
-            {t("Refresh")}
-          </Button>
-          <IconButton
+    <Surface padding="sm" material="surface" border radius="none" className={"um-panel"}>
+      <SectionHeader
+        start={
+          <div className="flex min-w-0 items-center gap-2">
+            <div className="min-w-0">
+              <span className="font-semibold">
+                {
+                  <span className="inline-flex items-center gap-2">
+                    {hide(about?.tag || "qd", hidden)}
+                    <Badge size="sm" variant="outline">
+                      {t("subscription")}
+                    </Badge>
+                  </span>
+                }
+              </span>
+              <Text as="div" tone="muted" size="xs">
+                {note}
+              </Text>
+            </div>
+          </div>
+        }
+        end={
+          <>
+            <Button size="sm" loading={busy} onClick={refresh} leadingIcon={<RefreshCw />}>
+              {t("Refresh")}
+            </Button>
+            <IconButton
+              size="sm"
+              variant="ghost"
+              active={hidden}
+              onClick={onHidden}
+              aria-label={
+                hidden
+                  ? t("Show addresses and subscription names")
+                  : t("Hide addresses and subscription names")
+              }
+            >
+              {hidden ? <EyeOff /> : <Eye />}
+            </IconButton>
+            {add}
+            <Button
+              size="sm"
+              variant="ghost"
+              className="text-(--rk-danger)"
+              leadingIcon={<Trash2 />}
+              onClick={async () => {
+                if (
+                  await confirm({
+                    title: t("Remove qd subscription «{name}»?", {
+                      name: hide(about?.tag || "qd", hidden) ?? "",
+                    }),
+                    description: t(
+                      "The subscription and its local nodes will be removed. Add its link again to restore them.",
+                    ),
+                    confirmLabel: t("Remove subscription"),
+                    tone: "danger",
+                  })
+                )
+                  await unlink();
+              }}
+            >
+              {t("Delete")}
+            </Button>
+          </>
+        }
+      />
+      <div className="um-panel-body">
+        <div className="flex flex-wrap items-center gap-1.5">
+          <Text tone="muted" size="xs">
+            {t("Auto-refresh")}
+          </Text>
+          <Select
             size="sm"
-            variant="ghost"
-            icon={hidden ? <EyeOff /> : <Eye />}
-            active={hidden}
-            label={
-              hidden
-                ? t("Show addresses and subscription names")
-                : t("Hide addresses and subscription names")
-            }
-            onClick={onHidden}
-          />
-          {add}
-          <ConfirmButton
-            size="sm"
-            variant="ghost"
-            icon={<Trash2 />}
-            confirmLabel={t("Delete for sure?")}
-            onConfirm={unlink}
+            wrapperClassName="w-32"
+            aria-label={t("Subscription refresh schedule")}
+            value={String(minutes)}
+            disabled={!settings}
+            onChange={(event) => ((value) => schedule(Number(value)))(event.currentTarget.value)}
           >
-            {t("Delete")}
-          </ConfirmButton>
-        </>
-      }
-    >
-      <div className="flex flex-wrap items-center gap-1.5">
-        <Text tone="muted" size="xs">
-          {t("Auto-refresh")}
-        </Text>
-        <Select
-          size="sm"
-          className="w-32"
-          aria-label={t("Subscription refresh schedule")}
-          value={String(minutes)}
-          disabled={!settings}
-          onChange={(value) => schedule(Number(value))}
-          options={[...new Set([...EVERY, minutes])]
-            .sort((a, b) => a - b)
-            .map((value) => ({ value: String(value), label: every(value) }))}
-        />
-        <Text tone="muted" size="xs">
-          {nextRefresh(last, minutes, now)}
-        </Text>
+            {[...new Set([...EVERY, minutes])]
+              .sort((a, b) => a - b)
+              .map((value) => ({ value: String(value), label: every(value) }))
+              .map((option) => (
+                <option
+                  key={option.value}
+                  value={option.value}
+                  title={"hint" in option ? String(option.hint ?? "") : undefined}
+                >
+                  {option.label}
+                </option>
+              ))}
+          </Select>
+          <Text tone="muted" size="xs">
+            {nextRefresh(last, minutes, now)}
+          </Text>
+        </div>
       </div>
-    </Card>
+    </Surface>
   );
 }

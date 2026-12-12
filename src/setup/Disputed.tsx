@@ -47,7 +47,7 @@ export default function Disputed({ value, onChange }: Props) {
           label={t(option.label)}
           description={t(option.about)}
           checked={value[option.key]}
-          onChange={(event) => onChange({ ...value, [option.key]: event.target.checked })}
+          onCheckedChange={(checked) => onChange({ ...value, [option.key]: checked })}
         />
       ))}
     </div>

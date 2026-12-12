@@ -1,7 +1,20 @@
 import { RefreshCw } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
-import { Badge, Card, DataTable, EmptyState, IconButton, KeyValue, Switch } from "rootik";
+import {
+  Badge,
+  DataTable,
+  EmptyState,
+  Field,
+  IconButton,
+  KeyValue,
+  SectionHeader,
+  SegmentedControl,
+  Surface,
+  Switch,
+  Text,
+} from "rootik";
 import * as api from "../api";
+import { PlatformPreview } from "../chrome/platform";
 import { t } from "../i18n";
 
 /**
@@ -15,7 +28,13 @@ import { t } from "../i18n";
  * в окне. Отдельного сбора данных нет намеренно: показываем то, что уже есть, иначе
  * отладка заводит свою правду и расходится с настоящей.
  */
-export default function Debug() {
+export default function Debug({
+  previewPlatform,
+  onPlatform,
+}: {
+  previewPlatform: PlatformPreview;
+  onPlatform: (platform: PlatformPreview) => void;
+}) {
   const [steps, setSteps] = useState<Step[]>([]);
   const [state, setState] = useState<Record<string, unknown> | null>(null);
   const [live, setLive] = useState(true);
@@ -52,66 +71,107 @@ export default function Debug() {
   return (
     <div
       data-dev="view"
-      // Та же прокручиваемая часть, что `shell/Scroll`: страница окна не прокручивается.
       className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto pb-1 [contain:layout]"
     >
-      <Card
-        title={t("Lifecycle hooks")}
-        description={t("{n} steps", { n: steps.length })}
-        actions={
-          <>
-            <Switch
-              label={t("Follow")}
-              checked={live}
-              onChange={(event) => setLive(event.target.checked)}
-            />
-            <IconButton variant="ghost" icon={<RefreshCw />} label={t("Refresh")} onClick={read} />
-          </>
-        }
-      >
-        {steps.length === 0 ? (
-          <EmptyState
-            size="sm"
-            title={t("No steps yet")}
-            hint={t("Steps show up when the core starts and stops — connect")}
-          />
-        ) : (
-          <DataTable
-            density="compact"
-            rows={rows}
-            // Строки лога различаются только местом.
-            rowKey={(row) => String(row.at)}
-            columns={[
-              { key: "phase", header: t("Phase"), mono: true, value: (row) => row.phase },
-              {
-                key: "id",
-                header: t("Step"),
-                mono: true,
-                cell: (row) => <span data-step={row.id}>{row.id}</span>,
-              },
-              { key: "spent", header: t("Time"), mono: true, value: (row) => row.spent },
-              {
-                key: "outcome",
-                header: t("Outcome"),
-                cell: (row) => (
-                  <Badge size="sm" tone={row.failed ? "danger" : "success"}>
-                    {row.outcome}
-                  </Badge>
-                ),
-              },
+      <Surface material="surface" border radius="sm" padding="md">
+        <Field
+          label={t("Window controls")}
+          description={t("Preview the window buttons for another operating system.")}
+        >
+          <SegmentedControl
+            aria-label={t("Window controls preview")}
+            value={previewPlatform}
+            onValueChange={(value) => onPlatform(PlatformPreview.parse(value))}
+            options={[
+              { value: "auto", label: t("Auto") },
+              { value: "windows", label: "Windows" },
+              { value: "linux", label: "Linux" },
+              { value: "macos", label: "macOS" },
             ]}
           />
-        )}
-      </Card>
-
-      <Card title={t("Client state")}>
-        <KeyValue
-          items={Object.entries(state ?? {}).map(([label, value]) => ({
-            label,
-            value: String(value),
-          }))}
+        </Field>
+      </Surface>
+      <Surface material="surface" border radius="none" padding="sm" className={"um-panel"}>
+        <SectionHeader
+          start={
+            <div className="flex min-w-0 items-center gap-2">
+              <div className="min-w-0">
+                <span className="font-semibold">{t("Lifecycle hooks")}</span>
+                <Text as="div" tone="muted" size="xs">
+                  {t("{n} steps", { n: steps.length })}
+                </Text>
+              </div>
+            </div>
+          }
+          end={
+            <>
+              <Switch
+                label={t("Follow")}
+                checked={live}
+                onCheckedChange={(checked) => setLive(checked)}
+              />
+              <IconButton variant="ghost" onClick={read} aria-label={t("Refresh")}>
+                {<RefreshCw />}
+              </IconButton>
+            </>
+          }
         />
-      </Card>
+        <div className="um-panel-body">
+          {steps.length === 0 ? (
+            <EmptyState
+              title={t("No steps yet")}
+              description={t("Steps show up when the core starts and stops — connect")}
+            />
+          ) : (
+            <DataTable
+              rows={rows}
+              rowKey={(row) => String(row.at)}
+              columns={[
+                { id: "phase", header: t("Phase"), cell: (row) => row.phase },
+                {
+                  id: "id",
+                  header: t("Step"),
+
+                  cell: (row) => <span data-step={row.id}>{row.id}</span>,
+                },
+                { id: "spent", header: t("Time"), cell: (row) => row.spent },
+                {
+                  id: "outcome",
+                  header: t("Outcome"),
+                  cell: (row) => (
+                    <Badge size="sm" tone={row.failed ? "danger" : "success"}>
+                      {row.outcome}
+                    </Badge>
+                  ),
+                },
+              ]}
+            />
+          )}
+        </div>
+      </Surface>
+      <Surface material="surface" border radius="none" padding="sm" className={"um-panel"}>
+        <SectionHeader
+          start={
+            <div className="flex min-w-0 items-center gap-2">
+              <div className="min-w-0">
+                <span className="font-semibold">{t("Client state")}</span>
+              </div>
+            </div>
+          }
+        />
+        <div className="um-panel-body">
+          <div className="flex flex-col gap-2">
+            {Object.entries(state ?? {})
+              .map(([label, value]) => ({
+                label,
+                value: String(value),
+              }))
+              .map((item) => (
+                <KeyValue key={item.label} label={item.label} value={item.value} />
+              ))}
+          </div>
+        </div>
+      </Surface>
     </div>
   );
 }

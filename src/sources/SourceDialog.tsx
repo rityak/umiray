@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { Button, Dialog, Field, Input } from "rootik";
+import { Button, Field, Input, Modal } from "rootik";
 import * as api from "../api";
 import { t } from "../i18n";
 import { failure } from "../shell/Banner";
@@ -34,11 +34,10 @@ export default function SourceDialog({ source, hidden, onClose, onSaved }: Props
   };
 
   return (
-    <Dialog
+    <Modal
       open
       size="sm"
       title={t("Source settings")}
-      onClose={onClose}
       footer={
         <>
           <Button variant="ghost" onClick={onClose}>
@@ -54,23 +53,33 @@ export default function SourceDialog({ source, hidden, onClose, onSaved }: Props
           </Button>
         </>
       }
+      onOpenChange={(open) => {
+        if (!open) onClose();
+      }}
+      closeLabel={t("Close")}
     >
       <div className="flex flex-col gap-3">
         <Field label={t("Name")} error={failed ?? undefined}>
-          <Input
-            value={name}
-            onChange={(event) => setName(event.target.value)}
-            onKeyDown={(event) => {
-              if (event.key === "Enter" && name.trim() && !busy) save();
-            }}
-          />
+          {(field) => (
+            <Input
+              {...field}
+              ref={(input) => {
+                if (input) input.autofocus = true;
+              }}
+              value={name}
+              onChange={(event) => setName(event.target.value)}
+              onKeyDown={(event) => {
+                if (event.key === "Enter" && name.trim() && !busy) save();
+              }}
+            />
+          )}
         </Field>
         {source.url !== null && (
           <Field label={t("Link")}>
-            <Input mono readOnly value={hide(source.url, hidden) ?? ""} />
+            {(field) => <Input {...field} mono readOnly value={hide(source.url, hidden) ?? ""} />}
           </Field>
         )}
       </div>
-    </Dialog>
+    </Modal>
   );
 }

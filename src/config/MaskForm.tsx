@@ -100,14 +100,15 @@ export default function MaskForm({ onMessage, onSaved, onUnsavedChange }: Props)
   /// Empty fields mean zero, leaving the value untouched.
   const field = (name: (typeof api.MASK_FIELDS)[number]) => (
     <NumberInput
-      className="w-28"
-      allowEmpty
+      wrapperClassName="w-28"
       min={0}
       value={draft[name] === 0 ? null : draft[name]}
       disabled={busy}
       placeholder="0"
       aria-label={name}
-      onChange={(value) => edit({ [name]: value ?? 0 })}
+      onValueChange={(value) => edit({ [name]: value ?? 0 })}
+      incrementLabel={t("Increase")}
+      decrementLabel={t("Decrease")}
     />
   );
 
@@ -122,7 +123,7 @@ export default function MaskForm({ onMessage, onSaved, onUnsavedChange }: Props)
           aria-label={t("Junk packets before handshake")}
           checked={junk}
           disabled={busy}
-          onChange={(event) => edit(event.target.checked ? JUNK_ON : { jc: 0 })}
+          onCheckedChange={(checked) => edit(checked ? JUNK_ON : { jc: 0 })}
         />
       ),
       nested: junk
@@ -138,7 +139,7 @@ export default function MaskForm({ onMessage, onSaved, onUnsavedChange }: Props)
               label: t("Junk size, bytes (jmin / jmax)"),
               hint: t("random size within the range; a fixed size would become a fingerprint"),
               control: (
-                <span className="flex items-center gap-2">
+                <span className="flex flex-wrap items-center gap-2">
                   {field("jmin")}…{field("jmax")}
                 </span>
               ),
@@ -159,9 +160,9 @@ export default function MaskForm({ onMessage, onSaved, onUnsavedChange }: Props)
           aria-label={t("AmneziaWG server")}
           checked={awg}
           disabled={busy}
-          onChange={(event) => {
-            setAmnezia(event.target.checked);
-            if (!event.target.checked) edit(AWG_OFF);
+          onCheckedChange={(checked) => {
+            setAmnezia(checked);
+            if (!checked) edit(AWG_OFF);
           }}
         />
       ),
@@ -184,9 +185,9 @@ export default function MaskForm({ onMessage, onSaved, onUnsavedChange }: Props)
                   </Text>
                   <Button
                     className="self-start"
-                    icon={<Dices />}
                     disabled={busy}
                     onClick={() => edit(randomHeaders())}
+                    leadingIcon={<Dices />}
                   >
                     {t("Generate headers")}
                   </Button>
@@ -201,12 +202,17 @@ export default function MaskForm({ onMessage, onSaved, onUnsavedChange }: Props)
   return (
     <div className="flex flex-col gap-3.5">
       <Rows items={settings} />
-
       <div className="flex items-center gap-2">
-        <Button icon={<Undo2 />} disabled={!dirty || busy} onClick={() => setDraft(disk)}>
+        <Button disabled={!dirty || busy} onClick={() => setDraft(disk)} leadingIcon={<Undo2 />}>
           {t("Revert")}
         </Button>
-        <Button variant="primary" icon={<Save />} loading={busy} disabled={!dirty} onClick={save}>
+        <Button
+          variant="primary"
+          loading={busy}
+          disabled={!dirty}
+          onClick={save}
+          leadingIcon={<Save />}
+        >
           {t("Apply")}
         </Button>
       </div>

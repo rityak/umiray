@@ -289,19 +289,19 @@ pub fn release(previous: &Backup) -> Result<()> {
         .iter()
         .any(|p| p.name == "pf" && p.enabled.eq_ignore_ascii_case("false"));
 
-    if token.is_none() && !legacy_was_disabled {
-        return Ok(());
-    }
-
+    // Якорь снимаем ВСЕГДА, даже если файл токена в temp_dir был потерян/очищен:
+    // иначе macOS останется запертой с `block out quick all` без выхода в сеть.
     let disable_cmd = if let Some(tok) = &token {
-        format!("/sbin/pfctl -X {tok} 2>/dev/null || true")
+        format!(" && (/sbin/pfctl -X {tok} 2>/dev/null || true)")
+    } else if legacy_was_disabled {
+        " && (/sbin/pfctl -d 2>/dev/null || true)".to_string()
     } else {
-        "/sbin/pfctl -d 2>/dev/null || true".to_string()
+        String::new()
     };
 
     let script = format!(
         "/sbin/pfctl -a {ANCHOR_NAME} -F all 2>/dev/null || true; \
-         /sbin/pfctl -f /etc/pf.conf && {disable_cmd}"
+         /sbin/pfctl -f /etc/pf.conf{disable_cmd}"
     );
     run_privileged_shell(&script, "Запрос прав отклонён — kill switch не снят.")?;
     let _ = std::fs::remove_file(token_path());

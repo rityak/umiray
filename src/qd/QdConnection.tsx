@@ -1,15 +1,28 @@
 import { Server, ShieldAlert } from "lucide-react";
 import { useCallback, useMemo, useState } from "react";
-import { Button, Callout, Card, EmptyState, Field, Item, SegmentedControl } from "rootik";
+import {
+  Button,
+  Callout,
+  EmptyState,
+  HeroBand,
+  List,
+  ListRow,
+  PowerButton,
+  type PowerState,
+  SegmentedControl,
+  SettingsGroup,
+  Sparkline,
+  Text,
+} from "rootik";
+import { formatBytes } from "../api";
 import NodeDelay from "../connection/NodeDelay";
-import NodeTiles from "../connection/NodeTiles";
-import PowerRow from "../connection/PowerRow";
-import Speed from "../connection/Speed";
+import { smooth } from "../connection/rate";
 import { useCached } from "../hooks/useCached";
 import { unchanged, usePoll } from "../hooks/usePoll";
 import { type Speed as Rate, ZERO } from "../hooks/useTraffic";
 import { t } from "../i18n";
 import { failure, type Message, notice } from "../shell/Banner";
+import Flag from "../shell/Flag";
 import Uptime from "../shell/Uptime";
 import type { AddKind } from "../sources/AddMenu";
 import * as qd from "./api";
@@ -19,9 +32,7 @@ type Wish = { egress?: boolean; adblock?: boolean };
 
 type Props = {
   status: qd.Status | null;
-  /// When the tunnel came up — counted by the client, not here: the window outlives it.
   started: number | null;
-  /// Who carries traffic now (an engine or its build, D-194); turning qd on stops it first.
   other: string | null;
   powering: boolean;
   onPower: () => void;
@@ -32,6 +43,8 @@ type Props = {
   onHidden: () => void;
   onMessage: (message: Message) => void;
 };
+
+const perSecond = (value: number) => t("{rate}/s", { rate: formatBytes(value) });
 
 export default function QdConnection({
   status,
@@ -81,155 +94,156 @@ export default function QdConnection({
     },
     [onChanged, onMessage],
   );
+
   const egress = wish.egress ?? state?.egress ?? false;
   const adblock = wish.adblock ?? state?.adblock ?? false;
-
   const shown = useMemo(() => nodes.map(qd.asNode), [nodes]);
   const pick = useCallback(
     () => onMessage(notice(t("qd picks the entry node itself."))),
     [onMessage],
   );
-  // Нескачанного qd здесь не бывает: вид qd есть только при скачанном (D-161).
-  if (status && !status.elevated) {
-    return (
-      <Card>
-        <EmptyState
-          icon={<ShieldAlert />}
-          title={t("qd needs administrator rights")}
-          hint={t("It captures traffic with WinDivert, which only works with admin rights.")}
-          action={<Button onClick={onElevate}>{t("Restart as administrator")}</Button>}
-        />
-      </Card>
-    );
-  }
 
   const node = connected ? (state?.node ?? null) : null;
   const total = state?.nodes.total ?? 0;
   const face = node ?? (total === 1 ? (nodes[0] ?? null) : null);
+  const current = history.at(-1) ?? ZERO;
+  const sparkData = useMemo(
+    () => (connected && history.length > 1 ? smooth(history.map((p) => p.down)) : []),
+    [connected, history],
+  );
+  const powerState: PowerState = powering
+    ? "pending"
+    : connected
+      ? "on"
+      : state?.failed
+        ? "error"
+        : "off";
+
   return (
-    // Подписка у qd одна, а узлов немного: подписка и узлы стоят рядом с питанием без
-    // переключателя, а трафик под ними во всю ширину — так окно не пустует.
-    <div className="grid min-h-0 flex-1 grid-cols-[340px_minmax(0,1fr)] grid-rows-[auto_minmax(0,1fr)] gap-3">
-      <div className="flex flex-col gap-3">
+    <div className="flex min-h-0 flex-1 flex-col">
+      <HeroBand
+        bordered
+        leading={
+          <PowerButton
+            variant="tile"
+            state={powerState}
+            disabled={Boolean(status && !status.elevated)}
+            onClick={onPower}
+            aria-label={connected ? t("Disconnect") : t("Connect")}
+          />
+        }
+        title={powering ? t("Connecting…") : connected ? t("Connected") : t("Disconnected")}
+        titleMeta={connected ? <Uptime started={started} fallback={t("just now")} /> : "qd"}
+        description={
+          <span className="inline-flex min-w-0 items-center gap-1.5">
+            <Server className="size-3.5 shrink-0 text-(--rk-fg-muted)" />
+            <span className="truncate font-medium text-(--rk-fg-primary)">
+              {face ? face.name : t("No exit selected")}
+            </span>
+            {face && face.latencyMs !== undefined && <NodeDelay node={qd.asNode(face)} />}
+          </span>
+        }
+        end={
+          <div className="flex flex-wrap items-center gap-2">
+            {state?.allowExit && (
+              <SegmentedControl
+                size="xs"
+                variant="soft"
+                aria-label={t("Exit")}
+                options={[
+                  { value: "entry" as const, label: t("Entry node") },
+                  { value: "egress" as const, label: t("Exit node") },
+                ]}
+                value={egress ? "egress" : "entry"}
+                onValueChange={(value) => flip({ egress: value === "egress" })}
+              />
+            )}
+            <SegmentedControl
+              size="xs"
+              variant="soft"
+              aria-label={t("Ads")}
+              options={[
+                { value: "allow" as const, label: t("Allow") },
+                { value: "block" as const, label: t("Block") },
+              ]}
+              value={adblock ? "block" : "allow"}
+              disabled={!state}
+              onValueChange={(value) => flip({ adblock: value === "block" })}
+            />
+          </div>
+        }
+        endMeta={
+          connected ? (
+            <span className="inline-flex items-center gap-1.5">
+              {sparkData.length > 1 && (
+                <Sparkline
+                  data={sparkData}
+                  width={44}
+                  height={14}
+                  tone="accent"
+                  fill={false}
+                  min={0}
+                />
+              )}
+              <Text size="xs" mono tone="muted" className="um-num">
+                ↓ {perSecond(current.down)}
+              </Text>
+            </span>
+          ) : undefined
+        }
+      />
+
+      <div className="um-scroll flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto px-5 py-4">
         {status?.problem && <Callout tone="danger" title={status.problem} />}
         {other && (
           <Callout tone="info" title={t("{engine} is running now", { engine: other })}>
             {t("Turning qd on stops {engine} first.", { engine: other })}
           </Callout>
         )}
-        <Card padding="sm" aria-label={t("Connection")}>
-          <div className="flex flex-col gap-3">
-            <PowerRow
-              on={connected}
-              powering={powering}
-              failed={Boolean(state?.failed)}
-              headline={
-                powering ? t("Connecting…") : connected ? t("Connected") : t("Disconnected")
-              }
-              detail={
-                connected ? (
-                  <>
-                    qd · <Uptime started={started} fallback={t("just now")} />
-                  </>
-                ) : (
-                  "qd"
-                )
-              }
-              onPower={onPower}
+        {status && !status.elevated ? (
+          <EmptyState
+            icon={<ShieldAlert />}
+            title={t("qd needs administrator rights")}
+            action={<Button onClick={onElevate}>{t("Restart as administrator")}</Button>}
+            description={t(
+              "It captures traffic with WinDivert, which only works with admin rights.",
+            )}
+          />
+        ) : (
+          <>
+            <QdSubscription
+              state={state}
+              hidden={hidden}
+              onHidden={onHidden}
+              onChanged={onChanged}
+              onAdd={onAdd}
+              onMessage={onMessage}
             />
-
-            <Item
-              className="w-full"
-              variant="surface"
-              icon={<Server />}
-              title={face ? face.name : t("No exit selected")}
-              description={
-                total > 1
-                  ? node
-                    ? t("won the race of {n} nodes", { n: total })
-                    : t("the fastest of {n} nodes wins the race on connect", { n: total })
-                  : undefined
-              }
-              meta={face && face.latencyMs !== undefined && <NodeDelay node={qd.asNode(face)} />}
-            />
-
-            <div className="flex w-full flex-col gap-2">
-              {state?.allowExit && (
-                <Field label={t("Exit")}>
-                  <SegmentedControl
-                    aria-label={t("Exit")}
-                    fill
-                    options={[
-                      {
-                        value: "entry" as const,
-                        label: t("Entry node"),
-                        hint: t("traffic leaves through the entry node"),
-                      },
-                      {
-                        value: "egress" as const,
-                        label: t("Exit node"),
-                        hint: t("traffic leaves through the exit node"),
-                      },
-                    ]}
-                    value={egress ? "egress" : "entry"}
-                    onChange={(value) => flip({ egress: value === "egress" })}
-                  />
-                </Field>
-              )}
-              <Field label={t("Ads")}>
-                <SegmentedControl
-                  aria-label={t("Ads")}
-                  fill
-                  options={[
-                    { value: "allow" as const, label: t("Allow") },
-                    { value: "block" as const, label: t("Block") },
-                  ]}
-                  value={adblock ? "block" : "allow"}
-                  disabled={!state}
-                  onChange={(value) => flip({ adblock: value === "block" })}
-                />
-              </Field>
-            </div>
-          </div>
-        </Card>
-      </div>
-
-      {/* `contain: size` while there are nodes: the row takes the height of the power card,
-          and the nodes scroll inside it instead of pushing the traffic down. Without nodes
-          the column keeps its own height — the empty subscription card is taller than the
-          power card and would slide under the traffic. */}
-      <div className={`flex min-h-0 flex-col gap-3 ${shown.length > 0 ? "[contain:size]" : ""}`}>
-        <QdSubscription
-          state={state}
-          hidden={hidden}
-          onHidden={onHidden}
-          onChanged={onChanged}
-          onAdd={onAdd}
-          onMessage={onMessage}
-        />
-        {shown.length > 0 && (
-          <Card padding="sm" title={t("Entry nodes")} className="min-h-0 flex-1">
-            <div className="-mx-1 h-full overflow-y-auto px-1 pb-1">
-              <NodeTiles
-                nodes={shown}
-                selected={nodes.find((item) => item.selected && connected)?.name ?? null}
-                hidden={false}
-                rates={{}}
-                plain
-                onSelect={pick}
-              />
-            </div>
-          </Card>
+            {shown.length > 0 && (
+              <SettingsGroup title={t("Entry nodes")}>
+                <List variant="inset">
+                  {shown.map((item) => {
+                    const active = nodes.some(
+                      (n) => n.name === item.name && n.selected && connected,
+                    );
+                    return (
+                      <ListRow
+                        key={item.name}
+                        active={active}
+                        onSelect={pick}
+                        selectLabel={item.name}
+                        leading={<Flag country={item.country} />}
+                        title={item.name}
+                        subtitle={item.kind}
+                        meta={<NodeDelay node={item} />}
+                      />
+                    );
+                  })}
+                </List>
+              </SettingsGroup>
+            )}
+          </>
         )}
-      </div>
-
-      <div className="col-span-2 flex min-h-0 flex-col">
-        <Speed
-          running={connected}
-          history={history}
-          current={history.at(-1) ?? ZERO}
-          totals={null}
-        />
       </div>
     </div>
   );

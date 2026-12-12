@@ -1,31 +1,29 @@
-//! Running processes: catalog for PROCESS-NAME rules (D-153, D-195) and killing an
-//! orphaned core by its full path (D-059, D-154).
+//! Running processes: catalog for PROCESS-NAME rules (D-153, D-195) using `procs-core`
+//! (App / ProcessTree / Exact grouping + `rule_spec_from_group` on Linux, Windows & macOS)
+//! and killing an orphaned core by its full path (D-059, D-154).
 
 use std::collections::HashMap;
 use std::path::Path;
-#[cfg(any(windows, target_os = "linux"))]
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
+use base64::Engine as _;
+use procs_core::{
+    rule_spec_from_group, GroupingMode, IconData, IconLoader, ProcessMatcher, ProcsMonitor,
+    RuleScope, SnapshotOptions,
+};
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 
 use crate::error::Result;
 
-#[cfg(any(windows, target_os = "linux"))]
-use base64::Engine as _;
-#[cfg(any(windows, target_os = "linux"))]
-use procs_core::{IconData, IconLoader, ProcsMonitor, SnapshotOptions};
-#[cfg(any(windows, target_os = "linux"))]
-use sha2::{Digest, Sha256};
-
-#[cfg(any(windows, target_os = "linux"))]
 const MAX_ALLOWLIST_ENTRIES: usize = 1024;
-#[cfg(any(windows, target_os = "linux"))]
 const MAX_ICON_URI_CACHE: usize = 256;
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProcessItem {
-    /// Exact executable basename expected by mihomo/miray `PROCESS-NAME`.
+    /// Primary executable basename expected by mihomo/miray `PROCESS-NAME`.
     pub name: String,
     /// Friendly grouped application name when distinct from `name`.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -34,25 +32,33 @@ pub struct ProcessItem {
     pub path: Option<String>,
     pub is_gui: bool,
     pub instances: usize,
+    /// All unique executable basenames inside this group/tree (exported via `rule_spec_from_group`).
+    /// Picking a grouped app or process tree adds every member exe so child processes are covered too.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub members: Vec<String>,
+    /// Grouping scope that produced this entry (`"app" | "tree" | "exact"`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
+    /// Short command-line preview to distinguish specific console/tree instances.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cmdline: Option<String>,
     /// Opaque 16-hex identifier mapped server-side to a `procs_core` icon key.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub icon_key: Option<String>,
 }
 
-/// Stateful catalog for listing grouped user apps/processes and lazily loading icons.
+/// Stateful catalog for listing grouped user apps/process trees/exact processes and lazily loading icons.
 pub struct ProcessCatalog {
-    #[cfg(any(windows, target_os = "linux"))]
     monitor: Mutex<ProcsMonitor>,
-    #[cfg(any(windows, target_os = "linux"))]
     icons: IconLoader,
-    #[cfg(any(windows, target_os = "linux"))]
     cache: Mutex<IconUriCache>,
 }
 
-#[cfg(any(windows, target_os = "linux"))]
 #[derive(Default)]
 struct IconUriCache {
     allowlist: HashMap<String, String>,
+    by_proc: HashMap<String, String>,
+    last_scan: Option<Instant>,
     uris: HashMap<String, (u64, Option<String>)>,
     clock: u64,
 }
@@ -65,109 +71,187 @@ impl Default for ProcessCatalog {
 
 impl ProcessCatalog {
     pub fn new() -> Self {
-        #[cfg(any(windows, target_os = "linux"))]
-        {
-            let monitor = ProcsMonitor::new();
-            let icons = monitor.icon_loader();
-            Self {
-                monitor: Mutex::new(monitor),
-                icons,
-                cache: Mutex::new(IconUriCache::default()),
-            }
-        }
-        #[cfg(not(any(windows, target_os = "linux")))]
-        {
-            Self {}
+        let monitor = ProcsMonitor::new();
+        let icons = monitor.icon_loader();
+        Self {
+            monitor: Mutex::new(monitor),
+            icons,
+            cache: Mutex::new(IconUriCache::default()),
         }
     }
 
-    pub fn running(&self) -> Result<Vec<ProcessItem>> {
-        #[cfg(any(windows, target_os = "linux"))]
-        {
-            let snapshot = {
-                let mut monitor = self.monitor.lock().unwrap_or_else(|e| e.into_inner());
-                monitor.snapshot(SnapshotOptions {
-                    include_background: true,
-                    include_processes: true,
-                    include_stats: false,
-                    include_system: false,
-                })
-            };
-            match snapshot {
-                Ok(snapshot) => {
-                    let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-                    if cache.allowlist.len() > MAX_ALLOWLIST_ENTRIES {
-                        cache.allowlist.clear();
-                    }
-                    let mut items = collect_snapshot_items(&snapshot.apps, &mut cache.allowlist);
-                    sort_items(&mut items);
-                    Ok(items)
+    pub fn running(&self, mode: &str) -> Result<Vec<ProcessItem>> {
+        let (grouping, scope_label, rule_scope) = match mode {
+            "tree" => (GroupingMode::ProcessTree, "tree", RuleScope::ProcessTree),
+            "exact" => (GroupingMode::Exact, "exact", RuleScope::Exact),
+            _ => (GroupingMode::App, "app", RuleScope::App),
+        };
+        let snapshot = {
+            let mut monitor = self.monitor.lock().unwrap_or_else(|e| e.into_inner());
+            monitor.snapshot(SnapshotOptions {
+                include_background: true,
+                include_processes: true,
+                include_stats: false,
+                include_system: false,
+                grouping,
+            })
+        };
+        match snapshot {
+            Ok(snapshot) => {
+                let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+                if cache.allowlist.len() > MAX_ALLOWLIST_ENTRIES {
+                    cache.allowlist.clear();
                 }
-                Err(error) => {
-                    #[cfg(target_os = "linux")]
-                    {
-                        let _ = error;
-                        linux_fallback_running()
-                    }
-                    #[cfg(windows)]
-                    Err(crate::error::AppError::io(error.to_string()))
+                let mut items = collect_snapshot_items(
+                    &snapshot.apps,
+                    rule_scope,
+                    scope_label,
+                    &mut cache.allowlist,
+                );
+                if cache.by_proc.len() > MAX_ALLOWLIST_ENTRIES * 2 {
+                    cache.by_proc.clear();
                 }
+                index_proc_icons(&items, &mut cache.by_proc);
+                cache.last_scan = Some(Instant::now());
+                sort_items(&mut items);
+                Ok(items)
             }
-        }
-
-        #[cfg(target_os = "macos")]
-        {
-            macos_running()
+            Err(error) => {
+                #[cfg(target_os = "linux")]
+                {
+                    let _ = error;
+                    linux_fallback_running()
+                }
+                #[cfg(target_os = "macos")]
+                {
+                    let _ = error;
+                    macos_fallback_running()
+                }
+                #[cfg(windows)]
+                Err(crate::error::AppError::io(error.to_string()))
+            }
         }
     }
 
     pub fn icon(&self, key: &str) -> Result<Option<String>> {
-        #[cfg(any(windows, target_os = "linux"))]
-        {
-            let real_key = {
-                let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some((_, cached)) = cache.uris.get(key).cloned() {
-                    cache.clock = cache.clock.saturating_add(1);
-                    let clock = cache.clock;
-                    if let Some(entry) = cache.uris.get_mut(key) {
-                        entry.0 = clock;
-                    }
-                    return Ok(cached);
-                }
-                let Some(real) = cache.allowlist.get(key).cloned() else {
-                    return Ok(None);
-                };
-                real
-            };
-
-            let loaded = self.icons.get_icon(&real_key).ok().flatten();
-            let encoded = loaded.and_then(encode_icon_uri);
-
+        let real_key = {
             let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-            if cache.uris.len() >= MAX_ICON_URI_CACHE {
-                if let Some(victim) = cache
-                    .uris
-                    .iter()
-                    .min_by_key(|(_, (used, _))| *used)
-                    .map(|(k, _)| k.clone())
-                {
-                    cache.uris.remove(&victim);
+            if let Some((_, cached)) = cache.uris.get(key).cloned() {
+                cache.clock = cache.clock.saturating_add(1);
+                let clock = cache.clock;
+                if let Some(entry) = cache.uris.get_mut(key) {
+                    entry.0 = clock;
+                }
+                return Ok(cached);
+            }
+            let Some(real) = cache.allowlist.get(key).cloned() else {
+                return Ok(None);
+            };
+            real
+        };
+
+        let loaded = self.icons.get_icon(&real_key).ok().flatten();
+        let encoded = loaded.and_then(encode_icon_uri);
+
+        let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        if cache.uris.len() >= MAX_ICON_URI_CACHE {
+            if let Some(victim) = cache
+                .uris
+                .iter()
+                .min_by_key(|(_, (used, _))| *used)
+                .map(|(k, _)| k.clone())
+            {
+                cache.uris.remove(&victim);
+            }
+        }
+        cache.clock = cache.clock.saturating_add(1);
+        let clock = cache.clock;
+        cache.uris.insert(key.to_string(), (clock, encoded.clone()));
+        Ok(encoded)
+    }
+
+    /// Resolve a process icon data URI by executable name and optional full path via `procs-core`.
+    pub fn icon_for_process(&self, name: &str, path: Option<&str>) -> Result<Option<String>> {
+        let lookup = |by_proc: &HashMap<String, String>| -> Option<String> {
+            if let Some(p) = path.map(str::trim).filter(|p| !p.is_empty()) {
+                let clean = p.strip_suffix(" (deleted)").unwrap_or(p).to_lowercase();
+                if let Some(key) = by_proc.get(&clean) {
+                    return Some(key.clone());
+                }
+                if let Some(base) = basename_from_path(Path::new(p)) {
+                    if let Some(key) = by_proc.get(&base.to_lowercase()) {
+                        return Some(key.clone());
+                    }
                 }
             }
-            cache.clock = cache.clock.saturating_add(1);
-            let clock = cache.clock;
-            cache.uris.insert(key.to_string(), (clock, encoded.clone()));
-            Ok(encoded)
-        }
-        #[cfg(not(any(windows, target_os = "linux")))]
-        {
-            let _ = key;
-            Ok(None)
+            let low = name.trim().to_lowercase();
+            if low.is_empty() {
+                return None;
+            }
+            if let Some(key) = by_proc.get(&low) {
+                return Some(key.clone());
+            }
+            if let Some(stem) = low.strip_suffix(".exe") {
+                if let Some(key) = by_proc.get(stem) {
+                    return Some(key.clone());
+                }
+            }
+            None
+        };
+
+        let (found, stale) = {
+            let cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+            let found = lookup(&cache.by_proc);
+            let stale = cache
+                .last_scan
+                .is_none_or(|at| at.elapsed() >= Duration::from_secs(5));
+            (found, stale)
+        };
+
+        let key = match found {
+            Some(key) => Some(key),
+            None if stale => {
+                let _ = self.running("app");
+                let cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+                lookup(&cache.by_proc)
+            }
+            None => None,
+        };
+
+        match key {
+            Some(opaque) => self.icon(&opaque),
+            None => Ok(None),
         }
     }
 }
 
-#[cfg(any(windows, target_os = "linux"))]
+fn index_proc_icons(items: &[ProcessItem], by_proc: &mut HashMap<String, String>) {
+    for item in items {
+        let Some(icon_key) = item.icon_key.as_deref() else {
+            continue;
+        };
+        if let Some(path) = item.path.as_deref().filter(|p| !p.is_empty()) {
+            by_proc.insert(path.to_lowercase(), icon_key.to_string());
+        }
+        if !item.name.is_empty() {
+            let low = item.name.to_lowercase();
+            by_proc.insert(low.clone(), icon_key.to_string());
+            if let Some(stem) = low.strip_suffix(".exe") {
+                by_proc
+                    .entry(stem.to_string())
+                    .or_insert_with(|| icon_key.to_string());
+            }
+        }
+        for member in &item.members {
+            if !member.is_empty() {
+                by_proc
+                    .entry(member.to_lowercase())
+                    .or_insert_with(|| icon_key.to_string());
+            }
+        }
+    }
+}
+
 fn opaque_id(real_key: &str) -> String {
     let digest = Sha256::digest(real_key.as_bytes());
     let mut out = String::with_capacity(16);
@@ -178,13 +262,11 @@ fn opaque_id(real_key: &str) -> String {
     out
 }
 
-#[cfg(any(windows, target_os = "linux"))]
 fn clean_path_string(path: &Path) -> String {
     let raw = path.to_string_lossy();
     raw.strip_suffix(" (deleted)").unwrap_or(&raw).to_string()
 }
 
-#[cfg(any(windows, target_os = "linux"))]
 fn item_lookup_key(name: &str) -> String {
     #[cfg(windows)]
     {
@@ -196,12 +278,74 @@ fn item_lookup_key(name: &str) -> String {
     }
 }
 
-#[cfg(any(windows, target_os = "linux"))]
+fn push_unique_member(members: &mut Vec<String>, candidate: String) {
+    if candidate.is_empty() {
+        return;
+    }
+    let dup = members.iter().any(|existing| {
+        #[cfg(windows)]
+        {
+            existing.eq_ignore_ascii_case(&candidate)
+        }
+        #[cfg(not(windows))]
+        {
+            existing == &candidate
+        }
+    });
+    if !dup {
+        members.push(candidate);
+    }
+}
+
+fn members_from_group(app: &procs_core::AppGroup, scope: RuleScope, primary: &str) -> Vec<String> {
+    let mut members = Vec::new();
+    push_unique_member(&mut members, primary.to_string());
+    let spec = rule_spec_from_group(app, scope);
+    for matcher in spec.matchers {
+        if let ProcessMatcher::ExeName(exe_name) = matcher {
+            let clean = exe_name
+                .strip_suffix(" (deleted)")
+                .unwrap_or(&exe_name)
+                .to_string();
+            push_unique_member(&mut members, clean);
+        }
+    }
+    for proc in &app.processes {
+        if let Some(name) = proc
+            .exe_path
+            .as_deref()
+            .and_then(basename_from_path)
+            .or_else(|| (!proc.name.is_empty()).then(|| proc.name.clone()))
+        {
+            push_unique_member(&mut members, name);
+        }
+    }
+    members
+}
+
+fn cmdline_preview(app: &procs_core::AppGroup) -> Option<String> {
+    let line = app
+        .processes
+        .iter()
+        .find(|p| !p.cmdline.is_empty())
+        .map(|p| p.cmdline.join(" "))?;
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let clipped: String = trimmed.chars().take(120).collect();
+    Some(clipped)
+}
+
 fn collect_snapshot_items(
     apps: &[procs_core::AppGroup],
+    rule_scope: RuleScope,
+    scope_label: &str,
     allowlist: &mut HashMap<String, String>,
 ) -> Vec<ProcessItem> {
-    let mut primary: HashMap<String, ProcessItem> = HashMap::with_capacity(apps.len());
+    let mut items: Vec<ProcessItem> = Vec::with_capacity(apps.len());
+    let mut app_index: HashMap<String, usize> = HashMap::new();
+
     for app in apps {
         let Some(exe_name) = app_executable_name(app) else {
             continue;
@@ -224,84 +368,103 @@ fn collect_snapshot_items(
             opaque
         });
         let instances = app.pids.len().max(1);
-        let key = item_lookup_key(&exe_name);
-        if let Some(existing) = primary.get_mut(&key) {
-            existing.is_gui |= app.is_gui;
-            existing.instances += instances;
-            if existing.title.is_none() {
-                existing.title = title;
-            }
-            if existing.icon_key.is_none() {
-                existing.icon_key = icon_key;
-            }
-            if existing.path.is_none() {
-                existing.path = clean_path;
-            }
-        } else {
-            primary.insert(
-                key,
-                ProcessItem {
-                    name: exe_name,
-                    title,
-                    path: clean_path,
-                    is_gui: app.is_gui,
-                    instances,
-                    icon_key,
-                },
-            );
-        }
-    }
+        let members = members_from_group(app, rule_scope, &exe_name);
+        let cmdline = (rule_scope != RuleScope::App)
+            .then(|| cmdline_preview(app))
+            .flatten();
 
-    // Subprocesses sharing a desktop `.scope` (e.g. tools started from a terminal or IDE)
-    // still expose their own executable basename under All / search without cluttering Apps.
-    let mut extras: HashMap<String, ProcessItem> = HashMap::new();
-    for app in apps {
-        for proc in &app.processes {
-            let Some(proc_name) = proc
-                .exe_path
-                .as_deref()
-                .and_then(basename_from_path)
-                .or_else(|| (!proc.name.is_empty()).then(|| proc.name.clone()))
-            else {
-                continue;
-            };
-            let key = item_lookup_key(&proc_name);
-            if primary.contains_key(&key) {
-                continue;
-            }
-            let clean_path = proc.exe_path.as_deref().map(clean_path_string);
-            if let Some(existing) = extras.get_mut(&key) {
-                existing.instances += 1;
+        // In App scope merge groups sharing the same primary executable; in ProcessTree / Exact
+        // keep separate trees/instances distinct so console-launched programs remain individually pickable.
+        if rule_scope == RuleScope::App {
+            let key = item_lookup_key(&exe_name);
+            if let Some(&idx) = app_index.get(&key) {
+                let existing = &mut items[idx];
+                existing.is_gui |= app.is_gui;
+                existing.instances += instances;
+                for member in members {
+                    push_unique_member(&mut existing.members, member);
+                }
+                if existing.title.is_none() {
+                    existing.title = title;
+                }
+                if existing.icon_key.is_none() {
+                    existing.icon_key = icon_key;
+                }
                 if existing.path.is_none() {
                     existing.path = clean_path;
                 }
-            } else {
-                extras.insert(
-                    key,
-                    ProcessItem {
-                        name: proc_name,
-                        title: None,
-                        path: clean_path,
-                        is_gui: false,
-                        instances: 1,
-                        icon_key: None,
-                    },
-                );
+                continue;
             }
+            app_index.insert(key, items.len());
         }
+
+        items.push(ProcessItem {
+            name: exe_name,
+            title,
+            path: clean_path,
+            is_gui: app.is_gui,
+            instances,
+            members,
+            scope: Some(scope_label.to_string()),
+            cmdline,
+            icon_key,
+        });
     }
 
-    primary.into_values().chain(extras.into_values()).collect()
+    // In App scope, subprocesses sharing a desktop `.scope` (e.g. CLI tools started from a terminal
+    // or IDE) are also exposed as standalone entries so search/All still finds them directly.
+    if rule_scope == RuleScope::App {
+        let mut extras: HashMap<String, ProcessItem> = HashMap::new();
+        for app in apps {
+            for proc in &app.processes {
+                let Some(proc_name) = proc
+                    .exe_path
+                    .as_deref()
+                    .and_then(basename_from_path)
+                    .or_else(|| (!proc.name.is_empty()).then(|| proc.name.clone()))
+                else {
+                    continue;
+                };
+                let key = item_lookup_key(&proc_name);
+                if app_index.contains_key(&key) {
+                    continue;
+                }
+                let clean_path = proc.exe_path.as_deref().map(clean_path_string);
+                if let Some(existing) = extras.get_mut(&key) {
+                    existing.instances += 1;
+                    if existing.path.is_none() {
+                        existing.path = clean_path;
+                    }
+                } else {
+                    extras.insert(
+                        key,
+                        ProcessItem {
+                            name: proc_name.clone(),
+                            title: None,
+                            path: clean_path,
+                            is_gui: false,
+                            instances: 1,
+                            members: vec![proc_name],
+                            scope: Some("exact".to_string()),
+                            cmdline: None,
+                            icon_key: None,
+                        },
+                    );
+                }
+            }
+        }
+        items.extend(extras.into_values());
+    }
+
+    items
 }
 
-#[cfg(any(windows, target_os = "linux"))]
 fn basename_from_path(path: &Path) -> Option<String> {
     let base = path.file_name()?.to_string_lossy();
     let clean = base.strip_suffix(" (deleted)").unwrap_or(&base);
     (!clean.is_empty()).then(|| clean.to_string())
 }
 
-#[cfg(any(windows, target_os = "linux"))]
 fn app_executable_name(app: &procs_core::AppGroup) -> Option<String> {
     if let Some(name) = app.exe_path.as_deref().and_then(basename_from_path) {
         return Some(name);
@@ -319,7 +482,6 @@ fn app_executable_name(app: &procs_core::AppGroup) -> Option<String> {
         .filter(|name| !name.is_empty())
 }
 
-#[cfg(any(windows, target_os = "linux"))]
 fn encode_icon_uri(icon: IconData) -> Option<String> {
     match icon {
         IconData::Png(bytes) => {
@@ -398,11 +560,14 @@ fn linux_fallback_running() -> Result<Vec<ProcessItem>> {
             by_key.insert(
                 key,
                 ProcessItem {
-                    name,
+                    name: name.clone(),
                     title: None,
                     path,
                     is_gui: false,
                     instances: 1,
+                    members: vec![name],
+                    scope: Some("exact".to_string()),
+                    cmdline: None,
                     icon_key: None,
                 },
             );
@@ -414,7 +579,7 @@ fn linux_fallback_running() -> Result<Vec<ProcessItem>> {
 }
 
 #[cfg(target_os = "macos")]
-fn macos_running() -> Result<Vec<ProcessItem>> {
+fn macos_fallback_running() -> Result<Vec<ProcessItem>> {
     let mut by_key: HashMap<String, ProcessItem> = HashMap::new();
     for (_, path) in snapshot()? {
         let Some(name) = Path::new(&path)
@@ -432,11 +597,14 @@ fn macos_running() -> Result<Vec<ProcessItem>> {
             by_key.insert(
                 key,
                 ProcessItem {
-                    name,
+                    name: name.clone(),
                     title,
                     path: Some(path),
                     is_gui,
                     instances: 1,
+                    members: vec![name],
+                    scope: Some("exact".to_string()),
+                    cmdline: None,
                     icon_key: None,
                 },
             );
@@ -650,7 +818,12 @@ mod tests {
             let name = exe.file_name().unwrap().to_string_lossy().into_owned();
             let catalog = super::super::ProcessCatalog::new();
             assert!(catalog
-                .running()
+                .running("app")
+                .unwrap()
+                .iter()
+                .any(|process| process.name == name));
+            assert!(catalog
+                .running("exact")
                 .unwrap()
                 .iter()
                 .any(|process| process.name == name));
@@ -706,7 +879,7 @@ mod tests {
             let name = exe.file_name().unwrap().to_string_lossy();
             let catalog = super::super::ProcessCatalog::new();
             assert!(catalog
-                .running()
+                .running("app")
                 .unwrap()
                 .iter()
                 .any(|process| process.name.eq_ignore_ascii_case(&name)));

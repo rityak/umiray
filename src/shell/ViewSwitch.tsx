@@ -22,13 +22,13 @@ export default function ViewSwitch({
     <SegmentedControl<View>
       aria-label={t("View")}
       value={value}
-      onChange={onChange}
       options={[
         list
           ? { value: "visual", label: t("List"), icon: <List /> }
           : { value: "visual", label: t("Form"), icon: <FormInput /> },
         { value: "code", label: t("Code"), icon: <Code2 /> },
       ]}
+      onValueChange={onChange}
     />
   );
 }

@@ -1,10 +1,10 @@
 import { useEffect, useState } from "react";
 import {
   Button,
-  ChoiceCards,
   Code,
   Input,
   NumberInput,
+  RadioGroup,
   Select,
   Spinner,
   Switch,
@@ -164,13 +164,15 @@ export default function CoreForm({ onMessage, onSaved, start, hint, onUnsavedCha
               hint: t("takes effect after reconnecting"),
               control: (
                 <NumberInput
-                  className="w-32"
+                  wrapperClassName="w-32"
                   value={draft.mixedPort}
                   disabled={busy}
                   min={1}
                   max={65535}
                   aria-label={t("Local proxy port")}
-                  onChange={(value) => edit({ mixedPort: value ?? 0 })}
+                  onValueChange={(value) => edit({ mixedPort: value ?? 0 })}
+                  incrementLabel={t("Increase")}
+                  decrementLabel={t("Decrease")}
                 />
               ),
             },
@@ -185,12 +187,22 @@ export default function CoreForm({ onMessage, onSaved, start, hint, onUnsavedCha
               id: "stack",
               label: t("TUN stack"),
               control: (
-                <ChoiceCards
+                <RadioGroup
                   aria-label={t("TUN stack")}
                   value={draft.stack}
-                  options={cards(STACKS)}
+                  options={cards(STACKS).map(({ value, label, description, ...rest }) => ({
+                    value,
+                    label,
+                    description: (
+                      <>
+                        {description}
+                        {"note" in rest ? rest.note : null}
+                      </>
+                    ),
+                  }))}
                   disabled={busy}
-                  onChange={(stack) => edit({ stack })}
+                  onValueChange={(stack) => edit({ stack })}
+                  name={t("TUN stack")}
                 />
               ),
             },
@@ -200,7 +212,7 @@ export default function CoreForm({ onMessage, onSaved, start, hint, onUnsavedCha
               hint: t("shown in Network Connections. Leave empty for the default name Meta"),
               control: (
                 <Input
-                  className="w-48"
+                  wrapperClassName="w-48"
                   value={draft.device}
                   disabled={busy}
                   placeholder="Meta"
@@ -219,15 +231,16 @@ export default function CoreForm({ onMessage, onSaved, start, hint, onUnsavedCha
               control: (
                 // Empty means zero: let the core decide.
                 <NumberInput
-                  className="w-32"
-                  allowEmpty
+                  wrapperClassName="w-32"
                   value={draft.mtu === 0 ? null : draft.mtu}
                   disabled={busy}
                   placeholder="0"
                   min={0}
                   max={9000}
                   aria-label="MTU"
-                  onChange={(value) => edit({ mtu: value ?? 0 })}
+                  onValueChange={(value) => edit({ mtu: value ?? 0 })}
+                  incrementLabel={t("Increase")}
+                  decrementLabel={t("Decrease")}
                 />
               ),
             },
@@ -243,7 +256,7 @@ export default function CoreForm({ onMessage, onSaved, start, hint, onUnsavedCha
                   aria-label="strict-route"
                   checked={draft.strictRoute}
                   disabled={busy}
-                  onChange={(event) => edit({ strictRoute: event.target.checked })}
+                  onCheckedChange={(checked) => edit({ strictRoute: checked })}
                 />
               ),
             },
@@ -259,7 +272,7 @@ export default function CoreForm({ onMessage, onSaved, start, hint, onUnsavedCha
                   aria-label="endpoint-independent-nat"
                   checked={draft.openNat}
                   disabled={busy}
-                  onChange={(event) => edit({ openNat: event.target.checked })}
+                  onCheckedChange={(checked) => edit({ openNat: checked })}
                 />
               ),
             },
@@ -276,7 +289,6 @@ export default function CoreForm({ onMessage, onSaved, start, hint, onUnsavedCha
               control: (
                 <Textarea
                   mono
-                  autoSize
                   value={lines(draft.dnsHijack)}
                   disabled={busy}
                   rows={2}
@@ -308,7 +320,7 @@ export default function CoreForm({ onMessage, onSaved, start, hint, onUnsavedCha
                   aria-label={t("Core DNS resolver")}
                   checked={draft.dnsEnable}
                   disabled={busy}
-                  onChange={(event) => edit({ dnsEnable: event.target.checked })}
+                  onCheckedChange={(checked) => edit({ dnsEnable: checked })}
                 />
               ),
             },
@@ -316,12 +328,22 @@ export default function CoreForm({ onMessage, onSaved, start, hint, onUnsavedCha
               id: "enhanced-mode",
               label: "enhanced-mode",
               control: (
-                <ChoiceCards
+                <RadioGroup
                   aria-label={t("Address resolution mode")}
                   value={draft.enhancedMode}
-                  options={cards(ENHANCED)}
+                  options={cards(ENHANCED).map(({ value, label, description, ...rest }) => ({
+                    value,
+                    label,
+                    description: (
+                      <>
+                        {description}
+                        {"note" in rest ? rest.note : null}
+                      </>
+                    ),
+                  }))}
                   disabled={busy || !draft.dnsEnable}
-                  onChange={(enhancedMode) => edit({ enhancedMode })}
+                  onValueChange={(enhancedMode) => edit({ enhancedMode })}
+                  name={t("Address resolution mode")}
                 />
               ),
             },
@@ -337,7 +359,7 @@ export default function CoreForm({ onMessage, onSaved, start, hint, onUnsavedCha
                   aria-label="prefer-h3"
                   checked={draft.preferH3}
                   disabled={busy || !draft.dnsEnable}
-                  onChange={(event) => edit({ preferH3: event.target.checked })}
+                  onCheckedChange={(checked) => edit({ preferH3: checked })}
                 />
               ),
             },
@@ -352,7 +374,6 @@ export default function CoreForm({ onMessage, onSaved, start, hint, onUnsavedCha
               control: (
                 <Textarea
                   mono
-                  autoSize
                   value={lines(draft.nameserver)}
                   disabled={busy || picking}
                   rows={3}
@@ -395,7 +416,7 @@ export default function CoreForm({ onMessage, onSaved, start, hint, onUnsavedCha
                   aria-label="Sniffing"
                   checked={draft.sniffer}
                   disabled={busy}
-                  onChange={(event) => edit({ sniffer: event.target.checked })}
+                  onCheckedChange={(checked) => edit({ sniffer: checked })}
                 />
               ),
             },
@@ -421,9 +442,22 @@ export default function CoreForm({ onMessage, onSaved, start, hint, onUnsavedCha
                   value={draft.logLevel}
                   disabled={busy}
                   aria-label={t("Log verbosity")}
-                  onChange={(logLevel) => edit({ logLevel })}
-                  options={LEVELS.map((level) => ({ value: level, label: level }))}
-                />
+                  onChange={(event) =>
+                    ((logLevel) => edit({ logLevel: api.Advanced.shape.logLevel.parse(logLevel) }))(
+                      event.currentTarget.value,
+                    )
+                  }
+                >
+                  {LEVELS.map((level) => ({ value: level, label: level })).map((option) => (
+                    <option
+                      key={option.value}
+                      value={option.value}
+                      title={"hint" in option ? String(option.hint ?? "") : undefined}
+                    >
+                      {option.label}
+                    </option>
+                  ))}
+                </Select>
               ),
             },
           ],

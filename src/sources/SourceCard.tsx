@@ -1,5 +1,5 @@
-import { FileCode, RefreshCw, Trash2, X } from "lucide-react";
-import { Badge, Button, Card, ConfirmButton, IconButton, Item, ItemGroup, Text } from "rootik";
+import { ChevronDown, ChevronUp, FileCode, RefreshCw, Rss, Trash2, X } from "lucide-react";
+import { Badge, IconButton, List, ListRow, MotionLayer, Text, useConfirm } from "rootik";
 import type * as api from "../api";
 import { updatedLabel } from "../api";
 import { plainName } from "../connection/groups";
@@ -9,23 +9,19 @@ import { hide } from "../shell/secret";
 
 type Props = {
   source: api.Source;
-  /// Privacy mode hides subscription names and addresses (D-127).
   hidden: boolean;
-  /// Source nodes provide protocol counts and the expandable list.
   nodes: api.Node[];
   open: boolean;
   busy: boolean;
   onToggle: () => void;
   onRefresh: () => void;
   onRemove: () => void;
-  /// Only record sources allow removal: subscription nodes return on refresh (D-121).
   onDropNode: (node: string) => void;
-  /// The raw response as text (D-065). Absent — the engine keeps no raw text (qd).
+  /// Shown only in Developer mode (raw provider response editor).
   onCode?: () => void;
   note?: string;
 };
 
-/// Hide the token-bearing URL tail in screenshots and screen sharing (D-081).
 function shortUrl(url: string): string {
   try {
     const parsed = new URL(url);
@@ -36,7 +32,6 @@ function shortUrl(url: string): string {
   }
 }
 
-/// Sort protocol counts with the source's most common protocol first.
 function protocols(nodes: api.Node[]): { kind: string; count: number }[] {
   const seen = new Map<string, number>();
   for (const node of nodes) seen.set(node.kind, (seen.get(node.kind) ?? 0) + 1);
@@ -46,7 +41,8 @@ function protocols(nodes: api.Node[]): { kind: string; count: number }[] {
 }
 
 /**
- * Expand a source to inspect its nodes, protocols and refresh time.
+ * Minimalist source row matching Nodes & Groups: clean inset row without nested box chrome
+ * or nested scrollbars; expands smoothly inline in the page scroll flow.
  */
 export default function SourceCard({
   source,
@@ -61,117 +57,162 @@ export default function SourceCard({
   onCode,
   note,
 }: Props) {
+  const { confirm } = useConfirm();
   const kinds = protocols(nodes);
+  const name = hide(source.name, hidden) ?? "";
+  const subtitle =
+    source.url !== null ? t("subscription") : source.records ? t("custom nodes") : t("my links");
+  const description = [
+    tn(source.nodes, "{n} node", "{n} nodes"),
+    source.url !== null
+      ? updatedLabel(source)
+      : source.records
+        ? t("added here manually or from a file")
+        : t("collected from individual links"),
+    source.url !== null ? (note ?? hide(shortUrl(source.url), hidden)) : null,
+  ]
+    .filter(Boolean)
+    .join(" · ");
 
   return (
-    // Outline: the card lives inside the "Sources" card of Connection (D-160).
-    <Card
-      variant="outline"
-      collapsible
-      open={open}
-      onOpenChange={onToggle}
-      headingLevel={3}
-      title={
-        <span className="inline-flex items-center gap-2">
-          {hide(source.name, hidden)}
-          <Badge size="sm" variant="outline">
-            {source.url !== null
-              ? t("subscription")
-              : source.records
-                ? t("custom nodes")
-                : t("my links")}
-          </Badge>
-        </span>
-      }
-      description={
-        <>
-          {tn(source.nodes, "{n} node", "{n} nodes")} ·{" "}
-          {source.url !== null
-            ? [updatedLabel(source), note ?? hide(shortUrl(source.url), hidden)]
-                .filter(Boolean)
-                .join(" · ")
-            : source.records
-              ? t("added here manually or from a file")
-              : t("collected from individual links")}
-        </>
-      }
-      actions={
-        <>
-          {source.url && (
-            <Button size="sm" icon={<RefreshCw />} loading={busy} onClick={onRefresh}>
-              {t("Refresh")}
-            </Button>
-          )}
-          {onCode && (
+    <div className="flex flex-col">
+      <ListRow
+        onSelect={onToggle}
+        selectLabel={name}
+        trailingReveal="hover"
+        leading={<Rss className="size-4 text-(--rk-fg-muted)" />}
+        title={name}
+        subtitle={subtitle}
+        description={description}
+        trailing={
+          <>
+            {source.url && (
+              <IconButton
+                size="sm"
+                variant="ghost"
+                loading={busy}
+                data-rk-keep-visible={busy ? "true" : undefined}
+                onClick={onRefresh}
+                aria-label={t("Refresh")}
+                title={t("Refresh")}
+              >
+                <RefreshCw />
+              </IconButton>
+            )}
+            {onCode && (
+              <IconButton
+                size="sm"
+                variant="ghost"
+                onClick={onCode}
+                aria-label={t("Source code")}
+                title={t("Source code")}
+              >
+                <FileCode />
+              </IconButton>
+            )}
             <IconButton
               size="sm"
               variant="ghost"
-              icon={<FileCode />}
-              label={t("Source code")}
-              onClick={onCode}
-            />
+              className="text-(--rk-danger)"
+              aria-label={t("Delete source «{name}»", { name })}
+              title={t("Delete")}
+              onClick={async () => {
+                if (
+                  await confirm({
+                    title: t("Delete source «{name}»?", { name }),
+                    description: tn(
+                      source.nodes,
+                      "The source, {n} node and its saved changes will be removed. This cannot be undone.",
+                      "The source, {n} nodes and their saved changes will be removed. This cannot be undone.",
+                    ),
+                    confirmLabel: t("Delete source"),
+                    tone: "danger",
+                  })
+                )
+                  await onRemove();
+              }}
+            >
+              <Trash2 />
+            </IconButton>
+            <IconButton
+              size="sm"
+              variant="ghost"
+              data-rk-keep-visible="true"
+              aria-expanded={open}
+              onClick={onToggle}
+              aria-label={open ? t("Fold") : t("Show nodes")}
+            >
+              {open ? <ChevronUp /> : <ChevronDown />}
+            </IconButton>
+          </>
+        }
+      />
+      {open && (
+        <MotionLayer animate className="flex flex-col gap-2 pb-3 pe-2 ps-7 pt-1">
+          {kinds.length > 0 && (
+            <div className="flex flex-wrap gap-1.5 px-3">
+              {kinds.map((item) => (
+                <Badge key={item.kind} size="sm" variant="soft">
+                  {item.kind} · {item.count}
+                </Badge>
+              ))}
+            </div>
           )}
-          {/* Removal also deletes node overrides; require a second click. */}
-          <ConfirmButton
-            size="sm"
-            variant="ghost"
-            icon={<Trash2 />}
-            aria-label={t("Delete")}
-            confirmLabel={t("Delete for sure?")}
-            onConfirm={onRemove}
-          />
-        </>
-      }
-    >
-      <div className="flex flex-col gap-2">
-        {kinds.length > 0 && (
-          <span className="flex flex-wrap gap-1">
-            {kinds.map((item) => (
-              <Badge key={item.kind} size="sm" variant="outline">
-                {item.kind} · {item.count}
-              </Badge>
-            ))}
-          </span>
-        )}
-        {nodes.length === 0 ? (
-          <Text tone="muted" size="xs" className="block">
-            {t("No nodes — refresh the source or check its response in Code.")}
-          </Text>
-        ) : (
-          <ItemGroup variant="divided" maxHeight={256}>
-            {nodes.map((node) => (
-              <Item
-                key={node.name}
-                size="sm"
-                media={<Flag country={node.country} />}
-                title={hide(plainName(node.name), hidden)}
-                description={`${node.kind}${node.address !== null ? ` · ${hide(node.address, hidden)}` : ""}`}
-                meta={
-                  !node.supported && (
-                    <Badge size="sm" tone="danger">
-                      {t("unsupported")}
-                    </Badge>
-                  )
-                }
-                actions={
-                  source.records && (
-                    <IconButton
-                      size="sm"
-                      variant="ghost"
-                      icon={<X />}
-                      label={
-                        hidden ? t("Remove node") : t("Remove node {name}", { name: node.name })
-                      }
-                      disabled={busy}
-                      onClick={() => onDropNode(node.name)}
-                    />
-                  )
-                }
-              />
-            ))}
-          </ItemGroup>
-        )}
-      </div>
-    </Card>
+          {nodes.length === 0 ? (
+            <Text tone="muted" size="xs" className="px-3">
+              {t("No nodes — refresh the source or check its response in Code.")}
+            </Text>
+          ) : (
+            <List variant="inset">
+              {nodes.map((node) => (
+                <ListRow
+                  key={node.name}
+                  title={hide(plainName(node.name), hidden)}
+                  subtitle={node.kind}
+                  meta={
+                    !node.supported && (
+                      <Badge size="sm" variant="plain" tone="danger">
+                        {t("unsupported")}
+                      </Badge>
+                    )
+                  }
+                  leading={<Flag country={node.country} />}
+                  trailing={
+                    source.records && (
+                      <IconButton
+                        size="sm"
+                        variant="ghost"
+                        className="text-(--rk-danger)"
+                        disabled={busy}
+                        onClick={async () => {
+                          if (
+                            await confirm({
+                              title: t("Delete node «{name}»?", {
+                                name: hide(plainName(node.name), hidden) ?? "",
+                              }),
+                              description: t(
+                                "The node and its saved changes will be removed. This cannot be undone.",
+                              ),
+                              confirmLabel: t("Delete node"),
+                              tone: "danger",
+                            })
+                          )
+                            await onDropNode(node.name);
+                        }}
+                        aria-label={
+                          hidden ? t("Remove node") : t("Remove node {name}", { name: node.name })
+                        }
+                      >
+                        <X />
+                      </IconButton>
+                    )
+                  }
+                />
+              ))}
+            </List>
+          )}
+        </MotionLayer>
+      )}
+    </div>
   );
 }

@@ -1,0 +1,76 @@
+================================================================================
+umiray — Аварийное отключение Kill Switch (восстановление доступа в интернет)
+================================================================================
+
+Kill Switch блокирует весь исходящий трафик (IPv4 и IPv6) мимо VPN-туннеля
+в режиме TUN. Локальная сеть (роутер, принтер, NAS) при этом остаётся доступной.
+
+При штатной остановке или следующем запуске umiray снимает блокировку сам.
+Если клиент упал, перестал открываться или сломался интерфейс — используйте
+один из способов ниже.
+
+
+--------------------------------------------------------------------------------
+СПОСОБ 1. Быстрая команда через сам бинарь umiray (без запуска окна)
+--------------------------------------------------------------------------------
+
+Работает, даже если сломался WebView/интерфейс или повреждена база настроек.
+
+Windows (PowerShell от имени администратора):
+  & "$env:LOCALAPPDATA\umiray\umiray.exe" --killswitch-off
+
+Linux (терминал):
+  umiray --killswitch-off
+
+macOS (Терминал):
+  /Applications/umiray.app/Contents/MacOS/umiray --killswitch-off
+
+
+--------------------------------------------------------------------------------
+СПОСОБ 2. Ручное снятие средствами ОС (если umiray удалён или не запускается)
+--------------------------------------------------------------------------------
+
+=== WINDOWS (PowerShell от имени администратора) ===
+
+1. Вернуть исходящий трафик по умолчанию и удалить правила umiray:
+   Set-NetFirewallProfile -All -DefaultOutboundAction NotConfigured
+   Get-NetFirewallRule -DisplayName 'umiray*killswitch*' -ErrorAction SilentlyContinue | Remove-NetFirewallRule
+
+2. Проверить, что блокировка снята (в столбце DefaultOutboundAction не должно быть Block):
+   Get-NetFirewallProfile -All | Format-Table Name, Enabled, DefaultOutboundAction
+
+
+=== LINUX (терминал) ===
+
+1. Удалить таблицу nftables клиента:
+   sudo nft delete table inet umiray
+
+   (Если запускалась dev-сборка umiray-dev:)
+   sudo nft delete table inet umiray_dev
+
+   (Альтернатива через polkit-помощник установленного пакета:)
+   pkexec /usr/bin/umiray --helper killswitch release
+
+2. Проверить, что таблицы больше нет:
+   sudo nft list tables
+
+
+=== macOS (Терминал) ===
+
+1. Очистить якорь PF umiray и вернуть стандартный конфиг брандмауэра:
+   sudo pfctl -a com.umiray -F all
+   sudo pfctl -f /etc/pf.conf
+
+   (Если до запуска umiray PF был выключен и нужно выключить его полностью:)
+   sudo pfctl -d
+
+2. Проверить, что правил в якоре не осталось:
+   sudo pfctl -a com.umiray -sr
+
+
+--------------------------------------------------------------------------------
+Где лежит этот файл
+--------------------------------------------------------------------------------
+- Windows: %LOCALAPPDATA%\umiray\KILLSWITCH.txt
+- Linux:   ~/.local/share/umiray/KILLSWITCH.txt
+- macOS:   ~/Library/Application Support/umiray/KILLSWITCH.txt

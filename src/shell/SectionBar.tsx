@@ -1,4 +1,4 @@
-import { Card, Spacer, Text } from "rootik";
+import { Surface, Text } from "rootik";
 
 type Props = {
   /// What we look at and how: the "Form / Code" view, the document, the preset.
@@ -22,17 +22,23 @@ type Props = {
  */
 export default function SectionBar({ start, end, hint }: Props) {
   return (
-    <Card padding="sm" className="shrink-0">
+    <Surface
+      padding="md"
+      material="workspace"
+      border="bottom"
+      radius="none"
+      className={"um-panel shrink-0"}
+    >
       <div className="flex min-w-0 flex-wrap items-center gap-2">
         {start}
-        <Spacer />
+        <span className="flex-1" />
         {end}
       </div>
       {hint && (
-        <Text tone="muted" size="xs" className="mt-2 block">
+        <Text tone="muted" size="xs" className="block">
           {hint}
         </Text>
       )}
-    </Card>
+    </Surface>
   );
 }

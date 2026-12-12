@@ -1,5 +1,5 @@
 import { useCallback, useState } from "react";
-import { toast } from "rootik";
+import { type ToastContextValue, useToast } from "rootik";
 import * as api from "../api";
 import { t } from "../i18n";
 import * as qd from "../qd/api";
@@ -14,20 +14,21 @@ type Deps = {
 
 /// Ссылка `qd://` уходит в qd, остальное — источник mihomo (D-161). qd скачивается, если
 /// его нет, — секунды, о которых говорит тост: иначе нажатие выглядело бы зависшим.
-async function addLink(input: string): Promise<Message> {
+async function addLink(input: string, { toast, dismiss }: ToastContextValue): Promise<Message> {
   if (!qd.isLink(input)) {
     const result = await api.sourcesAdd(input);
     return notice(api.importSummary(result), result.notices);
   }
-  const id = toast({ title: t("Adding the qd link…"), loading: true });
+  const id = toast({ title: t("Adding the qd link…"), duration: 0 });
   try {
     const got = await qd.adopt(input);
-    toast.success(
-      got.downloaded
+    toast({
+      tone: "success",
+      title: got.downloaded
         ? t("{engine} {version} downloaded", { engine: "qd", version: got.downloaded })
         : t("qd link added"),
-      { id },
-    );
+      id,
+    });
     return got.pending
       ? {
           tone: "info",
@@ -37,7 +38,7 @@ async function addLink(input: string): Promise<Message> {
         }
       : notice(t("qd link added"));
   } catch (e) {
-    toast.dismiss(id);
+    dismiss(id);
     throw e;
   }
 }
@@ -45,6 +46,7 @@ async function addLink(input: string): Promise<Message> {
 /// Добавление источника как действие человека (D-160): одно меню на все кнопки «+», окна
 /// добавления живут у `App`, и путь один, откуда бы ни нажали.
 export function useAdding({ report, onAdded }: Deps) {
+  const notifications = useToast();
   /// Какое окно открыто. У файла окна нет — его спрашивает система.
   const [open, setOpen] = useState<"link" | "node" | "warp" | null>(null);
 
@@ -52,11 +54,11 @@ export function useAdding({ report, onAdded }: Deps) {
   /// поле, у которого он случился.
   const link = useCallback(
     async (input: string) => {
-      const message = await addLink(input);
+      const message = await addLink(input, notifications);
       await onAdded();
       return message;
     },
-    [onAdded],
+    [onAdded, notifications],
   );
 
   /// Файл спрашивает система. `null` — окно выбора закрыли: это не отказ.

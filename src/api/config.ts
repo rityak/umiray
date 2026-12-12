@@ -153,13 +153,20 @@ export const Process = z.object({
   path: z.string().optional(),
   isGui: z.boolean().optional(),
   instances: z.number().optional(),
+  members: z.array(z.string()).optional(),
+  scope: z.string().optional(),
+  cmdline: z.string().optional(),
   iconKey: z.string().optional(),
 });
 export type Process = z.infer<typeof Process>;
+export type ProcessScopeMode = "app" | "tree" | "exact";
 
-export const rulesProcesses = () => call(z.array(Process), "rules_processes");
+export const rulesProcesses = (mode: ProcessScopeMode = "app") =>
+  call(z.array(Process), "rules_processes", { mode });
 export const rulesProcessIcon = (key: string) =>
   call(z.string().nullable(), "rules_process_icon", { key });
+export const rulesProcessIconFor = (name: string, path?: string | null) =>
+  call(z.string().nullable(), "rules_process_icon_for", { name, path: path ?? null });
 
 export const configList = () => call(z.array(ConfigSection), "config_list");
 export const configRead = (id: string) => call(z.string(), "config_read", { id });

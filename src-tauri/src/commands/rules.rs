@@ -20,10 +20,17 @@ pub fn rules_render(text: String, routing: Routing) -> Result<String> {
 }
 
 #[tauri::command]
-pub async fn rules_processes(app: tauri::AppHandle) -> Result<Vec<ProcessItem>> {
-    tauri::async_runtime::spawn_blocking(move || app.state::<AppState>().processes.running())
-        .await
-        .map_err(|e| AppError::io(e.to_string()))?
+pub async fn rules_processes(
+    app: tauri::AppHandle,
+    mode: Option<String>,
+) -> Result<Vec<ProcessItem>> {
+    tauri::async_runtime::spawn_blocking(move || {
+        app.state::<AppState>()
+            .processes
+            .running(mode.as_deref().unwrap_or("app"))
+    })
+    .await
+    .map_err(|e| AppError::io(e.to_string()))?
 }
 
 #[tauri::command]
@@ -31,4 +38,19 @@ pub async fn rules_process_icon(app: tauri::AppHandle, key: String) -> Result<Op
     tauri::async_runtime::spawn_blocking(move || app.state::<AppState>().processes.icon(&key))
         .await
         .map_err(|e| AppError::io(e.to_string()))?
+}
+
+#[tauri::command]
+pub async fn rules_process_icon_for(
+    app: tauri::AppHandle,
+    name: String,
+    path: Option<String>,
+) -> Result<Option<String>> {
+    tauri::async_runtime::spawn_blocking(move || {
+        app.state::<AppState>()
+            .processes
+            .icon_for_process(&name, path.as_deref())
+    })
+    .await
+    .map_err(|e| AppError::io(e.to_string()))?
 }

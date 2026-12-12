@@ -1,14 +1,8 @@
-/* The look belongs entirely to rootik (D-142): its own layer between the base and Tailwind
-   utilities. Tailwind here is for layout only (flex, grid, spacing); colours, fonts, radii
-   and motion are the kit's tokens and components. Layer order is declared before imports.
-
-   `src/` only: Tailwind v4 walks the project looking for classes on its own, and that walk
-   used to pick up the mockups in `design/`. */
+/* Rootik 2.1 owns materials, surfaces, and controls; this file only defines app layout hooks. */
 @layer theme, base, rootik, components, utilities;
 @import "tailwindcss" source("./");
 @import "rootik/styles.css";
-/* Utilities count in kit steps (`gap-3` = three `--rk-space`), radii and text follow its tokens. */
-@import "rootik/tailwind.css";
+@import "rootik/fonts.css";
 
 @layer base {
   html,
@@ -16,15 +10,10 @@
   #root {
     height: 100%;
   }
-
   body {
     margin: 0;
-    /* Our own frame (D-041): interface text is not selectable, otherwise dragging the window
-       turns into selecting the title. Inputs and logs restore selection themselves. */
-    user-select: none;
     overflow: hidden;
   }
-
   input,
   textarea,
   .selectable {
@@ -32,101 +21,210 @@
   }
 }
 
-/* Touches of our own styling (D-142): only the kit's roles, no colours of our own.
-   The design language lives in the style guide. */
 @layer components {
-  .um-shell {
-    box-shadow: inset 0 0 0 1px var(--rk-line);
+  .um-palette-preview {
+    background:
+      radial-gradient(
+        ellipse at 10% 10%,
+        color-mix(in oklch, var(--rk-mist-1) 36%, transparent),
+        transparent 70%
+      ),
+      radial-gradient(
+        ellipse at 90% 80%,
+        color-mix(in oklch, var(--rk-mist-3) 26%, transparent),
+        transparent 70%
+      ),
+      var(--rk-bg-recessed);
   }
-
-  /* Cards own scrolling. */
-  .um-shell .rk-shell-content {
-    overflow: hidden;
-  }
-
-  .um-shell .rk-shell-content[data-dock] {
-    padding-bottom: calc(var(--rk-dock-height) + var(--rk-shell-gap) * 2 + 8px);
-  }
-
-  .um-rate.rk-stat {
-    display: grid;
-    grid-template-columns: auto minmax(0, 1fr);
-    align-items: center;
-    column-gap: 10px;
-    row-gap: 2px;
-  }
-
-  .um-rate .rk-stat-head {
-    display: contents;
-  }
-
-  .um-rate .rk-stat-icon {
-    grid-row: 1 / 3;
-    width: 34px;
-    height: 34px;
-  }
-
-  .um-rate .rk-stat-value {
-    grid-column: 2;
-  }
-
-  .um-section {
-    animation: um-enter var(--rk-dur) var(--rk-ease-out);
-  }
-
-  /* Engine switch (D-154): the window crossfades as a whole, at the pace of the kit's
-     sliding indicators, instead of the section fading in from zero (it is not remounted).
-     Dock items slide to their new places; the title bar is shown live — its thumb slides
-     by itself, and a fading copy of it would trail behind. */
   ::view-transition-group(*) {
-    animation-duration: var(--rk-dur-slow);
+    animation-duration: var(--rk-dur-med);
     animation-timing-function: var(--rk-ease-out);
   }
-
-  .um-shell .rk-dock-item {
-    view-transition-name: match-element;
+  .um-content {
+    min-width: 0;
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
   }
-
-  .um-shell .rk-titlebar {
-    view-transition-name: um-titlebar;
+  .um-scroll {
+    scrollbar-width: thin;
+    scrollbar-gutter: stable;
   }
-
-  ::view-transition-old(um-titlebar) {
+  .um-panel {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+    gap: var(--rk-space-3);
+  }
+  .um-panel-body {
+    min-height: 0;
+    flex: 1;
+  }
+  .um-panel-body:empty {
     display: none;
   }
-
-  ::view-transition-new(um-titlebar) {
-    animation: none;
+  .um-panel[data-selected="true"] {
+    border-color: var(--rk-primary);
   }
-
-  /* Opacity only: content rising into place got clipped by the scroll edge and read as a
-     jolt. */
-  @keyframes um-enter {
-    from {
-      opacity: 0;
+  .um-node-select {
+    background: transparent;
+    color: inherit;
+    border-color: transparent;
+    box-shadow: none;
+    outline: none;
+  }
+  .um-node-tile:not(.um-node-row)[data-selected="true"] {
+    border-color: var(--rk-primary);
+  }
+  .um-node-tile:not(.um-node-row)[data-selected="false"]:has(.um-node-select:enabled:hover) {
+    border-color: var(--rk-hairline-strong);
+  }
+  .um-node-tile:has(.um-node-select:focus-visible) {
+    outline: 2px solid var(--rk-primary);
+    outline-offset: -2px;
+  }
+  .um-directory-layout {
+    display: flex;
+    flex-direction: column;
+    height: 100%;
+    min-width: 0;
+  }
+  .um-directory {
+    min-height: 0;
+    overflow: auto;
+    scrollbar-width: thin;
+    scrollbar-gutter: stable;
+    flex: 1;
+  }
+  .um-node-row {
+    content-visibility: auto;
+    contain-intrinsic-size: auto 44px;
+  }
+  .um-star[aria-pressed="true"] {
+    color: var(--rk-warning);
+  }
+  .um-settings-page {
+    container: um-settings / inline-size;
+  }
+  .um-settings-columns {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .um-settings-contents {
+    display: none;
+  }
+  @container um-settings (width >= 48em) {
+    .um-settings-columns {
+      grid-template-columns: 15em minmax(0, 1fr);
+    }
+    .um-settings-contents {
+      display: block;
     }
   }
-
+  .um-mono {
+    font-family: var(--rk-font-mono);
+  }
+  .um-num {
+    font-variant-numeric: tabular-nums;
+  }
+  .um-headline {
+    font-size: var(--rk-text-xl);
+    font-weight: 600;
+    line-height: 1.2;
+  }
   .um-rule-values {
     min-height: 150px;
     max-height: 320px;
   }
-
   .um-rule {
     container-type: inline-size;
   }
-
   .um-rule-summary {
     cursor: pointer;
-    padding: 4px;
-    border-radius: var(--rk-radius-control);
+    padding: var(--rk-space-1);
   }
-
   .um-rule-summary:focus-visible {
-    outline: 2px solid var(--rk-accent-text);
+    outline: 2px solid var(--rk-primary);
     outline-offset: 2px;
   }
-
+  svg.lucide {
+    width: 1.15em;
+    height: 1.15em;
+    flex-shrink: 0;
+  }
+  .um-tone {
+    color: var(--rk-primary);
+  }
+  [data-tone="danger"] {
+    color: var(--rk-danger);
+  }
+  [data-tone="success"] {
+    color: var(--rk-success);
+  }
+  [data-tone="warning"],
+  [data-tone="warn"] {
+    color: var(--rk-warning);
+  }
+  [data-tone="neutral"] {
+    color: var(--rk-fg-secondary);
+  }
+  .um-no {
+    display: grid;
+    place-items: center;
+    width: 24px;
+    height: 24px;
+    font-size: var(--rk-text-xs);
+    font-variant-numeric: tabular-nums;
+  }
+  .um-group-fields {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 16em), 1fr));
+    gap: var(--rk-space-3);
+  }
+  .um-members {
+    max-height: clamp(16em, 54vh, 60em);
+    overflow: auto;
+    scrollbar-width: thin;
+  }
+  .um-member {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--rk-space-2);
+    padding: var(--rk-space-2) var(--rk-space-3);
+    border-block-end: 1px solid var(--rk-hairline-subtle);
+    content-visibility: auto;
+    contain-intrinsic-size: auto 50px;
+  }
+  .um-member > .rk-control-row {
+    flex: 1;
+    min-width: 0;
+  }
+  .um-members .um-member .rk-control-label {
+    display: block;
+    cursor: pointer;
+  }
+  .um-member[data-picked="true"] {
+    background: color-mix(in oklch, var(--rk-primary) 6%, transparent);
+  }
+  .um-member:hover {
+    background: color-mix(in oklch, var(--rk-primary) 10%, transparent);
+  }
+  .um-member-search {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 12em), 1fr));
+    align-items: center;
+    gap: var(--rk-space-2);
+  }
+  .um-journal {
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+    flex: 1;
+  }
+  .um-journal > .rk-log-view {
+    min-height: 0;
+    flex: 1;
+  }
   @container (max-width: 700px) {
     .um-rule-header {
       grid-template-columns: 24px minmax(0, 1fr) 32px 32px;
@@ -150,45 +248,5 @@
       grid-column: 4;
       grid-row: 1;
     }
-  }
-
-  /* lucide icons outside the kit's slots get the same stroke as inside them
-     (`--rk-icon-stroke`): lucide draws 2 by default and would look bolder next to the kit's. */
-  svg.lucide {
-    stroke-width: var(--rk-icon-stroke);
-  }
-
-  /* An icon coloured by meaning: `data-tone` sets the tone, the kit gives the colour (`--rk-tone-text`). */
-  .um-tone {
-    color: var(--rk-tone-text);
-  }
-
-  /* The "am I on VPN?" answer beside the power button. */
-  .um-headline {
-    font-size: var(--rk-text-xl);
-    font-weight: 600;
-    letter-spacing: -0.01em;
-    line-height: 1.2;
-  }
-
-  /* Content that replaces other content in place (a new state, another tab, an opened
-     group) fades in. Durations are the kit's, so "reduce motion"
-     turns it off with the rest. Exits are instant: the old content is already gone. */
-  .um-swap {
-    animation: um-enter var(--rk-dur-slow) var(--rk-ease-out);
-  }
-
-  /* Rule number — order is the meaning here; the number's colour is the rule's outcome. */
-  .um-no {
-    display: grid;
-    place-items: center;
-    width: 24px;
-    height: 24px;
-    border-radius: 999px;
-    color: var(--rk-tone-text, var(--rk-text-2));
-    background: color-mix(in oklab, var(--rk-tone, var(--rk-text-2)) 16%, var(--rk-well));
-    font-size: var(--rk-text-xs);
-    font-weight: 500;
-    font-variant-numeric: tabular-nums;
   }
 }

@@ -3,6 +3,25 @@
 The version comes from `package.json`, is mirrored in `Cargo.toml`, and appears in
 the subscription User-Agent as `umiray/<version>`.
 
+## 1.12.0
+
+### Changes
+
+- Minimalist single-window UI redesign built on Rootik 2.2: seamless bottom navigation, soft geometry, ambient theme gradients (including local image palette extraction), symmetric high-contrast light/dark surfaces, custom themed dropdown menus, and opt-in Developer mode for advanced core/YAML controls.
+- Traffic Monitor with live active nodes and per-process statistics, real application icons via `procs-core`, and one-click rule creation/blocking across Linux, Windows, and macOS.
+- Upgraded running process picker (`procs-core` App / Process trees / All modes) adding grouped child executables automatically and supporting command-line search.
+- Configurable window controls style (`Automatic / Windows / macOS / Linux`), refreshed minimalist Setup wizard re-runnable from Settings, and seamless synchronization between Network exit selection and Routing `MATCH`.
+- Hardened Kill Switch on macOS (always flushes PF anchor even if temp token is missing), added `--killswitch-off` emergency CLI flag, and automatically writes `KILLSWITCH.txt` recovery instructions into the client directory on all platforms.
+
+Install from this release's assets:
+- Windows x64: `umiray_1.12.0_x64-setup.exe`
+- Debian, Ubuntu: `umiray_1.12.0_amd64.deb` (`sudo apt install ./umiray_1.12.0_amd64.deb`)
+- Fedora: `umiray-1.12.0-1.x86_64.rpm` (`sudo dnf install ./umiray-1.12.0-1.x86_64.rpm`)
+- Arch: `umiray-bin-1.12.0-1-x86_64.pkg.tar.zst` (`sudo pacman -U ./umiray-bin-1.12.0-1-x86_64.pkg.tar.zst`)
+- macOS (Apple Silicon): `umiray_1.12.0_aarch64.dmg`
+
+Existing installations update from within the client.
+
 ## 1.11.3
 
 ### Changes

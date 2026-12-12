@@ -18,7 +18,7 @@ function Inline({ text }: { text: string }) {
 /** The update's notes as the kit's prose: what changed, not a markdown listing. */
 export default function ReleaseNotes({ notes }: { notes: string }) {
   return (
-    <Prose size="sm" className="selectable">
+    <Prose className="selectable">
       {blocks(notes).map((block, at) =>
         block.kind === "heading" ? (
           // biome-ignore lint/suspicious/noArrayIndexKey: notes are read once and never reordered
@@ -26,9 +26,8 @@ export default function ReleaseNotes({ notes }: { notes: string }) {
             <Inline text={block.text} />
           </h4>
         ) : block.kind === "list" ? (
-          // `list-disc`: Tailwind's reset takes the markers, Prose doesn't return them (ROOTIK §3).
           // biome-ignore lint/suspicious/noArrayIndexKey: notes are read once and never reordered
-          <ul key={at} className="list-disc">
+          <ul key={at}>
             {block.items.map((item, i) => (
               // biome-ignore lint/suspicious/noArrayIndexKey: items of one list never move
               <li key={i}>

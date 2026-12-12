@@ -1,6 +1,6 @@
 import { FileCog, Ruler, Server } from "lucide-react";
 import type { ReactNode } from "react";
-import { Item, ItemGroup, Switch, Text } from "rootik";
+import { List, ListRow, Switch, Text } from "rootik";
 import type * as api from "../api";
 import { available, type Feature } from "../features";
 import { t, tk } from "../i18n";
@@ -64,18 +64,23 @@ export default function Tuning({ ads, onAds }: Props) {
       <Text size="sm" tone="muted">
         {t("What Recommended does")}
       </Text>
-      <ItemGroup>
+      <List variant="inset">
         {tunings().map((tune) => (
-          <Item key={tune.id} icon={tune.icon} title={tune.title} description={t(tune.what)} />
+          <ListRow
+            key={tune.id}
+            title={tune.title}
+            description={t(tune.what)}
+            leading={tune.icon}
+          />
         ))}
-      </ItemGroup>
+      </List>
       <Switch
         label={t("Block ads")}
         description={t(
           "Ads and trackers won't load in browsers or apps. DNS and routing rules take care of it.",
         )}
         checked={ads}
-        onChange={(event) => onAds(event.target.checked)}
+        onCheckedChange={(checked) => onAds(checked)}
       />
       <Text size="xs" tone="muted">
         {t("Everything is saved to Mihomo Settings, where you can change it.")}

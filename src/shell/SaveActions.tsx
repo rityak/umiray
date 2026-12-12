@@ -1,6 +1,6 @@
 import { RotateCcw, Save, Undo2 } from "lucide-react";
 import { useEffect, useRef } from "react";
-import { Button, ConfirmButton, IconButton, Tooltip } from "rootik";
+import { Button, IconButton, Tooltip, useConfirm } from "rootik";
 import { t } from "../i18n";
 
 type Props = {
@@ -22,6 +22,8 @@ type Props = {
  * window, not the bar — while editing, focus sits inside CodeMirror.
  */
 export default function SaveActions({ dirty, busy = false, onUndo, onSave, onReset }: Props) {
+  const { confirm } = useConfirm();
+
   const save = useRef(onSave);
   save.current = dirty && !busy ? onSave : () => {};
   useEffect(() => {
@@ -37,23 +39,32 @@ export default function SaveActions({ dirty, busy = false, onUndo, onSave, onRes
   return (
     <>
       {onReset && (
-        <ConfirmButton
+        <Button
           variant="ghost"
-          icon={<RotateCcw />}
           aria-label={t("Reset to default")}
-          confirmLabel={t("Reset for sure?")}
-          onConfirm={onReset}
-        />
+          onClick={async () => {
+            if (await confirm({ title: t("Reset for sure?"), tone: "accent" })) await onReset();
+          }}
+        >
+          {<RotateCcw />}
+        </Button>
       )}
       <IconButton
         variant="ghost"
-        icon={<Undo2 />}
-        label={t("Revert unsaved changes")}
         disabled={!dirty || busy}
         onClick={onUndo}
-      />
+        aria-label={t("Revert unsaved changes")}
+      >
+        {<Undo2 />}
+      </IconButton>
       <Tooltip content={t("Save")} shortcut="Ctrl+S">
-        <Button variant="primary" icon={<Save />} loading={busy} disabled={!dirty} onClick={onSave}>
+        <Button
+          variant="primary"
+          loading={busy}
+          disabled={!dirty}
+          onClick={onSave}
+          leadingIcon={<Save />}
+        >
           {t("Save")}
         </Button>
       </Tooltip>

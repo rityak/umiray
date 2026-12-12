@@ -20,12 +20,12 @@ export default function PanelSwitch({ value, onChange, nodes, groups, sources }:
       size="sm"
       aria-label={t("Nodes, groups or sources")}
       value={value}
-      onChange={onChange}
       options={[
         { value: "nodes", label: `${t("Nodes")} ${nodes}` },
         { value: "groups", label: `${t("Groups")} ${groups}` },
         { value: "sources", label: `${t("Sources")} ${sources}` },
       ]}
+      onValueChange={onChange}
     />
   );
 }

@@ -83,6 +83,7 @@ pub struct Traffic {
     /// Через кого идёт трафик прямо сейчас (S-018). Считается из того же ответа —
     /// второго запроса и второго такта не нужно.
     pub nodes: Vec<NodeTraffic>,
+    pub processes: Vec<ProcessTraffic>,
 }
 
 /// Что прошло через один узел по **открытым сейчас** соединениям.
@@ -178,6 +179,7 @@ impl Controller {
             up: body.upload_total,
             down: body.download_total,
             connections: live.len(),
+            processes: by_process(&live),
             nodes,
         })
     }
@@ -566,8 +568,88 @@ struct Connections {
     connections: Option<Vec<Connection>>,
 }
 
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct Metadata {
+    process: Option<String>,
+    process_path: Option<String>,
+    host: Option<String>,
+    #[serde(rename = "destinationIP")]
+    destination_ip: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ProcessTraffic {
+    name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    path: Option<String>,
+    connections: usize,
+    up: u64,
+    down: u64,
+    hosts: Vec<String>,
+}
+
+// Limit the IPC payload for browsers with thousands of sockets. Totals include all sockets.
+fn by_process(live: &[Connection]) -> Vec<ProcessTraffic> {
+    let mut groups: HashMap<String, ProcessTraffic> = HashMap::new();
+    for conn in live {
+        let Some(meta) = &conn.metadata else { continue };
+        let path = meta
+            .process_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|p| !p.is_empty());
+        let name = meta
+            .process
+            .as_deref()
+            .map(str::trim)
+            .filter(|n| !n.is_empty())
+            .map(str::to_owned)
+            .or_else(|| {
+                path.and_then(|p| {
+                    p.rsplit(['/', '\\'])
+                        .next()
+                        .filter(|segment| !segment.is_empty())
+                        .map(str::to_owned)
+                })
+            })
+            .unwrap_or_default();
+        let entry = groups
+            .entry(name.clone())
+            .or_insert_with(|| ProcessTraffic {
+                name,
+                path: path.map(str::to_owned),
+                connections: 0,
+                up: 0,
+                down: 0,
+                hosts: Vec::new(),
+            });
+        if entry.path.is_none() {
+            entry.path = path.map(str::to_owned);
+        }
+        entry.connections += 1;
+        entry.up = entry.up.saturating_add(conn.upload);
+        entry.down = entry.down.saturating_add(conn.download);
+        if entry.hosts.len() < 32 {
+            if let Some(host) = meta
+                .host
+                .as_ref()
+                .filter(|h| !h.is_empty())
+                .or(meta.destination_ip.as_ref())
+                .filter(|h| !h.is_empty() && !entry.hosts.contains(h))
+            {
+                entry.hosts.push(host.clone());
+            }
+        }
+    }
+    let mut rows: Vec<_> = groups.into_values().collect();
+    rows.sort_by(|a, b| a.name.cmp(&b.name));
+    rows
+}
+
 #[derive(Deserialize)]
 struct Connection {
+    metadata: Option<Metadata>,
     /// Идентификатор соединения. По нему и видно, что оно закрылось: в следующем ответе
     /// ядра его просто нет.
     #[serde(default)]
@@ -852,4 +934,16 @@ mod tests {
         assert_ne!(one.address, two.address, "порт свой у каждого запуска");
         assert!(one.args().contains(&one.secret));
     }
+}
+
+#[cfg(test)]
+#[test]
+fn process_traffic_keeps_unknown_and_deduplicates_hosts() {
+    let live: Vec<Connection>=serde_json::from_str(r#"[{"metadata":{"process":"code","host":"a.test"},"download":8},{"metadata":{"process":"code","host":"a.test"},"download":2},{"metadata":{"destinationIP":"192.0.2.1"}},{}]"#).unwrap();
+    let rows = by_process(&live);
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].hosts, ["192.0.2.1"]);
+    assert_eq!(rows[1].connections, 2);
+    assert_eq!(rows[1].down, 10);
+    assert_eq!(rows[1].hosts, ["a.test"]);
 }

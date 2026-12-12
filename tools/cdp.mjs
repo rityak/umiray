@@ -128,7 +128,7 @@ export class Session {
 
 /// Адрес dev-сервера. Отладочный порт бывает только у dev-сборки, так что другого тут
 /// и не встретится.
-const DEV = "http://localhost:1420/";
+const DEV = "http://127.0.0.1:1420/";
 
 /// Подключиться к единственной вкладке приложения и перезагрузить её.
 ///
@@ -153,12 +153,23 @@ export async function attach({ port = 9222, shots = SHOTS_DIR, reload = true } =
   await session.send("Page.enable");
   await session.send("Runtime.enable");
   if (reload) {
+    // Page.reload acknowledges before navigation starts. A ready header can still belong
+    // to the old document, so wait for a marker installed in the new one.
+    const navigation = crypto.randomUUID();
+    const { identifier } = await session.send("Page.addScriptToEvaluateOnNewDocument", {
+      source: `window.__uiCheckNavigation = ${JSON.stringify(navigation)};`,
+    });
     const blank = await session.eval("return location.href === 'about:blank';");
     if (blank) await session.send("Page.navigate", { url: DEV });
     else await session.send("Page.reload", {});
     // Ждём признак готовности, а не «подольше»: сон на глазок либо тормозит проверку,
     // либо срабатывает раньше, чем окно нарисовалось, — и то и другое уже случалось.
-    if (!(await session.until("document.querySelector('header') !== null", { timeout: 20000 }))) {
+    const ready = await session.until(
+      `window.__uiCheckNavigation === ${JSON.stringify(navigation)} && document.querySelector('header') !== null`,
+      { timeout: 30000 },
+    );
+    await session.send("Page.removeScriptToEvaluateOnNewDocument", { identifier });
+    if (!ready) {
       console.error("окно не нарисовалось: dev-сервер запущен? (`npm run dev`)");
       process.exit(2);
     }

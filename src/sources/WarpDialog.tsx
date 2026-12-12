@@ -1,6 +1,6 @@
 import { Cloud } from "lucide-react";
 import { useState } from "react";
-import { Button, Callout, ChoiceCards, Dialog, Field } from "rootik";
+import { Button, Callout, Field, Modal, RadioGroup } from "rootik";
 import * as api from "../api";
 import { t, tk } from "../i18n";
 import { failure } from "../shell/Banner";
@@ -47,37 +47,49 @@ export default function WarpDialog({ onDone, onClose }: Props) {
   };
 
   return (
-    <Dialog
+    <Modal
       open
       size="sm"
       title="Cloudflare WARP"
       description={t(
         "A free Cloudflare node: the client registers a device and adds it to your nodes.",
       )}
-      onClose={onClose}
       footer={
         <>
           <Button variant="ghost" onClick={onClose}>
             {t("Cancel")}
           </Button>
-          <Button variant="primary" icon={<Cloud />} loading={busy} onClick={issue}>
+          <Button variant="primary" loading={busy} onClick={issue} leadingIcon={<Cloud />}>
             {t("Issue")}
           </Button>
         </>
       }
+      onOpenChange={(open) => {
+        if (!open) onClose();
+      }}
+      closeLabel={t("Close")}
     >
       <div className="flex flex-col gap-3">
         <Field label={t("Tunnel")}>
-          <ChoiceCards<api.WarpTunnel>
+          <RadioGroup<api.WarpTunnel>
             aria-label={t("Tunnel")}
-            minWidth={150}
             value={tunnel}
-            onChange={setTunnel}
             options={TUNNELS.map((item) => ({
               value: item.value,
               label: item.label,
               description: t(item.description),
+            })).map(({ value, label, description, ...rest }) => ({
+              value,
+              label,
+              description: (
+                <>
+                  {description}
+                  {"note" in rest ? rest.note : null}
+                </>
+              ),
             }))}
+            onValueChange={setTunnel}
+            name={t("Tunnel")}
           />
         </Field>
         <Callout
@@ -88,6 +100,6 @@ export default function WarpDialog({ onDone, onClose }: Props) {
         </Callout>
         {failed && <Callout tone="danger" title={failed} />}
       </div>
-    </Dialog>
+    </Modal>
   );
 }

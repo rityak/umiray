@@ -4,9 +4,9 @@ import {
   Fieldset,
   Input,
   Field as KitField,
-  Nest,
   PasswordInput,
   Select,
+  Surface,
   Textarea,
 } from "rootik";
 import { t } from "../i18n";
@@ -48,9 +48,9 @@ export default function ProxyForm({ kind, values, onKind, onChange, locked = {} 
               onChange={(next) => onChange(field.key, next)}
             />
             {inner.length > 0 && (
-              <Nest>
+              <Surface material="recessed" padding="sm" border="left">
                 <div className="flex flex-col gap-2">{inner}</div>
-              </Nest>
+              </Surface>
             )}
           </div>
         );
@@ -59,12 +59,24 @@ export default function ProxyForm({ kind, values, onKind, onChange, locked = {} 
   return (
     <div className="flex flex-col gap-3">
       <KitField label={t("Type")}>
-        <Select
-          value={kind}
-          disabled={onKind === undefined}
-          onChange={(value) => onKind?.(value)}
-          options={PROTOCOLS.map((item) => ({ value: item.id, label: item.label }))}
-        />
+        {(field) => (
+          <Select
+            {...field}
+            value={kind}
+            disabled={onKind === undefined}
+            onChange={(event) => ((value) => onKind?.(value))(event.currentTarget.value)}
+          >
+            {PROTOCOLS.map((item) => ({ value: item.id, label: item.label })).map((option) => (
+              <option
+                key={option.value}
+                value={option.value}
+                title={"hint" in option ? String(option.hint ?? "") : undefined}
+              >
+                {option.label}
+              </option>
+            ))}
+          </Select>
+        )}
       </KitField>
       <div className="grid gap-x-4 gap-y-3 min-[680px]:grid-cols-2">
         {protocol(kind)
@@ -106,49 +118,64 @@ function Row({
     );
   }
   return (
-    <KitField label={t(field.label)} hint={hint} required={field.need}>
-      {field.kind === "select" || field.kind === "yesno" ? (
-        <Select
-          clearable
-          value={value === "" ? null : value}
-          disabled={locked}
-          onChange={(next) => onChange(next ?? "")}
-          options={(field.options ?? []).map((option) => ({ value: option, label: option }))}
-        />
-      ) : field.kind === "pem" ? (
-        <Textarea
-          mono
-          autoSize
-          rows={3}
-          aria-label={t(field.label)}
-          value={value}
-          disabled={locked}
-          spellCheck={false}
-          placeholder="-----BEGIN …-----"
-          onChange={(event) => onChange(event.target.value)}
-        />
-      ) : field.kind === "secret" ? (
-        <PasswordInput
-          value={value}
-          disabled={locked}
-          spellCheck={false}
-          onChange={(event) => onChange(event.target.value)}
-        />
-      ) : (
-        <Input
-          type={field.kind === "number" ? "number" : "text"}
-          value={value}
-          disabled={locked}
-          mono={field.kind !== "text"}
-          placeholder={
-            field.kind === "multi"
-              ? (field.options ?? []).join(", ")
-              : field.placeholder && t(field.placeholder)
-          }
-          spellCheck={false}
-          onChange={(event) => onChange(event.target.value)}
-        />
-      )}
+    <KitField label={t(field.label)} description={hint} required={field.need}>
+      {(binding) =>
+        field.kind === "select" || field.kind === "yesno" ? (
+          <Select
+            {...binding}
+            value={(value === "" ? null : value) ?? ""}
+            disabled={locked}
+            onChange={(event) => ((next) => onChange(next ?? ""))(event.currentTarget.value)}
+          >
+            <option value="">{"—"}</option>
+            {(field.options ?? [])
+              .map((option) => ({ value: option, label: option }))
+              .map((option) => (
+                <option
+                  key={option.value}
+                  value={option.value}
+                  title={"hint" in option ? String(option.hint ?? "") : undefined}
+                >
+                  {option.label}
+                </option>
+              ))}
+          </Select>
+        ) : field.kind === "pem" ? (
+          <Textarea
+            {...binding}
+            mono
+            rows={3}
+            value={value}
+            disabled={locked}
+            spellCheck={false}
+            placeholder="-----BEGIN …-----"
+            onChange={(event) => onChange(event.target.value)}
+          />
+        ) : field.kind === "secret" ? (
+          <PasswordInput
+            {...binding}
+            value={value}
+            disabled={locked}
+            spellCheck={false}
+            onChange={(event) => onChange(event.target.value)}
+          />
+        ) : (
+          <Input
+            {...binding}
+            type={field.kind === "number" ? "number" : "text"}
+            value={value}
+            disabled={locked}
+            mono={field.kind !== "text"}
+            placeholder={
+              field.kind === "multi"
+                ? (field.options ?? []).join(", ")
+                : field.placeholder && t(field.placeholder)
+            }
+            spellCheck={false}
+            onChange={(event) => onChange(event.target.value)}
+          />
+        )
+      }
     </KitField>
   );
 }

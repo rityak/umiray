@@ -17,17 +17,18 @@ import { useCallback, useRef, useState } from "react";
 import {
   Badge,
   Button,
-  Card,
-  ChipGroup,
   Divider,
   EmptyState,
   IconButton,
+  KeyValue,
   Menu,
   MenuItem,
+  SectionHeader,
+  SegmentedControl,
   Select,
-  Stat,
+  Surface,
   Text,
-  type Tone,
+  type BadgeTone as Tone,
   Tooltip,
 } from "rootik";
 import { useCached } from "../hooks/useCached";
@@ -120,10 +121,10 @@ export default function QdRouting({ live, onMessage }: Props) {
     <SectionBar
       end={
         <>
-          <Button icon={<Download />} disabled={!routing} onClick={doExport}>
+          <Button disabled={!routing} onClick={doExport} leadingIcon={<Download />}>
             {t("Save to file")}
           </Button>
-          <Button icon={<Upload />} disabled={!routing} onClick={doImport}>
+          <Button disabled={!routing} onClick={doImport} leadingIcon={<Upload />}>
             {t("Load from file")}
           </Button>
         </>
@@ -139,9 +140,12 @@ export default function QdRouting({ live, onMessage }: Props) {
       <>
         {bar}
         <Scroll>
-          <Card>
-            <EmptyState title={t("qd is not running")} hint={t("Routing loads once qd is up.")} />
-          </Card>
+          <Surface material="surface" border radius="none" padding="sm" className={"um-panel"}>
+            <EmptyState
+              title={t("qd is not running")}
+              description={t("Routing loads once qd is up.")}
+            />
+          </Surface>
         </Scroll>
       </>
     );
@@ -151,7 +155,7 @@ export default function QdRouting({ live, onMessage }: Props) {
   const roles = (current: qd.Role) =>
     qd.ROLES.filter((role) => allowExit || plain(role) || role === current).map((role) => ({
       value: role,
-      label: LOOK[role].label,
+      label: `${LOOK[role].label} ${rules.filter((rule) => rule.role === role).length}`,
       hint: t(LOOK[role].word),
       icon: (() => {
         const { Icon } = LOOK[role];
@@ -177,41 +181,39 @@ export default function QdRouting({ live, onMessage }: Props) {
       {bar}
       <Scroll>
         <div className="flex flex-col gap-3">
-          <Card padding="sm">
+          <Surface padding="sm" material="surface" border radius="none" className={"um-panel"}>
             <div className="grid grid-cols-4 gap-3 max-[640px]:grid-cols-2">
-              <Stat size="sm" label={t("Rules")} value={rules.length} />
-              <Stat
-                size="sm"
+              <KeyValue label={t("Rules")} value={rules.length} orientation="vertical" />
+              <KeyValue
                 label={t("Through the tunnel")}
                 value={rules.filter((rule) => rule.role !== "direct").length}
+                orientation="vertical"
               />
-              <Stat
-                size="sm"
+              <KeyValue
                 label={t("Bypass the tunnel")}
                 value={rules.filter((rule) => rule.role === "direct").length}
+                orientation="vertical"
               />
               {allowExit && (
-                <Stat
-                  size="sm"
+                <KeyValue
                   label={t("Through the exit node")}
                   value={rules.filter((rule) => rule.role === "egress").length}
+                  orientation="vertical"
                 />
               )}
             </div>
-          </Card>
-
+          </Surface>
           <div className="flex flex-wrap items-center gap-2">
-            <ChipGroup
-              single
+            <SegmentedControl
               size="sm"
               aria-label={t("Filter rules by target")}
-              value={[filter]}
-              onChange={(next) => setFilter(next[0] ?? "all")}
+              value={filter}
+              onValueChange={(next) => setFilter(next)}
               options={[
-                { value: "all", label: t("All"), count: rules.length },
+                { value: "all", label: `${t("All")} ${rules.length}` },
                 ...seen.map((role) => ({
                   value: role,
-                  label: LOOK[role].label,
+                  label: `${LOOK[role].label} ${rules.filter((rule) => rule.role === role).length}`,
                   icon: (() => {
                     const { Icon } = LOOK[role];
                     return <Icon />;
@@ -227,12 +229,18 @@ export default function QdRouting({ live, onMessage }: Props) {
               </Text>
             )}
           </div>
-
           {shown.map(({ rule, index }) => {
             const look = LOOK[rule.role];
             const no = index + 1;
             return (
-              <Card key={rule.id} padding="sm" className="um-rule">
+              <Surface
+                key={rule.id}
+                padding="sm"
+                material="surface"
+                border
+                radius="none"
+                className={"um-panel um-rule"}
+              >
                 <div className="um-rule-header grid grid-cols-[24px_minmax(0,1fr)_16px_210px_32px] items-center gap-2">
                   <Tooltip content={t(look.word)}>
                     <span className="um-no" data-tone={look.tone}>
@@ -260,29 +268,43 @@ export default function QdRouting({ live, onMessage }: Props) {
                   <Select
                     aria-label={t("Where to send, rule {no}", { no })}
                     value={rule.role}
-                    options={roles(rule.role)}
-                    onChange={(role) =>
-                      save(
-                        defaultRole,
-                        rules.map((item) => (item.id === rule.id ? { ...item, role } : item)),
-                      )
-                    }
-                  />
-                  <Menu
-                    onOpenChange={(next) => !next && setArmed(null)}
-                    trigger={
-                      <IconButton
-                        size="sm"
-                        variant="ghost"
-                        icon={<Ellipsis />}
-                        label={t("Rule {no} actions", { no })}
-                      />
+                    onChange={(event) =>
+                      ((role) =>
+                        save(
+                          defaultRole,
+                          rules.map((item) =>
+                            item.id === rule.id
+                              ? { ...item, role: qd.Routing.shape.defaultRole.parse(role) }
+                              : item,
+                          ),
+                        ))(event.currentTarget.value)
                     }
                   >
+                    {roles(rule.role).map((option) => (
+                      <option
+                        key={option.value}
+                        value={option.value}
+                        title={"hint" in option ? String(option.hint ?? "") : undefined}
+                      >
+                        {option.label}
+                      </option>
+                    ))}
+                  </Select>
+                  <Menu
+                    onOpenChange={(next) => !next && setArmed(null)}
+                    trigger={(props) => (
+                      <IconButton
+                        {...props}
+                        size="sm"
+                        variant="ghost"
+                        aria-label={t("Rule {no} actions", { no })}
+                      >
+                        {<Ellipsis />}
+                      </IconButton>
+                    )}
+                  >
                     <MenuItem
-                      danger
                       icon={<Trash2 />}
-                      keepOpen={armed !== rule.id}
                       onSelect={() =>
                         armed === rule.id
                           ? save(
@@ -291,21 +313,22 @@ export default function QdRouting({ live, onMessage }: Props) {
                             )
                           : setArmed(rule.id)
                       }
+                      tone="danger"
+                      closeOnSelect={!(armed !== rule.id)}
                     >
                       {armed === rule.id ? t("Delete this rule?") : t("Delete rule {no}", { no })}
                     </MenuItem>
                   </Menu>
                 </div>
                 {!allowExit && !plain(rule.role) && (
-                  <Badge size="sm" tone="warn" className="self-start">
+                  <Badge size="sm" tone="warning" className="self-start">
                     {t("no exit — follows the default")}
                   </Badge>
                 )}
-              </Card>
+              </Surface>
             );
           })}
-
-          <Button className="self-start" icon={<Plus />} onClick={() => setPicking(true)}>
+          <Button className="self-start" onClick={() => setPicking(true)} leadingIcon={<Plus />}>
             {t("Rule")}
           </Button>
           {picking && (
@@ -319,34 +342,63 @@ export default function QdRouting({ live, onMessage }: Props) {
               searchLabel={t("Search by name or path")}
             />
           )}
-
-          <Divider label={t("below your rules — MATCH")} />
-
-          <Card
-            padding="sm"
-            iconTone={fallback.tone}
-            icon={<CornerDownRight />}
-            title="MATCH"
-            description={t("apps without a rule and traffic Windows sends on its own behalf")}
-            actions={
-              <div className="w-[230px]">
-                <Select
-                  aria-label={t("Where to send everything else")}
-                  value={plain(defaultRole) ? defaultRole : "tunnel"}
-                  options={(["direct", "tunnel"] as const).map((role) => ({
-                    value: role,
-                    label: LOOK[role].label,
-                    hint: t(LOOK[role].word),
-                    icon: (() => {
-                      const { Icon } = LOOK[role];
-                      return <Icon />;
-                    })(),
-                  }))}
-                  onChange={(role) => save(role, rules)}
-                />
-              </div>
-            }
-          />
+          <div className="flex items-center gap-3">
+            <Text size="xs" tone="muted">
+              {t("below your rules — MATCH")}
+            </Text>
+            <Divider className="min-w-0 flex-1" />
+          </div>
+          <Surface padding="sm" material="surface" border radius="none" className={"um-panel"}>
+            <SectionHeader
+              start={
+                <div className="flex min-w-0 items-center gap-2">
+                  <span className="flex shrink-0 items-center gap-2">
+                    {<CornerDownRight className="um-tone" data-tone={fallback.tone} />}
+                  </span>
+                  <div className="min-w-0">
+                    <span className="font-semibold">{"MATCH"}</span>
+                    <Text as="div" tone="muted" size="xs">
+                      {t("apps without a rule and traffic Windows sends on its own behalf")}
+                    </Text>
+                  </div>
+                </div>
+              }
+              end={
+                <div className="w-[230px]">
+                  <Select
+                    aria-label={t("Where to send everything else")}
+                    value={plain(defaultRole) ? defaultRole : "tunnel"}
+                    onChange={(event) =>
+                      ((role) => save(qd.Routing.shape.defaultRole.parse(role), rules))(
+                        event.currentTarget.value,
+                      )
+                    }
+                  >
+                    {(["direct", "tunnel"] as const)
+                      .map((role) => ({
+                        value: role,
+                        label: `${LOOK[role].label} ${rules.filter((rule) => rule.role === role).length}`,
+                        hint: t(LOOK[role].word),
+                        icon: (() => {
+                          const { Icon } = LOOK[role];
+                          return <Icon />;
+                        })(),
+                      }))
+                      .map((option) => (
+                        <option
+                          key={option.value}
+                          value={option.value}
+                          title={"hint" in option ? String(option.hint ?? "") : undefined}
+                        >
+                          {option.label}
+                        </option>
+                      ))}
+                  </Select>
+                </div>
+              }
+            />
+            <div className="um-panel-body" />
+          </Surface>
         </div>
       </Scroll>
     </>

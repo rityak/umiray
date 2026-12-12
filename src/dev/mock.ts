@@ -384,6 +384,16 @@ const traffic = (): api.Traffic | null => {
     up,
     down,
     connections: 9,
+    processes: [
+      {
+        name: "Chromium",
+        connections: 6,
+        hosts: ["github.com", "developer.mozilla.org"],
+        up,
+        down,
+      },
+      { name: "Code", connections: 3, hosts: ["api.github.com"], up: up / 3, down: down / 3 },
+    ],
     nodes: [
       { node: "Poland 1", up, down, connections: 6 },
       { node: "Finland 0", up: up / 3, down: down / 3, connections: 2 },
@@ -606,41 +616,66 @@ const HANDLERS: Record<string, (args: Args) => unknown> = {
   groups_render: ({ groups: list }) => text(list),
   rules_parse: ({ text: body }) => JSON.parse(String(body)),
   rules_render: ({ routing: value }) => text(value),
-  rules_processes: () => [
-    {
-      name: linux ? "google-chrome" : "chrome.exe",
-      title: "Google Chrome",
-      path: linux
-        ? "/opt/google/chrome/chrome"
-        : "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
-      isGui: true,
-      instances: 6,
-      iconKey: "mock-chrome",
-    },
-    {
-      name: linux ? "Telegram" : "Telegram.exe",
-      title: "Telegram Desktop",
-      path: linux
-        ? "/app/bin/Telegram"
-        : "C:\\Users\\user\\AppData\\Roaming\\Telegram Desktop\\Telegram.exe",
-      isGui: true,
-      instances: 1,
-      iconKey: "mock-telegram",
-    },
-    {
-      name: linux ? "python3" : "python.exe",
-      path: linux ? "/usr/bin/python3" : "C:\\Python312\\python.exe",
-      isGui: false,
-      instances: 2,
-    },
-    {
-      name: linux ? "notepadqq" : "notepad.exe",
-      isGui: true,
-      instances: 1,
-    },
-  ],
+  rules_processes: ({ mode }) => {
+    const scope = String(mode ?? "app");
+    return [
+      {
+        name: linux ? "chrome" : "chrome.exe",
+        title: "Google Chrome",
+        path: linux
+          ? "/opt/google/chrome/chrome"
+          : "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
+        isGui: true,
+        instances: 6,
+        members: linux ? ["chrome", "chrome_crashpad_handler"] : ["chrome.exe", "chrome_proxy.exe"],
+        scope,
+        iconKey: "mock-chrome",
+      },
+      {
+        name: linux ? "Telegram" : "Telegram.exe",
+        title: "Telegram Desktop",
+        path: linux
+          ? "/app/bin/Telegram"
+          : "C:\\Users\\user\\AppData\\Roaming\\Telegram Desktop\\Telegram.exe",
+        isGui: true,
+        instances: 1,
+        members: [linux ? "Telegram" : "Telegram.exe"],
+        scope,
+        iconKey: "mock-telegram",
+      },
+      {
+        name: linux ? "python3" : "python.exe",
+        path: linux ? "/usr/bin/python3" : "C:\\Python312\\python.exe",
+        isGui: false,
+        instances: 2,
+        members: [linux ? "python3" : "python.exe"],
+        scope,
+        cmdline: scope === "app" ? undefined : "python3 -m http.server 8000",
+      },
+      {
+        name: linux ? "notepadqq" : "notepad.exe",
+        isGui: true,
+        instances: 1,
+        members: [linux ? "notepadqq" : "notepad.exe"],
+        scope,
+      },
+    ];
+  },
   rules_process_icon: ({ key }) => {
     const color = key === "mock-chrome" ? "#4285F4" : "#229ED9";
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><rect width="24" height="24" rx="6" fill="${color}"/><circle cx="12" cy="12" r="5" fill="#fff"/></svg>`;
+    return `data:image/svg+xml;base64,${btoa(svg)}`;
+  },
+  rules_process_icon_for: ({ name }) => {
+    const low = String(name ?? "").toLowerCase();
+    const color = low.includes("chrome")
+      ? "#4285F4"
+      : low.includes("telegram")
+        ? "#229ED9"
+        : low.includes("discord")
+          ? "#5865F2"
+          : null;
+    if (!color) return null;
     const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><rect width="24" height="24" rx="6" fill="${color}"/><circle cx="12" cy="12" r="5" fill="#fff"/></svg>`;
     return `data:image/svg+xml;base64,${btoa(svg)}`;
   },

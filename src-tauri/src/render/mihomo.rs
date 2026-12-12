@@ -324,6 +324,9 @@ fn proxies(map: &mut Mapping) {
 /// а подстраховка нужна на случай, когда пользователь их оттуда убрал.
 fn baseline(map: &mut Mapping, mode: Mode) {
     Yaml::fill(map, "mode", Value::from("rule"));
+    // Всегда определять процесс для соединений (Linux, macOS, Windows), чтобы «Монитор → Трафик»
+    // показывал реальные приложения в Proxy, System и TUN даже без PROCESS-NAME правил.
+    Yaml::fill(map, "find-process-mode", Value::from("always"));
     // Без порта local-режим не работает вовсе, а в TUN лишний слушатель ни к чему.
     if mode == Mode::Local {
         Yaml::fill(

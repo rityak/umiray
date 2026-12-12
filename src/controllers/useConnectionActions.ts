@@ -1,5 +1,5 @@
 import { useCallback, useState } from "react";
-import { toast } from "rootik";
+import { useToast } from "rootik";
 import * as api from "../api";
 import { t } from "../i18n";
 import * as qd from "../qd/api";
@@ -33,6 +33,7 @@ export function useConnectionActions({
 }: Deps) {
   /// Куда пользователь целится, пока идёт запись. Без этого переключатель на мгновение
   /// отскакивал бы обратно: статус ещё прежний, а нажатие уже произошло.
+  const { toast, dismiss } = useToast();
   const [pending, setPending] = useState<api.Choice | null>(null);
 
   /// Питание. Одна кнопка на оба направления: она же индикатор состояния (D-060).
@@ -143,16 +144,20 @@ export function useConnectionActions({
     async (on: boolean) => {
       setJob("install");
       report(null);
-      const id = on ? toast({ title: t("Downloading qd…"), loading: true }) : undefined;
+      const id = on ? toast({ title: t("Downloading qd…"), duration: 0 }) : undefined;
       try {
         if (on) {
           const version = await api.coreInstall("qd");
-          toast.success(t("{engine} {version} downloaded", { engine: "qd", version }), { id });
+          toast({
+            title: t("{engine} {version} downloaded", { engine: "qd", version }),
+            tone: "success",
+            id,
+          });
         } else {
           await qd.remove();
         }
       } catch (e) {
-        if (id) toast.dismiss(id);
+        if (id) dismiss(id);
         report(failure(e));
       } finally {
         setStatus(await api.coreStatus());
@@ -160,7 +165,7 @@ export function useConnectionActions({
         setJob(null);
       }
     },
-    [setJob, report, setStatus, setSettings],
+    [setJob, report, setStatus, setSettings, toast, dismiss],
   );
 
   /// Тумблер маршрутизации (D-166): сборка меняется целиком и доезжает до ядра сразу,

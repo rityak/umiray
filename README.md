@@ -6,10 +6,10 @@
 
 <p align="center">
   A proxy client for Windows, Linux and macOS powered by <a href="https://github.com/MetaCubeX/mihomo">Mihomo</a>.<br>
-  Tauri&nbsp;2 · Rust · React · <a href="https://github.com/rityak/rootik">Rootik</a>
+  Tauri&nbsp;2 · Rust · React · <a href="https://github.com/rityak/rootik">Rootik 2.0</a>
 </p>
 
-<p align="center"><b>1.11.3</b> · <a href="README.ru.md">Русская версия</a></p>
+<p align="center"><b>1.12.0</b> · <a href="README.ru.md">Русская версия</a></p>
 
 > **Umiray is a proxy client for Windows, Linux and macOS powered by Mihomo.** It runs solely on the user’s computer, at their request, and provides local proxy, system proxy or TUN modes. It includes no servers, does not encrypt or tunnel traffic by itself, and grants no access to any service. The code and builds are provided as is. You are responsible for using them in accordance with the laws of your country and the terms of your network provider. The authors do not encourage any violation of these rules and accept no liability for any use.
 
@@ -20,7 +20,9 @@
 
 - One-click connection with separate Proxy, System and TUN modes.
 - A setup wizard on first launch: core settings, subscription, capture mode and route.
-- Direct, Auto and Manual routing, or your own rules.
+- Choose DIRECT, AUTO, a group or one node. Routing rules stay in effect when the selected exit changes.
+- Search nodes by country, name or protocol, filter by subscription, sort by latency and save favorites.
+- Inspect process destinations in Traffic and draft a process rule. Save it in Routing to apply the change.
 - Subscriptions, individual links, WireGuard and AmneziaWG files, and custom nodes.
   Node edits survive subscription refreshes.
 - Groups and routing rules editable as forms or YAML, with presets and rollback.

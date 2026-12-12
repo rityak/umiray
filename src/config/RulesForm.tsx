@@ -1,6 +1,16 @@
 import { CornerDownRight, Plus } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { Button, Card, ChipGroup, Divider, EmptyState, SegmentedControl, Text } from "rootik";
+import {
+  Button,
+  Divider,
+  EmptyState,
+  SegmentedControl,
+  Surface,
+  Tab,
+  TabList,
+  Tabs,
+  Text,
+} from "rootik";
 import * as api from "../api";
 import { chosen } from "../connection/exits";
 import { groupName } from "../connection/groups";
@@ -18,6 +28,10 @@ import TargetPicker from "./TargetPicker";
 type Page = "route" | "custom";
 
 type Props = {
+  onRuleConsumed: (rule: null) => void;
+  processRule?: { name: string; target: string } | null;
+  /// Incrementing signal from the page header's "+ Rule" button.
+  addRuleSignal?: number;
   /// Черновик документа — тот же, что открыт в коде (D-074).
   text: string;
   onDraft: (text: string) => void;
@@ -66,7 +80,16 @@ function unique(items: string[]): string[] {
  * назначений сверху **фильтруют**, а не перекладывают: номера остаются общими для всего
  * списка, и по ним видно, что выше и что ниже спрятанного.
  */
-export default function RulesForm({ text, onDraft, onMessage, onPending, running }: Props) {
+export default function RulesForm({
+  processRule,
+  onRuleConsumed,
+  addRuleSignal = 0,
+  text,
+  onDraft,
+  onMessage,
+  onPending,
+  running,
+}: Props) {
   const [routing, setRouting] = useState<api.Routing>(() =>
     kept?.text === text ? kept.routing : EMPTY,
   );
@@ -85,6 +108,8 @@ export default function RulesForm({ text, onDraft, onMessage, onPending, running
   /// Downloaded rule sets by name — what a hand-written `RULE-SET` rule can point at (D-157).
   const [lists, setLists] = useCached<string[]>("rules.lists", []);
   const [page, setPage] = useCached<Page>("rules.page", "route");
+  const pendingRule = processRule;
+  const [parsed, setParsed] = useState<string | null>(null);
   const [filter, setFilter] = useState("all");
   const [refused, setRefused] = useState<string | null>(null);
   const [expanded, setExpanded] = useState<number | null>(null);
@@ -139,6 +164,7 @@ export default function RulesForm({ text, onDraft, onMessage, onPending, running
         if (!alive || current !== revision.current) return;
         setRefused(null);
         setRouting(parsed);
+        setParsed(text);
       },
       (e) => alive && current === revision.current && setRefused(api.asAppError(e).message),
     );
@@ -177,15 +203,47 @@ export default function RulesForm({ text, onDraft, onMessage, onPending, running
     [onDraft, onMessage, onPending],
   );
 
+  useEffect(() => {
+    if (!pendingRule || parsed !== text || refused !== null) return;
+    onRuleConsumed(null);
+    setPage("custom");
+    setExpanded(0);
+    commit({
+      ...routing,
+      rules: [
+        {
+          kind: "PROCESS-NAME",
+          values: [pendingRule.name],
+          target: pendingRule.target,
+          options: [],
+        },
+        ...routing.rules,
+      ],
+    });
+  }, [pendingRule, parsed, text, refused, commit, routing, onRuleConsumed]);
+
+  const lastAddSignal = useRef(addRuleSignal);
+  useEffect(() => {
+    if (addRuleSignal === lastAddSignal.current) return;
+    if (parsed !== text || refused !== null) return;
+    lastAddSignal.current = addRuleSignal;
+    setPage("custom");
+    setFilter("all");
+    setExpanded(0);
+    commit({
+      ...routing,
+      rules: [{ kind: KINDS[0], values: [], target: TARGETS[0], options: [] }, ...routing.rules],
+    });
+  }, [addRuleSignal, parsed, text, refused, commit, routing]);
+
   if (refused !== null) {
     return (
-      <Card>
+      <Surface material="surface" border radius="sm" padding="sm" className={"um-panel"}>
         <EmptyState
-          tone="warn"
           title={t("This document can only be edited as code")}
-          hint={`${refused} ${t("Open Code to edit the document without losing anything.")}`}
+          description={`${refused} ${t("Open Code to edit the document without losing anything.")}`}
         />
-      </Card>
+      </Surface>
     );
   }
 
@@ -224,22 +282,21 @@ export default function RulesForm({ text, onDraft, onMessage, onPending, running
   const fallback = lost(routing.fallback) ? lostLook() : targetLook(routing.fallback, nodes);
 
   return (
-    <div className="flex flex-col gap-3">
-      <SegmentedControl
-        aria-label={t("Routing page")}
-        fill
-        options={[
-          { value: "route", label: t("Route"), hint: t("rule sets, ready-made sets and MATCH") },
-          {
-            value: "custom",
-            label: t("Custom rules"),
-            hint: t("{n} above everything else", { n: routing.rules.length }),
-          },
-        ]}
-        value={page}
-        onChange={(next) => setPage(next as Page)}
-      />
-
+    <div className="flex flex-col gap-4">
+      <Tabs value={page} onValueChange={(next) => setPage(next as Page)} variant="line">
+        <TabList bordered>
+          <Tab value="route" title={t("rule sets, ready-made sets and MATCH")}>
+            {t("Route")}
+          </Tab>
+          <Tab
+            value="custom"
+            badge={routing.rules.length}
+            title={t("{n} above everything else", { n: routing.rules.length })}
+          >
+            {t("Custom rules")}
+          </Tab>
+        </TabList>
+      </Tabs>
       {page === "route" ? (
         <>
           <RuleSets
@@ -260,49 +317,73 @@ export default function RulesForm({ text, onDraft, onMessage, onPending, running
           />
 
           {/* Build-in — то, что клиент ставит сам (D-158): дно маршрута и базы ядра. */}
-          <Divider label={t("build-in — what the client adds itself")} />
+          <div className="flex items-center gap-3">
+            <Text size="xs" tone="muted">
+              {t("build-in — what the client adds itself")}
+            </Text>
+            <Divider className="min-w-0 flex-1" />
+          </div>
           {/* MATCH — дно списка, а не его строка: не двигается и не удаляется. */}
-          <Card
-            padding="sm"
-            iconTone={fallback.tone}
-            icon={<CornerDownRight />}
-            title="MATCH"
-            description={
-              routing.fallback === "umiray" && exit !== null
-                ? t("everything not matched above · now {exit}", { exit: groupName(exit) })
-                : t("everything not matched above")
-            }
-            actions={
-              <div className="w-[230px]">
-                <TargetPicker
-                  value={routing.fallback}
-                  groups={targets}
-                  nodes={nodes}
-                  lost={lost}
-                  label={t("Where to send everything else")}
-                  onChange={(fallback) => commit({ ...routing, fallback })}
-                />
+          <Surface padding="sm" material="surface" border radius="sm" className={"um-panel"}>
+            <div className="flex min-w-0 flex-wrap items-center justify-between gap-3">
+              <div className="min-w-0">
+                {
+                  <div className="flex min-w-0 items-center gap-2">
+                    <span className="flex shrink-0 items-center gap-2">
+                      {<CornerDownRight className="um-tone" data-tone={fallback.tone} />}
+                    </span>
+                    <div className="min-w-0">
+                      <span className="font-semibold">{"MATCH"}</span>
+                      <Text as="div" tone="muted" size="xs">
+                        {routing.fallback === "umiray" && exit !== null
+                          ? t("everything not matched above · now {exit}", {
+                              exit: groupName(exit),
+                            })
+                          : t("everything not matched above")}
+                      </Text>
+                    </div>
+                  </div>
+                }
               </div>
-            }
-          />
+              <div className="flex shrink-0 flex-wrap items-center gap-2">
+                {
+                  <div className="w-[230px]">
+                    <TargetPicker
+                      value={routing.fallback}
+                      groups={targets}
+                      nodes={nodes}
+                      lost={lost}
+                      label={t("Where to send everything else")}
+                      onChange={(fallback) => commit({ ...routing, fallback })}
+                    />
+                  </div>
+                }
+              </div>
+            </div>
+            <div className="um-panel-body" />
+          </Surface>
           {/* Базы ядра — не строка маршрута: отдельно от build-in, последними. */}
-          <Divider label={t("core databases")} />
+          <div className="flex items-center gap-3">
+            <Text size="xs" tone="muted">
+              {t("core databases")}
+            </Text>
+            <Divider className="min-w-0 flex-1" />
+          </div>
           <GeoBases running={running} onMessage={onMessage} />
         </>
       ) : (
         <>
           <div className="flex flex-wrap items-center gap-2">
-            <ChipGroup
-              single
+            <SegmentedControl
               size="sm"
               aria-label={t("Filter rules by target")}
-              value={[filter]}
-              onChange={(next) => setFilter(next[0] ?? "all")}
+              value={filter}
+              onValueChange={(next) => setFilter(next)}
               options={[
-                { value: "all", label: t("All"), count: routing.rules.length },
+                { value: "all", label: `${t("All")} ${routing.rules.length}` },
                 ...seen.map((id) => ({
                   value: id,
-                  label: groupName(id),
+                  label: `${groupName(id)} ${routing.rules.filter((rule) => rule.target === id).length}`,
                   icon: (() => {
                     const { Icon } = lost(id) ? lostLook() : targetLook(id, nodes);
                     return <Icon />;
@@ -323,7 +404,6 @@ export default function RulesForm({ text, onDraft, onMessage, onPending, running
 
           {shown.map((row) => (
             <RuleRow
-              // Ключ по месту: правила не имеют своего имени, а перестановка меняет место.
               key={row.index}
               rule={row.rule}
               no={row.index + 1}
@@ -357,15 +437,13 @@ export default function RulesForm({ text, onDraft, onMessage, onPending, running
 
           {routing.rules.length === 0 && (
             <EmptyState
-              size="sm"
               title={t("No custom rules")}
-              hint={t("Everything goes by the route: rule sets, ready-made sets and MATCH.")}
+              description={t("Everything goes by the route: rule sets, ready-made sets and MATCH.")}
             />
           )}
 
           <Button
             className="self-start"
-            icon={<Plus />}
             onClick={() => {
               setFilter("all");
               setExpanded(routing.rules.length);
@@ -377,6 +455,7 @@ export default function RulesForm({ text, onDraft, onMessage, onPending, running
                 ],
               });
             }}
+            leadingIcon={<Plus />}
           >
             {t("Rule")}
           </Button>

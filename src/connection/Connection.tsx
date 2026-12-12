@@ -1,26 +1,55 @@
-import { Eye, EyeOff, Gauge, RefreshCw, Server } from "lucide-react";
+import { ArrowLeft, Eye, EyeOff, Gauge, RefreshCw, Server } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Button, Callout, Card, confirm, EmptyState, IconButton } from "rootik";
+import {
+  Badge,
+  Button,
+  CopyButton,
+  EmptyState,
+  HeroBand,
+  IconButton,
+  MotionLayer,
+  PowerButton,
+  type PowerState,
+  SegmentedControl,
+  SlashFilter,
+  Sparkline,
+  Tab,
+  TabList,
+  Tabs,
+  Text,
+} from "rootik";
 import * as api from "../api";
 import type { Drafts } from "../config/draft";
+import { available } from "../features";
 import { useCached } from "../hooks/useCached";
 import { unchanged, usePoll } from "../hooks/usePoll";
 import { useLive } from "../hooks/useTraffic";
-import { t } from "../i18n";
+import { t, tk } from "../i18n";
 import { failure, type Message, notice } from "../shell/Banner";
+import Flag from "../shell/Flag";
+import Uptime from "../shell/Uptime";
 import AddMenu, { type AddKind } from "../sources/AddMenu";
 import SourceDialog from "../sources/SourceDialog";
 import SourceList from "../sources/SourceList";
-import ConnectionPath from "./ConnectionPath";
+import AutoEditor from "./AutoEditor";
+import { MODES } from "./ConnectionPath";
 import { choice, chosen } from "./exits";
 import GroupsView from "./GroupsView";
-import { groupName } from "./groups";
+import { groupName, plainName } from "./groups";
+import { delayTone } from "./NodeDelay";
 import NodeEditor from "./NodeEditor";
 import NodesView from "./NodesView";
-import PanelSwitch, { type Panel } from "./PanelSwitch";
-import Speed from "./Speed";
+import { smooth } from "./rate";
+
+type SubTab = "nodes" | "groups" | "sources";
 
 type Props = {
+  savedGroups?: string;
+  groupEditor: boolean;
+  onEditGroup: (name?: string) => void;
+  onCreateGroup: () => void;
+  onCloseGroupEditor: () => void;
+  groupEditorContent: React.ReactNode;
   status: api.Status;
   mode: api.Choice;
   busy: boolean;
@@ -28,35 +57,45 @@ type Props = {
   onMode: (mode: api.Choice) => void;
   onPower: () => void;
   sources: api.Source[];
-  /// Режим «на людях»: адреса и имена подписок закрыты точками (D-127).
   hidden: boolean;
   onHidden: () => void;
-  /// Статус после смены направления приходит сразу — ждать ближайшего опроса значит
-  /// полторы секунды показывать прошлое.
   onStatus: (status: api.Status) => void;
   onAdd: (kind: AddKind) => void;
   onMessage: (message: Message) => void;
-  /// Вид «Источники» (D-160): расписание, черновики сырья и перечитать после правки.
   schedule: api.Refresh;
   drafts: Drafts;
   onDraft: (id: string, text: string) => void;
   onDisk: (id: string, text: string) => void;
   onSourcesChanged: () => Promise<void>;
-  /// Значки групп (D-172) — вид окна, хранятся в настройках.
   icons: Record<string, string>;
   onIcons: (icons: Record<string, string>) => void;
-  /// «Создать» во вкладке «Группы»: новая группа — в разделе «Группы».
-  onCreateGroup: () => void;
 };
 
+const WAITING: Record<api.Direction, string> = {
+  direct: tk("Direct, without proxy"),
+  auto: tk("spread across working nodes"),
+  manual: tk("select a node from the list"),
+};
+
+const perSecond = (value: number) => t("{rate}/s", { rate: api.formatBytes(value) });
+
+function heroHeadline(status: api.Status, powering: boolean, stopping: boolean): string {
+  if (powering) return stopping ? t("Disconnecting…") : t("Connecting…");
+  if (!status.corePresent) return t("Core missing");
+  return status.running ? t("Connected") : t("Disconnected");
+}
+
 /**
- * Главный раздел: слева управление и нагрузка, справа узлы, группы и источники (D-141,
- * D-142, D-172).
- *
- * Выбор набора отсюда ушёл (D-075): три направления из четырёх собирает клиент целиком,
- * и набор к ним отношения не имеет. Он живёт там, где правится, — в «Маршрутизации».
+ * Primary minimalist «Сеть» screen (Variant A): seamless HeroBand on top,
+ * inline Tabs (Узлы / Группы / Источники) + quiet search & actions directly beneath.
  */
 export default function Connection({
+  savedGroups,
+  groupEditor,
+  onEditGroup,
+  onCreateGroup,
+  onCloseGroupEditor,
+  groupEditorContent,
   status,
   mode,
   busy: appBusy,
@@ -76,45 +115,28 @@ export default function Connection({
   onSourcesChanged,
   icons,
   onIcons,
-  onCreateGroup,
 }: Props) {
+  const [subtab, setSubtab] = useCached<SubTab>("network.subtab", "nodes");
+  const [query, filter] = useCached("directory.query", "");
   const [nodes, setNodes] = useCached<api.Node[]>("connection.nodes", []);
-  /// Что справа: узлы, группы или источники (D-160, D-172). Помним на сессию (D-079).
-  const [panel, setPanel] = useCached<Panel>("connection.panel", "nodes");
-  /// Выход от выбранного до узла: `["AUTO", "Poland 1"]` (D-145). Первое звено — что
-  /// выбрано, последнее — через кого трафик уходит на самом деле.
   const [route, setRoute] = useCached<string[]>("connection.route", []);
   const [direction, setDirection] = useCached<api.Direction>("connection.direction", "direct");
-  /// Узел или группа Manual и цель `MATCH` мимо выбора (D-166, D-172) — из того же снимка.
   const [node, setNode] = useCached<string | null>("connection.node", null);
   const [fallback, setFallback] = useCached<string | null>("connection.fallback", null);
-  /// Группы клиента с составом и кого нет в AUTO (D-172).
   const [built, setBuilt] = useCached<api.BuiltGroup[]>("connection.built", []);
   const [exclude, setExclude] = useCached<api.Exclude>("connection.exclude", {
     sources: [],
     nodes: [],
   });
-  /// Свои группы из документа «Группы» — для вкладки и её счётчика.
   const [user, setUser] = useCached<api.Group[]>("connection.groups", []);
-  /// Чем меряем задержку (D-069). Спрашиваем опросом, а не помним: способ правится
-  /// в другом разделе, и вернуться оттуда с устаревшей подсказкой нельзя.
   const [ping, setPing] = useCached<api.PingMethod>("connection.ping", "tcp");
   const [measuring, setMeasuring] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
-  /// Правый щелчок по узлу — правка (D-114); карандаш источника — его название (D-172).
   const [editing, setEditing] = useState<string | null>(null);
   const [renaming, setRenaming] = useState<api.Source | null>(null);
-  /// Трафик — из хранилища, которое наполняет опрос `App` (D-076): история графика
-  /// переживает уход в другой раздел, а перерисовывается от неё только этот.
+  const [autoDraft, setAutoDraft] = useCached<api.Exclude | null>("connection.auto.draft", null);
   const live = useLive();
 
-  /// Спрашиваем всегда, пока раздел открыт, а не только при живом ядре: на остановленном
-  /// узлы читаются с диска, и список серверов должен быть виден до подключения.
-  ///
-  /// Направление тоже спрашиваем у бэкенда, а не помним сами: выбранный узел мог исчезнуть
-  /// после обновления подписки, и тогда оттуда честно придёт `auto` вместо `manual` (D-056).
-  /// Всё одним вызовом (D-145), а раскладываем по своим состояниям: смена выхода не должна
-  /// перерисовывать список узлов, который не менялся.
   const generation = useRef(0);
   const poll = useCallback(() => {
     const asked = generation.current;
@@ -136,7 +158,6 @@ export default function Connection({
 
   usePoll(poll);
 
-  /// Свои группы — с диска, а не из черновика раздела «Группы»: показываем собранное.
   const readGroups = useCallback(async () => {
     try {
       unchanged(setUser)(await api.groupsParse(await api.configRead("groups")));
@@ -145,12 +166,10 @@ export default function Connection({
     }
   }, [onMessage]);
   useEffect(() => {
+    void savedGroups;
     readGroups();
-  }, [readGroups]);
+  }, [readGroups, savedGroups]);
 
-  /// Показываем выбор сразу, но правду скажет ближайший опрос: источник истины — бэкенд,
-  /// и он же поправит направление, если выбранного узла больше нет. `takeMatch` — заодно
-  /// вернуть выбору `MATCH` набора (D-166).
   const choose = useCallback(
     async (next: api.Direction, picked?: string, takeMatch = false) => {
       generation.current++;
@@ -164,8 +183,10 @@ export default function Connection({
         onStatus(
           await (takeMatch ? api.directionTakeMatch(next, picked) : api.directionSet(next, picked)),
         );
+        return true;
       } catch (e) {
         onMessage(failure(e));
+        return false;
       } finally {
         generation.current++;
         poll();
@@ -174,43 +195,14 @@ export default function Connection({
     [onMessage, onStatus, poll],
   );
 
-  /// DIRECT, AUTO, группа и узел — выходы одного списка (D-166, D-172): выбор ставит
-  /// направление. Пока `MATCH` набора смотрит мимо выбора, выбор спрашивает, заменить ли
-  /// его: молча выбранный узел решал бы только правила в `umiray`.
   const pick = useCallback(
-    // Отдаёт, выбран ли выход: «Подключиться» не включает VPN, если человек передумал.
     async (name: string): Promise<boolean> => {
-      if (fallback === name) return true;
       const next = choice(name);
-      if (fallback === null) {
-        choose(next.direction, next.node);
-        return true;
-      }
-      const replace = await confirm({
-        title: t("Send everything else through {name}?", { name: groupName(name, nodes) }),
-        description: t(
-          "Right now the MATCH rule in Routing sends it to {target}. It will follow the choice here again.",
-          { target: groupName(fallback, nodes) },
-        ),
-        confirmLabel: t("Replace"),
-        cancelLabel: t("Cancel"),
-      });
-      if (replace) choose(next.direction, next.node, true);
-      return replace;
+      return choose(next.direction, next.node, fallback !== null);
     },
-    [choose, fallback, nodes],
+    [choose, fallback],
   );
 
-  /// «Подключиться» у группы: сделать её выходом и, если VPN выключен, включить его.
-  const connect = useCallback(
-    async (name: string) => {
-      if ((await pick(name)) && !status.running) onPower();
-    },
-    [pick, status.running, onPower],
-  );
-
-  /// Замер по просьбе говорит об отказе; сам по себе — молчит: замер через прокси без
-  /// подключения иначе показывал бы баннер на каждом заходе (D-062, D-069).
   const measure = useCallback(
     async (report: boolean) => {
       setMeasuring(true);
@@ -226,7 +218,6 @@ export default function Connection({
     [onMessage, poll],
   );
 
-  /// Все подписки разом, потом заново замер. Упавшая не отменяет остальных — она названа.
   const refresh = async () => {
     setRefreshing(true);
     try {
@@ -244,7 +235,6 @@ export default function Connection({
     await measure(false);
   };
 
-  /// Непомеренный список меряем один раз сами, дальше — только по просьбе.
   const measured = useRef(false);
   useEffect(() => {
     if (measured.current || nodes.length === 0) return;
@@ -262,12 +252,6 @@ export default function Connection({
     }
   };
 
-  // Отмечен выход — DIRECT, AUTO, группа или узел (D-166, D-172), — и на остановленном ядре:
-  // выбор сделан нажатием и помнится через перезапуск (D-039). Цепочка кончается группой,
-  // если у группы нет одного «текущего»: AUTO — это load-balance, и каждое соединение ядро
-  // кладёт на свой узел. Тогда честный ответ — кто везёт трафик сейчас (S-018): самый
-  // загруженный, остальные числом. Только в AUTO: с маршрутизацией через те же узлы идёт
-  // и то, что назначили другие правила.
   const carrying = useMemo(
     () =>
       Object.entries(live.rates)
@@ -280,183 +264,362 @@ export default function Connection({
   const spread =
     direction === "auto" && lead !== null && !nodes.some((item) => item.name === route.at(-1));
   const path = useMemo(() => (spread && lead ? [...route, lead] : route), [spread, lead, route]);
-  // Карточка называет узел, через который трафик уходит на самом деле, — конец цепочки.
   const exit = path.at(-1) ?? null;
-  // `MATCH` набора не в `umiray` — отмечена его цель: выход, группа или узел (D-166).
+  const exitNode = useMemo(() => nodes.find((item) => item.name === exit) ?? null, [nodes, exit]);
   const selected = fallback ?? chosen(direction, node);
-  const groups = built.length + user.length;
+  const groupsCount = built.length + user.length;
 
-  const view =
-    panel === "sources" ? (
-      <SourceList
-        sources={sources}
-        nodes={nodes}
-        hidden={hidden}
-        schedule={schedule}
-        drafts={drafts}
-        onDraft={onDraft}
-        onDisk={onDisk}
-        onChanged={async () => {
-          await onSourcesChanged();
-          poll();
-        }}
-        onAdd={onAdd}
-        onMessage={onMessage}
-      />
-    ) : panel === "groups" ? (
-      <GroupsView
-        nodes={nodes}
-        sources={sources}
-        built={built}
-        user={user}
-        hidden={hidden}
-        rates={live.rates}
-        selected={selected}
-        icons={icons}
-        onIcons={onIcons}
-        onChoose={pick}
-        onConnect={connect}
-        running={status.running}
-        onEdit={setEditing}
-        onCreate={onCreateGroup}
-        onStatus={onStatus}
-        onChanged={() => {
-          readGroups();
-          poll();
-        }}
-        onMessage={onMessage}
-      />
-    ) : (
-      <NodesView
-        nodes={nodes}
-        sources={sources}
-        hidden={hidden}
-        rates={live.rates}
-        selected={selected}
-        auto={built.find((group) => group.name === "AUTO")}
-        exclude={exclude}
-        onChoose={pick}
-        onEdit={setEditing}
-        onRename={setRenaming}
-        onExclude={exclusions}
-      />
+  const wasOn = useRef(status.running);
+  if (!powering) wasOn.current = status.running;
+  const stopping = powering && wasOn.current;
+  const view = api.statusView(status, powering);
+  const powerState: PowerState = powering
+    ? "pending"
+    : status.running
+      ? "on"
+      : view.tone === "error"
+        ? "error"
+        : "off";
+
+  const runningMode = api.runningMode(status);
+  const address = mode !== "tun" ? api.proxyAddress(status) : null;
+  const isLiveRoute =
+    path.length > 0 &&
+    (fallback !== null || (direction !== "direct" && (status.running || direction === "manual")));
+  const more = spread ? carrying.length - 1 : 0;
+
+  const sparkData = useMemo(() => {
+    if (!status.running || live.history.length < 2) return [];
+    return smooth(live.history.map((point) => point.down));
+  }, [status.running, live.history]);
+
+  const heroDescription = (() => {
+    if (!status.corePresent) {
+      return <span>{t("core missing — download it in Settings")}</span>;
+    }
+    if (isLiveRoute) {
+      const hasChain = path.length > 1;
+      return (
+        <span className="inline-flex min-w-0 items-center gap-1.5">
+          {hasChain && (
+            <>
+              <span className="shrink-0 font-medium text-(--rk-fg-secondary)">
+                {groupName(path[0])}
+              </span>
+              <span className="text-(--rk-fg-muted)">→</span>
+            </>
+          )}
+          {exitNode && <Flag country={exitNode.country} />}
+          <span className="truncate font-medium text-(--rk-fg-primary)">
+            {exitNode ? plainName(exitNode.name) : groupName(path[0])}
+            {more > 0 ? ` +${more}` : ""}
+          </span>
+          {exitNode?.kind && (
+            <span className="shrink-0 text-(--rk-fg-muted)">· {exitNode.kind}</span>
+          )}
+          {exitNode && exitNode.delay !== null && (
+            <Badge variant="plain" size="sm" tone={delayTone(exitNode)} className="um-num shrink-0">
+              {api.delayLabel(exitNode)}
+            </Badge>
+          )}
+        </span>
+      );
+    }
+    return (
+      <span className="truncate">
+        {direction === "direct"
+          ? t("Direct, without proxy")
+          : direction === "auto"
+            ? `AUTO · ${t(WAITING.auto)}`
+            : t(WAITING.manual)}
+      </span>
     );
+  })();
+
+  if (groupEditor) {
+    return (
+      <div className="flex min-h-0 flex-1 flex-col">
+        <div className="flex items-center gap-2 border-b border-(--rk-hairline-subtle) px-4 py-2">
+          <Button
+            variant="ghost"
+            size="sm"
+            leadingIcon={<ArrowLeft />}
+            onClick={onCloseGroupEditor}
+          >
+            {t("Groups")}
+          </Button>
+        </div>
+        {groupEditorContent}
+      </div>
+    );
+  }
+
+  const editAuto = () => setAutoDraft(exclude);
 
   return (
-    // Раздел занимает ровно окно между шапкой и dock: слева управление и нагрузка на всю
-    // высоту, справа узлы на всю высоту со своей прокруткой. Страница целиком не едет.
-    // Прокрутка левой колонки — запас на случай баннера сверху, а не обычный вид.
-    <div className="grid min-h-0 flex-1 grid-cols-[340px_minmax(0,1fr)] grid-rows-[minmax(0,1fr)] gap-3">
-      <div className="flex min-h-0 flex-col gap-3 overflow-y-auto">
-        <ConnectionPath
-          status={status}
-          mode={mode}
-          running={api.runningMode(status)}
-          direction={direction}
-          fallback={fallback}
-          route={path}
-          more={spread ? carrying.length - 1 : 0}
-          selected={nodes.find((item) => item.name === exit) ?? null}
-          total={nodes.filter((item) => item.supported).length}
-          hidden={hidden}
-          busy={appBusy}
-          powering={powering}
-          onPower={onPower}
-          onMode={onMode}
-        />
-        <Speed
-          running={status.running}
-          history={live.history}
-          current={live.current}
-          totals={live.totals}
-          connections={live.totals?.connections ?? null}
-        />
-      </div>
-
-      <Card
-        padding="sm"
-        className="h-full min-h-0"
-        title={
-          <PanelSwitch
-            value={panel}
-            onChange={setPanel}
-            nodes={nodes.length}
-            groups={groups}
-            sources={sources.length}
+    <div className="flex min-h-0 flex-1 flex-col">
+      <HeroBand
+        bordered
+        leading={
+          <PowerButton
+            variant="tile"
+            state={powerState}
+            disabled={appBusy && !powering}
+            onClick={onPower}
+            aria-label={status.running ? t("Disconnect") : t("Connect")}
+            labels={{
+              off: t("Connect"),
+              on: t("Disconnect"),
+              pending: stopping ? t("Disconnecting…") : t("Connecting…"),
+              error: t("Connect"),
+            }}
           />
         }
-        actions={
-          <span className="flex items-center gap-1">
-            <IconButton
-              size="sm"
-              variant="ghost"
-              icon={hidden ? <EyeOff /> : <Eye />}
-              active={hidden}
-              label={
-                hidden
-                  ? t("Show addresses and subscription names")
-                  : t("Hide addresses and subscription names")
-              }
-              onClick={onHidden}
-            />
-            <IconButton
-              size="sm"
-              variant="ghost"
-              icon={<RefreshCw />}
-              loading={refreshing}
-              disabled={measuring}
-              label={t("Refresh subscriptions and measure latency again")}
-              onClick={refresh}
-            />
-            <IconButton
-              size="sm"
-              variant="ghost"
-              icon={<Gauge />}
-              loading={measuring}
-              disabled={refreshing || nodes.length === 0}
-              label={t("Check latency: {method}. Change the method in Settings", {
-                method: api.PING_LABEL[ping],
-              })}
-              onClick={() => measure(true)}
-            />
-          </span>
+        title={heroHeadline(status, powering, stopping)}
+        titleMeta={
+          status.running ? <Uptime started={status.started} fallback={t("just now")} /> : undefined
         }
-      >
-        {/* Прокручивается только содержимое вкладки под заголовком. */}
-        <div className="flex h-full min-h-0 flex-col gap-2">
-          {fallback !== null && panel !== "sources" && (
-            <Callout tone="info">
-              {t(
-                "Everything your rules don't catch goes to {target} — set by MATCH in Routing. Pick an exit or a node to send it there instead.",
-                { target: fallback },
+        description={heroDescription}
+        end={
+          <SegmentedControl
+            size="xs"
+            variant="soft"
+            aria-label={t("Capture")}
+            options={MODES.filter(available).map((item) => ({
+              value: item.value,
+              label: item.label,
+              hint: t(item.hint),
+            }))}
+            value={mode}
+            disabled={appBusy}
+            onValueChange={onMode}
+          />
+        }
+        endMeta={
+          runningMode !== null && runningMode !== mode ? (
+            <Badge size="sm" variant="plain" tone="warning">
+              {t("restart pending")}
+            </Badge>
+          ) : (
+            <span className="inline-flex flex-wrap items-center justify-end gap-2.5">
+              {address && (
+                <CopyButton
+                  inline
+                  size="xs"
+                  value={address}
+                  aria-label={t("Copy proxy address")}
+                  copiedLabel={t("Copied")}
+                  errorLabel={t("Copy failed")}
+                  copyingLabel={t("Copying…")}
+                >
+                  {address}
+                </CopyButton>
               )}
-            </Callout>
-          )}
-          <div className="-mx-1 min-h-0 flex-1 overflow-y-auto px-1 pb-1">
-            <div key={panel} className="um-swap">
-              {view}
-            </div>
-            {/* Без узлов выходы одни — это не список: карточка говорит, откуда берутся узлы. */}
-            {nodes.length === 0 && panel === "nodes" && (
-              <EmptyState
-                icon={<Server />}
-                title={t("No nodes")}
-                hint={t("Add a subscription or a link.")}
-                action={
-                  <AddMenu
-                    onPick={onAdd}
-                    trigger={<Button variant="primary">{t("Add source")}</Button>}
+              {status.running && (
+                <span className="inline-flex items-center gap-1.5">
+                  {sparkData.length > 1 && (
+                    <Sparkline
+                      data={sparkData}
+                      width={44}
+                      height={14}
+                      tone="accent"
+                      fill={false}
+                      min={0}
+                    />
+                  )}
+                  <Text size="xs" mono tone="muted" className="um-num">
+                    ↓ {perSecond(live.current.down)}
+                  </Text>
+                </span>
+              )}
+            </span>
+          )
+        }
+      />
+
+      <div className="px-5 pb-1 pt-2">
+        <Tabs
+          value={subtab}
+          onValueChange={(next) => {
+            setAutoDraft(null);
+            setSubtab(next as SubTab);
+          }}
+          variant="line"
+        >
+          <TabList
+            bordered={false}
+            end={
+              <div className="flex items-center gap-1">
+                {subtab === "nodes" && !autoDraft && (
+                  <SlashFilter
+                    variant="subtle"
+                    expandOnFocus
+                    hotkey="/"
+                    aria-label={t("Search nodes")}
+                    placeholder={t("Search...")}
+                    value={query}
+                    onValueChange={filter}
+                    clearLabel={t("Clear")}
                   />
-                }
+                )}
+                <IconButton
+                  size="sm"
+                  variant="ghost"
+                  active={hidden}
+                  onClick={onHidden}
+                  aria-label={
+                    hidden
+                      ? t("Show addresses and subscription names")
+                      : t("Hide addresses and subscription names")
+                  }
+                  title={
+                    hidden
+                      ? t("Show addresses and subscription names")
+                      : t("Hide addresses and subscription names")
+                  }
+                >
+                  {hidden ? <EyeOff /> : <Eye />}
+                </IconButton>
+                {subtab === "sources" && (
+                  <IconButton
+                    size="sm"
+                    variant="ghost"
+                    loading={refreshing}
+                    disabled={measuring}
+                    onClick={refresh}
+                    aria-label={t("Refresh subscriptions and measure latency again")}
+                    title={t("Refresh subscriptions and measure latency again")}
+                  >
+                    <RefreshCw />
+                  </IconButton>
+                )}
+                <IconButton
+                  size="sm"
+                  variant="ghost"
+                  loading={measuring}
+                  disabled={refreshing || nodes.length === 0}
+                  onClick={() => measure(true)}
+                  aria-label={t("Check latency: {method}. Change the method in Settings", {
+                    method: api.PING_LABEL[ping],
+                  })}
+                  title={t("Check latency: {method}. Change the method in Settings", {
+                    method: api.PING_LABEL[ping],
+                  })}
+                >
+                  <Gauge />
+                </IconButton>
+              </div>
+            }
+          >
+            <Tab value="nodes" badge={nodes.length}>
+              {t("Nodes")}
+            </Tab>
+            <Tab value="groups" badge={groupsCount}>
+              {t("Groups")}
+            </Tab>
+            <Tab value="sources" badge={sources.length}>
+              {t("Sources")}
+            </Tab>
+          </TabList>
+        </Tabs>
+      </div>
+
+      <div className="um-scroll flex min-h-0 flex-1 flex-col overflow-y-auto pt-1">
+        <MotionLayer
+          key={autoDraft ? "auto-editor" : subtab}
+          className="flex min-h-0 flex-1 flex-col"
+          animate
+        >
+          {autoDraft ? (
+            <div className="px-5 pb-4">
+              <AutoEditor
+                nodes={nodes}
+                sources={sources}
+                peers={user}
+                built={built}
+                hidden={hidden}
+                draft={autoDraft}
+                update={setAutoDraft}
+                save={exclusions}
               />
-            )}
-          </div>
-        </div>
-      </Card>
+            </div>
+          ) : subtab === "sources" ? (
+            <SourceList
+              sources={sources}
+              nodes={nodes}
+              hidden={hidden}
+              schedule={schedule}
+              drafts={drafts}
+              onDraft={onDraft}
+              onDisk={onDisk}
+              onChanged={async () => {
+                await onSourcesChanged();
+                poll();
+              }}
+              onAdd={onAdd}
+              onMessage={onMessage}
+            />
+          ) : subtab === "groups" ? (
+            <GroupsView
+              onAuto={editAuto}
+              nodes={nodes}
+              sources={sources}
+              built={built}
+              user={user}
+              rates={live.rates}
+              selected={selected}
+              icons={icons}
+              onIcons={onIcons}
+              onChoose={pick}
+              onEdit={setEditing}
+              onEditGroup={onEditGroup}
+              onCreate={onCreateGroup}
+              onStatus={onStatus}
+              onChanged={() => {
+                readGroups();
+                poll();
+              }}
+              onMessage={onMessage}
+            />
+          ) : (
+            <>
+              <NodesView
+                nodes={nodes}
+                sources={sources}
+                built={built}
+                user={user}
+                icons={icons}
+                query={query}
+                onQueryChange={filter}
+                hidden={hidden}
+                rates={live.rates}
+                selected={selected}
+                onChoose={pick}
+                onEdit={setEditing}
+                onRename={setRenaming}
+              />
+              {nodes.length === 0 && (
+                <div className="px-5 py-8">
+                  <EmptyState
+                    icon={<Server />}
+                    title={t("No nodes")}
+                    action={
+                      <AddMenu
+                        onPick={onAdd}
+                        trigger={<Button variant="primary">{t("Add source")}</Button>}
+                      />
+                    }
+                    description={t("Add a subscription or a link.")}
+                  />
+                </div>
+              )}
+            </>
+          )}
+        </MotionLayer>
+      </div>
 
       {editing !== null &&
         (() => {
-          // Из свежего списка: сохранённая правка видна сразу.
           const item = nodes.find((entry) => entry.name === editing);
           return item === undefined ? null : (
             <NodeEditor node={item} onClose={() => setEditing(null)} onChanged={poll} />

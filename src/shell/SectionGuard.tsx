@@ -22,17 +22,15 @@ export default class SectionGuard extends Component<Props, State> {
     const { error } = this.state;
     if (!error) return this.props.children;
     return (
-      <Callout
-        live
-        tone="danger"
-        title={t("This section failed to open")}
-        actions={
-          <Button size="sm" onClick={() => this.setState({ error: null })}>
-            {t("Try again")}
-          </Button>
-        }
-      >
+      <Callout tone="danger" title={t("This section failed to open")}>
         <p className="selectable m-0">{error.message}</p>
+        <div className="flex flex-wrap gap-2">
+          {
+            <Button size="sm" onClick={() => this.setState({ error: null })}>
+              {t("Try again")}
+            </Button>
+          }
+        </div>
       </Callout>
     );
   }

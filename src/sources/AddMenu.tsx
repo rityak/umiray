@@ -23,12 +23,12 @@ export default function AddMenu({ trigger, kinds = ALL, onPick }: Props) {
   if (kinds.length === 1) return cloneElement(trigger, { onClick: () => onPick(kinds[0]) });
   const has = (kind: AddKind) => kinds.includes(kind);
   return (
-    <Menu trigger={trigger} placement="bottom-end">
+    <Menu trigger={(props) => cloneElement(trigger, props)} side="bottom" align="end">
       {has("link") && (
         <MenuItem
           icon={<Rss />}
-          hint={t("https://, vless://, qd://…")}
           onSelect={() => onPick("link")}
+          title={t("https://, vless://, qd://…")}
         >
           {t("Subscription or link")}
         </MenuItem>
@@ -36,8 +36,8 @@ export default function AddMenu({ trigger, kinds = ALL, onPick }: Props) {
       {has("file") && (
         <MenuItem
           icon={<FilePlus2 />}
-          hint={t("WireGuard .conf, OpenVPN .ovpn or usque config.json")}
           onSelect={() => onPick("file")}
+          title={t("WireGuard .conf, OpenVPN .ovpn or usque config.json")}
         >
           {t("From file")}
         </MenuItem>
@@ -45,8 +45,8 @@ export default function AddMenu({ trigger, kinds = ALL, onPick }: Props) {
       {has("node") && (
         <MenuItem
           icon={<SquarePen />}
-          hint={t("A node field by field")}
           onSelect={() => onPick("node")}
+          title={t("A node field by field")}
         >
           {t("Manually")}
         </MenuItem>
@@ -54,8 +54,8 @@ export default function AddMenu({ trigger, kinds = ALL, onPick }: Props) {
       {has("warp") && (
         <MenuItem
           icon={<Cloud />}
-          hint={t("A free node: MASQUE or WireGuard")}
           onSelect={() => onPick("warp")}
+          title={t("A free node: MASQUE or WireGuard")}
         >
           Cloudflare WARP
         </MenuItem>

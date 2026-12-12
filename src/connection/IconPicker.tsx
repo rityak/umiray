@@ -1,6 +1,6 @@
 import { icons, type LucideIcon } from "lucide-react";
 import { useMemo, useState } from "react";
-import { Button, IconButton, Popover, SearchInput, Tabs, Text } from "rootik";
+import { Button, IconButton, Input, Popover, SegmentedControl, Text } from "rootik";
 import { t } from "../i18n";
 import { FLAG_CODES, FlagSvg } from "../shell/Flag";
 import GroupIcon from "./GroupIcon";
@@ -139,33 +139,32 @@ export default function IconPicker({ value, fallback, label, onChange }: Props) 
     <Popover
       open={open}
       onOpenChange={setOpen}
-      trigger={
-        <IconButton
-          size="sm"
-          variant="ghost"
-          icon={<GroupIcon id={value} fallback={fallback} />}
-          label={label}
-        />
-      }
+      trigger={(props) => (
+        <IconButton {...props} size="sm" variant="ghost" aria-label={label}>
+          {<GroupIcon id={value} fallback={fallback} />}
+        </IconButton>
+      )}
     >
       <div className="flex w-80 flex-col gap-2">
-        <Tabs<Tab>
+        <SegmentedControl<Tab>
           size="sm"
-          fill
+          fullWidth
           aria-label={t("Icon kind")}
-          items={[
+          options={[
             { value: "icons", label: t("Icons") },
             { value: "flags", label: t("Flags") },
           ]}
           value={tab}
-          onChange={setTab}
+          onValueChange={setTab}
         />
-        <SearchInput
+        <Input
           size="sm"
           value={query}
           placeholder={tab === "icons" ? t("Search in English: shield, game…") : t("Country")}
           onChange={(event) => setQuery(event.target.value)}
           onClear={() => setQuery("")}
+          type="search"
+          clearable
         />
         <div className="grid max-h-64 grid-cols-8 content-start gap-1 overflow-y-auto">
           {tab === "icons"
@@ -176,10 +175,11 @@ export default function IconPicker({ value, fallback, label, onChange }: Props) 
                     key={name}
                     size="sm"
                     variant={value === `lucide:${name}` ? "primary" : "ghost"}
-                    icon={<Icon />}
-                    label={name}
                     onClick={() => pick(`lucide:${name}`)}
-                  />
+                    aria-label={name}
+                  >
+                    {<Icon />}
+                  </IconButton>
                 );
               })
             : flags.map((flag) => (
@@ -187,10 +187,11 @@ export default function IconPicker({ value, fallback, label, onChange }: Props) 
                   key={flag.code}
                   size="sm"
                   variant={value === `flag:${flag.code.toLowerCase()}` ? "primary" : "ghost"}
-                  icon={<FlagSvg code={flag.code} />}
-                  label={flag.name}
                   onClick={() => pick(`flag:${flag.code.toLowerCase()}`)}
-                />
+                  aria-label={flag.name}
+                >
+                  {<FlagSvg code={flag.code} />}
+                </IconButton>
               ))}
         </div>
         {tab === "icons" && names.length > LIMIT && (
