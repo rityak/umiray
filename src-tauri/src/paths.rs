@@ -150,6 +150,18 @@ impl Paths {
         Paths::root().join("KILLSWITCH.txt")
     }
 
+    /// Режим GPU-ускорения WebKitGTK и WebView2 (`auto` / `on` / `off`). Читается до старта
+    /// Tauri и открытия SQLite, поэтому хранится в отдельном маленьком файле.
+    pub fn gpu_mode() -> PathBuf {
+        Paths::root().join("gpu.mode")
+    }
+
+    /// Маркер самопроверки WebView на старте: создаётся перед показом окна и удаляется
+    /// после первой отрисовки интерфейса. Если остался на диске — прошлый запуск упал.
+    pub fn gpu_probe() -> PathBuf {
+        Paths::root().join("gpu.probe")
+    }
+
     pub fn ensure_root() -> io::Result<()> {
         std::fs::create_dir_all(Paths::root())
     }
@@ -210,6 +222,8 @@ mod tests {
         ("qd", &["core/qd.rs"]),
         ("qd_dir", &["core/qd.rs"]),
         ("killswitch_guide", &["app/killswitch.rs"]),
+        ("gpu_mode", &["system/webview.rs"]),
+        ("gpu_probe", &["system/webview.rs"]),
     ];
     /// Сам каталог данных общий: «убедиться, что он есть» — не знание о чужих данных.
     const SHARED: &[&str] = &["root", "ensure_root"];

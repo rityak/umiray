@@ -10,6 +10,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{AppError, Result};
 
+pub type Delays = HashMap<String, HashMap<String, Vec<u32>>>;
+
 #[derive(Debug, Clone)]
 pub struct Controller {
     address: String,
@@ -241,11 +243,29 @@ impl Controller {
         .map(|_| ())
     }
 
+    /// Померить задержку одиночного узла (например, ручного узла вне провайдера) через API ядра.
+    pub async fn proxy_delay(&self, name: &str, url: &str) -> Option<u32> {
+        #[derive(Deserialize)]
+        struct Delay {
+            delay: u32,
+        }
+        let body = self
+            .get(&format!(
+                "/proxies/{}/delay?url={}&timeout=2500",
+                encode(name),
+                encode(url)
+            ))
+            .await
+            .ok()?;
+        let parsed: Delay = serde_json::from_str(&body).ok()?;
+        (parsed.delay > 0).then_some(parsed.delay)
+    }
+
     /// Что ядро намеряло по каждому узлу, свежее — последним.
     ///
     /// Отдаём историю как есть, без выбора «лучшего»: правило выбора принадлежит замеру
     /// (`app/measure.rs`), а не клиенту HTTP.
-    pub async fn delays(&self) -> Result<std::collections::HashMap<String, Vec<u32>>> {
+    pub async fn delays(&self) -> Result<crate::core::mihomo::controller::Delays> {
         #[derive(Deserialize)]
         struct Entry {
             delay: u32,
@@ -270,11 +290,20 @@ impl Controller {
             .map_err(|e| AppError::network(format!("Ядро ответило неожиданным: {e}")))?;
         Ok(body
             .providers
-            .into_values()
-            .flat_map(|provider| provider.proxies)
-            .map(|proxy| {
-                let history = proxy.history.into_iter().map(|entry| entry.delay).collect();
-                (proxy.name, history)
+            .into_iter()
+            .map(|(source, provider)| {
+                (
+                    source,
+                    provider
+                        .proxies
+                        .into_iter()
+                        .map(|proxy| {
+                            let history =
+                                proxy.history.into_iter().map(|entry| entry.delay).collect();
+                            (proxy.name, history)
+                        })
+                        .collect(),
+                )
             })
             .collect())
     }

@@ -1,4 +1,4 @@
-import { ChevronDown, ChevronUp, Pencil } from "lucide-react";
+import { ChevronDown, ChevronUp, Pencil, Star } from "lucide-react";
 import {
   Badge,
   Editable,
@@ -15,6 +15,7 @@ import { GROUP_KIND, UNKNOWN_KIND } from "../config/kinds";
 import type { NodeSpeed } from "../hooks/useTraffic";
 import { t, tn } from "../i18n";
 import Flag from "../shell/Flag";
+import { useFavorites } from "./favorites";
 import GroupIcon from "./GroupIcon";
 import type { GroupEntry } from "./groups";
 import { load, plainName } from "./groups";
@@ -58,6 +59,7 @@ export default function GroupCard({
   onRename,
   onEdit,
 }: Props) {
+  const { isStarred, toggleNode } = useFavorites();
   const kind = GROUP_KIND[entry.kind] ?? UNKNOWN_KIND;
   const known = new Map(nodes.map((node) => [node.name, node]));
   const inside = entry.members
@@ -166,40 +168,57 @@ export default function GroupCard({
             </div>
           )}
           <List variant="inset">
-            {inside.map((n) => (
-              <ListRow
-                key={n.name}
-                active={selected === n.name}
-                disabled={!n.supported}
-                onSelect={n.supported ? () => onChoose(n.name) : undefined}
-                selectLabel={plainName(n.name)}
-                trailingReveal="hover"
-                leading={<Flag country={n.country} />}
-                title={plainName(n.name)}
-                subtitle={n.kind}
-                meta={
-                  <span className="flex items-center gap-2.5">
-                    {rates[n.name]?.connections > 0 && (
-                      <span className="inline-flex items-center gap-1.5 text-xs text-(--rk-fg-muted) um-num">
-                        <StatusDot tone="success" label={t("Traffic")} />
-                        {rates[n.name].connections}
-                      </span>
-                    )}
-                    <NodeDelay node={n} />
-                  </span>
-                }
-                trailing={
-                  <IconButton
-                    size="sm"
-                    variant="ghost"
-                    aria-label={t("Edit {name}", { name: n.name })}
-                    onClick={() => onEdit(n.name)}
-                  >
-                    <Pencil />
-                  </IconButton>
-                }
-              />
-            ))}
+            {inside.map((n) => {
+              const starred = isStarred(n);
+              return (
+                <ListRow
+                  key={n.name}
+                  active={selected === n.name}
+                  disabled={!n.supported}
+                  onSelect={n.supported ? () => onChoose(n.name) : undefined}
+                  selectLabel={plainName(n.name)}
+                  trailingReveal="hover"
+                  leading={<Flag country={n.country} />}
+                  title={plainName(n.name)}
+                  subtitle={n.kind}
+                  meta={
+                    <span className="flex items-center gap-2.5">
+                      {rates[n.name]?.connections > 0 && (
+                        <span className="inline-flex items-center gap-1.5 text-xs text-(--rk-fg-muted) um-num">
+                          <StatusDot tone="success" label={t("Traffic")} />
+                          {rates[n.name].connections}
+                        </span>
+                      )}
+                      <NodeDelay node={n} />
+                    </span>
+                  }
+                  trailing={
+                    <>
+                      <IconButton
+                        size="sm"
+                        variant="ghost"
+                        className="um-star"
+                        data-rk-keep-visible={starred ? "true" : undefined}
+                        aria-pressed={starred}
+                        active={starred}
+                        aria-label={t("Favorite {name}", { name: n.name })}
+                        onClick={() => toggleNode(n)}
+                      >
+                        <Star fill={starred ? "currentColor" : "none"} />
+                      </IconButton>
+                      <IconButton
+                        size="sm"
+                        variant="ghost"
+                        aria-label={t("Edit {name}", { name: n.name })}
+                        onClick={() => onEdit(n.name)}
+                      >
+                        <Pencil />
+                      </IconButton>
+                    </>
+                  }
+                />
+              );
+            })}
           </List>
           {others.length > 0 && (
             <span className="flex flex-wrap gap-1 px-3">

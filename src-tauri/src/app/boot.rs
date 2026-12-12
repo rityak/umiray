@@ -77,6 +77,16 @@ impl Boot {
         );
         eprintln!("{}: {features}", paths::APP_NAME);
         app.state::<AppState>().note("info", &features);
+        if crate::system::webview::Webview::gpu_fallback_triggered() {
+            let note = "самопроверка WebView: прошлый запуск не завершил отрисовку — GPU-ускорение отключено";
+            eprintln!("{}: {note}", paths::APP_NAME);
+            let state = app.state::<AppState>();
+            state.note("warning", note);
+            let mode = crate::system::webview::GpuMode::Off;
+            if state.settings.update(|s| s.gpu_mode = mode).is_ok() {
+                crate::system::webview::Webview::write_gpu_mode(mode);
+            }
+        }
         for step in STEPS {
             let began = Instant::now();
             let outcome = (step.run)(app);
@@ -176,8 +186,9 @@ const STEPS: &[Step] = &[
 /// запуск» не мигал им по дороге в трей (D-088). Раньше всего остального: шаг, упавший
 /// до этого, оставил бы пользователя вообще без окна.
 fn window(app: &AppHandle) -> Done {
+    let current = app.state::<AppState>().settings.get();
     let shown = !crate::system::taskbar::Taskbar::has_tray()
-        || match app.state::<AppState>().settings.get().launch {
+        || match current.launch {
             settings::Launch::Window => true,
             settings::Launch::Tray => false,
             // Ярлык — окном, вход в систему — в трей (D-129).
@@ -192,7 +203,12 @@ fn window(app: &AppHandle) -> Done {
     if !shown {
         return Ok(());
     }
-    window.show().map_err(|why| why.to_string())
+    crate::system::webview::Webview::arm_gpu_probe(current.gpu_mode);
+    window.show().map_err(|why| why.to_string())?;
+    if current.window_floating {
+        crate::system::niri::on_show();
+    }
+    Ok(())
 }
 
 /// Прибираемся после падения, и ядро — первым: осиротевшее держит порт, а в TUN ещё

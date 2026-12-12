@@ -1,6 +1,6 @@
 import { z } from "zod";
 
-export const PlatformPreview = z.enum(["auto", "windows", "linux", "macos"]);
+export const PlatformPreview = z.enum(["auto", "windows", "linux", "macos", "none"]);
 export type PlatformPreview = z.infer<typeof PlatformPreview>;
 export type WindowPlatform = Exclude<PlatformPreview, "auto">;
 

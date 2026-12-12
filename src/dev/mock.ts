@@ -55,6 +55,8 @@ let settings: api.Settings = {
   setup: !fresh,
   routing: true,
   groupIcons: { Europe: "flag:eu" },
+  windowFloating: false,
+  gpuMode: "auto",
 };
 
 const DEMO_SOURCES: api.Source[] = [
@@ -1005,6 +1007,12 @@ const HANDLERS: Record<string, (args: Args) => unknown> = {
     window.open(String(url), "_blank", "noopener");
     return null;
   },
+  system_webview_ready: () => null,
+  system_environment: () => ({
+    os: linux ? "linux" : "windows",
+    niri: linux && new URLSearchParams(location.search).has("niri"),
+    gpuFallback: false,
+  }),
   qd_call: ({ method, path, body }) =>
     qdCall(String(method), String(path), (body as Record<string, unknown>) ?? null),
   qd_rules_export: () => "C:\\Users\\demo\\rules.qdr",

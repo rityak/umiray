@@ -11,6 +11,7 @@
 //! Модуль отдельный, потому что это разводка, а не состояние: `AppState` о ней не знает
 //! ничего, кроме результата, и цикла между ними не возникает.
 
+use crate::app::engine::{Capture, Engine};
 use crate::core::mihomo::Mihomo;
 use crate::error::{AppError, Result};
 use crate::nodes::ping::Pinger;
@@ -31,21 +32,34 @@ impl Measure {
         method: Method,
         progress: Progress<'_>,
     ) -> Result<Table> {
+        let tun_active = matches!(mihomo.state().capture, Some(Capture::Tun { .. }));
         match method {
-            Method::Icmp | Method::Tcp => own(nodes, mihomo, method).await,
-            Method::Proxy => through_proxy(&nodes.iter().collect::<Vec<_>>(), mihomo).await,
-            Method::ProxyKeepalive => through_tunnel(nodes, mihomo, progress).await,
+            Method::Icmp | Method::Tcp => own(nodes, mihomo, method, tun_active).await,
+            Method::Proxy => {
+                through_proxy(&nodes.iter().collect::<Vec<_>>(), mihomo, !tun_active).await
+            }
+            Method::ProxyKeepalive => through_tunnel(nodes, mihomo, progress, !tun_active).await,
         }
     }
 }
 
-/// Свои способы — ICMP и TCP, — но **не для всех**.
+/// Свои способы — ICMP и TCP, — но **не для всех** и **не поверх активного TUN**.
 ///
-/// У `hysteria2`, `tuic` и `wireguard` TCP-порта нет вовсе: проверка молчит и у живого
-/// узла, и в колонке годами стоял бы прочерк или ICMP до хоста, который про сам туннель
-/// не говорит ничего. Такие узлы меряет ядро — если оно запущено; если нет, им достаётся
-/// прежний фолбэк, и это честнее, чем пустая колонка.
-async fn own(nodes: &[Node], mihomo: &Mihomo, method: Method) -> Result<Table> {
+/// 1. В режиме TUN локальный стек адаптера (`gvisor`/`mixed`/`system`) завершает TCP-рукопожатие
+///    мгновенно на самой машине (0–1 мс), а DNS отдаёт fake-ip `198.18.0.0/15`, поэтому прямой
+///    TCP/ICMP с хоста показывает ложные `0 мс`. Пока поднят TUN, замеряем реальную задержку
+///    силами самого ядра (`through_proxy`).
+/// 2. У `hysteria2`, `tuic` и `wireguard` TCP-порта нет вовсе — их также меряет ядро.
+async fn own(nodes: &[Node], mihomo: &Mihomo, method: Method, tun_active: bool) -> Result<Table> {
+    if tun_active && mihomo.status().running {
+        let refs: Vec<&Node> = nodes.iter().collect();
+        let mut replies = through_proxy(&refs, mihomo, false).await?;
+        for reply in replies.values_mut() {
+            reply.fallback = true;
+        }
+        return Ok(replies);
+    }
+
     let (udp, rest): (Vec<&Node>, Vec<&Node>) =
         nodes.iter().partition(|node| Pinger::udp_only(&node.kind));
     let mut table = Pinger::sweep(unique(&rest), method).await;
@@ -60,7 +74,7 @@ async fn own(nodes: &[Node], mihomo: &Mihomo, method: Method) -> Result<Table> {
 
     // Замер через ядро может не выйти по своим причинам (узел не заведён провайдером,
     // ядро отказало) — тогда остаётся прежний путь, а не пустая колонка.
-    match through_proxy(&udp, mihomo).await {
+    match through_proxy(&udp, mihomo, true).await {
         Ok(measured) => {
             for (address, mut reply) in measured {
                 // Число получено не тем способом, который просили: колонка обязана
@@ -79,7 +93,12 @@ async fn own(nodes: &[Node], mihomo: &Mihomo, method: Method) -> Result<Table> {
 /// Служебная группа одна на всех, поэтому замер **последовательный**: навели на узел,
 /// померили, навели на следующий. Цена замерена в S-016 — 0.2–0.7 с на живой узел
 /// и таймаут на мёртвый, — поэтому каждый результат уходит наружу сразу, а не в конце.
-async fn through_tunnel(nodes: &[Node], mihomo: &Mihomo, progress: Progress<'_>) -> Result<Table> {
+async fn through_tunnel(
+    nodes: &[Node],
+    mihomo: &Mihomo,
+    progress: Progress<'_>,
+    allow_icmp_fallback: bool,
+) -> Result<Table> {
     let Some(port) = mihomo.probe_port() else {
         return Err(AppError::invalid(
             "Замер через прокси идёт через само ядро — сначала подключитесь.",
@@ -112,6 +131,9 @@ async fn through_tunnel(nodes: &[Node], mihomo: &Mihomo, progress: Progress<'_>)
         table.insert(address, reply);
     }
 
+    if !allow_icmp_fallback {
+        return Ok(table);
+    }
     // Кто через туннель не отозвался, тот получает ICMP — как и в обычном «через прокси».
     let missing: Vec<String> = addresses(nodes)
         .into_iter()
@@ -128,53 +150,67 @@ async fn through_tunnel(nodes: &[Node], mihomo: &Mihomo, progress: Progress<'_>)
 /// источник разом и параллельно, поэтому два подхода стоят двух вызовов, а не двух
 /// замеров на узел.
 ///
-/// Потолок: узлы, которые клиент кладёт в конфиг сам (D-063), в провайдерах не лежат
-/// и здесь замера не получат — им достанется фолбэк. Их путь — `GET /proxies/<имя>/delay`,
-/// он для них работает; делать это стоит, когда таких схем станет больше одной.
-async fn through_proxy(nodes: &[&Node], mihomo: &Mihomo) -> Result<Table> {
+/// Ручные узлы вне провайдера проверяем через индивидуальный запрос.
+async fn through_proxy(
+    nodes: &[&Node],
+    mihomo: &Mihomo,
+    allow_icmp_fallback: bool,
+) -> Result<Table> {
     if !mihomo.status().running {
         return Err(AppError::invalid(
             "Замер через прокси идёт через само ядро — сначала подключитесь.",
         ));
     }
 
-    let mut sources: Vec<&str> = nodes.iter().map(|node| node.source.as_str()).collect();
-    sources.sort_unstable();
-    sources.dedup();
+    let mut rounds = std::collections::BTreeMap::new();
+    for node in nodes {
+        rounds.insert(node.source.as_str(), 0usize);
+    }
     for _ in 0..2 {
-        for source in &sources {
-            mihomo.healthcheck(source).await?;
+        for (source, count) in &mut rounds {
+            if mihomo.healthcheck(source).await.is_ok() {
+                *count += 1;
+            }
         }
     }
 
     let history = mihomo.delays().await?;
     let mut table = Table::new();
     for node in nodes {
-        let (Some(address), Some(ms)) = (
-            node.address.as_deref(),
-            history.get(&node.name).and_then(|seen| best_of_two(seen)),
-        ) else {
+        let Some(address) = node.address.as_deref() else {
             continue;
         };
-        table.insert(
-            address.to_string(),
-            ping::Reply {
-                ms,
-                method: Method::Proxy,
-                fallback: false,
-            },
-        );
+        let provider = history.get(&node.source);
+        let ms = match provider.and_then(|entries| entries.get(&node.name)) {
+            Some(seen) => recent_delay(seen, rounds[node.source.as_str()]),
+            None => mihomo.proxy_delay(&node.name).await,
+        };
+        if let Some(ms) = ms {
+            table.insert(
+                address.to_string(),
+                ping::Reply {
+                    ms,
+                    method: Method::Proxy,
+                    fallback: false,
+                },
+            );
+        }
     }
 
-    // Кто через прокси не отозвался, тот получает ICMP: «сервер жив, а через него
-    // не ходит» и «сервера нет вовсе» — разные новости (D-069). Способ передаём тот же,
-    // который просили: прямого замера у него нет, и `sweep` сразу уходит в фолбэк.
-    let missing: Vec<String> = unique(nodes)
-        .into_iter()
-        .filter(|address| !table.contains_key(address))
-        .collect();
-    table.extend(Pinger::sweep(missing, Method::Proxy).await);
+    // Кто через прокси не отозвался, получает ICMP-фолбэк только вне TUN (в TUN fake-ip даст 0 мс).
+    if allow_icmp_fallback {
+        let missing: Vec<String> = unique(nodes)
+            .into_iter()
+            .filter(|address| !table.contains_key(address))
+            .collect();
+        table.extend(Pinger::sweep(missing, Method::Proxy).await);
+    }
     Ok(table)
+}
+
+// После сбоя запроса не выдаём старую историю за свежую проверку.
+fn recent_delay(history: &[u32], rounds: usize) -> Option<u32> {
+    best_of_two(&history[history.len().saturating_sub(rounds)..])
 }
 
 /// Лучшее из двух последних измерений. Ноль у ядра означает «не ответил», а не «мгновенно».
@@ -215,6 +251,13 @@ fn addresses(nodes: &[Node]) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_checks_do_not_reuse_old_delays() {
+        assert_eq!(recent_delay(&[12, 81], 0), None);
+        assert_eq!(recent_delay(&[12, 81], 1), Some(81));
+        assert_eq!(recent_delay(&[12, 0], 1), None);
+    }
 
     /// «Два подхода, лучший из двух» — это правило, а не пожелание: берём именно последние
     /// два замера, потому что перед чтением истории мы прогнали ровно две проверки.

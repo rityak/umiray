@@ -25,6 +25,7 @@ const ru: Record<string, Entry> = {
   "All sources": "Все источники",
   "Search nodes": "Страна, узел или протокол",
   "No active processes found": "Активные процессы не найдены",
+  "Rules for {name}": "Правила для {name}",
   "Block rule": "Правило блокировки",
   "Create rule": "Создать правило",
   "Unknown process": "Процесс не определён",
@@ -1221,6 +1222,20 @@ const ru: Record<string, Entry> = {
   "Route lists": "Списки маршрутов",
   "Default exit": "По умолчанию",
   "Everything else": "Всё остальное",
+  "Hide (tiling)": "Скрыть (тайлинг)",
+  "Floating window": "Плавающее окно",
+  "Switch between floating and tiled layouts immediately.":
+    "Переключает окно между плавающим режимом и тайлингом без перезапуска.",
+  "GPU hardware acceleration": "Аппаратное ускорение",
+  "Applies after restart. Auto switches to software rendering if startup fails.":
+    "После перезапуска. В режиме «Авто» клиент отключит ускорение после сбоя отрисовки при запуске.",
+  "Auto (self-check)": "Авто (самопроверка)",
+  Enabled: "Включено",
+  Disabled: "Отключено",
+  "Startup self-check disabled GPU acceleration":
+    "Самопроверка отключила ускорение GPU при запуске",
+  "The previous launch did not finish rendering, so software rendering was enabled automatically.":
+    "Прошлый запуск не успел отрисовать интерфейс, поэтому программный рендеринг включён автоматически.",
 };
 
 export default ru;

@@ -192,14 +192,31 @@ fn in_tunnel(socket: &mut TcpStream, host: &str, path: &str) -> Option<u32> {
 }
 
 /// Адрес ссылки в адрес сокета. Имя хоста разрешается здесь же — блокирующе, мы и так
-/// в отдельном потоке.
+/// в отдельном потоке. Адреса fake-ip (`198.18.0.0/15`) отбрасываем: пинг к ним меряет
+/// локальный TUN-стек (0–1 мс), а не реальный сервер.
 fn resolve(address: &str) -> Option<SocketAddr> {
-    address.to_socket_addrs().ok()?.next()
+    address
+        .to_socket_addrs()
+        .ok()?
+        .find(|addr| !is_fake_ip(addr.ip()))
+}
+
+pub(crate) fn is_fake_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let [a, b, ..] = v4.octets();
+            a == 198 && (b == 18 || b == 19)
+        }
+        IpAddr::V6(_) => false,
+    }
 }
 
 /// Время установления TCP-соединения. Не «работает ли узел», а «сколько до него»:
 /// разорванное сразу же соединение — это и есть замер.
 fn tcp(target: SocketAddr) -> Option<u32> {
+    if is_fake_ip(target.ip()) {
+        return None;
+    }
     let started = Instant::now();
     TcpStream::connect_timeout(&target, TIMEOUT).ok()?;
     Some(started.elapsed().as_millis() as u32)
@@ -209,6 +226,9 @@ fn tcp(target: SocketAddr) -> Option<u32> {
 /// в отличие от сырого сокета.
 #[cfg(windows)]
 fn icmp(host: IpAddr) -> Option<u32> {
+    if is_fake_ip(host) {
+        return None;
+    }
     use std::ffi::c_void;
     use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
     use windows_sys::Win32::NetworkManagement::IpHelper::{
@@ -256,6 +276,9 @@ fn icmp(host: IpAddr) -> Option<u32> {
 
 #[cfg(target_os = "macos")]
 fn icmp(host: IpAddr) -> Option<u32> {
+    if is_fake_ip(host) {
+        return None;
+    }
     let IpAddr::V4(host) = host else {
         return None;
     };
@@ -348,5 +371,17 @@ mod tests {
                       --- 1.1.1.1 ping statistics ---\n";
         assert_eq!(parse_macos_ping(sample), Some(12));
         assert_eq!(parse_macos_ping("Request timeout for icmp_seq 0"), None);
+    }
+
+    #[test]
+    fn fake_ip_range_is_rejected_for_direct_ping() {
+        use std::net::Ipv4Addr;
+        assert!(is_fake_ip(IpAddr::V4(Ipv4Addr::new(198, 18, 0, 1))));
+        assert!(is_fake_ip(IpAddr::V4(Ipv4Addr::new(198, 19, 255, 254))));
+        assert!(!is_fake_ip(IpAddr::V4(Ipv4Addr::new(198, 17, 255, 255))));
+        assert!(!is_fake_ip(IpAddr::V4(Ipv4Addr::new(198, 20, 0, 1))));
+        assert!(!is_fake_ip(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1))));
+        assert_eq!(resolve("198.18.0.5:443"), None);
+        assert_eq!(tcp(SocketAddr::from(([198, 18, 0, 5], 443))), None);
     }
 }

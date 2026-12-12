@@ -22,6 +22,12 @@
 }
 
 @layer components {
+  .rk-top-bar,
+  .rk-hero-band {
+    -webkit-user-select: none;
+    user-select: none;
+  }
+
   .um-palette-preview {
     background:
       radial-gradient(

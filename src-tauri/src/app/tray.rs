@@ -152,7 +152,15 @@ impl Tray {
 
     pub fn show_with_token<R: Runtime>(app: &AppHandle<R>, token: Option<&str>) {
         if let Some(window) = app.get_webview_window("main") {
+            let hidden = !window.is_visible().unwrap_or(true);
             crate::system::webview::Webview::present(&window, token);
+            if hidden
+                && app
+                    .try_state::<crate::app::state::AppState>()
+                    .is_some_and(|s| s.settings.get().window_floating)
+            {
+                crate::system::niri::on_show();
+            }
         }
     }
 

@@ -33,6 +33,7 @@ pub mod lang;
 pub mod launch;
 pub mod machine;
 pub mod net;
+pub mod niri;
 pub mod pick;
 pub mod process;
 #[cfg(windows)]

@@ -32,8 +32,7 @@ use app::state::AppState;
 use app::tray;
 
 fn main() {
-    system::webview::Webview::prepare();
-    let context = app::boot::Boot::context();
+    let mut context = app::boot::Boot::context();
     // Аварийное снятие kill switch из командной строки (без окна и без копирования бинаря):
     // работает даже если интерфейс/WebView сломались или включён автозапуск.
     if app::leftovers::Leftovers::asked_killswitch_off() {
@@ -63,6 +62,7 @@ fn main() {
         app::leftovers::Leftovers::restore();
         return;
     }
+    system::webview::Webview::prepare(&mut context);
     tauri::Builder::default()
         .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(app::updates::Updates::default())
@@ -90,15 +90,14 @@ fn main() {
             match event {
                 tauri::WindowEvent::CloseRequested { api, .. } => {
                     api.prevent_close();
-                    // Трея нет (GNOME без AppIndicator / чистый Wayland) — спрятанное окно было бы не вернуть.
-                    if system::taskbar::Taskbar::has_tray() {
+                    // Крестик прячет окно, а не выключает VPN (D-046): даже в тайлинге
+                    // клиент продолжает работать в фоне, а повторный запуск вернёт окно.
+                    if system::taskbar::Taskbar::has_tray()
+                        || !system::taskbar::Taskbar::can_minimize()
+                    {
                         let _ = window.hide();
-                    } else if system::taskbar::Taskbar::can_minimize() {
-                        let _ = window.minimize();
                     } else {
-                        // В тайлинговых композиторах Wayland `minimize` ничего не делает: выходим штатно.
-                        window.app_handle().exit(0);
-                        return;
+                        let _ = window.minimize();
                     }
                 }
                 // Свернули или развернули обратно — ниже решится, видно ли страницу.
@@ -205,6 +204,8 @@ fn main() {
             commands::system::system_device,
             commands::system::system_language,
             commands::system::system_features,
+            commands::system::system_webview_ready,
+            commands::system::system_environment,
             commands::system::system_open_github,
             commands::updates::updates_check,
             commands::updates::updates_install,
@@ -226,6 +227,7 @@ fn main() {
             // Гасим ядро сами и снимаем системный прокси. Клетка (D-058) прибила бы его
             // и так, но штатный выход обязан закрывать процесс, а не расстреливать.
             if let tauri::RunEvent::Exit = event {
+                system::webview::Webview::mark_ready();
                 let state = app.state::<AppState>();
                 // Выход приходит на главный поток, а фаза остановки асинхронна (D-101):
                 // ждём её здесь, иначе процесс уйдёт раньше, чем ядро погашено.
