@@ -30,7 +30,6 @@ type Props = {
   /// State of the running engine, in words (D-154): shown quietly when away from Network.
   headline: Headline;
   showStatus: boolean;
-  onStatusClick: () => void;
   /// The engine the sections show. A view switch, not power: the running one keeps running.
   engine: Engine;
   /// Engines on disk. One — no switch: qd shows up once it is downloaded (D-161).
@@ -58,7 +57,6 @@ export default function TitleBar({
   platform,
   headline: view,
   showStatus,
-  onStatusClick,
   engine,
   engines,
   onEngine,
@@ -69,27 +67,28 @@ export default function TitleBar({
   onAdvanced,
 }: Props) {
   const maximized = useMaximized();
-  const controls = (
-    <WindowControls
-      variant={platform === "macos" ? "macos" : platform === "windows" ? "windows" : "minimal"}
-      maximized={maximized}
-      onMinimize={() => appWindow?.minimize()}
-      onMaximize={() => appWindow?.toggleMaximize()}
-      onClose={() => appWindow?.close()}
-      labels={{
-        minimize: t("Minimize"),
-        maximize: t("Maximize"),
-        restore: t("Restore"),
-        close: t("Close window"),
-      }}
-    />
-  );
+  const controls =
+    platform === "none" ? null : (
+      <WindowControls
+        data-tauri-drag-region
+        variant={platform === "macos" ? "macos" : platform === "windows" ? "windows" : "minimal"}
+        maximized={maximized}
+        onMinimize={() => appWindow?.minimize()}
+        onMaximize={() => appWindow?.toggleMaximize()}
+        onClose={() => appWindow?.close()}
+        labels={{
+          minimize: t("Minimize"),
+          maximize: t("Maximize"),
+          restore: t("Restore"),
+          close: t("Close window"),
+        }}
+      />
+    );
 
   return (
     <Bar
       bordered={false}
       data-window-platform={platform}
-      data-tauri-drag-region
       dragRegion
       start={
         <div className="flex min-w-0 items-center gap-2.5" data-tauri-drag-region>
@@ -103,32 +102,31 @@ export default function TitleBar({
             draggable={false}
             data-tauri-drag-region
           />
-          <span
-            className="text-sm font-semibold tracking-tight text-(--rk-fg-primary)"
-            data-tauri-drag-region
-          >
-            umiray
-          </span>
-          {showStatus && (
-            <button
-              type="button"
-              onClick={onStatusClick}
-              className="um-title-status inline-flex min-w-0 items-center gap-1.5 rounded-full px-2.5 py-1 text-xs text-(--rk-fg-secondary) transition-colors hover:bg-(--rk-bg-subtle) hover:text-(--rk-fg-primary)"
-              aria-label={`${view.label}${view.detail ? ` — ${view.detail}` : ""}`}
+          <div className="flex min-w-0 items-baseline gap-4" data-tauri-drag-region>
+            <span
+              className="text-sm font-semibold tracking-tight text-(--rk-fg-primary)"
+              data-tauri-drag-region
             >
-              <StatusDot tone={TONE[view.tone]} pulse={view.tone === "connecting"} />
-              <span className="truncate font-medium">{view.label}</span>
-              {view.detail && (
-                <span className="truncate text-(--rk-fg-muted) max-[640px]:hidden">
-                  · {view.detail}
+              umiray
+            </span>
+            {showStatus && (
+              <span className="pointer-events-none inline-flex min-w-0 items-baseline gap-1.5 text-xs text-(--rk-fg-secondary)">
+                <StatusDot
+                  className="self-center"
+                  tone={TONE[view.tone]}
+                  pulse={view.tone === "connecting"}
+                />
+                <span className="truncate">
+                  <span className="font-medium">{view.label}</span>
+                  {view.detail && <span className="text-(--rk-fg-muted)"> · {view.detail}</span>}
                 </span>
-              )}
-            </button>
-          )}
+              </span>
+            )}
+          </div>
         </div>
       }
       end={
-        <div className="flex items-center gap-1">
+        <div className="flex items-center gap-1" data-tauri-drag-region>
           {engines.length > 1 && (
             <SegmentedControl
               size="xs"
@@ -165,8 +163,11 @@ export default function TitleBar({
               <Terminal />
             </IconButton>
           )}
-          {platform !== "macos" && (
-            <span className="ms-1 inline-flex items-center border-s border-(--rk-hairline-subtle) ps-1">
+          {platform !== "macos" && controls && (
+            <span
+              data-tauri-drag-region
+              className="ms-1 inline-flex items-center border-s border-(--rk-hairline-subtle) ps-1"
+            >
               {controls}
             </span>
           )}

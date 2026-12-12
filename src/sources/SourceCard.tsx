@@ -1,7 +1,8 @@
-import { ChevronDown, ChevronUp, FileCode, RefreshCw, Rss, Trash2, X } from "lucide-react";
+import { ChevronDown, ChevronUp, FileCode, RefreshCw, Rss, Star, Trash2, X } from "lucide-react";
 import { Badge, IconButton, List, ListRow, MotionLayer, Text, useConfirm } from "rootik";
 import type * as api from "../api";
 import { updatedLabel } from "../api";
+import { useFavorites } from "../connection/favorites";
 import { plainName } from "../connection/groups";
 import { t, tn } from "../i18n";
 import Flag from "../shell/Flag";
@@ -58,6 +59,7 @@ export default function SourceCard({
   note,
 }: Props) {
   const { confirm } = useConfirm();
+  const { isStarred, toggleNode } = useFavorites();
   const kinds = protocols(nodes);
   const name = hide(source.name, hidden) ?? "";
   const subtitle =
@@ -164,51 +166,71 @@ export default function SourceCard({
             </Text>
           ) : (
             <List variant="inset">
-              {nodes.map((node) => (
-                <ListRow
-                  key={node.name}
-                  title={hide(plainName(node.name), hidden)}
-                  subtitle={node.kind}
-                  meta={
-                    !node.supported && (
-                      <Badge size="sm" variant="plain" tone="danger">
-                        {t("unsupported")}
-                      </Badge>
-                    )
-                  }
-                  leading={<Flag country={node.country} />}
-                  trailing={
-                    source.records && (
-                      <IconButton
-                        size="sm"
-                        variant="ghost"
-                        className="text-(--rk-danger)"
-                        disabled={busy}
-                        onClick={async () => {
-                          if (
-                            await confirm({
-                              title: t("Delete node «{name}»?", {
-                                name: hide(plainName(node.name), hidden) ?? "",
-                              }),
-                              description: t(
-                                "The node and its saved changes will be removed. This cannot be undone.",
-                              ),
-                              confirmLabel: t("Delete node"),
-                              tone: "danger",
-                            })
-                          )
-                            await onDropNode(node.name);
-                        }}
-                        aria-label={
-                          hidden ? t("Remove node") : t("Remove node {name}", { name: node.name })
-                        }
-                      >
-                        <X />
-                      </IconButton>
-                    )
-                  }
-                />
-              ))}
+              {nodes.map((node) => {
+                const starred = isStarred(node);
+                return (
+                  <ListRow
+                    key={node.name}
+                    trailingReveal="hover"
+                    title={hide(plainName(node.name), hidden)}
+                    subtitle={node.kind}
+                    meta={
+                      !node.supported && (
+                        <Badge size="sm" variant="plain" tone="danger">
+                          {t("unsupported")}
+                        </Badge>
+                      )
+                    }
+                    leading={<Flag country={node.country} />}
+                    trailing={
+                      <>
+                        <IconButton
+                          size="sm"
+                          variant="ghost"
+                          className="um-star"
+                          data-rk-keep-visible={starred ? "true" : undefined}
+                          aria-pressed={starred}
+                          active={starred}
+                          aria-label={t("Favorite {name}", { name: node.name })}
+                          onClick={() => toggleNode(node)}
+                        >
+                          <Star fill={starred ? "currentColor" : "none"} />
+                        </IconButton>
+                        {source.records && (
+                          <IconButton
+                            size="sm"
+                            variant="ghost"
+                            className="text-(--rk-danger)"
+                            disabled={busy}
+                            onClick={async () => {
+                              if (
+                                await confirm({
+                                  title: t("Delete node «{name}»?", {
+                                    name: hide(plainName(node.name), hidden) ?? "",
+                                  }),
+                                  description: t(
+                                    "The node and its saved changes will be removed. This cannot be undone.",
+                                  ),
+                                  confirmLabel: t("Delete node"),
+                                  tone: "danger",
+                                })
+                              )
+                                await onDropNode(node.name);
+                            }}
+                            aria-label={
+                              hidden
+                                ? t("Remove node")
+                                : t("Remove node {name}", { name: node.name })
+                            }
+                          >
+                            <X />
+                          </IconButton>
+                        )}
+                      </>
+                    }
+                  />
+                );
+              })}
             </List>
           )}
         </MotionLayer>

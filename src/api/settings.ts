@@ -24,6 +24,10 @@ export type Refresh = z.infer<typeof Refresh>;
 export const Launch = z.enum(["smart", "window", "tray"]);
 export type Launch = z.infer<typeof Launch>;
 
+/// Режим аппаратного ускорения WebView на Linux и Windows.
+export const GpuMode = z.enum(["auto", "on", "off"]);
+export type GpuMode = z.infer<typeof GpuMode>;
+
 export const Settings = z.object({
   version: z.number(),
   engine: Engine.catch("mihomo"),
@@ -64,6 +68,10 @@ export const Settings = z.object({
   routing: z.boolean(),
   /// Значок группы по имени (D-172): `lucide:globe` или `flag:pl`. Вид окна, не сборки.
   groupIcons: z.record(z.string(), z.string()),
+  /// В niri открывать окно в плавающем слое.
+  windowFloating: z.boolean().optional().default(false),
+  /// Режим аппаратного ускорения WebView на Linux и Windows.
+  gpuMode: GpuMode.optional().default("auto"),
 });
 export type Settings = z.infer<typeof Settings>;
 
@@ -81,6 +89,8 @@ export type SettingsPatch = {
   adminOffer?: boolean;
   setup?: boolean;
   groupIcons?: Record<string, string>;
+  windowFloating?: boolean;
+  gpuMode?: GpuMode;
 };
 
 /// Готовые варианты для выпадающего списка. «Своё» — не пресет, его считает форма.

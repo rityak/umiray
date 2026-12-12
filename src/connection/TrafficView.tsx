@@ -1,12 +1,13 @@
-import { AppWindow, ChevronDown, ChevronRight, Server } from "lucide-react";
+import { AppWindow, ChevronDown, ChevronRight, Ellipsis, Server } from "lucide-react";
 import { Fragment, useCallback, useEffect, useMemo, useState } from "react";
 import {
   AreaChart,
-  Button,
   EmptyState,
   IconButton,
   List,
   ListRow,
+  Menu,
+  MenuItem,
   SettingsGroup,
   SlashFilter,
   StatStrip,
@@ -84,6 +85,26 @@ function MonitorProcessIcon({ name, path }: { name: string; path?: string | null
     <span className="flex h-5.5 w-5.5 shrink-0 items-center justify-center rounded-md bg-(--rk-bg-recessed) text-(--rk-fg-muted)">
       <AppWindow size={14} aria-hidden="true" />
     </span>
+  );
+}
+
+function TrafficTotals({ down, up }: { down: number; up: number }) {
+  return (
+    <Text
+      size="xs"
+      mono
+      tone="muted"
+      className="um-num inline-grid grid-cols-[10ch_10ch] gap-3 text-right whitespace-nowrap"
+    >
+      <span className="flex justify-between">
+        <span>↓</span>
+        {api.formatBytes(down)}
+      </span>
+      <span className="flex justify-between">
+        <span>↑</span>
+        {api.formatBytes(up)}
+      </span>
+    </Text>
   );
 }
 
@@ -168,7 +189,9 @@ export default function TrafficView({ live, running, hidden, onRule }: Props) {
       <Surface material="raised" radius="lg" padding="md" className="flex flex-col gap-3">
         <StatStrip items={stats} layout="stacked" />
         {running && live.history.length > 1 ? (
+          // TODO(rootik #97): smooth() already filters the data. A second easing flattens every sample.
           <AreaChart
+            curve="linear"
             label={t("Speed over the last 90 seconds")}
             height={110}
             showLegend={false}
@@ -228,9 +251,11 @@ export default function TrafficView({ live, running, hidden, onRule }: Props) {
                         <StatusDot tone="success" label={t("Traffic")} />
                         {row.connections}
                       </span>
-                      <Text size="xs" mono tone="muted" className="um-num">
-                        ↓ {api.formatBytes(row.down)} · ↑ {api.formatBytes(row.up)}
-                      </Text>
+                      <TrafficTotals down={row.down} up={row.up} />
+                    </span>
+                  }
+                  trailing={
+                    <span className="flex w-16 justify-end">
                       {row.meta && <NodeDelay node={row.meta} />}
                     </span>
                   }
@@ -264,34 +289,38 @@ export default function TrafficView({ live, running, hidden, onRule }: Props) {
             return (
               <Fragment key={p.name}>
                 <ListRow
-                  trailingReveal="hover"
                   onSelect={expandable ? () => expand(expanded ? null : p.name) : undefined}
                   selectLabel={expandable ? title : undefined}
                   leading={<MonitorProcessIcon name={p.name} path={p.path} />}
                   title={title}
                   subtitle={t("connections {n}", { n: p.connections })}
                   description={!hidden && p.path ? p.path : undefined}
-                  meta={
-                    <Text size="xs" mono tone="muted" className="um-num">
-                      ↓ {api.formatBytes(p.down)} · ↑ {api.formatBytes(p.up)}
-                    </Text>
-                  }
+                  meta={<TrafficTotals down={p.down} up={p.up} />}
                   trailing={
-                    <>
-                      {p.name && !/[,\r\n]/.test(p.name) && (
-                        <>
-                          <Button size="xs" variant="soft" onClick={() => onRule(p.name, "umiray")}>
+                    <span className="flex w-16 items-center justify-between">
+                      {p.name && !/[,\r\n]/.test(p.name) ? (
+                        <Menu
+                          align="end"
+                          trigger={(props) => (
+                            <IconButton
+                              {...props}
+                              size="sm"
+                              variant="ghost"
+                              aria-label={t("Rules for {name}", { name: title })}
+                            >
+                              <Ellipsis />
+                            </IconButton>
+                          )}
+                        >
+                          <MenuItem onSelect={() => onRule(p.name, "umiray")}>
                             {t("Create rule")}
-                          </Button>
-                          <Button
-                            size="xs"
-                            tone="danger"
-                            variant="soft"
-                            onClick={() => onRule(p.name, "REJECT")}
-                          >
+                          </MenuItem>
+                          <MenuItem onSelect={() => onRule(p.name, "REJECT")}>
                             {t("Block rule")}
-                          </Button>
-                        </>
+                          </MenuItem>
+                        </Menu>
+                      ) : (
+                        <span />
                       )}
                       {expandable && (
                         <IconButton
@@ -305,7 +334,7 @@ export default function TrafficView({ live, running, hidden, onRule }: Props) {
                           {expanded ? <ChevronDown /> : <ChevronRight />}
                         </IconButton>
                       )}
-                    </>
+                    </span>
                   }
                 />
                 {expanded &&

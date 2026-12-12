@@ -1,5 +1,5 @@
 import { Pencil, SlidersHorizontal, Star } from "lucide-react";
-import { useCallback, useMemo, useState } from "react";
+import { useMemo } from "react";
 import { Button, EmptyState, IconButton, List, Popover, Select } from "rootik";
 import type { Node, Source } from "../api";
 import { useCached } from "../hooks/useCached";
@@ -7,19 +7,8 @@ import type { NodeSpeed } from "../hooks/useTraffic";
 import { t } from "../i18n";
 import { hide } from "../shell/secret";
 import DirectoryRow from "./DirectoryRow";
+import { nodeIdentity, useFavorites } from "./favorites";
 import { nodeSearchIndex } from "./groups";
-
-const key = "umiray:favorites:v1";
-const identity = (node: Node) => JSON.stringify([node.source, node.name]);
-function favorites(): Set<string> {
-  try {
-    const saved: unknown = JSON.parse(localStorage.getItem(key) ?? "[]");
-    if (Array.isArray(saved)) return new Set(saved.filter((value) => typeof value === "string"));
-  } catch {
-    return new Set();
-  }
-  return new Set();
-}
 
 type Props = {
   nodes: Node[];
@@ -48,7 +37,7 @@ export default function NodeDirectory({
   onRename,
   headerEnd,
 }: Props) {
-  const [stars, setStars] = useState(favorites);
+  const { stars, toggleId: toggle } = useFavorites();
   const [only, limit] = useCached("directory.starred", false);
   const [order, sort] = useCached("directory.order", "default");
   const [sourceId, scope] = useCached("directory.source", "");
@@ -63,7 +52,7 @@ export default function NodeDirectory({
     const entries = nodes.filter(
       (n) =>
         (!source || source.id === n.source) &&
-        (!only || stars.has(identity(n))) &&
+        (!only || stars.has(nodeIdentity(n))) &&
         (!term || searchable.get(n)?.includes(term)),
     );
     if (order === "latency") entries.sort((a, b) => (a.delay ?? Infinity) - (b.delay ?? Infinity));
@@ -74,20 +63,6 @@ export default function NodeDirectory({
       );
     return entries;
   }, [nodes, source, query, order, stars, only, searchable]);
-
-  const toggle = useCallback(
-    (id: string) => {
-      const next = new Set(stars);
-      if (!next.delete(id)) next.add(id);
-      setStars(next);
-      try {
-        localStorage.setItem(key, JSON.stringify([...next]));
-      } catch {
-        /* Storage may be disabled in the webview. */
-      }
-    },
-    [stars],
-  );
 
   const hasFilter = Boolean(source || only || order !== "default");
 
@@ -180,7 +155,7 @@ export default function NodeDirectory({
       <div className="um-directory px-3 pb-3" key={JSON.stringify([order, sourceId, only])}>
         <List variant="inset">
           {rows.map((n) => {
-            const id = identity(n);
+            const id = nodeIdentity(n);
             const starred = stars.has(id);
             const active = n.name === selected;
             const rate = rates[n.name];

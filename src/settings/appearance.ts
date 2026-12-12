@@ -38,7 +38,7 @@ export const Appearance = z.object({
   /// High-contrast background: pure black in dark mode, pure white in light mode.
   /// Kept as `pureBlack` for seamless migration of existing saved preferences.
   pureBlack: z.boolean().default(false),
-  windowStyle: z.enum(["auto", "windows", "macos", "linux"]).default("auto"),
+  windowStyle: z.enum(["auto", "windows", "macos", "linux", "none"]).default("auto"),
   developerMode: z.boolean().default(false),
   accent: color.optional(),
   palette: ImagePalette.optional(),

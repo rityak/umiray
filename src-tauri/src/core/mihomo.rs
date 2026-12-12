@@ -228,8 +228,16 @@ impl Mihomo {
         self.require_controller()?.healthcheck(source).await
     }
 
+    /// Померить задержку одиночного узла вне провайдера через контроллер ядра.
+    pub async fn proxy_delay(&self, name: &str) -> Option<u32> {
+        let controller = self.controller()?;
+        let url = crate::nodes::health::HealthCheck::url()
+            .unwrap_or_else(|_| crate::nodes::health::DEFAULT.to_string());
+        controller.proxy_delay(name, &url).await
+    }
+
     /// Что ядро намеряло по каждому узлу.
-    pub async fn delays(&self) -> Result<std::collections::HashMap<String, Vec<u32>>> {
+    pub async fn delays(&self) -> Result<crate::core::mihomo::controller::Delays> {
         self.require_controller()?.delays().await
     }
 

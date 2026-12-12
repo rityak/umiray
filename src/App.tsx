@@ -62,11 +62,14 @@ export default function App() {
   const { value: appearance, setAmbient } = useAppearance();
   const { confirm } = useConfirm();
   const [previewPlatform, setPreviewPlatform] = useState<PlatformPreview>("auto");
+  const [environment, setEnvironment] = useState<api.SystemEnvironment | null>(null);
+  const preferred =
+    appearance.windowStyle === "none" && !environment?.niri ? "auto" : appearance.windowStyle;
   const platform =
     previewPlatform !== "auto"
       ? previewPlatform
-      : appearance.windowStyle !== "auto"
-        ? appearance.windowStyle
+      : preferred !== "auto"
+        ? preferred
         : detectWindowPlatform(navigator.platform);
   const [message, setMessage] = useState<Message | null>(null);
   const [tab, setTab] = useState<MainTab>("network");
@@ -130,6 +133,28 @@ export default function App() {
     report: setMessage,
     afterReset,
   });
+
+  useEffect(() => {
+    let cancelled = false;
+    let raf1 = 0;
+    let raf2 = 0;
+    raf1 = requestAnimationFrame(() => {
+      raf2 = requestAnimationFrame(() => {
+        if (!cancelled) void api.systemWebviewReady().catch(() => {});
+      });
+    });
+    api
+      .systemEnvironment()
+      .then((env) => {
+        if (!cancelled) setEnvironment(env);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+      cancelAnimationFrame(raf1);
+      cancelAnimationFrame(raf2);
+    };
+  }, []);
 
   const { setInfo: setUpdateInfo } = updates;
   useEffect(() => {
@@ -338,6 +363,7 @@ export default function App() {
         <MinimalSettings
           settings={settings}
           status={status}
+          environment={environment}
           busy={busy}
           updateVersion={updates.info?.version ?? null}
           onOpenUpdate={() => updates.setOpen(true)}
@@ -473,7 +499,6 @@ export default function App() {
             platform={platform}
             headline={header}
             showStatus={tab !== "network" || advancedOpen}
-            onStatusClick={() => navigate("network")}
             engine={viewed}
             engines={status.qdPresent ? ["mihomo", "qd"] : ["mihomo"]}
             onEngine={chooseEngine}

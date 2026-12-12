@@ -23,6 +23,8 @@ const LOADING: api.Settings = {
   setup: true,
   routing: true,
   groupIcons: {},
+  windowFloating: false,
+  gpuMode: "auto",
 };
 
 /// Настройки клиента (D-155): одна команда на все поля (D-037).

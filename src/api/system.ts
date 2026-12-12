@@ -30,3 +30,15 @@ export const systemExport = () => call(z.string().nullable(), "system_export");
 export const systemLanguage = () => call(z.enum(["en", "ru"]), "system_language");
 /// Страница на GitHub в браузере по умолчанию. Другие адреса бэкенд не откроет.
 export const systemOpenGithub = (url: string) => call(done, "system_open_github", { url });
+
+/// Интерфейс отрисовал первый кадр: снимаем маркер самопроверки GPU.
+export const systemWebviewReady = () => call(done, "system_webview_ready");
+
+export const SystemEnvironment = z.object({
+  os: z.enum(["windows", "linux", "macos"]),
+  niri: z.boolean().default(false),
+  gpuFallback: z.boolean(),
+});
+export type SystemEnvironment = z.infer<typeof SystemEnvironment>;
+
+export const systemEnvironment = () => call(SystemEnvironment, "system_environment");

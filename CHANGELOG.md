@@ -3,6 +3,29 @@
 The version comes from `package.json`, is mirrored in `Cargo.toml`, and appears in
 the subscription User-Agent as `umiray/<version>`.
 
+## 1.12.1
+
+### Changes
+
+- Drag the window from the title bar, including the connection status and empty space between controls. Dragging no longer selects text in the header or connection panel.
+- Add or remove favorite servers directly in Groups and Sources. Favorites stay in sync with Nodes.
+- Switch between floating and tiled windows in niri without editing compositor rules. Floating windows open at 1000 × 700 and remain resizable. Window controls can be hidden in niri.
+- Choose automatic, enabled or disabled hardware acceleration on Windows and Linux. Automatic mode switches to software rendering on the next launch if the window fails to finish rendering.
+- Smooth the traffic graph and align upload and download columns across active nodes and processes. Open the process menu to create a routing or blocking rule.
+
+### Fixes
+
+- Measure latency through the core while TUN is active to avoid misleading 0–1 ms results from the local adapter. Keep provider history separate for servers with identical names.
+
+Install from this release's assets:
+- Windows x64: `umiray_1.12.1_x64-setup.exe`
+- Debian, Ubuntu: `umiray_1.12.1_amd64.deb` (`sudo apt install ./umiray_1.12.1_amd64.deb`)
+- Fedora: `umiray-1.12.1-1.x86_64.rpm` (`sudo dnf install ./umiray-1.12.1-1.x86_64.rpm`)
+- Arch: `umiray-bin-1.12.1-1-x86_64.pkg.tar.zst` (`sudo pacman -U ./umiray-bin-1.12.1-1-x86_64.pkg.tar.zst`)
+- macOS (Apple Silicon): `umiray_1.12.1_aarch64.dmg`
+
+Existing installations update from within the client.
+
 ## 1.12.0
 
 ### Changes

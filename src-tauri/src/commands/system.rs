@@ -82,3 +82,15 @@ pub fn system_language() -> crate::system::lang::Lang {
 pub fn system_features() -> Vec<crate::system::features::Feature> {
     crate::system::features::Features::supported()
 }
+
+/// Интерфейс успешно отрисовал первый кадр: снимаем маркер самопроверки GPU.
+#[tauri::command]
+pub fn system_webview_ready() {
+    crate::system::webview::Webview::mark_ready();
+}
+
+/// ОС, сеанс Wayland, композитор и сработала ли самопроверка GPU на этом запуске.
+#[tauri::command]
+pub fn system_environment() -> crate::system::webview::Environment {
+    crate::system::webview::Webview::environment()
+}

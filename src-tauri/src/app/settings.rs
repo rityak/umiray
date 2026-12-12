@@ -12,6 +12,7 @@ use crate::config::direction::Direction;
 use crate::core::EngineId;
 use crate::db::{Db, Table};
 use crate::error::{AppError, Result};
+use crate::system::webview::GpuMode;
 
 /// Версия схемы. Растёт, когда меняется **смысл** существующего поля. Добавление нового поля
 /// с `#[serde(default)]` версию не двигает: старый файл читается как есть.
@@ -177,6 +178,12 @@ pub struct Settings {
     /// он больше не откроется, вызывают его из настроек.
     #[serde(default)]
     pub setup: bool,
+    /// В niri открывать окно в плавающем слое.
+    #[serde(default)]
+    pub window_floating: bool,
+    /// Режим аппаратного ускорения WebView на Linux и Windows (`auto` / `on` / `off`).
+    #[serde(default)]
+    pub gpu_mode: GpuMode,
 }
 
 /// Что меняем в настройках. Ровно одна команда на все опции: с ростом их числа отдельная
@@ -201,6 +208,8 @@ pub struct Patch {
     pub admin_offer: Option<bool>,
     pub setup: Option<bool>,
     pub group_icons: Option<std::collections::BTreeMap<String, String>>,
+    pub window_floating: Option<bool>,
+    pub gpu_mode: Option<GpuMode>,
 }
 
 impl Patch {
@@ -248,6 +257,12 @@ impl Patch {
         if let Some(admin_offer) = self.admin_offer {
             settings.admin_offer = admin_offer;
         }
+        if let Some(floating) = self.window_floating {
+            settings.window_floating = floating;
+        }
+        if let Some(gpu_mode) = self.gpu_mode {
+            settings.gpu_mode = gpu_mode;
+        }
     }
 }
 
@@ -275,6 +290,8 @@ impl Default for Settings {
             engine: EngineId::default(),
             setup: false,
             group_icons: Default::default(),
+            window_floating: false,
+            gpu_mode: GpuMode::Auto,
         }
     }
 }
@@ -398,6 +415,8 @@ mod tests {
             engine: EngineId::Qd,
             setup: true,
             group_icons: [("AUTO".to_string(), "lucide:globe".to_string())].into(),
+            window_floating: true,
+            gpu_mode: GpuMode::Off,
         };
         let json = serde_json::to_string_pretty(&settings).unwrap();
         assert_eq!(decode(&json), settings);
@@ -528,5 +547,30 @@ mod tests {
             Refresh::default(),
             "поле новее файла — берём умолчание"
         );
+    }
+
+    #[test]
+    fn old_window_dimensions_are_ignored_without_losing_preferences() {
+        let mut saved = serde_json::to_value(Settings::default()).unwrap();
+        saved["windowWidth"] = 520.into();
+        saved["windowFloating"] = true.into();
+        let loaded = decode(&saved.to_string());
+        assert!(loaded.window_floating);
+        assert!(serde_json::to_value(loaded)
+            .unwrap()
+            .get("windowWidth")
+            .is_none());
+    }
+
+    #[test]
+    fn floating_and_gpu_mode_are_independent() {
+        let mut settings = Settings::default();
+        for patch in [r#"{"windowFloating":true}"#, r#"{"gpuMode":"off"}"#] {
+            serde_json::from_str::<Patch>(patch)
+                .unwrap()
+                .apply(&mut settings);
+        }
+        assert!(settings.window_floating);
+        assert_eq!(settings.gpu_mode, GpuMode::Off);
     }
 }

@@ -1,6 +1,7 @@
 import { RotateCcw, Terminal, WandSparkles } from "lucide-react";
 import {
   Button,
+  Callout,
   Input,
   NumberInput,
   oklchToSrgb,
@@ -24,6 +25,7 @@ import ImageTheme from "./ImageTheme";
 type Props = {
   settings: api.Settings;
   status: api.Status;
+  environment: api.SystemEnvironment | null;
   busy: boolean;
   updateVersion?: string | null;
   onOpenUpdate: () => void;
@@ -44,6 +46,7 @@ type Props = {
 export default function MinimalSettings({
   settings,
   status,
+  environment,
   busy,
   updateVersion,
   onOpenUpdate,
@@ -57,6 +60,7 @@ export default function MinimalSettings({
 }: Props) {
   const { value, change } = useAppearance();
   const { theme } = useRootikTheme();
+  const niri = environment?.os === "linux" && environment.niri;
   const accent = `#${oklchToSrgb(parseColorToOklch(value.accent ?? theme.tokens.primary))
     .map((channel) => channel.toString(16).padStart(2, "0"))
     .join("")}`;
@@ -134,6 +138,42 @@ export default function MinimalSettings({
                   />
                 }
               />
+            )}
+            {(environment?.os === "windows" || environment?.os === "linux") && (
+              <>
+                <SettingsRow
+                  title={t("GPU hardware acceleration")}
+                  description={t(
+                    "Applies after restart. Auto switches to software rendering if startup fails.",
+                  )}
+                  control={
+                    <SoftSelect
+                      ariaLabel={t("GPU hardware acceleration")}
+                      value={settings.gpuMode}
+                      options={[
+                        { value: "auto", label: t("Auto (self-check)") },
+                        { value: "on", label: t("Enabled") },
+                        { value: "off", label: t("Disabled") },
+                      ]}
+                      onValueChange={(next) =>
+                        onChange({ gpuMode: next === "on" || next === "off" ? next : "auto" })
+                      }
+                    />
+                  }
+                />
+                {environment.gpuFallback && (
+                  <div className="py-2">
+                    <Callout
+                      tone="warning"
+                      title={t("Startup self-check disabled GPU acceleration")}
+                    >
+                      {t(
+                        "The previous launch did not finish rendering, so software rendering was enabled automatically.",
+                      )}
+                    </Callout>
+                  </div>
+                )}
+              </>
             )}
             {updateVersion && (
               <SettingsRow
@@ -246,12 +286,13 @@ export default function MinimalSettings({
               control={
                 <SoftSelect
                   ariaLabel={t("Window controls")}
-                  value={value.windowStyle}
+                  value={value.windowStyle === "none" && !niri ? "auto" : value.windowStyle}
                   options={[
                     { value: "auto", label: t("Automatic") },
                     { value: "windows", label: "Windows" },
                     { value: "macos", label: "macOS" },
                     { value: "linux", label: "Linux" },
+                    ...(niri ? [{ value: "none" as const, label: t("Hide (tiling)") }] : []),
                   ]}
                   onValueChange={(next) =>
                     change({
@@ -291,6 +332,23 @@ export default function MinimalSettings({
               }
             />
           </SettingsGroup>
+
+          {niri && (
+            <SettingsGroup title="niri">
+              <SettingsRow
+                title={t("Floating window")}
+                description={t("Switch between floating and tiled layouts immediately.")}
+                control={
+                  <Switch
+                    aria-label={t("Floating window")}
+                    checked={settings.windowFloating}
+                    disabled={busy}
+                    onCheckedChange={(windowFloating) => onChange({ windowFloating })}
+                  />
+                }
+              />
+            </SettingsGroup>
+          )}
 
           <SettingsGroup title={t("Advanced")}>
             <SettingsRow
