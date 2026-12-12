@@ -3,6 +3,13 @@
 The version comes from `package.json`, is mirrored in `Cargo.toml`, and appears in
 the subscription User-Agent as `umiray/<version>`.
 
+## 1.12.2
+
+### Fixes
+
+- Remove the extra inner border at rounded window corners on Windows.
+- Align custom routing rules and their editors with the route lists and default exit.
+
 ## 1.12.1
 
 ### Changes

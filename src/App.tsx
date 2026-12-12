@@ -63,14 +63,12 @@ export default function App() {
   const { confirm } = useConfirm();
   const [previewPlatform, setPreviewPlatform] = useState<PlatformPreview>("auto");
   const [environment, setEnvironment] = useState<api.SystemEnvironment | null>(null);
+  // Windows DWM clips the native window. A second rounded frame leaves a visible inner rim.
+  const hostPlatform = detectWindowPlatform(navigator.platform);
   const preferred =
     appearance.windowStyle === "none" && !environment?.niri ? "auto" : appearance.windowStyle;
   const platform =
-    previewPlatform !== "auto"
-      ? previewPlatform
-      : preferred !== "auto"
-        ? preferred
-        : detectWindowPlatform(navigator.platform);
+    previewPlatform !== "auto" ? previewPlatform : preferred !== "auto" ? preferred : hostPlatform;
   const [message, setMessage] = useState<Message | null>(null);
   const [tab, setTab] = useState<MainTab>("network");
   const [groupEditor, editGroups] = useState(false);
@@ -490,7 +488,7 @@ export default function App() {
       <AppShell
         className="um-shell"
         chrome="unified"
-        windowFrame
+        windowFrame={hostPlatform !== "windows"}
         backdrop={
           appearance.clarity === "rich" ? <Backdrop mode="static" placement="top" /> : undefined
         }
