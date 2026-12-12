@@ -379,7 +379,7 @@ export default function MinimalRulesView({
             {t("No custom rules")}
           </Text>
         ) : (
-          <List variant="inset">
+          <List variant="plain">
             {routing.rules.map((rule, index) => {
               const open = expanded === index;
               const preview = rule.values.slice(0, 2).join(" · ");
@@ -392,6 +392,7 @@ export default function MinimalRulesView({
                 // biome-ignore lint/suspicious/noArrayIndexKey: rule position is its priority order
                 <div key={index} className="flex flex-col">
                   <ListRow
+                    className="px-(--rk-space-1)"
                     onSelect={() => setExpanded(open ? null : index)}
                     selectLabel={rule.kind}
                     title={rule.kind}
@@ -445,7 +446,7 @@ export default function MinimalRulesView({
                     }
                   />
                   {open && (
-                    <div className="flex flex-col gap-2.5 pb-3 pe-2 ps-4 pt-2">
+                    <div className="flex flex-col gap-2.5 px-(--rk-space-1) pb-3 pt-2">
                       <div className="flex flex-wrap items-center gap-2">
                         <SoftSelect
                           size="xs"
