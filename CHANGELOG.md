@@ -3,6 +3,14 @@
 The version comes from `package.json`, is mirrored in `Cargo.toml`, and appears in
 the subscription User-Agent as `umiray/<version>`.
 
+## 1.13.1
+
+### Fixes
+
+- Fix QuickDive (QD) startup on Linux release builds where the binary path collided with the `qd/` state directory (`os error 17`), and automatically migrate an existing colliding binary from v1.13.0 to `qd-client`.
+- Roll back a fresh QD download if importing the pasted `qd://` link fails, so QD stays disabled by default until installed cleanly.
+- Automatically remove references to deleted custom groups from other groups, routing presets (`rules`, `rule-sets`, `ready`, `MATCH`), and saved selection/icons, and list affected groups and presets in the delete confirmation dialog.
+
 ## 1.13.0
 
 ### New

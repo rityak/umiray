@@ -232,7 +232,25 @@ export default function GroupsForm({ hidden, text, onDraft, onMessage, icons, on
                 rows.map((item) => (item.key === row.key ? { ...item, group, selection } : item)),
               )
             }
-            onRemove={() => commit(rows.filter((item) => item.key !== row.key))}
+            onRemove={() => {
+              const gone = row.group.name;
+              const next = rows
+                .filter((item) => item.key !== row.key)
+                .map((item) => {
+                  if (!item.group.proxies.includes(gone)) return item;
+                  const proxies = item.group.proxies.filter((name) => name !== gone);
+                  if (proxies.length === 0 && item.group.sources.length === 0) {
+                    proxies.push("DIRECT");
+                  }
+                  const updated = { ...item.group, proxies };
+                  return {
+                    ...item,
+                    group: updated,
+                    selection: read(updated, choicesRef.current),
+                  };
+                });
+              return commit(next);
+            }}
           />
         </div>
       ))}

@@ -246,6 +246,14 @@ export const Exclude = z.object({ sources: z.array(z.string()), nodes: z.array(z
 export type Exclude = z.infer<typeof Exclude>;
 export const groupsAutoExclude = (exclude: Exclude) =>
   call(Status, "groups_auto_exclude", { exclude });
+/// Где ссылаются на группу: другие группы (`proxies:`) и наборы маршрутизации.
+export const GroupRefs = z.object({
+  groups: z.array(z.string()),
+  presets: z.array(z.string()),
+});
+export type GroupRefs = z.infer<typeof GroupRefs>;
+export const groupsReferences = (name: string) => call(GroupRefs, "groups_references", { name });
+
 /// Переименовать свою группу вместе с правилами, группами и выбором, которые на неё
 /// смотрят (D-172). Имя проверяет бэкенд: занятое, служебное, с запятой — отказ словами.
 export const groupsRename = (from: string, to: string) =>

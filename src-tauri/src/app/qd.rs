@@ -134,7 +134,15 @@ impl QdPanel {
                 state.qd.hold(&link)?;
                 true
             }
-            other => other.map(|_| false)?,
+            Ok(_) => false,
+            Err(err) => {
+                // Если бинарь скачали только ради этой ссылки, а импорт сорвался —
+                // откатываем скачивание, чтобы тумблер QD не остался включённым сам.
+                if downloaded.is_some() {
+                    let _ = state.qd.remove().await;
+                }
+                return Err(err);
+            }
         };
         Ok(Adopted {
             downloaded,

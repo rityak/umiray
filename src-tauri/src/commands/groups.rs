@@ -5,6 +5,7 @@
 
 use tauri::State;
 
+use crate::app::groups::GroupRefs;
 use crate::app::state::AppState;
 use crate::app::status::Status;
 use crate::config::auto::{Exclude, Grouping};
@@ -22,6 +23,12 @@ pub fn groups_parse(text: String) -> Result<Vec<Group>> {
 #[tauri::command]
 pub fn groups_render(text: String, groups: Vec<Group>) -> Result<String> {
     GroupsCodec::render(&text, &groups)
+}
+
+/// Где ссылаются на группу: другие группы и наборы маршрутизации.
+#[tauri::command]
+pub fn groups_references(name: String, state: State<'_, AppState>) -> GroupRefs {
+    state.groups.references(&name)
 }
 
 /// Переименовать свою группу вместе с тем, что на неё смотрит (D-172), — и довести до ядра.

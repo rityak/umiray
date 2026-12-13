@@ -246,6 +246,12 @@ const ru: Record<string, Entry> = {
   "Delete group «{name}»?": "Удалить группу «{name}»?",
   "The group will be removed when you save. Its nodes stay.":
     "Группа будет удалена после сохранения. Её узлы останутся.",
+  "Links to it in groups ({groups}) and routing ({presets}) will also be removed when you save. Its nodes stay.":
+    "Ссылки на неё в других группах ({groups}) и маршрутизации ({presets}) тоже будут удалены после сохранения. Сами узлы останутся.",
+  "Links to it in groups ({groups}) will also be removed when you save. Its nodes stay.":
+    "Ссылки на неё в других группах ({groups}) тоже будут удалены после сохранения. Сами узлы останутся.",
+  "Links to it in routing ({presets}) will also be removed when you save. Its nodes stay.":
+    "Ссылки на неё в маршрутизации ({presets}) тоже будут удалены после сохранения. Сами узлы останутся.",
   "Delete source": "Удалить источник",
   "Delete source «{name}»": "Удалить источник «{name}»",
   "Delete source «{name}»?": "Удалить источник «{name}»?",

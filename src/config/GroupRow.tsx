@@ -14,7 +14,7 @@ import {
   Text,
   useConfirm,
 } from "rootik";
-import type * as api from "../api";
+import * as api from "../api";
 import IconPicker from "../connection/IconPicker";
 import { t, tk } from "../i18n";
 import Flag from "../shell/Flag";
@@ -440,10 +440,40 @@ export default function GroupRow({
                 variant="danger"
                 leadingIcon={<Trash2 />}
                 onClick={async () => {
+                  const target = group.name.trim();
+                  const refs = target
+                    ? await api
+                        .groupsReferences(target)
+                        .catch((): api.GroupRefs => ({ groups: [], presets: [] }))
+                    : { groups: [], presets: [] };
+                  const linkedGroups = peers
+                    .filter((peer) => peer.proxies.includes(target))
+                    .map((peer) => peer.name);
+                  const linkedPresets = refs.presets;
+                  const description =
+                    linkedGroups.length > 0 && linkedPresets.length > 0
+                      ? t(
+                          "Links to it in groups ({groups}) and routing ({presets}) will also be removed when you save. Its nodes stay.",
+                          {
+                            groups: linkedGroups.join(", "),
+                            presets: linkedPresets.join(", "),
+                          },
+                        )
+                      : linkedGroups.length > 0
+                        ? t(
+                            "Links to it in groups ({groups}) will also be removed when you save. Its nodes stay.",
+                            { groups: linkedGroups.join(", ") },
+                          )
+                        : linkedPresets.length > 0
+                          ? t(
+                              "Links to it in routing ({presets}) will also be removed when you save. Its nodes stay.",
+                              { presets: linkedPresets.join(", ") },
+                            )
+                          : t("The group will be removed when you save. Its nodes stay.");
                   if (
                     await confirm({
                       title: t("Delete group «{name}»?", { name: group.name }),
-                      description: t("The group will be removed when you save. Its nodes stay."),
+                      description,
                       confirmLabel: t("Delete group"),
                       tone: "danger",
                     })

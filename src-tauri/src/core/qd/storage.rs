@@ -17,6 +17,53 @@ use crate::error::{AppError, Result};
 
 static STAGE_SEQ: AtomicU64 = AtomicU64::new(1);
 
+/// Перенести или убрать устаревший ELF-бинарь qd, занявший путь каталога базы `qd/`
+/// (B-055: регрессия v1.13.0 на Linux release). Симлинки, каталоги и не-ELF файлы не трогаем.
+pub(super) fn repair_legacy_binary(dir: &Path, binary: &Path) -> Result<()> {
+    #[cfg(not(unix))]
+    {
+        let _ = (dir, binary);
+        Ok(())
+    }
+    #[cfg(unix)]
+    {
+        use std::io::Read;
+
+        if dir == binary {
+            return Ok(());
+        }
+        let meta = match fs::symlink_metadata(dir) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(AppError::io(format!("Не удалось проверить путь qd: {e}"))),
+        };
+        if !meta.is_file() {
+            return Ok(());
+        }
+        let mut magic = [0u8; 4];
+        let is_elf = File::open(dir)
+            .and_then(|mut file| file.read_exact(&mut magic))
+            .is_ok()
+            && &magic == b"\x7fELF";
+        if !is_elf {
+            return Ok(());
+        }
+        match fs::symlink_metadata(binary) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                fs::rename(dir, binary)
+                    .map_err(|e| AppError::io(format!("Не удалось перенести бинарь qd: {e}")))?;
+            }
+            Ok(_) => {
+                fs::remove_file(dir).map_err(|e| {
+                    AppError::io(format!("Не удалось убрать старый бинарь qd: {e}"))
+                })?;
+            }
+            Err(e) => return Err(AppError::io(format!("Не удалось проверить бинарь qd: {e}"))),
+        }
+        Ok(())
+    }
+}
+
 /// Убедиться, что база `client.db` и её файлы WAL/SHM доступны текущему пользователю
 /// на запись. Вызывается только после остановки писателей под замком жизненного цикла qd.
 pub(super) fn ensure_writable_db(path: &Path) -> Result<()> {
@@ -405,5 +452,45 @@ mod tests {
         assert!(ensure_writable_db(&link).is_err());
         assert_eq!(fs::read(&target).unwrap(), b"untouched");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn legacy_colliding_qd_elf_is_migrated_or_cleaned_without_touching_symlinks_or_other_files() {
+        let root = temp_dir("legacy-repair");
+        let dir = root.join("qd");
+        let binary = root.join("qd-client");
+
+        // 1. Обычный ELF на месте папки `qd/` без нового бинаря → переносится в `qd-client`.
+        fs::write(&dir, b"\x7fELF-old-v1130").unwrap();
+        repair_legacy_binary(&dir, &binary).unwrap();
+        assert!(!dir.exists());
+        assert_eq!(fs::read(&binary).unwrap(), b"\x7fELF-old-v1130");
+        fs::create_dir_all(&dir).unwrap();
+        assert!(dir.is_dir());
+
+        // 2. Если `qd-client` уже есть, а на месте `qd/` снова лежит ELF → старый файл убирается.
+        fs::remove_dir_all(&dir).unwrap();
+        fs::write(&binary, b"\x7fELF-current").unwrap();
+        fs::write(&dir, b"\x7fELF-stale").unwrap();
+        repair_legacy_binary(&dir, &binary).unwrap();
+        assert!(!dir.exists());
+        assert_eq!(fs::read(&binary).unwrap(), b"\x7fELF-current");
+
+        // 3. Симлинк на внешний ELF-файл не трогается.
+        let outside = root.join("outside-elf");
+        fs::write(&outside, b"\x7fELF-outside").unwrap();
+        std::os::unix::fs::symlink(&outside, &dir).unwrap();
+        repair_legacy_binary(&dir, &binary).unwrap();
+        assert!(fs::symlink_metadata(&dir).unwrap().file_type().is_symlink());
+        assert_eq!(fs::read(&outside).unwrap(), b"\x7fELF-outside");
+        fs::remove_file(&dir).unwrap();
+
+        // 4. Не-ELF файл не удаляется.
+        fs::write(&dir, b"plain text").unwrap();
+        repair_legacy_binary(&dir, &binary).unwrap();
+        assert_eq!(fs::read(&dir).unwrap(), b"plain text");
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

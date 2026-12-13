@@ -14,7 +14,7 @@ pub(super) fn validate_and_open_qd_state_dir(
     let parent = state_path
         .parent()
         .ok_or_else(|| "у базы qd нет родительского каталога".to_string())?;
-    if parent.file_name() != Some(OsStr::new("qd"))
+    if parent.file_name() != Some(OsStr::new(crate::paths::QD_DIR_NAME))
         || parent.parent().and_then(Path::file_name) != Some(OsStr::new(crate::paths::APP_NAME))
     {
         return Err(format!(

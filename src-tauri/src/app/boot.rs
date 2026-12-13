@@ -58,6 +58,9 @@ impl Boot {
         // После single-instance и до чтения настроек. Ошибка копирования отменяет запуск:
         // пустой клиент поверх недокопированной подписки выглядел бы потерей данных.
         DataDir::migrate()?;
+        if let Err(why) = crate::core::qd::Qd::repair_legacy_binary_path() {
+            eprintln!("перенос старого бинаря qd не удался: {why}");
+        }
         if let Err(why) = Migration::run() {
             eprintln!("миграция не удалась: {why}");
         }

@@ -108,7 +108,7 @@ impl Paths {
 
     /// Состояние qd: его база, `client.db`. Пишет сам qd, мы только даём каталог.
     pub fn qd_dir() -> PathBuf {
-        Paths::root().join("qd")
+        Paths::root().join(QD_DIR_NAME)
     }
 
     /// Провайдеры источников для ядра: то, что хранилище источников выкладывает из базы
@@ -171,9 +171,22 @@ impl Paths {
     }
 }
 
-/// Бинарь второго ядра (D-154). У debug своё имя, как у mihomo (D-150): уборка сирот
-/// по пути одной сборки не тронет процесс другой.
-pub const QD_NAME: &str = binary!("qd-dev", "qd");
+/// Имя каталога базы qd внутри каталога данных.
+pub const QD_DIR_NAME: &str = "qd";
+
+/// Имя бинаря второго ядра (D-154). У debug своё имя, как у mihomo (D-150): уборка сирот
+/// по пути одной сборки не тронет процесс другой. На Unix в release имя `qd-client`,
+/// чтобы не совпадать с каталогом базы `qd/` (без `.exe` файл и папка иначе делят один путь).
+pub const fn qd_binary_name(debug: bool, windows: bool) -> &'static str {
+    match (debug, windows) {
+        (true, true) => "qd-dev.exe",
+        (false, true) => "qd.exe",
+        (true, false) => "qd-dev",
+        (false, false) => "qd-client",
+    }
+}
+
+pub const QD_NAME: &str = qd_binary_name(cfg!(debug_assertions), cfg!(windows));
 
 /// Свой корень данных (`BASE`) для проверки с диском — под замком на весь процесс: переменная одна
 /// на процесс, и две проверки иначе подменяли бы каталог друг у друга на ходу.
@@ -273,5 +286,18 @@ mod tests {
             }
         }
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    #[test]
+    fn qd_binary_never_collides_with_qd_state_dir_in_any_profile() {
+        for debug in [false, true] {
+            for windows in [false, true] {
+                assert_ne!(
+                    super::qd_binary_name(debug, windows),
+                    super::QD_DIR_NAME,
+                    "debug={debug}, windows={windows}: бинарь qd и папка базы qd не могут делить один путь"
+                );
+            }
+        }
     }
 }

@@ -144,6 +144,7 @@ fn main() {
             commands::config::config_assembled,
             commands::groups::groups_parse,
             commands::groups::groups_render,
+            commands::groups::groups_references,
             commands::groups::groups_rename,
             commands::groups::groups_auto_get,
             commands::groups::groups_auto_set,

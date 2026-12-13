@@ -153,7 +153,10 @@ export default function ConfigEditor({
     try {
       const status = await api.configWrite(doc.id, draft.text);
       client.onStatus(status);
-      onDisk(doc.id, draft.text);
+      const saved =
+        doc.id === GROUPS ? await api.configRead(doc.id).catch(() => draft.text) : draft.text;
+      onDisk(doc.id, saved);
+      if (saved !== draft.text) onDraft(doc.id, saved);
       onMessage(notice(savedText(doc, section.presets, status.running)));
     } catch (e) {
       onMessage(failure(e));
