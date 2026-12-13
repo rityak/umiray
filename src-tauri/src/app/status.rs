@@ -46,8 +46,10 @@ pub struct Status {
     /// Какой сборкой ядро работает — или будет, если не работает: выбранной нет на диске,
     /// и тогда это запасная.
     core_in_use: Build,
-    /// Скачан ли qd: переключатель ядер в шапке виден только тогда (D-161).
+    /// Скачан ли qd: группа и переключатель QD видны только тогда (D-161).
     qd_present: bool,
+    /// Кэшированное название подписки qd (для подписи чипа/группы без запуска процесса qd).
+    qd_label: Option<String>,
     /// TUN без прав администратора не поднимется, интерфейс должен это показывать заранее.
     elevated: bool,
     /// Поднимается ли клиент с правами **всегда** — то есть заведена ли задача (D-087).
@@ -99,7 +101,12 @@ impl Status {
                 .is_some_and(|address| registry.server == address);
         let desired_mode = Choice::get(state);
         Status {
-            active: running.as_ref().map(|(id, _)| *id),
+            // Владельца кнопки остановки сохраняем и при потере API. Доступность
+            // туннеля окно проверяет отдельным qd_status (D-206).
+            active: running
+                .as_ref()
+                .map(|(id, _)| *id)
+                .or_else(|| state.qd.status().wanted.then_some(EngineId::Qd)),
             look: look(running.as_ref().map(|(_, engine)| engine), system_proxy),
             running: core.running,
             mode: core.mode,
@@ -115,6 +122,7 @@ impl Status {
             core_build: Build::chosen(),
             core_in_use: state.mihomo.running_build().unwrap_or_else(Build::current),
             qd_present: state.qd.present(),
+            qd_label: state.qd.label(),
             elevated: Elevation::is_elevated(),
             always_admin: Autostart::always_admin(),
             system_proxy,

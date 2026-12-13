@@ -1,9 +1,11 @@
+import { Zap } from "lucide-react";
 import { useMemo } from "react";
 import { Chip, ChipGroup } from "rootik";
 import type * as api from "../api";
 import { GROUP_KIND, targetLook, UNKNOWN_KIND } from "../config/kinds";
 import type { NodeSpeed } from "../hooks/useTraffic";
 import { t } from "../i18n";
+import { hide } from "../shell/secret";
 import GroupIcon from "./GroupIcon";
 import { entries, groupLabel, iconOf } from "./groups";
 import NodeDirectory from "./NodeDirectory";
@@ -21,12 +23,18 @@ type Props = {
   rates: Record<string, NodeSpeed>;
   /// The marked row: DIRECT, AUTO, group or node (D-166).
   selected: string | null;
+  /// Быстрый чип группы QuickDive (qd): виден только при установленном ядре qd.
+  qdPresent?: boolean;
+  qdSelected?: boolean;
+  qdLabel?: string | null;
+  qdNodesCount?: number;
+  onSelectQd?: () => void;
   onChoose: (name: string) => void;
   onEdit: (node: string) => void;
   onRename: (source: api.Source) => void;
 };
 
-/// «Узлы» (Variant A): scrollable quick-exit ChipGroup (AUTO, DIRECT, user/auto groups)
+/// «Узлы» (Variant A): scrollable quick-exit ChipGroup (AUTO, DIRECT, user/auto groups, QD)
 /// directly above a calm inset node list.
 export default function NodesView({
   nodes,
@@ -39,6 +47,11 @@ export default function NodesView({
   hidden,
   rates,
   selected,
+  qdPresent = false,
+  qdSelected = false,
+  qdLabel = null,
+  qdNodesCount,
+  onSelectQd,
   onChoose,
   onEdit,
   onRename,
@@ -51,11 +64,13 @@ export default function NodesView({
     () => entries(built, user, { sources, nodes }).filter((g) => g.name !== "AUTO"),
     [built, user, sources, nodes],
   );
+  const shownQdLabel = hide(qdLabel, hidden);
+  const qdChipTitle = shownQdLabel ? `${shownQdLabel} · QD` : "QD";
 
   const chipStrip = (
     <ChipGroup scrollable aria-label={t("Quick exits")}>
       <Chip
-        active={selected === "AUTO"}
+        active={!qdSelected && selected === "AUTO"}
         disabled={live.length === 0}
         icon={<globe.Icon />}
         meta={auto?.members.length ?? (live.length > 0 ? live.length : undefined)}
@@ -64,7 +79,7 @@ export default function NodesView({
         AUTO
       </Chip>
       <Chip
-        active={selected === "DIRECT"}
+        active={!qdSelected && selected === "DIRECT"}
         icon={<direct.Icon />}
         onClick={() => onChoose("DIRECT")}
       >
@@ -76,7 +91,7 @@ export default function NodesView({
         return (
           <Chip
             key={entry.name}
-            active={selected === entry.name}
+            active={!qdSelected && selected === entry.name}
             icon={<GroupIcon id={iconId} fallback={kind.Icon} />}
             meta={entry.members.length > 0 ? entry.members.length : undefined}
             onClick={() => onChoose(entry.name)}
@@ -85,6 +100,16 @@ export default function NodesView({
           </Chip>
         );
       })}
+      {qdPresent && onSelectQd && (
+        <Chip
+          active={qdSelected}
+          icon={<Zap />}
+          meta={qdNodesCount && qdNodesCount > 0 ? qdNodesCount : undefined}
+          onClick={onSelectQd}
+        >
+          {qdChipTitle}
+        </Chip>
+      )}
     </ChipGroup>
   );
 
@@ -101,7 +126,7 @@ export default function NodesView({
         onQueryChange={onQueryChange}
         hidden={hidden}
         rates={rates}
-        selected={selected}
+        selected={qdSelected ? null : selected}
         onChoose={onChoose}
         onEdit={onEdit}
         onRename={onRename}

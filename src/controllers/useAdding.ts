@@ -7,14 +7,19 @@ import { failure, type Message, notice } from "../shell/Banner";
 import type { AddKind } from "../sources/AddMenu";
 
 type Deps = {
+  os?: "windows" | "linux" | "macos";
   report: (message: Message | null) => void;
   /// Что-то добавилось: источники, статус (qd мог появиться), состояние qd — перечитать.
-  onAdded: () => Promise<void>;
+  onAdded: (qdLink?: boolean) => Promise<void>;
 };
 
 /// Ссылка `qd://` уходит в qd, остальное — источник mihomo (D-161). qd скачивается, если
 /// его нет, — секунды, о которых говорит тост: иначе нажатие выглядело бы зависшим.
-async function addLink(input: string, { toast, dismiss }: ToastContextValue): Promise<Message> {
+async function addLink(
+  input: string,
+  { toast, dismiss }: ToastContextValue,
+  os?: "windows" | "linux" | "macos",
+): Promise<Message> {
   if (!qd.isLink(input)) {
     const result = await api.sourcesAdd(input);
     return notice(api.importSummary(result), result.notices);
@@ -22,30 +27,30 @@ async function addLink(input: string, { toast, dismiss }: ToastContextValue): Pr
   const id = toast({ title: t("Adding the qd link…"), duration: 0 });
   try {
     const got = await qd.adopt(input);
-    toast({
-      tone: "success",
-      title: got.downloaded
-        ? t("{engine} {version} downloaded", { engine: "qd", version: got.downloaded })
-        : t("qd link added"),
-      id,
-    });
-    return got.pending
-      ? {
+    if (!got.pending) {
+      return notice(
+        t("qd link added"),
+        got.downloaded
+          ? [t("{engine} {version} downloaded", { engine: "qd", version: got.downloaded })]
+          : [],
+      );
+    }
+    return os === "linux"
+      ? notice(t("qd link saved; it will be imported once qd can start."))
+      : {
           tone: "info",
           text: t("qd takes the link once the client runs as administrator."),
           details: [],
           kind: "needsElevation",
-        }
-      : notice(t("qd link added"));
-  } catch (e) {
+        };
+  } finally {
     dismiss(id);
-    throw e;
   }
 }
 
 /// Добавление источника как действие человека (D-160): одно меню на все кнопки «+», окна
 /// добавления живут у `App`, и путь один, откуда бы ни нажали.
-export function useAdding({ report, onAdded }: Deps) {
+export function useAdding({ os, report, onAdded }: Deps) {
   const notifications = useToast();
   /// Какое окно открыто. У файла окна нет — его спрашивает система.
   const [open, setOpen] = useState<"link" | "node" | "warp" | null>(null);
@@ -54,11 +59,12 @@ export function useAdding({ report, onAdded }: Deps) {
   /// поле, у которого он случился.
   const link = useCallback(
     async (input: string) => {
-      const message = await addLink(input, notifications);
-      await onAdded();
+      const isQd = qd.isLink(input);
+      const message = await addLink(input, notifications, os);
+      await onAdded(isQd);
       return message;
     },
-    [onAdded, notifications],
+    [onAdded, notifications, os],
   );
 
   /// Файл спрашивает система. `null` — окно выбора закрыли: это не отказ.

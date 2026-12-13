@@ -25,6 +25,7 @@ const status = (over: Partial<Status> = {}): Status => ({
   coreBuild: "miray",
   coreInUse: "miray",
   qdPresent: false,
+  qdLabel: null,
   elevated: false,
   alwaysAdmin: false,
   systemProxy: false,

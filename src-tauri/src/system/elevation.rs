@@ -62,6 +62,11 @@ impl Elevation {
         "Для режима TUN нужны права администратора — перезапустите приложение".into()
     }
 
+    /// Почему qd не поднять, если прав нет.
+    pub fn qd_missing() -> String {
+        "qd перехватывает трафик через WinDivert — нужен запуск с правами администратора".into()
+    }
+
     /// Права у всего клиента: отказать в них при запуске ядра некому.
     pub fn refused(_status: std::process::ExitStatus) -> Option<String> {
         None
@@ -72,6 +77,34 @@ impl Elevation {
     pub fn privileged(binary: &std::path::Path, _device: &str) -> std::process::Command {
         std::process::Command::new(binary)
     }
+
+    /// Команда запуска встроенного qd. На Windows права уже у клиента.
+    pub fn privileged_qd(
+        binary: &std::path::Path,
+        state_path: &std::path::Path,
+    ) -> std::process::Command {
+        let mut command = std::process::Command::new(binary);
+        command
+            .arg("-embedded")
+            .arg("-ui-port")
+            .arg("0")
+            .arg("-state")
+            .arg(state_path);
+        command
+    }
+
+    pub fn can_run_qd_unprivileged() -> bool {
+        false
+    }
+
+    pub fn unprivileged_qd(
+        binary: &std::path::Path,
+        state_path: &std::path::Path,
+    ) -> std::process::Command {
+        Self::privileged_qd(binary, state_path)
+    }
+
+    pub fn sweep_qd(_binary: &std::path::Path) {}
 
     pub fn record_privileged(_pid: u32) {}
 

@@ -1,3 +1,4 @@
+// D-205. Фильтр и копирование используют один набор отображаемых строк.
 import { ScrollText, SlidersHorizontal } from "lucide-react";
 import { useMemo } from "react";
 import {
@@ -17,15 +18,58 @@ import { unchanged, usePoll } from "../hooks/usePoll";
 import { t } from "../i18n";
 import { type Level, logSource, parseLine } from "./parse";
 
-const LEVEL: Record<Level, LogLevel | undefined> = {
+const LEVEL: Record<Level, LogLevel> = {
   trace: "trace",
   error: "error",
   warning: "warning",
   info: "info",
   debug: "debug",
-  raw: undefined,
+  // Unstructured lines (qd logs, Go panics, plain stdout) normalize to info so LogView's
+  // level filter never hides them and display matches copyText (T-199 #17).
+  raw: "info",
 };
 const LEVELS: LogLevel[] = ["trace", "debug", "info", "warning", "error"];
+
+export type ParsedLogItem = {
+  entry: LogEntry;
+  raw: string;
+};
+
+export function parseLogEntries(raw: readonly string[], engine: api.Engine): ParsedLogItem[] {
+  return raw.map((text, index) => {
+    const line = parseLine(text);
+    const { source, message } = logSource(line.text, engine);
+    return {
+      entry: {
+        id: `${index}:${text}`,
+        time: line.time ?? undefined,
+        message,
+        level: LEVEL[line.level],
+        source,
+      } satisfies LogEntry,
+      raw: text,
+    };
+  });
+}
+
+export function filterLogItems(
+  items: readonly ParsedLogItem[],
+  sources: readonly string[],
+  levels: readonly LogLevel[],
+  query: string,
+): ParsedLogItem[] {
+  const term = query.trim().toLocaleLowerCase();
+  return items.filter(({ entry }) => {
+    if (!sources.includes(entry.source ?? "")) return false;
+    if (!entry.level || !levels.includes(entry.level)) return false;
+    if (!term) return true;
+    return [entry.message, entry.source, entry.level, entry.time]
+      .filter(Boolean)
+      .join(" ")
+      .toLocaleLowerCase()
+      .includes(term);
+  });
+}
 
 export default function Logs({ engine, hidden }: { engine: api.Engine; hidden: boolean }) {
   const [raw, setRaw] = useCached<string[]>(`logs.${engine}`, []);
@@ -36,42 +80,13 @@ export default function Logs({ engine, hidden }: { engine: api.Engine; hidden: b
   }, !hidden);
   const [query, filter] = useCached<string>(`logs.${engine}.query`, "");
 
-  const parsed = useMemo(
-    () =>
-      raw.map((text, index) => {
-        const line = parseLine(text);
-        const { source, message } = logSource(line.text, engine);
-        return {
-          entry: {
-            id: `${index}:${text}`,
-            time: line.time ?? undefined,
-            message,
-            level: LEVEL[line.level],
-            source,
-          } satisfies LogEntry,
-          raw: text,
-        };
-      }),
-    [raw, engine],
+  const parsed = useMemo(() => parseLogEntries(raw, engine), [raw, engine]);
+  const visible = useMemo(
+    () => filterLogItems(parsed, sources, levels, query),
+    [parsed, sources, levels, query],
   );
-
-  const entries = useMemo(() => parsed.map((item) => item.entry), [parsed]);
-  const copyText = () => {
-    const term = query.trim().toLowerCase();
-    return parsed
-      .filter(({ entry }) => {
-        if (!sources.includes(entry.source ?? "")) return false;
-        if (entry.level ? !levels.includes(entry.level) : !levels.includes("info")) return false;
-        if (!term) return true;
-        return [entry.message, entry.source, entry.time, entry.level]
-          .filter(Boolean)
-          .join(" ")
-          .toLowerCase()
-          .includes(term);
-      })
-      .map((item) => item.raw)
-      .join("\n");
-  };
+  const entries = useMemo(() => visible.map((item) => item.entry), [visible]);
+  const copyText = () => visible.map((item) => item.raw).join("\n");
 
   if (hidden) {
     return (

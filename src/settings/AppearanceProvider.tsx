@@ -1,3 +1,4 @@
+// D-200. При восстановлении темы сохраняем общую плотность окна.
 import {
   createContext,
   type ReactNode,

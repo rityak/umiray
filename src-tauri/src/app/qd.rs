@@ -13,7 +13,7 @@ use crate::app::lifecycle::Lifecycle;
 use crate::app::lifecycle::{Hook, Phase, When};
 use crate::app::state::AppState;
 use crate::core::process::LogRing;
-use crate::core::qd::Qd;
+use crate::core::qd::{validate_link, Qd};
 use crate::core::EngineId;
 use crate::error::{AppError, Result};
 use crate::system::elevation::Elevation;
@@ -71,20 +71,19 @@ impl Engine for Qd {
         Qd::binary()
     }
 
+    fn installing_blocked(&self) -> bool {
+        let status = self.status();
+        status.on || status.wanted
+    }
+
     fn install(&self) -> Job<'_, String> {
         Box::pin(Qd::install(self))
     }
 }
 
-/// Процесс нужен и без туннеля — разделам qd ради API; этот шаг его только гарантирует.
+/// Для поднятия туннеля нужен процесс qd с правами (на Linux — через брокер/polkit).
 fn process<'a>(state: &'a AppState, _: &'a mut ()) -> Job<'a> {
-    Box::pin(async move {
-        state
-            .qd
-            .call("GET", "/client/api/state", None)
-            .await
-            .map(drop)
-    })
+    Box::pin(async move { state.qd.ensure_privileged().await })
 }
 
 fn connect<'a>(state: &'a AppState, _: &'a mut ()) -> Job<'a> {
@@ -104,6 +103,7 @@ pub struct QdStatus {
     running: bool,
     state: Option<Value>,
     problem: Option<String>,
+    last_verified: Option<u64>,
 }
 
 /// Что стало со ссылкой qd (D-161).
@@ -122,29 +122,16 @@ impl QdPanel {
     /// Ссылка `qd://` из любого поля добавления (D-161): qd скачивается, если его нет,
     /// и принимает ссылку. Без прав qd не встаёт — ссылка ждёт его первого подъёма.
     pub async fn adopt(&self, state: &AppState, link: &str) -> Result<Adopted> {
-        let link = link.trim();
-        // Схема регистра не различает (RFC 3986), а qd ждёт её строчной — `QD://` из окна
-        // приезжает как ссылка qd, и схему приводим здесь.
-        if !link
-            .get(..5)
-            .is_some_and(|scheme| scheme.eq_ignore_ascii_case("qd://"))
-        {
-            return Err(AppError::invalid("Это не ссылка qd"));
-        }
-        let link = &format!("qd://{}", &link[5..]);
+        let link = validate_link(link)?;
+        let _transition = state.connection.lock().await;
         let downloaded = if state.qd.present() {
             None
         } else {
-            Some(state.connection.install(state, EngineId::Qd).await?)
+            Some(state.qd.install().await?)
         };
-        let body = serde_json::json!({ "uri": link });
-        let pending = match state
-            .qd
-            .call("POST", "/client/api/import", Some(body))
-            .await
-        {
+        let pending = match state.qd.import_uri(&link).await {
             Err(AppError::NeedsElevation { .. }) => {
-                state.qd.hold(link)?;
+                state.qd.hold(&link)?;
                 true
             }
             other => other.map(|_| false)?,
@@ -176,8 +163,8 @@ impl QdPanel {
     pub async fn status(&self, state: &AppState) -> QdStatus {
         let present = state.qd.present();
         let elevated = Elevation::is_elevated();
-        let (reply, problem) = if present && elevated {
-            match state.qd.call("GET", "/client/api/state", None).await {
+        let (reply, problem) = if present && (elevated || Elevation::can_run_qd_unprivileged()) {
+            match state.qd.poll_state().await {
                 Ok(value) => (Some(value), None),
                 Err(why) => (None, Some(why.to_string())),
             }
@@ -190,15 +177,13 @@ impl QdPanel {
             running: state.qd.running(),
             state: reply,
             problem,
+            last_verified: state.qd.status().last_verified,
         }
     }
 
     /// Сохранить правила файлом `.qdr` через окно сохранения. Пусто — человек передумал.
     pub async fn export_rules(&self, state: &AppState) -> Result<Option<String>> {
-        let exported = state
-            .qd
-            .call("GET", "/client/api/routing/export", None)
-            .await?;
+        let exported = state.qd.export_rules().await?;
         let code = exported
             .get("code")
             .and_then(Value::as_str)
@@ -239,14 +224,8 @@ impl QdPanel {
         };
         let code = std::fs::read_to_string(&path)
             .map_err(|e| AppError::io(format!("Не удалось прочитать {}: {e}", path.display())))?;
-        let imported = state
-            .qd
-            .call(
-                "POST",
-                "/client/api/routing/import",
-                Some(serde_json::json!({ "code": code })),
-            )
-            .await?;
+        let _transition = state.connection.lock().await;
+        let imported = state.qd.import_rules(&code).await?;
         Ok(Some(imported))
     }
 }

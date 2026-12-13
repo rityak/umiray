@@ -5,6 +5,58 @@ import type { Entry } from "../i18n";
  * `locales.test.ts` checks that every key used in code is here and nothing here is unused.
  */
 const ru: Record<string, Entry> = {
+  "Disconnect {engine} before switching to {next}.":
+    "Сначала отключите {engine}, затем выберите {next}.",
+  "Disconnect qd before updating it.": "Перед обновлением отключите QD.",
+  "A permanent polkit rule is active. Turn it off to require a password per session.":
+    "Для этого пользователя действует постоянное правило polkit. Отключите его, чтобы запрашивать пароль на каждый сеанс.",
+  "Session permissions": "Права на сеанс",
+  "Privileges are requested via polkit for the current session only (TUN, qd, and Kill Switch).":
+    "Для TUN, QD и Kill Switch клиент запрашивает права через polkit до выхода из приложения.",
+  "Per session": "На сеанс",
+  "Client Kill Switch does not apply to QD \u2014 works only in mihomo TUN mode":
+    "Kill Switch клиента не защищает QD. Он работает только в режиме TUN у mihomo.",
+  "Disconnect qd before turning it off.": "Перед удалением отключите QD.",
+  "Deletes mihomo sources, rules, groups, client settings and any pending qd link. Cores, HWID and the qd database are kept":
+    "Удалятся источники mihomo, правила, группы, настройки клиента и ожидающая импорта ссылка QD. Ядра, идентификатор устройства и база QD сохранятся.",
+  "Checking connection": "Проверяем подключение",
+  "Last reply {age} ago": "Последний ответ {age} назад",
+  "No reply yet": "Ответа ещё не было",
+  "Connecting qd requires polkit (pkexec) for this session.":
+    "Для подключения QD установите polkit с утилитой pkexec.",
+  "qd link saved; it will be imported once qd can start.":
+    "Ссылка QD сохранена. Импорт начнётся при запуске QD.",
+  "Allow TUN, QD and Kill Switch without a password for this local user in future sessions. Requires separate administrator approval.":
+    "Разрешить этому пользователю запуск TUN, QD и Kill Switch без пароля в следующих локальных сеансах. Потребуется отдельное подтверждение администратора.",
+  "Permanent polkit access enabled for this local user.":
+    "Постоянное разрешение polkit включено для этого пользователя.",
+  "Permanent polkit rule removed. The privileged session has ended.":
+    "Постоянное правило polkit удалено. Сеанс с правами завершён.",
+  "Settings reset. Cores, device ID, and the qd database were kept.":
+    "Настройки сброшены. Ядра, идентификатор устройства и база QD сохранены.",
+  "Load rules from .qdr file?": "Загрузить правила из файла .qdr?",
+  "This replaces the current MATCH exit, application rules, domain rules and service bundle assignments.":
+    "Файл заменит выход MATCH, правила приложений и доменов, а также назначения наборов сервисов.",
+  "Read-only": "Только чтение",
+  "Domain routing is inactive on this platform.":
+    "На этой платформе маршрутизация по доменам не действует.",
+  "No domain rules yet.": "Доменных правил пока нет.",
+  "Managed by the subscription in this qd version (read-only).":
+    "В этой версии QD скорость задаёт подписка.",
+  "Disconnect qd first \u2014 a running core cannot be replaced.":
+    "Перед заменой работающего ядра отключите QD.",
+  "Downloads the verified qd release and checks its published checksum. Available while qd is disconnected.":
+    "Клиент скачает проверенную версию QD и сверит контрольную сумму. Сначала отключите QD.",
+  "Add a qd:// link from your provider. Remove the current one first to switch.":
+    "Добавьте ссылку qd:// от провайдера. Чтобы сменить подписку, сначала удалите текущую.",
+  "This disconnects qd and deletes the subscription, its nodes, all qd settings, routing rules, service bundles and relays.":
+    "QD отключится. Удалятся подписка, её узлы, все настройки QD, правила маршрутизации, наборы сервисов и ретрансляторы.",
+  "Downloads the verified qd release from GitHub and adds a QD group":
+    "Скачает проверенную версию QD с GitHub и добавит группу QD",
+  "Downloads the verified qd release and checks its published checksum.":
+    "Клиент скачает проверенную версию QD и сверит контрольную сумму.",
+  "Add the qd:// link from your provider. Remove the current subscription first to replace it.":
+    "Добавьте ссылку qd:// от провайдера. Чтобы сменить подписку, сначала удалите текущую.",
   "No nodes — refresh the source or check its response in Code.":
     "Узлов нет — обновите источник или проверьте ответ провайдера в его коде.",
   "Only selected": "Только выбранные",
@@ -83,6 +135,7 @@ const ru: Record<string, Entry> = {
   "via Windows Task Scheduler": "через задачу в «Планировщике заданий»",
   "via the system startup list": "через автозагрузку системы",
   "Always run as administrator": "Всегда от имени администратора",
+  "Skip password prompts": "Запускать без запроса пароля",
   "Task installed: no UAC prompt, TUN starts right away.":
     "задача создана: UAC не спрашивает, TUN запускается сразу",
   "TUN needs admin rights. Creating the task asks for them now.":
@@ -119,9 +172,6 @@ const ru: Record<string, Entry> = {
   "Every hour": "Раз в час",
   "Every 6 hours": "Раз в 6 часов",
   "Every day": "Раз в сутки",
-  Rules: "Правила",
-  "Through the tunnel": "Через туннель",
-  "Bypass the tunnel": "Без туннеля",
   Block: "Блокировать",
   "Filter rules by target": "Фильтр правил по цели",
   All: "Все",
@@ -213,8 +263,6 @@ const ru: Record<string, Entry> = {
   "The saved set and its rules will be deleted. This cannot be undone.":
     "Сохранённый набор и его правила будут удалены. Отменить удаление нельзя.",
   "Remove qd subscription «{name}»?": "Убрать подписку qd «{name}»?",
-  "The subscription and its local nodes will be removed. Add its link again to restore them.":
-    "Подписка и её локальные узлы будут удалены. Для восстановления добавьте её ссылку заново.",
   "Remove subscription": "Убрать подписку",
   Find: "Найти",
   Replace: "Заменить",
@@ -262,8 +310,6 @@ const ru: Record<string, Entry> = {
     "Системный прокси уже занят: {proxy}. Включите System, чтобы заменить его, или найдите программу, которая его поставила.",
   "The client will start as administrator with no UAC prompt. The task is called umiray in Task Scheduler.":
     "Клиент будет запускаться от администратора без запроса UAC. Задача umiray создана в «Планировщике заданий».",
-  "Settings reset. The core and device ID were kept.":
-    "Настройки сброшены. Ядро и идентификатор устройства остались.",
   "Couldn't set the system proxy — enter the address in your browser.":
     "Не удалось задать системный прокси — укажите адрес в браузере вручную.",
   "System proxy was {proxy} — it's replaced while connected and restored after.":
@@ -661,10 +707,8 @@ const ru: Record<string, Entry> = {
   "load balancing": "распределение",
   "no type": "без типа",
   "bypass proxy": "без прокси",
-  "bypass the tunnel": "без туннеля",
   block: "блокировать",
   "through proxy": "через прокси",
-  "through the tunnel": "через туннель",
   "not found · goes to the exit chosen in Connection":
     "не найдено · уйдёт в выход, выбранный в «Соединении»",
   "node · through proxy": "узел · через прокси",
@@ -849,8 +893,6 @@ const ru: Record<string, Entry> = {
   "Nothing to clear: domain-to-address mappings exist only while the core is running":
     "сбрасывать нечего: соответствия «домен — адрес» хранит только работающее ядро",
   "Reset to defaults": "Сбросить до умолчаний",
-  "Deletes sources, rules, groups and settings. The core and HWID are kept":
-    "удаляет источники, правила, группы и настройки; ядро и HWID сохраняются",
   "Reset everything?": "Точно сбросить?",
   "Calls, games and QUIC go through hysteria2, tuic or wireguard ({n} nodes). Over vless and trojan, UDP rides inside TCP, and one lost packet holds up the rest.":
     "звонки, игры и QUIC пойдут через hysteria2, tuic или wireguard (сейчас таких узлов {n}). Через vless и trojan UDP идёт внутри TCP, и одна потеря задерживает всё остальное",
@@ -894,15 +936,12 @@ const ru: Record<string, Entry> = {
   "qd engine": "Ядро qd",
   "Turning it off deletes the qd program; its link and settings stay":
     "Выключение удалит программу qd; ссылка и настройки останутся",
-  "Downloads qd from GitHub and shows the engine switch in the header":
-    "Скачивает qd с GitHub и показывает переключатель ядер в шапке",
   "Downloading qd…": "Скачиваю qd…",
   "qd needs administrator rights": "qd нужны права администратора",
   "It captures traffic with WinDivert, which only works with admin rights.":
     "Он перехватывает трафик через WinDivert, а это работает только с правами администратора.",
   "Restart as administrator": "Перезапустить от администратора",
   "{engine} is running now": "Сейчас работает {engine}",
-  "Turning qd on stops {engine} first.": "Включение qd сначала остановит {engine}.",
   "Adding the qd link…": "Добавляю ссылку qd…",
   "qd link added": "Ссылка qd добавлена",
   "qd takes the link once the client runs as administrator.":
@@ -917,12 +956,9 @@ const ru: Record<string, Entry> = {
   "Save to file": "Сохранить в файл",
   "Load from file": "Загрузить из файла",
   "Rules saved: {path}": "Правила сохранены: {path}",
-  "no exit — follows the default": "выход не разрешён — идёт в MATCH",
   "{n} h": "{n} ч",
   "qd transport": "Транспорт qd",
   "Fixed send rate": "Фиксированная скорость отправки",
-  "0 lets qd pick the rate itself. A fixed rate ignores loss — set it only on a line you know.":
-    "0 — qd подбирает скорость сам. Фиксированная не смотрит на потери — ставьте её только на знакомой линии.",
   "qd binary": "Программа qd",
   "New rule": "Новое правило",
   "Search by name or path": "Поиск по имени или пути",
@@ -938,20 +974,10 @@ const ru: Record<string, Entry> = {
   "Entry node": "Входной узел",
   "Entry nodes": "Входные узлы",
   Ads: "Реклама",
-  Allow: "Показывать",
-  "Add the qd:// link from your provider. A new link replaces the current one.":
-    "Добавьте ссылку qd:// от провайдера. Новая ссылка заменяет текущую.",
+  "Don't block": "Не блокировать",
   "qd takes only a qd:// link. Add other links on the mihomo view.":
     "qd принимает только ссылку qd://. Остальные ссылки добавляются на виде mihomo.",
   "qd picks the entry node itself.": "Входной узел qd выбирает сам.",
-  "through the exit node": "через выходной узел",
-  "through the tunnel, never the exit node": "через туннель, но не через выходной узел",
-  "Rules pick apps by process. An app without a rule goes to MATCH, together with traffic Windows sends on its own behalf.":
-    "Правила выбирают приложения по процессу. Приложение без правила уходит в MATCH — вместе с трафиком, который Windows отправляет от своего имени.",
-  "Through the exit node": "Через выход",
-  "below your rules — MATCH": "ниже ваших правил — MATCH",
-  "apps without a rule and traffic Windows sends on its own behalf":
-    "приложения без правила и трафик, который Windows отправляет от своего имени",
   "until {date}": "до {date}",
   // Мастер первого запуска (D-162).
   setup: "мастер настройки",
@@ -1033,10 +1059,6 @@ const ru: Record<string, Entry> = {
   "qd Settings": "Настройки qd",
   "qd client settings": "скорость передачи и обновление qd",
   "Update qd": "Обновить qd",
-  "Downloads the latest qd release and checks it against the published checksum. The connection drops for a moment.":
-    "Скачивает последний релиз qd и сверяет контрольную сумму. Подключение на мгновение прервётся.",
-  "qd updated": "qd обновлён",
-  Engine: "Ядро",
   "{engine} {version} downloaded": "{engine} {version} скачан",
   // Rule sets (D-157)
   "Rule set": "Rule set",
@@ -1236,6 +1258,31 @@ const ru: Record<string, Entry> = {
     "Самопроверка отключила ускорение GPU при запуске",
   "The previous launch did not finish rendering, so software rendering was enabled automatically.":
     "Прошлый запуск не успел отрисовать интерфейс, поэтому программный рендеринг включён автоматически.",
+  "Node list layout": "Список узлов",
+  "Show servers in one compact column or a two-column grid":
+    "Показывать серверы в одну компактную колонку или сеткой в две колонки",
+  "1 column": "1 колонка",
+  "2 columns": "2 колонки",
+  "QD mode": "Режим QD",
+  "Routing engine": "Ядро маршрутизации",
+  "Service bundles": "Наборы сервисов",
+  Applications: "Приложения",
+  Default: "По умолчанию",
+  Direct: "Напрямую",
+  "Tunnel (ingress)": "Туннель (ingress)",
+  "No exit node in this subscription": "В этой подписке нет выходного узла (egress)",
+  "apps without a rule and system traffic": "приложения без правила и системный трафик",
+  "QuickDive subscription": "Подписка QuickDive",
+  "Ingress + Egress": "Ingress + Egress",
+  "Ingress only": "Только Ingress",
+  "Connect QuickDive to see live traffic and active path.":
+    "Подключите QuickDive, чтобы видеть скорость и активный маршрут.",
+  "Speed over the last minute": "Скорость за последнюю минуту",
+  "Active path": "Активный маршрут",
+  unreachable: "недоступен",
+  Total: "Всего",
+  Details: "Подробности",
+  Hide: "Скрыть",
 };
 
 export default ru;

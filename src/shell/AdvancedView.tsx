@@ -18,7 +18,8 @@ type Props = {
   initialTab?: AdvancedTab;
   engine: api.Engine;
   qdLive: boolean;
-  onQdInstall: () => Promise<void>;
+  qdActive: boolean;
+  onQdInstall: () => Promise<boolean>;
   sections: api.ConfigSection[];
   drafts: Drafts;
   onDraft: (id: string, text: string) => void;
@@ -40,6 +41,7 @@ export default function AdvancedView({
   initialTab = "client",
   engine,
   qdLive,
+  qdActive,
   onQdInstall,
   sections,
   drafts,
@@ -66,7 +68,13 @@ export default function AdvancedView({
       ? {
           id: QD_SETTINGS,
           render: (start: React.ReactNode) => (
-            <QdSettings live={qdLive} start={start} onInstall={onQdInstall} onMessage={onMessage} />
+            <QdSettings
+              live={qdLive}
+              active={qdActive}
+              start={start}
+              onInstall={onQdInstall}
+              onMessage={onMessage}
+            />
           ),
         }
       : undefined;

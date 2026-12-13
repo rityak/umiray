@@ -1,34 +1,40 @@
 import { ShieldCheck } from "lucide-react";
-import { Button, Callout } from "rootik";
+import { Button } from "rootik";
 import { t } from "../i18n";
+import NoticeBar from "./NoticeBar";
 
 type Props = {
+  os?: "windows" | "linux" | "macos";
   onAccept: () => void;
   onDismiss: () => void;
 };
 
 /**
- * An offer to pin administrator rights (D-087). Shows once: the client already runs
- * elevated, there is no task yet and it has not been declined. Buttons name the outcome.
+ * An offer to pin administrator rights (D-087, D-173). Shows once: the client can elevate,
+ * permanent elevation is not configured yet, and it has not been declined.
  */
-export default function AdminOffer({ onAccept, onDismiss }: Props) {
+export default function AdminOffer({ os, onAccept, onDismiss }: Props) {
+  // На Linux постоянное правило polkit не предлагаем (D-206): права запрашиваются на сеанс.
+  if (os === "linux") return null;
   return (
-    <Callout tone="note" icon={<ShieldCheck />} title={t("Always run umiray as administrator?")}>
-      {t(
+    <NoticeBar
+      tone="offer"
+      icon={<ShieldCheck className="size-4" aria-hidden="true" />}
+      title={t("Always run umiray as administrator?")}
+      description={t(
         "You have admin rights now, so the scheduler task can be created right away. Then TUN starts at once, with no UAC prompt at launch or sign-in. Remove it in Settings → Umiray Settings.",
       )}
-      <div className="flex flex-wrap gap-2">
-        {
-          <>
-            <Button size="sm" variant="ghost" onClick={onDismiss}>
-              {t("Not now")}
-            </Button>
-            <Button size="sm" variant="primary" onClick={onAccept}>
-              {t("Create task")}
-            </Button>
-          </>
-        }
-      </div>
-    </Callout>
+      actions={
+        <>
+          <Button size="sm" variant="ghost" onClick={onDismiss}>
+            {t("Not now")}
+          </Button>
+          <Button size="sm" variant="primary" onClick={onAccept}>
+            {t("Create task")}
+          </Button>
+        </>
+      }
+      onDismiss={onDismiss}
+    />
   );
 }

@@ -2,6 +2,8 @@ import type { ReactNode } from "react";
 import * as api from "./api";
 import { t } from "./i18n";
 import type * as qd from "./qd/api";
+import { qdHealth } from "./qd/useQd";
+import { hide } from "./shell/secret";
 import Uptime from "./shell/Uptime";
 import type { AddKind } from "./sources/AddMenu";
 
@@ -12,7 +14,9 @@ export const QD_SETTINGS = "qd";
 type Seen = {
   status: api.Status;
   qd: qd.Status | null;
+  qdError?: string | null;
   powering: boolean;
+  hidden?: boolean;
 };
 
 export type Headline = { tone: api.Tone; label: string; detail: ReactNode };
@@ -59,8 +63,14 @@ export const ENGINES: Record<api.Engine, Engine> = {
   qd: {
     label: "qd",
     carrier: () => "qd",
-    detail: ({ qd: seen, status }) =>
-      seen?.state?.node?.name ?? <Uptime started={status.started} fallback={t("just now")} />,
+    detail: ({ qd: seen, status, hidden = false }) => {
+      const name = seen?.state?.node?.name;
+      return name ? (
+        hide(name, hidden)
+      ) : (
+        <Uptime started={status.started} fallback={t("just now")} />
+      );
+    },
     // Узлы qd выбирает сам — групп нет; маршруты — свои правила по приложениям,
     // без наборов; вместо конфига mihomo — свои настройки.
     sections: (all) =>
@@ -104,8 +114,32 @@ export const ENGINES: Record<api.Engine, Engine> = {
 export function headline(seen: Seen): Headline {
   const { status, powering } = seen;
   const on = status.active && ENGINES[status.active];
+  if (powering) {
+    const detail = on ? on.detail(seen) : t("core stopped");
+    return { tone: "connecting", label: t("Starting…"), detail };
+  }
+  if (status.active === "qd") {
+    const health = qdHealth(true, {
+      status: seen.qd,
+      error: seen.qdError ?? null,
+      lastReplyAt: null,
+    });
+    if (health.kind === "checking") {
+      return {
+        tone: health.problem ? "error" : "connecting",
+        label: `${t("Checking connection")} · qd`,
+        detail: health.problem ?? t("Checking connection"),
+      };
+    }
+    if (health.kind === "disconnected") {
+      return {
+        tone: health.problem ? "error" : "off",
+        label: t("Disconnected"),
+        detail: health.problem ?? t("core stopped"),
+      };
+    }
+  }
   const detail = on ? on.detail(seen) : t("core stopped");
-  if (powering) return { tone: "connecting", label: t("Starting…"), detail };
   if (!on) return { tone: "off", label: t("Disconnected"), detail };
   return { tone: "on", label: `${t("Connected")} · ${on.carrier(status)}`, detail };
 }

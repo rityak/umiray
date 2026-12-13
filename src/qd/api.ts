@@ -32,6 +32,7 @@ export const State = z.object({
   egress: z.boolean(),
   adblock: z.boolean(),
   allowExit: z.boolean(),
+  road: z.string().optional(),
   subscription: z.object({
     lastRefresh: z.number(),
     intervalMinutes: z.number(),
@@ -47,12 +48,14 @@ export const Status = z.object({
   running: z.boolean(),
   state: State.nullable(),
   problem: z.string().nullable(),
+  lastVerified: z.number().nullable().optional(),
 });
 export type Status = z.infer<typeof Status>;
 
 export const About = z.object({
   tag: z.string(),
-  createdAt: z.number(),
+  version: z.string().optional(),
+  createdAt: z.number().optional(),
   up: z.number(),
   down: z.number(),
   expiresAt: z.number(),
@@ -65,21 +68,65 @@ export type History = z.infer<typeof History>;
 
 export const Settings = z.object({
   refreshMinutes: z.number(),
-  refreshPinned: z.boolean(),
+  refreshPinned: z.boolean().optional().default(false),
   fixedRate: z.number(),
-  ratePinned: z.boolean(),
+  ratePinned: z.boolean().optional().default(false),
+  relayMode: z.enum(["off", "auto", "only"]).optional(),
 });
 export type Settings = z.infer<typeof Settings>;
 
+export const DEFAULT_ROLES = ["direct", "tunnel"] as const;
+export type DefaultRole = (typeof DEFAULT_ROLES)[number];
+/// MATCH role from QD: known values are `direct`/`tunnel`, unknown values are preserved untouched.
+const SavedDefaultRole = z.string().min(1);
+export type SavedDefaultRole = z.infer<typeof SavedDefaultRole>;
+
 export const ROLES = ["direct", "tunnel", "egress", "noEgress"] as const;
 export type Role = (typeof ROLES)[number];
-const Role = z.enum(ROLES).catch("tunnel");
+
+export const RULE_ROLES = ["default", ...ROLES] as const;
+export type RuleRole = (typeof RULE_ROLES)[number];
+/// Inheritable rule/domain role: preserves `default` and any unknown future role without rewriting.
+const SavedRole = z.string().min(1);
+export type SavedRole = z.infer<typeof SavedRole>;
+
+export const BUNDLE_ROLES = RULE_ROLES;
+/// Bundle role: QD treats empty string as inherit (`default`), unknown values stay untouched.
+const BundleRole = z.string().transform((value) => (value === "" ? "default" : value));
+export type BundleRole = z.infer<typeof BundleRole>;
+
+export const BundleService = z.object({
+  id: z.string(),
+  name: z.string(),
+});
+export type BundleService = z.infer<typeof BundleService>;
+
+export const Bundle = z.object({
+  id: z.string(),
+  name: z.string(),
+  role: BundleRole,
+  matched: z.number().optional(),
+  services: z
+    .array(BundleService)
+    .nullable()
+    .optional()
+    .transform((list) => list ?? []),
+});
+export type Bundle = z.infer<typeof Bundle>;
+
+export const DomainRule = z.object({
+  id: z.number().optional(),
+  domain: z.string(),
+  role: SavedRole,
+  matched: z.number().optional(),
+});
+export type DomainRule = z.infer<typeof DomainRule>;
 
 export const Rule = z.object({
   id: z.number(),
   process: z.string(),
   path: z.string().optional(),
-  role: Role,
+  role: SavedRole,
   matched: z.number().optional(),
   running: z.boolean().optional(),
   icon: z.string().optional(),
@@ -87,12 +134,25 @@ export const Rule = z.object({
 export type Rule = z.infer<typeof Rule>;
 
 export const Routing = z.object({
-  defaultRole: Role,
+  defaultRole: SavedDefaultRole,
   allowExit: z.boolean().catch(false),
+  byDomain: z.boolean().optional(),
+  applyMode: z.string().optional(),
+  pendingRestart: z.boolean().optional(),
   rules: z
     .array(Rule)
     .nullable()
     .transform((rules) => rules ?? []),
+  bundles: z
+    .array(Bundle)
+    .nullable()
+    .optional()
+    .transform((bundles) => bundles ?? []),
+  domains: z
+    .array(DomainRule)
+    .nullable()
+    .optional()
+    .transform((domains) => domains ?? []),
 });
 export type Routing = z.infer<typeof Routing>;
 
@@ -141,14 +201,18 @@ export const about = () => ask(About, "GET", "/client/api/about");
 export const history = (window: 1 | 5 | 15 | 60) =>
   ask(History, "GET", `/client/api/history/${window}`);
 export const settings = () => ask(Settings, "GET", "/client/api/settings");
-export const saveSettings = (patch: Partial<Pick<Settings, "refreshMinutes" | "fixedRate">>) =>
+export const saveSettings = (patch: Partial<Pick<Settings, "refreshMinutes" | "relayMode">>) =>
   ask(Settings, "POST", "/client/api/settings", patch);
 export const routing = () => ask(Routing, "GET", "/client/api/routing");
-export const saveRouting = (defaultRole: Role, rules: Rule[]) =>
+export const saveRouting = (defaultRole: SavedDefaultRole, rules: Rule[]) =>
   ask(Routing, "POST", "/client/api/routing", {
     defaultRole,
     rules: rules.map(({ process, path, role }) => ({ process, path, role })),
   });
+export const saveBundles = (bundles: { id: string; role: BundleRole }[]) =>
+  ask(Routing, "POST", "/client/api/routing", { bundles });
+export const saveDomains = (domains: { domain: string; role: SavedRole }[]) =>
+  ask(Routing, "POST", "/client/api/routing", { domains });
 export const processes = () =>
   ask(
     z

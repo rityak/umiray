@@ -1,3 +1,4 @@
+// D-041. В собственной рамке сохраняем системные действия окна.
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { Plus, Terminal } from "lucide-react";
 import { useEffect, useState } from "react";
@@ -5,12 +6,11 @@ import {
   TopBar as Bar,
   IconButton,
   type StatusDotTone as KitTone,
-  SegmentedControl,
   StatusDot,
   WindowControls,
 } from "rootik";
-import type { Engine, Tone } from "../api";
-import { ENGINES, type Headline } from "../engines";
+import type { Tone } from "../api";
+import type { Headline } from "../engines";
 import { t } from "../i18n";
 import AddMenu, { type AddKind } from "../sources/AddMenu";
 import type { WindowPlatform } from "./platform";
@@ -30,14 +30,9 @@ type Props = {
   /// State of the running engine, in words (D-154): shown quietly when away from Network.
   headline: Headline;
   showStatus: boolean;
-  /// The engine the sections show. A view switch, not power: the running one keeps running.
-  engine: Engine;
-  /// Engines on disk. One — no switch: qd shows up once it is downloaded (D-161).
-  engines: Engine[];
-  onEngine: (engine: Engine) => void;
   /// One add menu for every "+" (D-160).
   onAdd: (kind: AddKind) => void;
-  /// What "+" offers on the viewed engine: qd takes only its link.
+  /// What "+" offers.
   adds: AddKind[];
   /// Advanced / developer mode panel right next to "+"; shown only when enabled in Settings.
   showAdvanced: boolean;
@@ -57,9 +52,6 @@ export default function TitleBar({
   platform,
   headline: view,
   showStatus,
-  engine,
-  engines,
-  onEngine,
   onAdd,
   adds,
   showAdvanced,
@@ -127,16 +119,6 @@ export default function TitleBar({
       }
       end={
         <div className="flex items-center gap-1" data-tauri-drag-region>
-          {engines.length > 1 && (
-            <SegmentedControl
-              size="xs"
-              variant="soft"
-              aria-label={t("Engine")}
-              options={engines.map((id) => ({ value: id, label: ENGINES[id].label }))}
-              value={engine}
-              onValueChange={onEngine}
-            />
-          )}
           <AddMenu
             onPick={onAdd}
             kinds={adds}

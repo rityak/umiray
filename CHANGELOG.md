@@ -3,6 +3,26 @@
 The version comes from `package.json`, is mirrored in `Cargo.toml`, and appears in
 the subscription User-Agent as `umiray/<version>`.
 
+## 1.13.0
+
+### New
+
+- Use QuickDive (QD) on Linux x86-64 as well as Windows x64. Add a `qd://` link in Sources to download the verified QD v0.4.5-alpha build. On Linux you can view the subscription and routes without administrator access.
+- Inspect QD domain rules in Routes. The import dialog lists the rules a `.qdr` file will replace.
+
+### Changes
+
+- Disconnect the current core before switching between mihomo and QD. The client Kill Switch covers mihomo in TUN mode only. It does not cover QD or the gap between connections.
+- Linux now asks for polkit approval when a network operation first needs it. Approval lasts until you quit Umiray. The installed system package offers a separate, optional permission for future sessions of your local user.
+- Replacing a QD subscription requires explicit removal of the current one. Removal also clears QD settings and routes. Resetting Umiray keeps the QD database and cancels pending imports.
+
+### Fixes
+
+- Verify the QD executable before privileged launch on Linux and preserve committed SQLite transactions when recovering write access.
+- Keep existing service bundle assignments and inherited application routes when editing another rule. Allow repeated changes to the subscription refresh interval.
+- Show when QD stops responding and keep retry and disconnect available. Prevent updates while QD is active and report shutdown failures.
+- Show raw QD log lines in Monitor, hide sensitive QD details in privacy mode and improve keyboard navigation and long status labels.
+
 ## 1.12.2
 
 ### Fixes

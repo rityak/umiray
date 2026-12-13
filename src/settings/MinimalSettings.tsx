@@ -1,5 +1,6 @@
-import { RotateCcw, Terminal, WandSparkles } from "lucide-react";
+import { Download, RotateCcw, Terminal, WandSparkles } from "lucide-react";
 import {
+  Badge,
   Button,
   Callout,
   Input,
@@ -33,6 +34,8 @@ type Props = {
   onAutostart: (on: boolean) => void;
   onAlwaysAdmin: (on: boolean) => void;
   onKillSwitch: (on: boolean) => void;
+  onQd: (on: boolean) => void;
+  onQdUpdate: () => Promise<boolean>;
   onLanguageChange: (language: LanguagePreference) => void;
   onSetup: () => void;
   onOpenAdvanced: () => void;
@@ -54,13 +57,26 @@ export default function MinimalSettings({
   onAutostart,
   onAlwaysAdmin,
   onKillSwitch,
+  onQd,
+  onQdUpdate,
   onLanguageChange,
   onSetup,
   onOpenAdvanced,
 }: Props) {
   const { value, change } = useAppearance();
   const { theme } = useRootikTheme();
-  const niri = environment?.os === "linux" && environment.niri;
+  const isLinux = environment?.os === "linux";
+  const niri = isLinux && environment.niri;
+  const qdActive = status.active === "qd";
+  const qdSelected = status.qdPresent && settings.engine === "qd";
+  const killSwitchDescription =
+    qdActive || qdSelected
+      ? t("Client Kill Switch does not apply to QD — works only in mihomo TUN mode")
+      : settings.killSwitch
+        ? status.killSwitch
+          ? t("Active: all traffic outside the tunnel is blocked")
+          : t("On but idle: works only in TUN mode while connected")
+        : t("Blocks traffic outside the tunnel while in TUN mode");
   const accent = `#${oklchToSrgb(parseColorToOklch(value.accent ?? theme.tokens.primary))
     .map((channel) => channel.toString(16).padStart(2, "0"))
     .join("")}`;
@@ -113,31 +129,122 @@ export default function MinimalSettings({
               }
             />
             {has("killSwitch") && (
-              <SettingsRow
-                title="Kill Switch"
-                description={t("Blocks traffic outside the tunnel while in TUN mode")}
-                control={
-                  <Switch
-                    aria-label="Kill Switch"
-                    checked={settings.killSwitch}
-                    disabled={busy}
-                    onCheckedChange={onKillSwitch}
-                  />
-                }
-              />
+              <>
+                <SettingsRow
+                  title="Kill Switch"
+                  description={killSwitchDescription}
+                  control={
+                    <Switch
+                      aria-label="Kill Switch"
+                      checked={settings.killSwitch}
+                      disabled={busy}
+                      onCheckedChange={onKillSwitch}
+                    />
+                  }
+                />
+                {settings.killSwitch && (qdActive || qdSelected) && (
+                  <div className="py-2">
+                    <Callout
+                      tone="warning"
+                      title={t(
+                        "Client Kill Switch does not apply to QD — works only in mihomo TUN mode",
+                      )}
+                    />
+                  </div>
+                )}
+              </>
             )}
-            {has("alwaysAdmin") && (
-              <SettingsRow
-                title={t("Always run as administrator")}
-                control={
-                  <Switch
-                    aria-label={t("Always run as administrator")}
-                    checked={status.alwaysAdmin}
-                    disabled={busy}
-                    onCheckedChange={onAlwaysAdmin}
+            {has("alwaysAdmin") &&
+              (isLinux ? (
+                status.alwaysAdmin || has("permanentPolkit") ? (
+                  <SettingsRow
+                    title={t("Skip password prompts")}
+                    description={
+                      status.alwaysAdmin
+                        ? t(
+                            "A permanent polkit rule is active. Turn it off to require a password per session.",
+                          )
+                        : t(
+                            "Allow TUN, QD and Kill Switch without a password for this local user in future sessions. Requires separate administrator approval.",
+                          )
+                    }
+                    control={
+                      <Switch
+                        aria-label={t("Skip password prompts")}
+                        checked={status.alwaysAdmin}
+                        disabled={busy}
+                        onCheckedChange={onAlwaysAdmin}
+                      />
+                    }
                   />
-                }
-              />
+                ) : (
+                  <SettingsRow
+                    title={t("Session permissions")}
+                    description={t(
+                      "Privileges are requested via polkit for the current session only (TUN, qd, and Kill Switch).",
+                    )}
+                    control={
+                      <Badge size="sm" variant="soft">
+                        {t("Per session")}
+                      </Badge>
+                    }
+                  />
+                )
+              ) : (
+                <SettingsRow
+                  title={t("Always run as administrator")}
+                  control={
+                    <Switch
+                      aria-label={t("Always run as administrator")}
+                      checked={status.alwaysAdmin}
+                      disabled={busy}
+                      onCheckedChange={onAlwaysAdmin}
+                    />
+                  }
+                />
+              ))}
+            {has("qd") && (
+              <>
+                <SettingsRow
+                  title="QuickDive (qd)"
+                  description={
+                    status.qdPresent && qdActive
+                      ? t("Disconnect qd before turning it off.")
+                      : status.qdPresent
+                        ? t("Turning it off deletes the qd program; its link and settings stay")
+                        : t("Downloads the verified qd release from GitHub and adds a QD group")
+                  }
+                  control={
+                    <Switch
+                      aria-label="QuickDive (qd)"
+                      checked={status.qdPresent}
+                      disabled={busy || (status.qdPresent && qdActive)}
+                      onCheckedChange={onQd}
+                    />
+                  }
+                />
+                {status.qdPresent && (
+                  <SettingsRow
+                    title={t("Update qd")}
+                    description={
+                      qdActive
+                        ? t("Disconnect qd before updating it.")
+                        : t("Downloads the verified qd release and checks its published checksum.")
+                    }
+                    control={
+                      <Button
+                        size="sm"
+                        variant="soft"
+                        disabled={busy || qdActive}
+                        leadingIcon={<Download />}
+                        onClick={() => void onQdUpdate()}
+                      >
+                        {t("Update")}
+                      </Button>
+                    }
+                  />
+                )}
+              </>
             )}
             {(environment?.os === "windows" || environment?.os === "linux") && (
               <>
@@ -299,6 +406,23 @@ export default function MinimalSettings({
                       windowStyle: Appearance.shape.windowStyle.parse(next),
                     })
                   }
+                />
+              }
+            />
+            <SettingsRow
+              title={t("Node list layout")}
+              description={t("Show servers in one compact column or a two-column grid")}
+              control={
+                <SegmentedControl
+                  size="xs"
+                  variant="soft"
+                  aria-label={t("Node list layout")}
+                  value={String(value.nodeColumns)}
+                  onValueChange={(next) => change({ nodeColumns: next === "1" ? 1 : 2 })}
+                  options={[
+                    { value: "1", label: t("1 column") },
+                    { value: "2", label: t("2 columns") },
+                  ]}
                 />
               }
             />

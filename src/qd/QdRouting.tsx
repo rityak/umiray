@@ -1,99 +1,140 @@
 import {
   AppWindow,
-  ArrowRight,
-  ArrowUpRight,
-  CornerDownRight,
+  Briefcase,
+  Code2,
   Download,
-  Ellipsis,
+  Folder,
+  Gamepad2,
   Globe,
+  Landmark,
   type LucideIcon,
+  MessageCircle,
   Plane,
   Plus,
-  ShieldCheck,
+  ShoppingBag,
+  Sparkles,
   Trash2,
+  Tv,
   Upload,
+  Users,
 } from "lucide-react";
-import { useCallback, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   Badge,
   Button,
-  Divider,
   EmptyState,
   IconButton,
-  KeyValue,
-  Menu,
-  MenuItem,
-  SectionHeader,
-  SegmentedControl,
-  Select,
-  Surface,
+  List,
+  ListRow,
+  SettingsGroup,
+  SettingsRow,
   Text,
-  type BadgeTone as Tone,
-  Tooltip,
+  useConfirm,
 } from "rootik";
-import { useCached } from "../hooks/useCached";
 import { unchanged, usePoll } from "../hooks/usePoll";
 import { t, tk } from "../i18n";
 import { failure, type Message, notice } from "../shell/Banner";
 import ProcessPicker from "../shell/ProcessPicker";
 import Scroll from "../shell/Scroll";
-import SectionBar from "../shell/SectionBar";
+import SoftSelect from "../shell/SoftSelect";
+import { hide } from "../shell/secret";
 import * as qd from "./api";
+import {
+  createRoutingQueue,
+  defaultRoleOptions,
+  inheritableRoleOptions,
+  isKnownRuleRole,
+  type RoutingOp,
+  ruleTargetKey,
+} from "./routing";
 
 type Props = {
   live: boolean;
+  hidden?: boolean;
   onMessage: (message: Message) => void;
 };
 
-const LOOK: Record<qd.Role, { label: string; word: string; tone: Tone; Icon: LucideIcon }> = {
-  direct: { label: "direct", word: tk("bypass the tunnel"), tone: "neutral", Icon: ArrowUpRight },
-  tunnel: { label: "tunnel", word: tk("through the tunnel"), tone: "accent", Icon: Globe },
-  egress: { label: "+egress", word: tk("through the exit node"), tone: "accent", Icon: Plane },
-  noEgress: {
-    label: "-egress",
-    word: tk("through the tunnel, never the exit node"),
-    tone: "accent",
-    Icon: ShieldCheck,
-  },
+const BUNDLE_ICONS: Record<string, LucideIcon> = {
+  ai: Sparkles,
+  streaming: Tv,
+  social: Users,
+  messengers: MessageCircle,
+  games: Gamepad2,
+  work: Briefcase,
+  dev: Code2,
+  shopping: ShoppingBag,
+  travel: Plane,
+  finance: Landmark,
+  ru: Globe,
 };
 
-const plain = (role: qd.Role) => role === "direct" || role === "tunnel";
+const ROLE_LABELS: Record<qd.RuleRole, string> = {
+  default: tk("Default"),
+  direct: tk("Direct"),
+  tunnel: tk("Tunnel (ingress)"),
+  egress: "+Egress",
+  noEgress: "-Egress",
+};
 
-/// qd's rules: app → role, MATCH holds the default (QD.md). Looks like the mihomo rules on purpose.
-// ponytail: the frame (summary, filter chips, numbered cards, MATCH) is a copy of RulesForm's —
-// the rule models differ. Lift it into a shared list when a third engine brings rules of its own.
-export default function QdRouting({ live, onMessage }: Props) {
-  const [routing, setRouting] = useCached<qd.Routing | null>("qd.routing", null);
+function roleLabel(role: string): string {
+  if (!isKnownRuleRole(role)) return role;
+  return role === "egress" || role === "noEgress" ? ROLE_LABELS[role] : t(ROLE_LABELS[role]);
+}
+
+/// Маршрутизация QuickDive (qd): наборы сервисов (`bundles`), правила по приложениям,
+/// доменные правила и MATCH.
+export default function QdRouting({ live, hidden = false, onMessage }: Props) {
+  const { confirm } = useConfirm();
+  const [routing, setRouting] = useState<qd.Routing | null>(null);
   const [picking, setPicking] = useState(false);
-  const [filter, setFilter] = useState<string>("all");
-  const [armed, setArmed] = useState<number | null>(null);
   const generation = useRef(0);
+  const loading = useRef<number | null>(null);
+  const callbacks = useRef({ onMessage, load: () => {} });
+  const [queue] = useState(() =>
+    createRoutingQueue({
+      initial: routing,
+      saveRouting: qd.saveRouting,
+      saveBundles: qd.saveBundles,
+      onState: unchanged(setRouting),
+      onError: (error) => callbacks.current.onMessage(failure(error)),
+      onReload: () => callbacks.current.load(),
+    }),
+  );
 
   const load = useCallback(() => {
     const asked = generation.current;
-    qd.routing().then(
-      (got) => {
-        if (asked === generation.current) unchanged(setRouting)(got);
-      },
-      () => {},
-    );
-  }, []);
+    if (queue.isBusy() || loading.current === asked) return;
+    loading.current = asked;
+    qd.routing()
+      .then(
+        (got) => {
+          if (asked === generation.current && !queue.isBusy()) queue.sync(got);
+        },
+        () => {},
+      )
+      .finally(() => {
+        if (loading.current === asked) loading.current = null;
+      });
+  }, [queue]);
+
+  useEffect(() => {
+    callbacks.current = { onMessage, load };
+  }, [onMessage, load]);
+
+  useEffect(() => {
+    if (!live) setRouting(null);
+    return () => {
+      generation.current++;
+    };
+  }, [live]);
   usePoll(load, live);
 
-  const save = useCallback(
-    async (defaultRole: qd.Role, rules: qd.Rule[]) => {
-      const mine = ++generation.current;
-      setRouting((was) => was && { ...was, defaultRole, rules });
-      try {
-        const saved = await qd.saveRouting(defaultRole, rules);
-        if (mine === generation.current) setRouting(saved);
-      } catch (e) {
-        onMessage(failure(e));
-        generation.current++;
-        load();
-      }
+  const enqueue = useCallback(
+    (op: RoutingOp) => {
+      generation.current++;
+      return queue.enqueue(op);
     },
-    [onMessage, load],
+    [queue],
   );
 
   const doExport = async () => {
@@ -106,6 +147,16 @@ export default function QdRouting({ live, onMessage }: Props) {
   };
 
   const doImport = async () => {
+    const ok = await confirm({
+      title: t("Load rules from .qdr file?"),
+      description: t(
+        "This replaces the current MATCH exit, application rules, domain rules and service bundle assignments.",
+      ),
+      confirmLabel: t("Load from file"),
+      cancelLabel: t("Cancel"),
+      tone: "danger",
+    });
+    if (!ok || queue.isBusy()) return;
     try {
       const loaded = await qd.importRules();
       if (!loaded) return;
@@ -117,290 +168,231 @@ export default function QdRouting({ live, onMessage }: Props) {
     }
   };
 
-  const bar = (
-    <SectionBar
-      end={
-        <>
-          <Button disabled={!routing} onClick={doExport} leadingIcon={<Download />}>
-            {t("Save to file")}
-          </Button>
-          <Button disabled={!routing} onClick={doImport} leadingIcon={<Upload />}>
-            {t("Load from file")}
-          </Button>
-        </>
-      }
-      hint={t(
-        "Rules pick apps by process. An app without a rule goes to MATCH, together with traffic Windows sends on its own behalf.",
-      )}
-    />
-  );
-
-  if (!routing) {
+  if (!live || !routing) {
     return (
-      <>
-        {bar}
-        <Scroll>
-          <Surface material="surface" border radius="none" padding="sm" className={"um-panel"}>
-            <EmptyState
-              title={t("qd is not running")}
-              description={t("Routing loads once qd is up.")}
-            />
-          </Surface>
-        </Scroll>
-      </>
+      <Scroll className="px-5 pb-8 pt-4">
+        <div className="mx-auto w-full max-w-2xl">
+          <EmptyState
+            title={t("qd is not running")}
+            description={t("Routing loads once qd is up.")}
+          />
+        </div>
+      </Scroll>
     );
   }
 
-  const { defaultRole, allowExit, rules } = routing;
-  const roles = (current: qd.Role) =>
-    qd.ROLES.filter((role) => allowExit || plain(role) || role === current).map((role) => ({
-      value: role,
-      label: `${LOOK[role].label} ${rules.filter((rule) => rule.role === role).length}`,
-      hint: t(LOOK[role].word),
-      icon: (() => {
-        const { Icon } = LOOK[role];
-        return <Icon />;
-      })(),
-    }));
+  const { defaultRole, allowExit, byDomain, rules, bundles = [], domains = [] } = routing;
   const taken = new Set(rules.map((rule) => (rule.path || rule.process).toLowerCase()));
-  const seen = qd.ROLES.filter((role) => rules.some((rule) => rule.role === role));
-  const shown = rules
-    .map((rule, index) => ({ rule, index }))
-    .filter((row) => filter === "all" || row.rule.role === filter);
-  const fallback = LOOK[plain(defaultRole) ? defaultRole : "tunnel"];
 
   const add = ({ process, path }: { process: string; path?: string }) => {
     if (taken.has((path || process).toLowerCase())) return;
-    const role: qd.Role = defaultRole === "direct" ? "tunnel" : "direct";
-    setFilter("all");
-    save(defaultRole, [...rules, { id: 0, process, path, role }]);
+    void enqueue({ kind: "addRule", process, path });
   };
 
   return (
-    <>
-      {bar}
-      <Scroll>
-        <div className="flex flex-col gap-3">
-          <Surface padding="sm" material="surface" border radius="none" className={"um-panel"}>
-            <div className="grid grid-cols-4 gap-3 max-[640px]:grid-cols-2">
-              <KeyValue label={t("Rules")} value={rules.length} orientation="vertical" />
-              <KeyValue
-                label={t("Through the tunnel")}
-                value={rules.filter((rule) => rule.role !== "direct").length}
-                orientation="vertical"
-              />
-              <KeyValue
-                label={t("Bypass the tunnel")}
-                value={rules.filter((rule) => rule.role === "direct").length}
-                orientation="vertical"
-              />
-              {allowExit && (
-                <KeyValue
-                  label={t("Through the exit node")}
-                  value={rules.filter((rule) => rule.role === "egress").length}
-                  orientation="vertical"
-                />
-              )}
-            </div>
-          </Surface>
-          <div className="flex flex-wrap items-center gap-2">
-            <SegmentedControl
-              size="sm"
-              aria-label={t("Filter rules by target")}
-              value={filter}
-              onValueChange={(next) => setFilter(next)}
-              options={[
-                { value: "all", label: `${t("All")} ${rules.length}` },
-                ...seen.map((role) => ({
-                  value: role,
-                  label: `${LOOK[role].label} ${rules.filter((rule) => rule.role === role).length}`,
-                  icon: (() => {
-                    const { Icon } = LOOK[role];
-                    return <Icon />;
-                  })(),
-                  count: rules.filter((rule) => rule.role === role).length,
-                })),
-              ]}
-            />
-            <span className="flex-1" />
-            {rules.length === 0 && (
-              <Text tone="muted" size="xs" className="block">
-                {t("no rules — all traffic goes to MATCH below")}
+    <Scroll className="px-5 pb-8 pt-4">
+      <div className="mx-auto flex w-full max-w-2xl flex-col gap-6">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <Badge size="sm" variant="plain" tone={allowExit ? "accent" : "neutral"}>
+              {allowExit ? t("Ingress + Egress") : t("Ingress only")}
+            </Badge>
+            {!allowExit && (
+              <Text size="xs" tone="muted">
+                {t("No exit node in this subscription")}
               </Text>
             )}
           </div>
-          {shown.map(({ rule, index }) => {
-            const look = LOOK[rule.role];
-            const no = index + 1;
-            return (
-              <Surface
-                key={rule.id}
-                padding="sm"
-                material="surface"
-                border
-                radius="none"
-                className={"um-panel um-rule"}
-              >
-                <div className="um-rule-header grid grid-cols-[24px_minmax(0,1fr)_16px_210px_32px] items-center gap-2">
-                  <Tooltip content={t(look.word)}>
-                    <span className="um-no" data-tone={look.tone}>
-                      {no}
-                    </span>
-                  </Tooltip>
-                  <div className="flex min-w-0 items-center gap-2">
-                    {rule.icon ? (
-                      <img src={rule.icon} alt="" width={20} height={20} />
-                    ) : (
-                      <AppWindow size={20} aria-hidden="true" />
-                    )}
-                    <div className="min-w-0">
-                      <Text size="sm" truncate className="block">
-                        {rule.process}
-                      </Text>
-                      {rule.path && (
-                        <Text tone="muted" size="xs" truncate className="block">
-                          {rule.path}
-                        </Text>
-                      )}
-                    </div>
-                  </div>
-                  <ArrowRight aria-hidden="true" className="um-rule-arrow" size={14} />
-                  <Select
-                    aria-label={t("Where to send, rule {no}", { no })}
-                    value={rule.role}
-                    onChange={(event) =>
-                      ((role) =>
-                        save(
-                          defaultRole,
-                          rules.map((item) =>
-                            item.id === rule.id
-                              ? { ...item, role: qd.Routing.shape.defaultRole.parse(role) }
-                              : item,
-                          ),
-                        ))(event.currentTarget.value)
+          <div className="flex items-center gap-2">
+            <Button size="xs" variant="soft" onClick={doExport} leadingIcon={<Download />}>
+              {t("Save to file")}
+            </Button>
+            <Button size="xs" variant="soft" onClick={doImport} leadingIcon={<Upload />}>
+              {t("Load from file")}
+            </Button>
+          </div>
+        </div>
+
+        {bundles.length > 0 && (
+          <SettingsGroup title={t("Service bundles")}>
+            <List variant="inset">
+              {bundles.map((bundle) => {
+                const Icon = BUNDLE_ICONS[bundle.id] ?? Folder;
+                const preview = bundle.services
+                  .slice(0, 5)
+                  .map((service) => service.name)
+                  .join(", ");
+                const extra = bundle.services.length > 5 ? ` +${bundle.services.length - 5}` : "";
+                return (
+                  <ListRow
+                    key={bundle.id}
+                    leading={
+                      <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md bg-(--rk-bg-recessed) text-(--rk-fg-secondary)">
+                        <Icon className="size-4" aria-hidden="true" />
+                      </span>
                     }
-                  >
-                    {roles(rule.role).map((option) => (
-                      <option
-                        key={option.value}
-                        value={option.value}
-                        title={"hint" in option ? String(option.hint ?? "") : undefined}
-                      >
-                        {option.label}
-                      </option>
-                    ))}
-                  </Select>
-                  <Menu
-                    onOpenChange={(next) => !next && setArmed(null)}
-                    trigger={(props) => (
+                    title={bundle.name}
+                    description={preview ? `${preview}${extra}` : undefined}
+                    trailing={
+                      <SoftSelect
+                        ariaLabel={bundle.name}
+                        value={bundle.role}
+                        options={inheritableRoleOptions(bundle.role, allowExit, roleLabel)}
+                        onValueChange={(next) =>
+                          void enqueue({ kind: "bundle", id: bundle.id, role: next })
+                        }
+                      />
+                    }
+                  />
+                );
+              })}
+            </List>
+          </SettingsGroup>
+        )}
+
+        <SettingsGroup
+          title={t("Applications")}
+          action={
+            <Button
+              size="xs"
+              variant="soft"
+              onClick={() => setPicking(true)}
+              leadingIcon={<Plus />}
+            >
+              {t("Rule")}
+            </Button>
+          }
+        >
+          {rules.length === 0 ? (
+            <Text size="xs" tone="muted" className="block px-1 py-2">
+              {t("no rules — all traffic goes to MATCH below")}
+            </Text>
+          ) : (
+            <List variant="inset">
+              {rules.map((rule) => (
+                <ListRow
+                  key={rule.id > 0 ? rule.id : ruleTargetKey(rule)}
+                  leading={
+                    rule.icon ? (
+                      <img src={rule.icon} alt="" width={24} height={24} className="rounded-sm" />
+                    ) : (
+                      <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md bg-(--rk-bg-recessed) text-(--rk-fg-secondary)">
+                        <AppWindow className="size-4" aria-hidden="true" />
+                      </span>
+                    )
+                  }
+                  title={rule.process}
+                  description={hidden ? undefined : rule.path}
+                  trailing={
+                    <div className="flex items-center gap-1.5">
+                      <SoftSelect
+                        ariaLabel={rule.process}
+                        value={rule.role}
+                        options={inheritableRoleOptions(rule.role, allowExit, roleLabel)}
+                        onValueChange={(next) =>
+                          void enqueue({
+                            kind: "ruleRole",
+                            id: rule.id,
+                            key: ruleTargetKey(rule),
+                            role: next,
+                          })
+                        }
+                      />
                       <IconButton
-                        {...props}
                         size="sm"
                         variant="ghost"
-                        aria-label={t("Rule {no} actions", { no })}
+                        className="text-(--rk-danger)"
+                        aria-label={t("Delete")}
+                        title={t("Delete")}
+                        onClick={() =>
+                          void enqueue({
+                            kind: "removeRule",
+                            id: rule.id,
+                            key: ruleTargetKey(rule),
+                          })
+                        }
                       >
-                        {<Ellipsis />}
+                        <Trash2 />
                       </IconButton>
-                    )}
-                  >
-                    <MenuItem
-                      icon={<Trash2 />}
-                      onSelect={() =>
-                        armed === rule.id
-                          ? save(
-                              defaultRole,
-                              rules.filter((item) => item.id !== rule.id),
-                            )
-                          : setArmed(rule.id)
-                      }
-                      tone="danger"
-                      closeOnSelect={!(armed !== rule.id)}
-                    >
-                      {armed === rule.id ? t("Delete this rule?") : t("Delete rule {no}", { no })}
-                    </MenuItem>
-                  </Menu>
-                </div>
-                {!allowExit && !plain(rule.role) && (
-                  <Badge size="sm" tone="warning" className="self-start">
-                    {t("no exit — follows the default")}
-                  </Badge>
-                )}
-              </Surface>
-            );
-          })}
-          <Button className="self-start" onClick={() => setPicking(true)} leadingIcon={<Plus />}>
-            {t("Rule")}
-          </Button>
-          {picking && (
-            <ProcessPicker
-              taken={taken}
-              onPick={add}
-              onClose={() => setPicking(false)}
-              load={qd.processes}
-              cacheKey="qd.processes"
-              title={t("New rule")}
-              searchLabel={t("Search by name or path")}
-            />
+                    </div>
+                  }
+                />
+              ))}
+            </List>
           )}
-          <div className="flex items-center gap-3">
-            <Text size="xs" tone="muted">
-              {t("below your rules — MATCH")}
-            </Text>
-            <Divider className="min-w-0 flex-1" />
-          </div>
-          <Surface padding="sm" material="surface" border radius="none" className={"um-panel"}>
-            <SectionHeader
-              start={
-                <div className="flex min-w-0 items-center gap-2">
-                  <span className="flex shrink-0 items-center gap-2">
-                    {<CornerDownRight className="um-tone" data-tone={fallback.tone} />}
-                  </span>
-                  <div className="min-w-0">
-                    <span className="font-semibold">{"MATCH"}</span>
-                    <Text as="div" tone="muted" size="xs">
-                      {t("apps without a rule and traffic Windows sends on its own behalf")}
-                    </Text>
-                  </div>
-                </div>
-              }
-              end={
-                <div className="w-[230px]">
-                  <Select
-                    aria-label={t("Where to send everything else")}
-                    value={plain(defaultRole) ? defaultRole : "tunnel"}
-                    onChange={(event) =>
-                      ((role) => save(qd.Routing.shape.defaultRole.parse(role), rules))(
-                        event.currentTarget.value,
-                      )
-                    }
-                  >
-                    {(["direct", "tunnel"] as const)
-                      .map((role) => ({
-                        value: role,
-                        label: `${LOOK[role].label} ${rules.filter((rule) => rule.role === role).length}`,
-                        hint: t(LOOK[role].word),
-                        icon: (() => {
-                          const { Icon } = LOOK[role];
-                          return <Icon />;
-                        })(),
-                      }))
-                      .map((option) => (
-                        <option
-                          key={option.value}
-                          value={option.value}
-                          title={"hint" in option ? String(option.hint ?? "") : undefined}
-                        >
-                          {option.label}
-                        </option>
-                      ))}
-                  </Select>
-                </div>
-              }
-            />
-            <div className="um-panel-body" />
-          </Surface>
-        </div>
-      </Scroll>
-    </>
+        </SettingsGroup>
+
+        {(byDomain || domains.length > 0) && (
+          <SettingsGroup
+            title={t("Domains")}
+            action={
+              <Badge size="sm" variant="plain">
+                {t("Read-only")}
+              </Badge>
+            }
+          >
+            {byDomain === false && domains.length > 0 && (
+              <Text size="xs" tone="muted" className="block px-1 pb-2">
+                {t("Domain routing is inactive on this platform.")}
+              </Text>
+            )}
+            {domains.length === 0 ? (
+              <Text size="xs" tone="muted" className="block px-1 py-2">
+                {t("No domain rules yet.")}
+              </Text>
+            ) : (
+              <List variant="inset">
+                {domains.map((item) => {
+                  const shownDomain = hide(item.domain, hidden) ?? item.domain;
+                  return (
+                    <ListRow
+                      key={item.id ?? item.domain}
+                      leading={
+                        <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md bg-(--rk-bg-recessed) text-(--rk-fg-secondary)">
+                          <Globe className="size-4" aria-hidden="true" />
+                        </span>
+                      }
+                      title={shownDomain}
+                      trailing={
+                        <Badge size="sm" variant="soft">
+                          {roleLabel(item.role)}
+                        </Badge>
+                      }
+                    />
+                  );
+                })}
+              </List>
+            )}
+          </SettingsGroup>
+        )}
+
+        <SettingsGroup title={t("Default exit")}>
+          <SettingsRow
+            title="MATCH"
+            description={t("apps without a rule and system traffic")}
+            control={
+              <SoftSelect
+                ariaLabel={t("Where to send everything else")}
+                value={defaultRole}
+                options={defaultRoleOptions(defaultRole, roleLabel)}
+                onValueChange={(next) => void enqueue({ kind: "defaultRole", role: next })}
+              />
+            }
+          />
+        </SettingsGroup>
+
+        {picking && (
+          <ProcessPicker
+            taken={taken}
+            onPick={add}
+            onClose={() => setPicking(false)}
+            load={qd.processes}
+            cacheKey="qd.processes"
+            title={t("New rule")}
+            searchLabel={t("Search by name or path")}
+          />
+        )}
+      </div>
+    </Scroll>
   );
 }

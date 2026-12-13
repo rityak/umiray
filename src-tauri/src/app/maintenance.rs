@@ -49,7 +49,10 @@ impl Maintenance {
     /// что мы и так знаем.
     pub async fn reset(&self, app: &AppHandle, state: &AppState) -> Result<Status> {
         let _transition = state.connection.lock().await;
-        stop_engines(state).await;
+        for id in EngineId::ALL {
+            state.engine(id).stop().await?;
+        }
+        state.qd.clear_pending()?;
         state.kill_switch.release(state)?;
         state.proxy.release(state)?;
         factory()?;

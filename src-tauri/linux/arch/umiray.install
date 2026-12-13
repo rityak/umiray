@@ -2,4 +2,8 @@
 # пакета и оставил машину без сети. При обновлении его снимает сам клиент.
 pre_remove() {
   nft delete table inet umiray 2>/dev/null || true
+  rm -f /var/lib/umiray/qd 2>/dev/null || true
+  rmdir /var/lib/umiray/state-[0-9]* /var/lib/umiray 2>/dev/null || true
+  rm -f /etc/polkit-1/rules.d/49-umiray-helper-*.rules 2>/dev/null || true
+  rm -f /etc/polkit-1/localauthority/50-local.d/49-umiray-helper-*.pkla 2>/dev/null || true
 }

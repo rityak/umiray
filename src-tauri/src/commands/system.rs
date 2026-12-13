@@ -26,8 +26,17 @@ pub async fn system_export(state: State<'_, AppState>) -> Result<Option<String>>
 /// Отдельная команда, а не поле в `settings_update`: завести задачу можно только
 /// с правами, и отказ обязан приехать как `NeedsElevation` — с кнопкой, а не текстом.
 #[tauri::command]
-pub fn system_always_admin_set(on: bool, state: State<AppState>) -> Result<Status> {
-    Autostart::set_always_admin(on)?;
+pub async fn system_always_admin_set(on: bool, state: State<'_, AppState>) -> Result<Status> {
+    let _transition = state.connection.lock().await;
+    #[cfg(target_os = "linux")]
+    if !on && !state.busy().is_empty() {
+        return Err(crate::error::AppError::invalid(
+            "Сначала отключитесь, чтобы завершить сеанс с правами",
+        ));
+    }
+    tauri::async_runtime::spawn_blocking(move || Autostart::set_always_admin(on))
+        .await
+        .map_err(|e| crate::error::AppError::io(format!("Не удалось обновить права: {e}")))??;
     Ok(Status::gather(&state))
 }
 

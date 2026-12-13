@@ -43,6 +43,31 @@ impl Elevation {
         "Для TUN нужно разрешить запуск ядра в системном диалоге администратора".into()
     }
 
+    pub fn qd_missing() -> String {
+        "qd на этой системе не поддерживается".into()
+    }
+
+    pub fn privileged_qd(binary: &Path, state_path: &Path) -> Command {
+        let mut command = Command::new(binary);
+        command
+            .arg("-embedded")
+            .arg("-ui-port")
+            .arg("0")
+            .arg("-state")
+            .arg(state_path);
+        command
+    }
+
+    pub fn can_run_qd_unprivileged() -> bool {
+        false
+    }
+
+    pub fn unprivileged_qd(binary: &Path, state_path: &Path) -> Command {
+        Self::privileged_qd(binary, state_path)
+    }
+
+    pub fn sweep_qd(_binary: &Path) {}
+
     pub fn refused(status: std::process::ExitStatus) -> Option<String> {
         (status.code() == Some(126)).then(|| "Запрос прав отклонён — TUN не поднят.".to_string())
     }

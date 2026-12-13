@@ -1,7 +1,8 @@
-import { Button, Callout } from "rootik";
+import { Button } from "rootik";
 import { type AppError, asAppError } from "../api";
 import { has } from "../features";
 import { t, tk } from "../i18n";
+import NoticeBar, { type NoticeTone } from "./NoticeBar";
 
 /// A message to the user: a line and, as a separate list, the reasons — core log lines or
 /// the provider's answer. They must not be glued into the text: there can be many (D-028).
@@ -26,6 +27,7 @@ export const notice = (text: string, details: string[] = []): Message => ({
 });
 
 type Props = {
+  os?: "windows" | "linux" | "macos";
   message: Message | null;
   onInstall: () => void;
   onElevate: () => void;
@@ -46,37 +48,29 @@ export default function Banner(props: Props) {
   const { message, onDismiss } = props;
   if (!message) return null;
   const action =
-    message.kind === "needsElevation" && !has("alwaysAdmin")
+    message.kind === "needsElevation" && (!has("alwaysAdmin") || props.os === "linux")
       ? undefined
       : message.kind
         ? ACTIONS[message.kind]
         : undefined;
 
+  const tone: NoticeTone =
+    message.tone === "error" ? "danger" : message.kind === "restartNeeded" ? "warning" : "info";
+
   return (
-    <Callout
-      tone={message.tone === "error" ? "danger" : "info"}
+    <NoticeBar
+      tone={tone}
       title={message.text}
+      details={message.details}
       role={message.tone === "error" ? "alert" : "status"}
-    >
-      {message.details.length > 0 && (
-        <ul className="selectable m-0 list-disc pl-4">
-          {message.details.map((line) => (
-            <li key={line}>{line}</li>
-          ))}
-        </ul>
-      )}
-      <div className="flex flex-wrap gap-2">
-        {onDismiss && (
-          <Button size="sm" variant="ghost" onClick={onDismiss}>
-            {t("Close")}
-          </Button>
-        )}
-        {action && (
+      actions={
+        action && (
           <Button size="sm" variant="primary" onClick={action.pick(props)}>
             {t(action.label)}
           </Button>
-        )}
-      </div>
-    </Callout>
+        )
+      }
+      onDismiss={onDismiss}
+    />
   );
 }

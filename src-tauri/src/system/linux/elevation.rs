@@ -14,6 +14,9 @@ use crate::system::helper::Helper;
 pub struct Elevation;
 
 impl Elevation {
+    pub fn client_is_root() -> bool {
+        crate::system::helper::is_root()
+    }
     pub fn is_elevated() -> bool {
         Helper::available()
     }
@@ -31,6 +34,11 @@ impl Elevation {
         "Для TUN нужен pkexec (пакет polkit) — установите его и подключитесь снова".into()
     }
 
+    /// Почему qd не поднять, если прав нет.
+    pub fn qd_missing() -> String {
+        "Для qd нужен pkexec (пакет polkit) — установите его и подключитесь снова".into()
+    }
+
     /// Ядро с правами завершилось этим кодом — не отказал ли в правах pkexec.
     pub fn refused(status: std::process::ExitStatus) -> Option<String> {
         Helper::refused(status.code()).map(str::to_string)
@@ -42,13 +50,62 @@ impl Elevation {
         Helper::command(&[OsStr::new("core"), OsStr::new(device), binary.as_os_str()])
     }
 
+    /// Команда запуска встроенного qd с правами root (TUN `qd0` + `nftables`).
+    pub fn privileged_qd(binary: &Path, state_path: &Path) -> Command {
+        Helper::command(&[OsStr::new("qd"), binary.as_os_str(), state_path.as_os_str()])
+    }
+
+    /// Может ли qd работать от обычного пользователя ради API (чтение подписки и маршрутов
+    /// без поднятия туннеля и без запроса пароля на старте).
+    pub fn can_run_qd_unprivileged() -> bool {
+        true
+    }
+
+    /// Команда запуска встроенного qd от обычного пользователя (только API, без туннеля).
+    /// Системный D-Bus отключаем: иначе при переключении AdBlock `qd` зовёт
+    /// `resolvectl flush-caches` от имени пользователя и будит polkit окном пароля
+    /// (`org.freedesktop.resolve1.flush-caches`).
+    pub fn unprivileged_qd(binary: &Path, state_path: &Path) -> Command {
+        let mut command = Command::new(binary);
+        command
+            .arg("-embedded")
+            .arg("-ui-port")
+            .arg("0")
+            .arg("-state")
+            .arg(state_path)
+            .env("DBUS_SYSTEM_BUS_ADDRESS", "unix:path=/dev/null");
+        command
+    }
+
+    /// Убрать осиротевший root-процесс qd на Linux, если он всё ещё жив после обычной уборки.
+    /// Проверяем `/proc` до вызова `pkexec`, чтобы на чистом запуске вообще не трогать polkit.
+    pub fn sweep_qd(binary: &Path) {
+        if binary.file_name() != Some(OsStr::new(crate::paths::QD_NAME)) {
+            return;
+        }
+        let Ok(canonical) = std::fs::canonicalize(crate::system::helper::trusted_qd_binary_path())
+        else {
+            return;
+        };
+        if !has_running_cmdline(&canonical) {
+            return;
+        }
+        let Some(path_str) = binary.to_str() else {
+            return;
+        };
+        let _ = Helper::run(&["qd-sweep", path_str]);
+    }
+
     pub fn record_privileged(_pid: u32) {}
 
     pub fn clear_privileged(_pid: u32) {}
 
     /// Пока пользователь вводит пароль в окне polkit, сам `pkexec` уже запущен, но ещё
-    /// не породил ядро (`mihomo`/`miray` с нашим `CORE_NAME`/`MIRAY_NAME`).
+    /// не породил ядро (`mihomo`/`miray` с нашим `CORE_NAME`/`MIRAY_NAME`) или брокер.
     pub fn waiting_for_auth(pid: u32) -> bool {
+        if crate::system::broker::is_waiting_for_auth() {
+            return true;
+        }
         let root = Path::new("/proc").join(pid.to_string());
         let Ok(comm) = std::fs::read_to_string(root.join("comm")) else {
             return false;
@@ -67,8 +124,48 @@ impl Elevation {
                 .and_then(OsStr::to_str)
                 .is_some_and(|name| {
                     let clean = name.strip_suffix(" (deleted)").unwrap_or(name);
-                    clean == crate::paths::CORE_NAME || clean == crate::paths::MIRAY_NAME
+                    clean == crate::paths::CORE_NAME
+                        || clean == crate::paths::MIRAY_NAME
+                        || clean == crate::paths::QD_NAME
                 })
         })
     }
+}
+
+fn has_running_cmdline(wanted: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return false;
+    };
+    let me = std::process::id();
+    for entry in entries.flatten() {
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|s| s.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        if pid == me {
+            continue;
+        }
+        let Ok(line) = std::fs::read(Path::new("/proc").join(pid.to_string()).join("cmdline"))
+        else {
+            continue;
+        };
+        let Some(first) = line.split(|&byte| byte == 0).next() else {
+            continue;
+        };
+        // SAFETY: чтение реального uid клиента.
+        if first.is_empty()
+            || !crate::system::helper::cmdline_targets_user_state(&line, unsafe { libc::getuid() })
+        {
+            continue;
+        }
+        let candidate = std::path::PathBuf::from(String::from_utf8_lossy(first).into_owned());
+        if candidate == wanted || std::fs::canonicalize(&candidate).ok().as_deref() == Some(wanted)
+        {
+            return true;
+        }
+    }
+    false
 }

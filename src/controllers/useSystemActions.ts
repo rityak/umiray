@@ -5,6 +5,7 @@ import { failure, type Message, notice } from "../shell/Banner";
 import type { Job } from "./useJob";
 
 type Deps = {
+  os?: "windows" | "linux" | "macos";
   setStatus: (status: api.Status) => void;
   setSettings: (settings: api.Settings) => void;
   setJob: (job: Job | null) => void;
@@ -13,9 +14,9 @@ type Deps = {
   afterReset: () => Promise<void>;
 };
 
-/// Windows вокруг клиента как действие человека: автозапуск, «всегда от администратора»,
+/// ОС вокруг клиента как действие человека: автозапуск, постоянные права,
 /// kill switch, сброс, перезапуск с правами.
-export function useSystemActions({ setStatus, setSettings, setJob, report, afterReset }: Deps) {
+export function useSystemActions({ os, setStatus, setSettings, setJob, report, afterReset }: Deps) {
   const autostart = useCallback(
     async (on: boolean) => {
       report(null);
@@ -38,7 +39,15 @@ export function useSystemActions({ setStatus, setSettings, setJob, report, after
         setStatus(await api.systemAlwaysAdminSet(on));
         // Предлагать больше нечего: решение принято в любую сторону.
         setSettings(await api.settingsUpdate({ adminOffer: false }));
-        if (on) {
+        if (os === "linux") {
+          report(
+            notice(
+              on
+                ? t("Permanent polkit access enabled for this local user.")
+                : t("Permanent polkit rule removed. The privileged session has ended."),
+            ),
+          );
+        } else if (on) {
           report(
             notice(
               t(
@@ -52,7 +61,7 @@ export function useSystemActions({ setStatus, setSettings, setJob, report, after
         setStatus(await api.coreStatus());
       }
     },
-    [report, setStatus, setSettings],
+    [os, report, setStatus, setSettings],
   );
 
   /// Kill switch меняет и настройку, и брандмауэр, поэтому перечитываем оба: галка живёт
@@ -79,7 +88,7 @@ export function useSystemActions({ setStatus, setSettings, setJob, report, after
       setStatus(await api.systemReset());
       setSettings(await api.settingsGet());
       await afterReset();
-      report(notice(t("Settings reset. The core and device ID were kept.")));
+      report(notice(t("Settings reset. Cores, device ID, and the qd database were kept.")));
     } catch (e) {
       report(failure(e));
     } finally {

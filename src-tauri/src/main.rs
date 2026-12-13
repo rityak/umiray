@@ -32,6 +32,11 @@ use app::state::AppState;
 use app::tray;
 
 fn main() {
+    // Помощник Linux разбирает свои аргументы до любых действий основного клиента.
+    #[cfg(target_os = "linux")]
+    if system::launch::Launch::handoff() {
+        return;
+    }
     let mut context = app::boot::Boot::context();
     // Аварийное снятие kill switch из командной строки (без окна и без копирования бинаря):
     // работает даже если интерфейс/WebView сломались или включён автозапуск.
@@ -53,7 +58,7 @@ fn main() {
     // планировщика и уходим (D-087). Самым первым делом: вторая копия появится через
     // мгновение, и успей эта объявиться плагином одиночного запуска, новая просто
     // показала бы ей окно и умерла — то есть повышения так и не случилось бы.
-    // На Linux здесь же отвечает помощник с правами (D-173): тот же бинарь через pkexec.
+    #[cfg(not(target_os = "linux"))]
     if system::launch::Launch::handoff() {
         return;
     }
@@ -231,7 +236,7 @@ fn main() {
                 let state = app.state::<AppState>();
                 // Выход приходит на главный поток, а фаза остановки асинхронна (D-101):
                 // ждём её здесь, иначе процесс уйдёт раньше, чем ядро погашено.
-                tauri::async_runtime::block_on(state.connection.stop(app, &state));
+                let _ = tauri::async_runtime::block_on(state.connection.stop(app, &state));
             }
         });
 }

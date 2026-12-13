@@ -1,0 +1,245 @@
+//! Запуск проверенной копии QD, надзор за процессом и завершение по uid.
+use super::*;
+
+extern "C" fn on_qd_supervisor_signal(_: libc::c_int) {
+    QD_STOP_FLAG.store(true, Ordering::SeqCst);
+}
+
+fn install_qd_supervisor_signals() {
+    QD_STOP_FLAG.store(false, Ordering::SeqCst);
+    // SAFETY: async-signal-safe обработчик (только AtomicBool::store).
+    unsafe {
+        libc::signal(
+            libc::SIGTERM,
+            on_qd_supervisor_signal as *const () as libc::sighandler_t,
+        );
+        libc::signal(
+            libc::SIGINT,
+            on_qd_supervisor_signal as *const () as libc::sighandler_t,
+        );
+    }
+}
+
+/// Запустить qd на Linux от root: ядро qd требует `geteuid() == 0` ради TUN `qd0`,
+/// `ip route/rule`, `resolvectl` и cgroup v2 + `nftables` (split-routing).
+///
+/// Запускается исключительно проверенная по SHA-256 неизменяемая копия в `/var/lib/umiray*/`,
+/// принадлежащая root. Помощник держит открытый `dir_fd` базы и безопасно возвращает права
+/// на root-созданные WAL/SHM только после фактического запуска и выхода `qd`.
+pub(super) fn run_qd(binary: &str, state_path: &str) -> std::result::Result<(), String> {
+    let caller = caller()?;
+    let (uid, gid, home) = (caller.uid, caller.gid, caller.home);
+
+    qd_mount::isolate()?;
+    // 1. Сначала проверяем каталог базы (без создания каталогов и без побочных действий).
+    let (state_dir_fd, _) = validate_and_open_qd_state_dir(Path::new(state_path), uid, &home)?;
+
+    // 2. Проверяем источник по SHA-256 и готовим/сверяем неизменяемую копию в TRUSTED_QD_DIR.
+    let trusted_owner = if is_root() { 0 } else { uid };
+    let trusted_bin = prepare_trusted_qd_binary_in(
+        Path::new(binary),
+        Path::new(TRUSTED_QD_DIR),
+        PINNED_QD_SHA256,
+        trusted_owner,
+        uid,
+        is_root(),
+    )?;
+
+    let safe_state = qd_mount::bind_state(&state_dir_fd, uid)?;
+    // 3. Закрепляем постоянное владение client.db за пользователем до старта qd.
+    ensure_client_db_owned_by_caller(state_dir_fd.as_raw_fd(), uid, gid)?;
+
+    // SAFETY: помощник однонитевой на этом этапе; если брокер/родитель умрёт, получим SIGTERM.
+    unsafe {
+        libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
+    }
+    install_qd_supervisor_signals();
+
+    let mut cmd = Command::new(&trusted_bin);
+    cmd.arg("-embedded")
+        .arg("-ui-port")
+        .arg("0")
+        .arg("-state")
+        .arg(&safe_state)
+        .env_clear()
+        .env("HOME", TRUSTED_QD_DIR)
+        .current_dir(TRUSTED_QD_DIR)
+        .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
+        .stdin(Stdio::inherit())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit());
+    // SAFETY: в pre_exec зовётся только async-signal-safe prctl.
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+
+    let mut child = cmd.spawn().map_err(|e| format!("qd не запустился: {e}"))?;
+    let child_pid = child.id();
+    let mut kill_deadline: Option<Instant> = None;
+
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Ok(status),
+            Ok(None) => {}
+            Err(e) => break Err(format!("ожидание qd: {e}")),
+        }
+        if QD_STOP_FLAG.load(Ordering::SeqCst) {
+            match kill_deadline {
+                None => {
+                    // SAFETY: пересылаем SIGTERM дочернему qd.
+                    unsafe { libc::kill(child_pid as libc::pid_t, libc::SIGTERM) };
+                    kill_deadline = Some(Instant::now() + QD_STOP_GRACE);
+                }
+                Some(deadline) if Instant::now() >= deadline => {
+                    // SAFETY: добиваем зависший qd.
+                    unsafe { libc::kill(child_pid as libc::pid_t, libc::SIGKILL) };
+                    kill_deadline = Some(Instant::now() + Duration::from_secs(5));
+                }
+                _ => {}
+            }
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    };
+
+    // Только после реального запуска и выхода qd безопасно возвращаем root-созданные WAL/SHM.
+    if let Err(err) = reclaim_qd_state_fds(state_dir_fd.as_raw_fd(), uid, gid, is_root()) {
+        eprintln!("предупреждение: {err}");
+    }
+
+    match status {
+        Ok(st) if st.success() || QD_STOP_FLAG.load(Ordering::SeqCst) => Ok(()),
+        Ok(st) => Err(format!("qd завершился с кодом {}", st.code().unwrap_or(1))),
+        Err(err) => Err(err),
+    }
+}
+
+/// Убрать осиротевший root-процесс qd этого пользователя (D-059):
+/// завершаем исключительно процессы из доверенной копии `TRUSTED_QD_DIR/<QD_NAME>` с `-state`
+/// в отдельном пространстве монтирования позвавшего пользователя.
+pub(super) fn sweep_qd(binary: &str) -> std::result::Result<(), String> {
+    let caller = caller()?;
+    if Path::new(binary).file_name() != Some(OsStr::new(crate::paths::QD_NAME)) {
+        return Err(format!("{} — не бинарь qd клиента", binary));
+    }
+    sweep_qd_for_caller(caller.uid)
+}
+
+pub(super) fn sweep_qd_for_caller(uid: u32) -> std::result::Result<(), String> {
+    let trusted = trusted_qd_binary_path();
+    let canon_trusted = std::fs::canonicalize(&trusted).unwrap_or(trusted);
+
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return Ok(());
+    };
+    let me = std::process::id();
+    let mut victims = Vec::new();
+    for entry in entries.flatten() {
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|s| s.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        if pid == me {
+            continue;
+        }
+        // Закрепляем ссылку на процесс до проверки /proc. При повторном использовании
+        // PID сигналы через pidfd не затронут новый процесс.
+        // SAFETY: передаём числовой PID и нулевые флаги, результат принадлежит нам.
+        let raw = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
+        if raw < 0 {
+            continue;
+        }
+        // SAFETY: уникальный дескриптор успешного pidfd_open.
+        let handle = unsafe { OwnedFd::from_raw_fd(raw as RawFd) };
+        let proc_dir = Path::new("/proc").join(pid.to_string());
+        let exe_match = std::fs::read_link(proc_dir.join("exe"))
+            .ok()
+            .is_some_and(|p| {
+                let raw = p.to_string_lossy();
+                let clean = PathBuf::from(raw.strip_suffix(" (deleted)").unwrap_or(&raw));
+                clean == canon_trusted
+                    || std::fs::canonicalize(&clean).ok().as_ref() == Some(&canon_trusted)
+            });
+        if !exe_match {
+            continue;
+        }
+        let Ok(cmdline) = std::fs::read(proc_dir.join("cmdline")) else {
+            continue;
+        };
+        if !cmdline_targets_user_state(&cmdline, uid) {
+            continue;
+        }
+        signal(&handle, libc::SIGTERM)?;
+        victims.push(handle);
+    }
+    if victims.is_empty() {
+        return Ok(());
+    }
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        victims.retain(pending_exit);
+        if victims.is_empty() {
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    for handle in &victims {
+        signal(handle, libc::SIGKILL)?;
+    }
+    let confirm_deadline = Instant::now() + Duration::from_secs(1);
+    while Instant::now() < confirm_deadline {
+        victims.retain(pending_exit);
+        if victims.is_empty() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    if !victims.is_empty() {
+        return Err("Не подтверждена остановка QD".into());
+    }
+    Ok(())
+}
+
+pub(crate) fn cmdline_targets_user_state(cmdline: &[u8], uid: u32) -> bool {
+    let target = qd_mount::target(uid).join("client.db");
+    let mut args = cmdline.split(|&byte| byte == 0);
+    args.any(|arg| arg == b"-state") && args.next() == Some(target.as_os_str().as_bytes())
+}
+
+fn signal(handle: &OwnedFd, signal: libc::c_int) -> std::result::Result<(), String> {
+    // SAFETY: действующий pidfd, сигнальная информация не передаётся.
+    let rc = unsafe {
+        libc::syscall(
+            libc::SYS_pidfd_send_signal,
+            handle.as_raw_fd(),
+            signal,
+            std::ptr::null::<libc::siginfo_t>(),
+            0,
+        )
+    };
+    if rc != 0 {
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() != Some(libc::ESRCH) {
+            return Err(err.to_string());
+        }
+    }
+    Ok(())
+}
+
+fn pending_exit(handle: &OwnedFd) -> bool {
+    let mut check = libc::pollfd {
+        fd: handle.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: один живой pollfd, без ожидания.
+    let rc = unsafe { libc::poll(&mut check, 1, 0) };
+    rc <= 0 || check.revents & libc::POLLIN == 0
+}

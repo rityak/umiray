@@ -9,7 +9,7 @@
   Tauri&nbsp;2 · Rust · React · <a href="https://github.com/rityak/rootik">Rootik 2.2</a>
 </p>
 
-<p align="center"><b>1.12.2</b> · <a href="README.ru.md">Русская версия</a></p>
+<p align="center"><b>1.13.0</b> · <a href="README.ru.md">Русская версия</a></p>
 
 > **Umiray is a proxy client for Windows, Linux and macOS powered by Mihomo.** It runs solely on the user’s computer, at their request, and provides local proxy, system proxy or TUN modes. It includes no servers, does not encrypt or tunnel traffic by itself, and grants no access to any service. The code and builds are provided as is. You are responsible for using them in accordance with the laws of your country and the terms of your network provider. The authors do not encourage any violation of these rules and accept no liability for any use.
 
@@ -27,6 +27,7 @@
   Node edits survive subscription refreshes.
 - Groups and routing rules editable as forms or YAML, with presets and rollback.
 - DNS, MTU, clock, leak and speed diagnostics.
+- Optional QuickDive (QD) on Windows x64 and Linux x86-64. Add a `qd://` link in Sources. The client Kill Switch covers mihomo TUN only.
 - Kill-switch, autostart and scheduled administrator launch.
 - Privacy mode hides server addresses and subscription names for screenshots and streams.
 - Signed client updates from GitHub Releases, with confirmation and download progress.
@@ -54,8 +55,9 @@ TUN captures traffic through a virtual interface. Servers are not included.
 
 TUN needs extra rights. On Windows, the client can create a scheduled task to launch with
 administrator rights without asking for UAC confirmation each time. On Linux, the client
-runs as you and gives only the core the network rights through polkit; in your desktop
-session no password is asked. On macOS, the system asks for an administrator password or
+runs as your user. By default polkit asks for administrator approval the first time a tunnel
+or Kill Switch needs the helper. Approval lasts until you quit the app. Reading QD settings
+does not require approval. On macOS, the system asks for an administrator password or
 Touch ID when starting the core in TUN mode.
 
 Data is stored in `%LOCALAPPDATA%\umiray` on Windows, `~/.local/share/umiray` on Linux,
