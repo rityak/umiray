@@ -436,7 +436,10 @@ const TUNED: Record<string, api.Report> = {
 const status_ = (): api.Status => {
   const active = status.running ? "mihomo" : qdUp ? "qd" : null;
   const started = active === "mihomo" ? status.started : active === "qd" ? qdSince : null;
-  return { ...status, active, started };
+  const killSwitch =
+    settings.killSwitch &&
+    ((active === "mihomo" && status.mode === "tun") || (active === "qd" && linux));
+  return { ...status, active, started, killSwitch };
 };
 
 type Args = Record<string, unknown>;
@@ -607,6 +610,12 @@ const HANDLERS: Record<string, (args: Args) => unknown> = {
     return status_();
   },
   core_restart: () => HANDLERS.core_start({}),
+  core_switch: ({ engine }) => {
+    const next = engine === "qd" ? "qd" : "mihomo";
+    HANDLERS.core_stop({});
+    settings = { ...settings, engine: next };
+    return HANDLERS.core_start({});
+  },
   core_traffic: traffic,
   core_logs: ({ engine }) => (engine === "qd" ? qdLogs : logs),
   core_install: ({ engine }) => {
@@ -1007,7 +1016,7 @@ const HANDLERS: Record<string, (args: Args) => unknown> = {
   system_language: () => (navigator.language.startsWith("ru") ? "ru" : "en"),
   system_features: () =>
     linux
-      ? ["qd", "mirayCore", "alwaysAdmin", "systemProxy", "killSwitch", "autostart"]
+      ? ["qd", "mirayCore", "alwaysAdmin", "systemProxy", "killSwitch", "qdKillSwitch", "autostart"]
       : [
           "qd",
           "mirayCore",

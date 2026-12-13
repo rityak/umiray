@@ -69,14 +69,27 @@ export default function MinimalSettings({
   const niri = isLinux && environment.niri;
   const qdActive = status.active === "qd";
   const qdSelected = status.qdPresent && settings.engine === "qd";
+  const qdKillSwitch = has("qdKillSwitch");
   const killSwitchDescription =
     qdActive || qdSelected
-      ? t("Client Kill Switch does not apply to QD — works only in mihomo TUN mode")
+      ? qdKillSwitch
+        ? settings.killSwitch
+          ? status.killSwitch
+            ? t("Active: all traffic outside the tunnel is blocked")
+            : t("On but idle: works in TUN mode and QD while connected")
+          : t("Blocks traffic outside the tunnel in TUN mode and QD")
+        : t(
+            "Kill Switch blocks traffic during switches between cores, but cannot stay active while QD runs on Windows (WinDivert).",
+          )
       : settings.killSwitch
         ? status.killSwitch
           ? t("Active: all traffic outside the tunnel is blocked")
-          : t("On but idle: works only in TUN mode while connected")
-        : t("Blocks traffic outside the tunnel while in TUN mode");
+          : qdKillSwitch
+            ? t("On but idle: works in TUN mode and QD while connected")
+            : t("On but idle: works only in TUN mode while connected")
+        : qdKillSwitch
+          ? t("Blocks traffic outside the tunnel in TUN mode and QD")
+          : t("Blocks traffic outside the tunnel while in TUN mode");
   const accent = `#${oklchToSrgb(parseColorToOklch(value.accent ?? theme.tokens.primary))
     .map((channel) => channel.toString(16).padStart(2, "0"))
     .join("")}`;
@@ -142,12 +155,12 @@ export default function MinimalSettings({
                     />
                   }
                 />
-                {settings.killSwitch && (qdActive || qdSelected) && (
+                {settings.killSwitch && (qdActive || qdSelected) && !qdKillSwitch && (
                   <div className="py-2">
                     <Callout
                       tone="warning"
                       title={t(
-                        "Client Kill Switch does not apply to QD — works only in mihomo TUN mode",
+                        "Kill Switch blocks traffic during switches between cores, but cannot stay active while QD runs on Windows (WinDivert).",
                       )}
                     />
                   </div>

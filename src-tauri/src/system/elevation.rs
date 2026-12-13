@@ -106,12 +106,54 @@ impl Elevation {
 
     pub fn sweep_qd(_binary: &std::path::Path) {}
 
+    /// Перед запуском embedded QD проверяем мьютекс `Global\qdClient`: если он занят
+    /// самостоятельным клиентом QD или осиротевшим процессом, мягко просим его выйти через
+    /// `Global\qdClientQuit`, а при необходимости завершаем известные процессы QD.
+    pub fn takeover_external_qd(own_binary: &std::path::Path) -> bool {
+        if !qd_mutex_exists() {
+            crate::system::process::ProcessTable::kill_by_path(own_binary);
+            return false;
+        }
+        if signal_qd_quit() {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(4);
+            while std::time::Instant::now() < deadline {
+                if !qd_mutex_exists() {
+                    return true;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+        }
+        for pass in 0..2 {
+            if pass > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(250));
+            }
+            crate::system::process::ProcessTable::terminate_external_qd(own_binary);
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while std::time::Instant::now() < deadline {
+            if !qd_mutex_exists() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        true
+    }
+
     pub fn record_privileged(_pid: u32) {}
 
     pub fn clear_privileged(_pid: u32) {}
 
     pub fn waiting_for_auth(_pid: u32) -> bool {
         false
+    }
+
+    pub fn qd_already_running_hint() -> String {
+        "На компьютере уже запущен другой клиент QuickDive — закройте его перед подключением."
+            .into()
+    }
+
+    pub fn autoconnect_delay() -> Option<std::time::Duration> {
+        None
     }
 }
 
@@ -142,4 +184,31 @@ fn wide(text: &str) -> Vec<u16> {
         .encode_wide()
         .chain(std::iter::once(0))
         .collect()
+}
+
+fn qd_mutex_exists() -> bool {
+    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_FILE_NOT_FOUND};
+    use windows_sys::Win32::System::Threading::{OpenMutexW, SYNCHRONIZATION_SYNCHRONIZE};
+
+    let name = wide(r"Global\qdClient");
+    let handle = unsafe { OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, 0, name.as_ptr()) };
+    if !handle.is_null() {
+        unsafe { CloseHandle(handle) };
+        return true;
+    }
+    unsafe { GetLastError() != ERROR_FILE_NOT_FOUND }
+}
+
+fn signal_qd_quit() -> bool {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{OpenEventW, SetEvent, EVENT_MODIFY_STATE};
+
+    let name = wide(r"Global\qdClientQuit");
+    let handle = unsafe { OpenEventW(EVENT_MODIFY_STATE, 0, name.as_ptr()) };
+    if handle.is_null() {
+        return false;
+    }
+    let ok = unsafe { SetEvent(handle) } != 0;
+    unsafe { CloseHandle(handle) };
+    ok
 }

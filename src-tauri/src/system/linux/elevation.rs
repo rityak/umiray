@@ -5,8 +5,10 @@
 //! «Есть права» поэтому значит «есть чем их получить»: pkexec на месте или клиент сам root.
 
 use std::ffi::OsStr;
-use std::path::Path;
-use std::process::Command;
+use std::os::unix::fs::DirBuilderExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::Duration;
 
 use crate::error::{AppError, Result};
 use crate::system::helper::Helper;
@@ -62,9 +64,13 @@ impl Elevation {
     }
 
     /// Команда запуска встроенного qd от обычного пользователя (только API, без туннеля).
-    /// Системный D-Bus отключаем: иначе при переключении AdBlock `qd` зовёт
-    /// `resolvectl flush-caches` от имени пользователя и будит polkit окном пароля
-    /// (`org.freedesktop.resolve1.flush-caches`).
+    ///
+    /// - `DBUS_SYSTEM_BUS_ADDRESS=unix:path=/dev/null` и пустой `PATH` отсекают вызовы
+    ///   `resolvectl flush-caches` (на systemd 256+ он ходит в `systemd-resolved` через
+    ///   Varlink `/run/systemd/resolve/io.systemd.Resolve` в обход D-Bus) и `nft`, которые
+    ///   без прав плодят ошибки в логах и окна пароля polkit (`org.freedesktop.resolve1.flush-caches`).
+    /// - Отдельный `XDG_RUNTIME_DIR` под `<runtime>/<APP_NAME>` не даёт release- и dev-процессам
+    ///   делить один файл блокировки `/run/user/<uid>/qd-client.lock`.
     pub fn unprivileged_qd(binary: &Path, state_path: &Path) -> Command {
         let mut command = Command::new(binary);
         command
@@ -73,8 +79,38 @@ impl Elevation {
             .arg("0")
             .arg("-state")
             .arg(state_path)
+            .env("PATH", "")
             .env("DBUS_SYSTEM_BUS_ADDRESS", "unix:path=/dev/null");
+        if let Some(runtime_dir) = isolated_qd_runtime_dir() {
+            command.env("XDG_RUNTIME_DIR", runtime_dir);
+        }
         command
+    }
+
+    /// Уточнение ошибки, когда qd сообщает `another qd client is already running`.
+    pub fn qd_already_running_hint() -> String {
+        let service_active = crate::system::helper::tool("systemctl").is_some_and(|systemctl| {
+            Command::new(systemctl)
+                .args(["is-active", "--quiet", "qd-client.service"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|status| status.success())
+        });
+        if service_active {
+            "На компьютере уже запущена служба qd-client.service — остановите её (sudo systemctl disable --now qd-client), чтобы подключаться через umiray.".into()
+        } else {
+            "На компьютере уже запущен другой клиент QuickDive — закройте его перед подключением."
+                .into()
+        }
+    }
+
+    /// При автозапуске на Wayland-композиторах клиент стартует раньше агента polkit:
+    /// если постоянное правило не включено, даём сеансу время поднять графический агент.
+    pub fn autoconnect_delay() -> Option<Duration> {
+        (crate::system::autostart::Autostart::by_system() && !Helper::passwordless_enabled())
+            .then_some(Duration::from_secs(4))
     }
 
     /// Убрать осиротевший root-процесс qd на Linux, если он всё ещё жив после обычной уборки.
@@ -94,6 +130,10 @@ impl Elevation {
             return;
         };
         let _ = Helper::run(&["qd-sweep", path_str]);
+    }
+
+    pub fn takeover_external_qd(_own_binary: &Path) -> bool {
+        false
     }
 
     pub fn record_privileged(_pid: u32) {}
@@ -168,4 +208,36 @@ fn has_running_cmdline(wanted: &Path) -> bool {
         }
     }
     false
+}
+
+fn isolated_qd_runtime_dir() -> Option<PathBuf> {
+    let base = std::env::var_os("XDG_RUNTIME_DIR")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .filter(|dir| dir.is_dir())?;
+    let isolated = base.join(crate::paths::APP_NAME);
+    let _ = std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&isolated);
+    isolated.is_dir().then_some(isolated)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unprivileged_qd_blocks_varlink_and_dbus_prompts() {
+        let cmd = Elevation::unprivileged_qd(Path::new("/tmp/qd-dev"), Path::new("/tmp/client.db"));
+        let envs: std::collections::HashMap<_, _> = cmd
+            .get_envs()
+            .filter_map(|(k, v)| Some((k.to_str()?.to_string(), v?.to_str()?.to_string())))
+            .collect();
+        assert_eq!(envs.get("PATH").map(String::as_str), Some(""));
+        assert_eq!(
+            envs.get("DBUS_SYSTEM_BUS_ADDRESS").map(String::as_str),
+            Some("unix:path=/dev/null")
+        );
+    }
 }

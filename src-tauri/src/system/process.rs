@@ -732,6 +732,75 @@ impl ProcessTable {
             }
         }
     }
+
+    /// Имя исполняемого файла самостоятельного или встраиваемого клиента QuickDive на Windows.
+    #[cfg(any(windows, test))]
+    pub(crate) fn is_external_qd_exe_name(name: &str) -> bool {
+        let lower = name.trim().to_ascii_lowercase();
+        let base = lower.strip_suffix(".old").unwrap_or(&lower);
+        matches!(
+            base,
+            "qd.exe"
+                | "qd-dev.exe"
+                | "qd-tun.exe"
+                | "qd-client.exe"
+                | "qd-client-windows-amd64.exe"
+                | "qd-core.exe"
+                | "qd-core-windows-amd64.exe"
+        )
+    }
+
+    /// Аварийно завершить сторонние процессы QuickDive (и свой осиротевший `own_binary`)
+    /// после того, как мягкий сигнал выхода не освободил мьютекс `Global\qdClient`.
+    #[cfg(windows)]
+    pub fn terminate_external_qd(own_binary: &Path) -> bool {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Threading::{
+            OpenProcess, TerminateProcess, WaitForSingleObject, PROCESS_QUERY_LIMITED_INFORMATION,
+            PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
+        };
+
+        let wanted_own = std::fs::canonicalize(own_binary).ok();
+        let own_name = own_binary
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned());
+        let Ok(processes) = snapshot() else {
+            return false;
+        };
+        let mut killed = false;
+        for (pid, exe) in processes {
+            if pid == std::process::id() {
+                continue;
+            }
+            let name_match = Self::is_external_qd_exe_name(&exe)
+                || own_name
+                    .as_deref()
+                    .is_some_and(|n| exe.eq_ignore_ascii_case(n));
+            if !name_match {
+                continue;
+            }
+            let handle = unsafe {
+                OpenProcess(
+                    PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE | PROCESS_SYNCHRONIZE,
+                    0,
+                    pid,
+                )
+            };
+            if handle.is_null() {
+                continue;
+            }
+            let path_match = wanted_own.is_some()
+                && image(handle).and_then(|img| std::fs::canonicalize(img).ok()) == wanted_own;
+            if (Self::is_external_qd_exe_name(&exe) || path_match)
+                && unsafe { TerminateProcess(handle, 1) } != 0
+            {
+                unsafe { WaitForSingleObject(handle, 2000) };
+                killed = true;
+            }
+            unsafe { CloseHandle(handle) };
+        }
+        killed
+    }
 }
 
 /// Номера всех процессов из `/proc`.
@@ -868,6 +937,30 @@ mod tests {
             let _ = std::fs::remove_dir_all(&dir);
             assert!(mine_gone, "процесс из нашего файла пережил уборку");
             assert!(other_alive, "уборка задела одноимённый чужой процесс");
+        }
+        #[test]
+        fn recognizes_external_qd_windows_executables() {
+            for hit in [
+                "qd.exe",
+                "QD-DEV.EXE",
+                "qd-tun.exe",
+                "qd-client.exe",
+                "qd-client-windows-amd64.exe",
+                "qd-client-windows-amd64.exe.old",
+                "qd-core.exe",
+                "qd-core-windows-amd64.exe",
+            ] {
+                assert!(
+                    super::super::ProcessTable::is_external_qd_exe_name(hit),
+                    "{hit}"
+                );
+            }
+            for miss in ["umiray.exe", "mihomo.exe", "firefox.exe", "qd.dll"] {
+                assert!(
+                    !super::super::ProcessTable::is_external_qd_exe_name(miss),
+                    "{miss}"
+                );
+            }
         }
     }
 

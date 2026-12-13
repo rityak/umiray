@@ -118,6 +118,17 @@ impl Engine for Mihomo {
             .map_or_else(Mihomo::binary, |build| build.binary())
     }
 
+    fn kill_switch_allowed(&self) -> Option<crate::system::killswitch::Allowed> {
+        match self.state().capture {
+            Some(Capture::Tun { device }) => Some(crate::system::killswitch::Allowed {
+                core: self.binary().display().to_string(),
+                device,
+                mark: crate::system::killswitch::CORE_MARK,
+            }),
+            _ => None,
+        }
+    }
+
     fn binaries(&self) -> Vec<PathBuf> {
         Build::ALL.map(Build::binary).to_vec()
     }

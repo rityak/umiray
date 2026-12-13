@@ -14,8 +14,22 @@ const ru: Record<string, Entry> = {
   "Privileges are requested via polkit for the current session only (TUN, qd, and Kill Switch).":
     "Для TUN, QD и Kill Switch клиент запрашивает права через polkit до выхода из приложения.",
   "Per session": "На сеанс",
-  "Client Kill Switch does not apply to QD \u2014 works only in mihomo TUN mode":
-    "Kill Switch клиента не защищает QD. Он работает только в режиме TUN у mihomo.",
+  "Switch to {next}?": "Переключиться на {next}?",
+  "{engine} will be disconnected and {next} will connect.":
+    "{engine} отключится, и подключится {next}.",
+  "{engine} will be disconnected and {next} will connect. Kill Switch will keep internet blocked during the switch so your real IP does not leak.":
+    "{engine} отключится, и подключится {next}. Kill Switch удержит выход в сеть заблокированным на время переключения, чтобы не утёк настоящий IP.",
+  "{engine} will be disconnected and {next} will connect. Kill Switch will block internet during the switch and lift once QD connects (continuous Kill Switch is unavailable on Windows WinDivert).":
+    "{engine} отключится, и подключится {next}. Kill Switch заблокирует сеть на время переключения и снимется после подключения QD (на Windows WinDivert постоянный Kill Switch несовместим с перехватом QD).",
+  Switch: "Переключить",
+  "Kill Switch is blocking internet": "Kill Switch блокирует выход в сеть",
+  Unlock: "Разблокировать",
+  "On but idle: works in TUN mode and QD while connected":
+    "Включён, но ждёт: действует в режиме TUN и при подключённом QD",
+  "Blocks traffic outside the tunnel in TUN mode and QD":
+    "Блокирует трафик в обход туннеля в режиме TUN и QD",
+  "Kill Switch blocks traffic during switches between cores, but cannot stay active while QD runs on Windows (WinDivert).":
+    "Kill Switch блокирует сеть при переключении ядер, но не может оставаться включённым во время работы QD на Windows (WinDivert).",
   "Disconnect qd before turning it off.": "Перед удалением отключите QD.",
   "Deletes mihomo sources, rules, groups, client settings and any pending qd link. Cores, HWID and the qd database are kept":
     "Удалятся источники mihomo, правила, группы, настройки клиента и ожидающая импорта ссылка QD. Ядра, идентификатор устройства и база QD сохранятся.",
@@ -487,6 +501,10 @@ const ru: Record<string, Entry> = {
   Form: "Форма",
   Code: "Код",
   "Always run umiray as administrator?": "Всегда запускать umiray от администратора?",
+  "Skip password prompts?": "Включить запуск без запроса пароля?",
+  "Allow TUN, QD and Kill Switch for this local user without asking for a password on every launch or reboot. Requires one administrator approval; you can turn it off in Settings.":
+    "Разрешит TUN, QD и Kill Switch для вашего локального пользователя без запроса пароля при каждом запуске и перезагрузке. Потребует одного подтверждения администратора; отключается в «Настройках».",
+  Enable: "Включить",
   "Not now": "Не надо",
   "Create task": "Создать задачу",
   "You have admin rights now, so the scheduler task can be created right away. Then TUN starts at once, with no UAC prompt at launch or sign-in. Remove it in Settings → Umiray Settings.":

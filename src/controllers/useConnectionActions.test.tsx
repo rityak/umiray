@@ -1,9 +1,10 @@
 // @vitest-environment happy-dom
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { RootikProvider } from "rootik";
+import { ConfirmHost, RootikProvider } from "rootik";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import * as api from "../api";
+import { setFeatures } from "../features";
 import { setLang } from "../i18n";
 import Banner, { type Message } from "../shell/Banner";
 import { useConnectionActions } from "./useConnectionActions";
@@ -36,6 +37,7 @@ let root: Root;
 beforeEach(() => {
   (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
   setLang("en");
+  setFeatures(["qd", "mirayCore", "killSwitch", "qdKillSwitch"]);
   host = document.createElement("div");
   document.body.append(host);
   root = createRoot(host);
@@ -47,10 +49,30 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-test("power refuses to start another engine while one is active and does not call coreStart (#5)", async () => {
+test("power asks confirmation and switches engines via coreSwitch while another core is active", async () => {
   const startSpy = vi.spyOn(api, "coreStart").mockResolvedValue(BASE_STATUS);
   const stopSpy = vi.spyOn(api, "coreStop").mockResolvedValue(BASE_STATUS);
-  vi.spyOn(api, "coreStatus").mockResolvedValue(BASE_STATUS);
+  const switchSpy = vi.spyOn(api, "coreSwitch").mockResolvedValue({ ...BASE_STATUS, active: "qd" });
+  vi.spyOn(api, "coreStatus").mockResolvedValue({ ...BASE_STATUS, active: "qd" });
+  vi.spyOn(api, "settingsGet").mockResolvedValue({
+    version: 1,
+    engine: "qd",
+    refresh: { onStart: true, everyMinutes: 60 },
+    theme: "midnight",
+    scene: true,
+    sceneBlur: 3,
+    effects: true,
+    private: false,
+    killSwitch: true,
+    autoConnect: false,
+    launch: "smart",
+    adminOffer: true,
+    setup: true,
+    routing: true,
+    groupIcons: {},
+    windowFloating: false,
+    gpuMode: "auto",
+  });
   const report = vi.fn<(msg: Message | null) => void>();
   const afterPower = vi.fn();
 
@@ -61,6 +83,7 @@ test("power refuses to start another engine while one is active and does not cal
       setStatus: () => {},
       setSettings: () => {},
       engine: "qd",
+      killSwitch: true,
       setJob: () => {},
       report,
       afterPower,
@@ -71,28 +94,109 @@ test("power refuses to start another engine while one is active and does not cal
   act(() => {
     root.render(
       <RootikProvider>
-        <Probe />
+        <ConfirmHost confirmLabel="Confirm" cancelLabel="Cancel">
+          <Probe />
+        </ConfirmHost>
       </RootikProvider>,
     );
   });
 
-  await act(async () => {
-    await actions?.power();
+  let pendingPower: Promise<void> | undefined;
+  act(() => {
+    pendingPower = actions?.power();
   });
 
+  expect(document.body.textContent).toContain("Switch to QD?");
+  expect(document.body.textContent).toContain("so your real IP does not leak");
+
+  const cancelBtn = [...document.body.querySelectorAll("button")].find(
+    (b) => b.textContent?.trim() === "Cancel",
+  );
+  await act(async () => {
+    cancelBtn?.click();
+    await pendingPower;
+  });
+
+  expect(switchSpy).not.toHaveBeenCalled();
   expect(startSpy).not.toHaveBeenCalled();
   expect(stopSpy).not.toHaveBeenCalled();
-  expect(report).toHaveBeenCalledWith(
-    expect.objectContaining({
-      tone: "error",
-      text: "Disconnect miray before switching to qd.",
-    }),
+
+  act(() => {
+    pendingPower = actions?.power();
+  });
+  const switchBtn = [...document.body.querySelectorAll("button")].find(
+    (b) => b.textContent?.trim() === "Switch",
   );
+  await act(async () => {
+    switchBtn?.click();
+    await pendingPower;
+  });
+
+  expect(switchSpy).toHaveBeenCalledWith("qd");
+  expect(startSpy).not.toHaveBeenCalled();
+  expect(afterPower).toHaveBeenCalled();
 
   await act(async () => {
     await actions?.stop();
   });
   expect(stopSpy).toHaveBeenCalledTimes(1);
+});
+
+test("switchEngine prepares clicked exit before switching back from qd to mihomo", async () => {
+  setFeatures(["qd", "mirayCore", "killSwitch"]);
+  const switchSpy = vi
+    .spyOn(api, "coreSwitch")
+    .mockResolvedValue({ ...BASE_STATUS, active: "mihomo", running: true });
+  vi.spyOn(api, "coreStatus").mockResolvedValue({
+    ...BASE_STATUS,
+    active: "mihomo",
+    running: true,
+  });
+  const beforeSwitch = vi.fn(async () => true);
+
+  let actions: ReturnType<typeof useConnectionActions> | null = null;
+  function Probe() {
+    actions = useConnectionActions({
+      status: { ...BASE_STATUS, active: "qd" },
+      setStatus: () => {},
+      setSettings: () => {},
+      engine: "mihomo",
+      killSwitch: true,
+      setJob: () => {},
+      report: () => {},
+      afterPower: () => {},
+    });
+    return null;
+  }
+
+  act(() => {
+    root.render(
+      <RootikProvider>
+        <ConfirmHost confirmLabel="Confirm" cancelLabel="Cancel">
+          <Probe />
+        </ConfirmHost>
+      </RootikProvider>,
+    );
+  });
+
+  let pendingSwitch: Promise<boolean> | undefined;
+  act(() => {
+    pendingSwitch = actions?.switchEngine("mihomo", beforeSwitch);
+  });
+
+  expect(document.body.textContent).toContain("Switch to miray?");
+  const switchBtn = [...document.body.querySelectorAll("button")].find(
+    (b) => b.textContent?.trim() === "Switch",
+  );
+  let switched = false;
+  await act(async () => {
+    switchBtn?.click();
+    switched = (await pendingSwitch) ?? false;
+  });
+
+  expect(switched).toBe(true);
+  expect(beforeSwitch).toHaveBeenCalledTimes(1);
+  expect(switchSpy).toHaveBeenCalledWith("mihomo");
 });
 
 test("mihomo power actions do not trigger QD reload (#3)", async () => {
@@ -121,7 +225,9 @@ test("mihomo power actions do not trigger QD reload (#3)", async () => {
   act(() => {
     root.render(
       <RootikProvider>
-        <Probe />
+        <ConfirmHost confirmLabel="Confirm" cancelLabel="Cancel">
+          <Probe />
+        </ConfirmHost>
       </RootikProvider>,
     );
   });

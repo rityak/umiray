@@ -657,6 +657,15 @@ impl Qd {
         let state_path = Paths::qd_dir().join("client.db");
         if !privileged {
             storage::ensure_writable_db(&state_path)?;
+        } else {
+            let binary = Paths::qd();
+            if tokio::task::spawn_blocking(move || Elevation::takeover_external_qd(&binary))
+                .await
+                .unwrap_or(false)
+            {
+                self.log
+                    .note("info", "остановлен сторонний клиент QuickDive");
+            }
         }
         let mut command = if privileged {
             Elevation::privileged_qd(&Paths::qd(), &state_path)
@@ -686,10 +695,8 @@ impl Qd {
             match tokio::time::timeout(step, &mut hello).await {
                 Ok(Ok(line)) => break handshake(&line),
                 Ok(Err(_)) => {
-                    let msg = child
-                        .try_wait()
-                        .ok()
-                        .flatten()
+                    let msg = wait_exit_status(&mut child, SPAWN_ABORT_GRACE)
+                        .await
                         .and_then(Elevation::refused)
                         .unwrap_or_else(|| "qd не ответил при запуске".into());
                     break Err(msg);
@@ -1079,11 +1086,24 @@ fn alive(live: &mut Option<Live>) -> bool {
 /// Строка рукопожатия → адрес API и токен, или причина, по которой qd не встал.
 /// `{"qdEmbedded":{"api":…,"token":…}}` либо `{"qdEmbedded":{"error":…}}`.
 fn handshake(line: &str) -> std::result::Result<(String, String), String> {
+    handshake_with(line, Elevation::qd_already_running_hint)
+}
+
+fn handshake_with(
+    line: &str,
+    already_running_hint: impl FnOnce() -> String,
+) -> std::result::Result<(String, String), String> {
     let said = serde_json::from_str::<Value>(line)
         .ok()
         .and_then(|value| value.get("qdEmbedded").cloned())
         .unwrap_or(Value::Null);
     if let Some(why) = said.get("error").and_then(Value::as_str) {
+        if why
+            .to_ascii_lowercase()
+            .contains("another qd client is already running")
+        {
+            return Err(already_running_hint());
+        }
         return Err(format!("qd не запустился: {why}"));
     }
     let field = |name: &str| {
@@ -1095,6 +1115,21 @@ fn handshake(line: &str) -> std::result::Result<(String, String), String> {
     match (field("api"), field("token")) {
         (Some(api), Some(token)) => Ok((api, token)),
         _ => Err("qd прислал неполные данные запуска".into()),
+    }
+}
+
+/// Дождаться кода завершения дочернего процесса после закрытия stdout: `--helper-proxy`
+/// может закрыть дескриптор на долю миллисекунды раньше, чем ядро отдаст его exit status.
+async fn wait_exit_status(child: &mut Child, limit: Duration) -> Option<std::process::ExitStatus> {
+    let deadline = tokio::time::Instant::now() + limit;
+    loop {
+        if let Ok(Some(status)) = child.try_wait() {
+            return Some(status);
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return None;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }
 
@@ -1212,6 +1247,13 @@ mod tests {
         assert_eq!(
             handshake(r#"{"qdEmbedded":{"error":"another client runs"}}"#),
             Err("qd не запустился: another client runs".into())
+        );
+        assert_eq!(
+            handshake_with(
+                r#"{"qdEmbedded":{"error":"another qd client is already running on this machine"}}"#,
+                || "hint".into()
+            ),
+            Err("hint".into())
         );
         assert!(handshake(r#"{"qdEmbedded":{"api":"http://x"}}"#).is_err());
         assert!(handshake("garbage").is_err());

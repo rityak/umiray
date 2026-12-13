@@ -184,6 +184,18 @@ impl Helper {
             broker::shutdown();
         }
         *PASSWORDLESS_CACHE.lock().unwrap() = None;
+        if !is_root() {
+            // polkitd перечитывает /etc/polkit-1/rules.d асинхронно через GFileMonitor:
+            // дожидаемся применения правила до ответа команде, чтобы тумблер не отпрыгнул.
+            let exe = current_client_exe();
+            let deadline = Instant::now() + Duration::from_millis(1500);
+            let mut observed = check_live_polkit_passwordless(&exe);
+            while observed != on && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(50));
+                observed = check_live_polkit_passwordless(&exe);
+            }
+            *PASSWORDLESS_CACHE.lock().unwrap() = Some((observed, Instant::now()));
+        }
         Ok(())
     }
 
@@ -196,10 +208,10 @@ impl Helper {
     /// (сеанс не у экрана или нет агента, который спросил бы пароль).
     pub fn refused(code: Option<i32>) -> Option<&'static str> {
         match code? {
-            126 => Some("Запрос прав отклонён — TUN не поднят."),
+            126 => Some("Запрос прав отклонён — подключение не поднято."),
             127 => Some(
-                "Система не дала прав на TUN: polkit не разрешил запуск. Так бывает вне сеанса \
-                 у экрана (ssh, другой пользователь) или без агента polkit в окружении.",
+                "Система не дала прав: polkit не разрешил запуск. Так бывает при автозапуске до \
+                 готовности агента polkit, вне сеанса у экрана (ssh) или без агента polkit в окружении.",
             ),
             _ => None,
         }
@@ -534,9 +546,11 @@ fn run_core(device: &str, core: &str, rest: &[String]) -> std::result::Result<()
         .arg(&canonical_core)
         .args(rest)
         .env("HOME", &home)
-        // `miray`/`mihomo` (`sing-tun`) сам зовёт `resolvectl` от имени пользователя и будит
-        // polkit 4 окнами пароля (`org.freedesktop.resolve1.*`). DNS туннеля уже прописывает
-        // `tell_resolved_later` от root до сброса прав — ядру системный D-Bus не нужен.
+        // `miray`/`mihomo` (`sing-tun`) сам зовёт `resolvectl` (на systemd 256+ — через
+        // Varlink в обход D-Bus) от имени пользователя и будит polkit окнами пароля
+        // (`org.freedesktop.resolve1.*`). DNS туннеля уже прописывает `tell_resolved_later`
+        // от root по абсолютному пути до сброса прав — убираем и `PATH`, и системный D-Bus.
+        .env("PATH", "")
         .env("DBUS_SYSTEM_BUS_ADDRESS", "unix:path=/dev/null")
         .exec();
     Err(format!("setpriv не запустился: {error}"))
@@ -727,16 +741,32 @@ fn checked_device(device: &str) -> std::result::Result<&str, String> {
         .ok_or_else(|| format!("имя адаптера не подходит: {device}"))
 }
 
+/// Проверить допустимую метку исходящих сокетов ядра для kill switch (`mihomo` или `qd`).
+fn checked_mark(raw: &str) -> std::result::Result<u32, String> {
+    let mark: u32 = raw.parse().map_err(|_| format!("метка не число: {raw}"))?;
+    let valid = matches!(
+        Some(mark),
+        x if x == crate::system::killswitch::CORE_MARK || x == crate::system::killswitch::QD_MARK
+    );
+    if !valid || mark == 0 {
+        return Err(format!("недопустимая метка kill switch: {mark}"));
+    }
+    Ok(mark)
+}
+
 /// Текст запрета. Отдельно ради проверки: состав разрешений **и есть** защита (как
-/// `killswitch::script` на Windows).
-fn ruleset(device: &str, mark: u32) -> String {
+/// `killswitch::script` на Windows). При `device == None` (переходный замок перед сменой
+/// ядра на не-TUN цель) выпускаем только исходящие самого целевого ядра и локальные сети.
+fn ruleset(device: Option<&str>, mark: u32) -> String {
+    let tun_rule = device
+        .map(|dev| format!("    oifname \"{dev}\" accept\n"))
+        .unwrap_or_default();
     format!(
         "table inet {TABLE} {{
   chain output {{
     type filter hook output priority 0; policy drop;
     oif \"lo\" accept
-    oifname \"{device}\" accept
-    meta mark {mark} accept
+{tun_rule}    meta mark {mark} accept
     ip daddr {{ {LOCAL4} }} accept
     ip6 daddr {{ {LOCAL6} }} accept
   }}
@@ -748,10 +778,12 @@ fn ruleset(device: &str, mark: u32) -> String {
 /// Поставить запрет одним файлом nft: прежняя таблица заменяется атомарно, без мгновения,
 /// в котором машина открыта (B-042).
 fn block(device: &str, mark: &str) -> std::result::Result<(), String> {
-    let device = checked_device(device)?;
-    let mark: u32 = mark
-        .parse()
-        .map_err(|_| format!("метка не число: {mark}"))?;
+    let device = if device == "-" {
+        None
+    } else {
+        Some(checked_device(device)?)
+    };
+    let mark = checked_mark(mark)?;
     nft(&format!(
         "table inet {TABLE}\ndelete table inet {TABLE}\n{}",
         ruleset(device, mark)
@@ -827,12 +859,31 @@ mod tests {
     /// не поднимется; умолчание — запрет.
     #[test]
     fn the_block_lets_out_only_the_tunnel_the_core_and_the_local_network() {
-        let rules = ruleset("Meta", 6666);
+        let rules = ruleset(Some("Meta"), 6666);
         assert!(rules.contains("policy drop;"));
         assert!(rules.contains("oifname \"Meta\" accept"));
         assert!(rules.contains("meta mark 6666 accept"));
         assert!(rules.contains("192.168.0.0/16"));
         assert!(rules.contains("198.18.0.0/15"), "сеть туннеля");
+
+        let qd_rules = ruleset(Some("qd0"), 0x5d71);
+        assert!(qd_rules.contains("policy drop;"));
+        assert!(qd_rules.contains("oifname \"qd0\" accept"));
+        assert!(qd_rules.contains("meta mark 23921 accept"));
+
+        let transition_rules = ruleset(None, 6666);
+        assert!(transition_rules.contains("policy drop;"));
+        assert!(!transition_rules.contains("oifname"));
+        assert!(transition_rules.contains("meta mark 6666 accept"));
+    }
+
+    #[test]
+    fn checked_mark_accepts_only_known_core_marks() {
+        assert_eq!(checked_mark("6666").unwrap(), 6666);
+        assert_eq!(checked_mark("23921").unwrap(), 0x5d71);
+        assert!(checked_mark("0").is_err());
+        assert!(checked_mark("1234").is_err());
+        assert!(checked_mark("abc").is_err());
     }
 
     #[test]
@@ -1161,5 +1212,32 @@ mod tests {
         );
         assert!(cmdline_targets_user_state(cmd.as_bytes(), 1001));
         assert!(!cmdline_targets_user_state(cmd.as_bytes(), 1002));
+    }
+
+    #[test]
+    fn external_qd_matchers_distinguish_qd_from_unrelated_apps() {
+        assert!(is_qd_executable_name("qd-client"));
+        assert!(is_qd_executable_name("qd-client-linux-amd64"));
+        assert!(is_qd_executable_name("qd"));
+        assert!(is_qd_executable_name("qd-dev"));
+        assert!(is_qd_executable_name("qd-core-linux-amd64"));
+        assert!(!is_qd_executable_name("umiray"));
+        assert!(!is_qd_executable_name("mihomo"));
+        assert!(!is_qd_executable_name("firefox"));
+
+        assert!(cmdline_targets_standalone_state(
+            b"/opt/qd-client/qd-client\0-state\0/var/lib/qd-client/client.db\0"
+        ));
+        assert!(!cmdline_targets_standalone_state(
+            b"/var/lib/umiray/qd-client\0-state\0/run/umiray-qd-1000/client.db\0"
+        ));
+
+        assert!(fd_target_is_qd_lock(Path::new("/run/qd-client.lock")));
+        assert!(fd_target_is_qd_lock(Path::new(
+            "/run/qd-client.lock (deleted)"
+        )));
+        assert!(!fd_target_is_qd_lock(Path::new(
+            "/run/user/1000/umiray/qd-client.lock"
+        )));
     }
 }

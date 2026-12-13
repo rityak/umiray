@@ -3,6 +3,20 @@
 The version comes from `package.json`, is mirrored in `Cargo.toml`, and appears in
 the subscription User-Agent as `umiray/<version>`.
 
+## 1.13.2
+
+### New
+
+- Automatically take over standalone or orphaned QuickDive clients on connect without extra password/UAC prompts: stop active `qd-client.service` and `/run/qd-client.lock` holders inside the Linux broker, and signal `Global\qdClientQuit` (with executable fallback) on Windows.
+- Support confirmed bidirectional live switching between mihomo/miray and QuickDive (`core_switch`) under a firewall transition lock when Kill Switch is enabled, preventing real-IP leaks across disconnects, rolling back on start failure, and showing an explicit Unlock control if Kill Switch holds the network blocked fail-closed.
+- Support continuous Linux Kill Switch protection for QuickDive via `qd0` and `SO_MARK 0x5d71`, while keeping UI hints explicit that Windows WinDivert supports transition-only Kill Switch protection.
+
+### Fixes
+
+- Stop repeated Linux polkit password prompts (`org.freedesktop.resolve1.flush-caches`) from unprivileged QuickDive and mihomo/miray by clearing `PATH` alongside `DBUS_SYSTEM_BUS_ADDRESS` (blocking systemd 256+ Varlink `resolvectl` and `nft` fallbacks) and isolating unprivileged QD `XDG_RUNTIME_DIR`.
+- Sweep stale owned QD helper processes before launching a new privileged session, wait briefly for `--helper-proxy` exit codes 126/127 so polkit denials are never masked, and replace the raw `another qd client is already running` message with an actionable hint naming `qd-client.service` when active.
+- Delay `--autostart` connection on Linux when permanent polkit access is off so the desktop polkit agent can start first, offer one-click permanent polkit access via the Linux banner, and wait for `polkitd` rule reload before updating the settings switch.
+
 ## 1.13.1
 
 ### Fixes

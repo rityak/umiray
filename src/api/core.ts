@@ -126,6 +126,7 @@ export const coreStart = () => call(Status, "core_start");
 /// Перезапуск: то, что ядро читает на старте, доезжает только так (D-010).
 export const coreRestart = () => call(Status, "core_restart");
 export const coreStop = () => call(Status, "core_stop");
+export const coreSwitch = (engine: Engine) => call(Status, "core_switch", { engine });
 export const coreTraffic = () => call(Traffic.nullable(), "core_traffic");
 /// Забыть карту подменных адресов (S-021). Только по нажатию: сброс раздаёт пул заново,
 /// то есть делает ровно то, от чего `store-fake-ip` бережёт.

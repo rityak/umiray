@@ -78,6 +78,10 @@ pub(super) fn run_qd(binary: &str, state_path: &str) -> std::result::Result<(), 
         });
     }
 
+    // При подключении перехватываем управление: гасим активную службу qd-client.service,
+    // сторонние процессы QuickDive на /run/qd-client.lock и осиротевший доверенный qd этого uid.
+    takeover_external_qd(uid);
+
     let mut child = cmd.spawn().map_err(|e| format!("qd не запустился: {e}"))?;
     let child_pid = child.id();
     let mut kill_deadline: Option<Instant> = None;
@@ -116,6 +120,175 @@ pub(super) fn run_qd(binary: &str, state_path: &str) -> std::result::Result<(), 
         Ok(st) => Err(format!("qd завершился с кодом {}", st.code().unwrap_or(1))),
         Err(err) => Err(err),
     }
+}
+
+const STANDALONE_QD_LOCK: &str = "/run/qd-client.lock";
+const STANDALONE_QD_BIN: &str = "/opt/qd-client/qd-client";
+const STANDALONE_QD_STATE: &str = "/var/lib/qd-client/client.db";
+
+/// Перед запуском туннеля перехватываем управление: останавливаем системную службу
+/// `qd-client.service` (чтобы `Restart=on-failure` не поднял её вновь), сторонние процессы
+/// QuickDive на системной блокировке и собственный осиротевший процесс этого пользователя.
+fn takeover_external_qd(uid: u32) {
+    stop_qd_service();
+
+    let trusted = trusted_qd_binary_path();
+    let canon_trusted = std::fs::canonicalize(&trusted).unwrap_or(trusted);
+    let canon_standalone = std::fs::canonicalize(STANDALONE_QD_BIN)
+        .unwrap_or_else(|_| PathBuf::from(STANDALONE_QD_BIN));
+    let lock_id = std::fs::metadata(STANDALONE_QD_LOCK)
+        .ok()
+        .map(|meta| (meta.dev(), meta.ino()));
+
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return;
+    };
+    let me = std::process::id();
+    let mut victims = Vec::new();
+    for entry in entries.flatten() {
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|s| s.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        if pid == me || pid <= 1 {
+            continue;
+        }
+        // SAFETY: передаём числовой PID и нулевые флаги, результат принадлежит нам.
+        let raw = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
+        if raw < 0 {
+            continue;
+        }
+        // SAFETY: уникальный дескриптор успешного pidfd_open.
+        let handle = unsafe { OwnedFd::from_raw_fd(raw as RawFd) };
+        let proc_dir = Path::new("/proc").join(pid.to_string());
+        let Some(clean_exe) = read_clean_exe(&proc_dir) else {
+            continue;
+        };
+        let canon_exe = std::fs::canonicalize(&clean_exe).ok();
+        let cmdline = std::fs::read(proc_dir.join("cmdline")).unwrap_or_default();
+
+        let is_own_trusted = (clean_exe == canon_trusted
+            || canon_exe.as_ref() == Some(&canon_trusted))
+            && cmdline_targets_user_state(&cmdline, uid);
+        let is_external_qd = is_qd_exe_path(&clean_exe)
+            && (clean_exe == canon_standalone
+                || canon_exe.as_ref() == Some(&canon_standalone)
+                || cmdline_targets_standalone_state(&cmdline)
+                || proc_holds_qd_lock(&proc_dir, lock_id));
+
+        if !is_own_trusted && !is_external_qd {
+            continue;
+        }
+        if signal(&handle, libc::SIGTERM).is_ok() {
+            if !is_own_trusted {
+                eprintln!("umiray: остановлен сторонний процесс qd (pid {pid})");
+            }
+            victims.push(handle);
+        }
+    }
+    if let Err(why) = terminate_pidfds(victims, Duration::from_secs(4)) {
+        eprintln!("предупреждение: {why}");
+    }
+}
+
+fn stop_qd_service() {
+    if !Path::new("/run/systemd/system").is_dir() {
+        return;
+    }
+    let Some(systemctl) = tool("systemctl") else {
+        return;
+    };
+    let active = Command::new(&systemctl)
+        .args(["show", "-p", "ActiveState", "--value", "qd-client.service"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()
+        .filter(|out| out.status.success())
+        .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string());
+    if !matches!(
+        active.as_deref(),
+        Some("active" | "activating" | "reloading")
+    ) {
+        return;
+    }
+    match Command::new(&systemctl)
+        .args(["stop", "qd-client.service"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .output()
+    {
+        Ok(out) if out.status.success() => {
+            eprintln!("umiray: остановлена внешняя служба qd-client.service");
+        }
+        Ok(out) => {
+            let why = String::from_utf8_lossy(&out.stderr);
+            eprintln!(
+                "предупреждение: не удалось остановить qd-client.service: {}",
+                why.trim()
+            );
+        }
+        Err(err) => {
+            eprintln!("предупреждение: systemctl stop qd-client.service: {err}");
+        }
+    }
+}
+
+fn read_clean_exe(proc_dir: &Path) -> Option<PathBuf> {
+    let p = std::fs::read_link(proc_dir.join("exe")).ok()?;
+    let raw = p.to_string_lossy();
+    Some(PathBuf::from(
+        raw.strip_suffix(" (deleted)").unwrap_or(&raw),
+    ))
+}
+
+fn proc_holds_qd_lock(proc_dir: &Path, lock_id: Option<(u64, u64)>) -> bool {
+    let Ok(fds) = std::fs::read_dir(proc_dir.join("fd")) else {
+        return false;
+    };
+    for fd in fds.flatten() {
+        let fd_path = fd.path();
+        if let Ok(target) = std::fs::read_link(&fd_path) {
+            if fd_target_is_qd_lock(&target) {
+                return true;
+            }
+        }
+        if let Some(expected) = lock_id {
+            if let Ok(meta) = std::fs::metadata(&fd_path) {
+                if (meta.dev(), meta.ino()) == expected {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+pub(crate) fn is_qd_executable_name(name: &str) -> bool {
+    matches!(name, "qd" | "qd-dev" | "qd-client")
+        || name.starts_with("qd-client")
+        || name.starts_with("qd-core")
+}
+
+fn is_qd_exe_path(path: &Path) -> bool {
+    path.file_name()
+        .and_then(OsStr::to_str)
+        .is_some_and(is_qd_executable_name)
+}
+
+pub(crate) fn fd_target_is_qd_lock(target: &Path) -> bool {
+    let raw = target.to_string_lossy();
+    let clean = raw.strip_suffix(" (deleted)").unwrap_or(&raw);
+    clean == STANDALONE_QD_LOCK
+}
+
+pub(crate) fn cmdline_targets_standalone_state(cmdline: &[u8]) -> bool {
+    let mut args = cmdline.split(|&byte| byte == 0);
+    args.any(|arg| arg == b"-state") && args.next() == Some(STANDALONE_QD_STATE.as_bytes())
 }
 
 /// Убрать осиротевший root-процесс qd этого пользователя (D-059):
@@ -159,14 +332,10 @@ pub(super) fn sweep_qd_for_caller(uid: u32) -> std::result::Result<(), String> {
         // SAFETY: уникальный дескриптор успешного pidfd_open.
         let handle = unsafe { OwnedFd::from_raw_fd(raw as RawFd) };
         let proc_dir = Path::new("/proc").join(pid.to_string());
-        let exe_match = std::fs::read_link(proc_dir.join("exe"))
-            .ok()
-            .is_some_and(|p| {
-                let raw = p.to_string_lossy();
-                let clean = PathBuf::from(raw.strip_suffix(" (deleted)").unwrap_or(&raw));
-                clean == canon_trusted
-                    || std::fs::canonicalize(&clean).ok().as_ref() == Some(&canon_trusted)
-            });
+        let exe_match = read_clean_exe(&proc_dir).is_some_and(|clean| {
+            clean == canon_trusted
+                || std::fs::canonicalize(&clean).ok().as_ref() == Some(&canon_trusted)
+        });
         if !exe_match {
             continue;
         }
@@ -179,10 +348,17 @@ pub(super) fn sweep_qd_for_caller(uid: u32) -> std::result::Result<(), String> {
         signal(&handle, libc::SIGTERM)?;
         victims.push(handle);
     }
+    terminate_pidfds(victims, Duration::from_secs(3))
+}
+
+fn terminate_pidfds(
+    mut victims: Vec<OwnedFd>,
+    sigterm_wait: Duration,
+) -> std::result::Result<(), String> {
     if victims.is_empty() {
         return Ok(());
     }
-    let deadline = Instant::now() + Duration::from_secs(3);
+    let deadline = Instant::now() + sigterm_wait;
     while Instant::now() < deadline {
         victims.retain(pending_exit);
         if victims.is_empty() {

@@ -124,12 +124,14 @@ export default function App() {
     setStatus,
     setSettings,
     engine: viewed,
+    killSwitch: settings.killSwitch,
     setJob,
     report: reportMessage,
     afterPower: () => {
       void qd.reload();
     },
   });
+  const { switchEngine } = connection;
 
   const { clear: clearDrafts } = drafts;
   const afterReset = useCallback(async () => {
@@ -204,14 +206,11 @@ export default function App() {
   const selectQd = useCallback(async () => {
     if (!status.qdPresent) return;
     if (status.active === "mihomo") {
-      reportMessage({
-        tone: "error",
-        text: t("Disconnect {engine} before switching to {next}.", {
-          engine: status.coreInUse,
-          next: "qd",
-        }),
-        details: [],
-      });
+      const switched = await switchEngine("qd");
+      if (!switched) return;
+      editGroups(false);
+      requestRule(null);
+      setRoutingOverride(null);
       return;
     }
     editGroups(false);
@@ -219,24 +218,21 @@ export default function App() {
     setRoutingOverride(null);
     await update({ engine: "qd" });
     void reloadQd();
-  }, [status.qdPresent, status.active, status.coreInUse, update, reloadQd, reportMessage]);
+  }, [status.qdPresent, status.active, switchEngine, update, reloadQd]);
 
-  const selectMihomo = useCallback(async (): Promise<boolean> => {
-    if (status.active === "qd") {
-      reportMessage({
-        tone: "error",
-        text: t("Disconnect {engine} before switching to {next}.", {
-          engine: "qd",
-          next: status.coreInUse,
-        }),
-        details: [],
-      });
-      return false;
-    }
-    setRoutingOverride(null);
-    await update({ engine: "mihomo" });
-    return true;
-  }, [status.active, status.coreInUse, update, reportMessage]);
+  const selectMihomo = useCallback(
+    async (beforeSwitch?: () => Promise<boolean>): Promise<boolean> => {
+      if (status.active === "qd") {
+        const switched = await switchEngine("mihomo", beforeSwitch);
+        if (switched) setRoutingOverride(null);
+        return switched;
+      }
+      setRoutingOverride(null);
+      await update({ engine: "mihomo" });
+      return true;
+    },
+    [status.active, switchEngine, update],
+  );
 
   const qdInstall = useCallback(async (): Promise<boolean> => {
     if (status.active === "qd") {
@@ -678,9 +674,8 @@ export default function App() {
 
         <div className="um-content flex min-h-0 flex-1 flex-col">
           <div className="um-notice-stack">
-            {has("alwaysAdmin") &&
-              environment?.os !== "linux" &&
-              status.elevated &&
+            {((environment?.os !== "linux" && has("alwaysAdmin") && status.elevated) ||
+              (environment?.os === "linux" && has("permanentPolkit"))) &&
               !status.alwaysAdmin &&
               settings.adminOffer &&
               !setupOpen && (

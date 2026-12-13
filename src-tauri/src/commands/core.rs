@@ -46,6 +46,15 @@ pub async fn core_restart(app: tauri::AppHandle, state: State<'_, AppState>) -> 
     state.connection.restart(&app, &state).await
 }
 
+#[tauri::command]
+pub async fn core_switch(
+    engine: EngineId,
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+) -> Result<Status> {
+    state.connection.switch(&app, &state, engine).await
+}
+
 /// Забыть карту подменных адресов (S-021).
 ///
 /// Только по нажатию: сброс раздаёт пул заново, то есть делает ровно то, от чего
