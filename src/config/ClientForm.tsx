@@ -493,11 +493,21 @@ export default function ClientForm({
               inline: true,
               hint:
                 qdActive || qdSelected
-                  ? t("Client Kill Switch does not apply to QD — works only in mihomo TUN mode")
+                  ? has("qdKillSwitch")
+                    ? settings.killSwitch
+                      ? status.killSwitch
+                        ? t("Active: all traffic outside the tunnel is blocked")
+                        : t("On but idle: works in TUN mode and QD while connected")
+                      : t("Blocks traffic outside the tunnel in TUN mode and QD")
+                    : t(
+                        "Kill Switch blocks traffic during switches between cores, but cannot stay active while QD runs on Windows (WinDivert).",
+                      )
                   : settings.killSwitch
                     ? status.killSwitch
                       ? t("Active: all traffic outside the tunnel is blocked")
-                      : t("On but idle: works only in TUN mode while connected")
+                      : has("qdKillSwitch")
+                        ? t("On but idle: works in TUN mode and QD while connected")
+                        : t("On but idle: works only in TUN mode while connected")
                     : t(
                         "Blocks traffic that bypasses the tunnel. If the client crashes, internet stays blocked until restart",
                       ),

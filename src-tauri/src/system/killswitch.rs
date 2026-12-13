@@ -53,11 +53,27 @@ use serde::{Deserialize, Serialize};
 use crate::error::AppError;
 use crate::error::Result;
 
-/// Метка, которой ядро помечает свои исходящие (`routing-mark`), — по ней запрет его
-/// и выпускает. Нужна только на Linux: nftables не умеют разрешать по пути к бинарю,
-/// как брандмауэр Windows. Ставит её сборка конфига в TUN.
+/// Метка, которой mihomo/miray помечает свои исходящие (`routing-mark`), — по ней
+/// запрет его и выпускает. Нужна только на Linux: nftables не умеют разрешать по пути
+/// к бинарю, как брандмауэр Windows. Ставит её сборка конфига в TUN.
 pub const CORE_MARK: Option<u32> = if cfg!(target_os = "linux") {
     Some(6666)
+} else {
+    None
+};
+
+/// Метка `SO_MARK` (0x5d71 = 23921), которой `qd-client` помечает все исходящие сокеты
+/// к серверу и прямые потоки на Linux.
+pub const QD_MARK: Option<u32> = if cfg!(target_os = "linux") {
+    Some(0x5d71)
+} else {
+    None
+};
+
+/// Имя TUN-адаптера `qd-client` на Linux. На Windows `qd` работает через WinDivert без
+/// виртуального адаптера, поэтому постоянного имени интерфейса там нет.
+pub const QD_DEVICE: Option<&str> = if cfg!(target_os = "linux") {
+    Some("qd0")
 } else {
     None
 };
@@ -111,6 +127,8 @@ pub struct Backup {
 pub struct Allowed {
     pub core: String,
     pub device: String,
+    #[serde(default)]
+    pub mark: Option<u32>,
 }
 
 /// Профиль брандмауэра, каким он был до нас.
@@ -181,6 +199,7 @@ impl Firewall {
         let allowed = Allowed {
             core: core.display().to_string(),
             device: device.to_string(),
+            mark: CORE_MARK,
         };
         if let Err(why) = Firewall::apply(&allowed) {
             // Полдороги хуже, чем ничего: разрешения без запрета бессмысленны, запрет без
@@ -252,8 +271,13 @@ impl Firewall {
 
 #[cfg(target_os = "linux")]
 fn linux_apply(allowed: &Allowed) -> Result<()> {
-    let mark = CORE_MARK.unwrap_or_default().to_string();
-    crate::system::helper::Helper::run(&["killswitch", "apply", &allowed.device, &mark])
+    let mark = allowed.mark.or(CORE_MARK).unwrap_or_default().to_string();
+    let device = if allowed.device.is_empty() {
+        "-"
+    } else {
+        allowed.device.as_str()
+    };
+    crate::system::helper::Helper::run(&["killswitch", "apply", device, &mark])
 }
 
 /// Прочитать состояние профилей — чтобы потом было к чему вернуться.
@@ -296,15 +320,18 @@ fn script(core: &str, device: &str) -> String {
     // Имя адаптера пользователь пишет своей рукой в «Настройках» (`tun.device`),
     // и оно не должно превращаться в чужую команду.
     let core = core.replace('\'', "''");
-    let device = device.replace('\'', "''");
+    let tun_rules = if device.is_empty() {
+        String::new()
+    } else {
+        let device = device.replace('\'', "''");
+        format!(
+            "\n         New-NetFirewallRule -DisplayName '{PREFIX}: туннель' -Direction Outbound -Action Allow -InterfaceAlias '{device}' | Out-Null\n         New-NetFirewallRule -DisplayName '{PREFIX}: сеть туннеля' -Direction Outbound -Action Allow -RemoteAddress '{TUN_NET}' | Out-Null"
+        )
+    };
     format!(
         "$ErrorActionPreference='Stop'
          New-NetFirewallRule -DisplayName '{PREFIX}: ядро' -Direction Outbound -Action Allow \
-           -Program '{core}' | Out-Null
-         New-NetFirewallRule -DisplayName '{PREFIX}: туннель' -Direction Outbound -Action Allow \
-           -InterfaceAlias '{device}' | Out-Null
-         New-NetFirewallRule -DisplayName '{PREFIX}: сеть туннеля' -Direction Outbound \
-           -Action Allow -RemoteAddress '{TUN_NET}' | Out-Null
+           -Program '{core}' | Out-Null{tun_rules}
          New-NetFirewallRule -DisplayName '{PREFIX}: локальная сеть' -Direction Outbound \
            -Action Allow -RemoteAddress LocalSubnet | Out-Null
          Set-NetFirewallProfile -All -Enabled True -DefaultOutboundAction Block"
@@ -478,6 +505,7 @@ mod tests {
         let out = renew_script(&Allowed {
             core: r"C:\umiray\mihomo.exe".into(),
             device: "umiray".into(),
+            mark: None,
         });
         let remembered = out
             .find("$old = @(Get-NetFirewallRule")
@@ -492,5 +520,16 @@ mod tests {
             !out.contains("NotConfigured"),
             "запрет не снимается:\n{out}"
         );
+    }
+
+    #[test]
+    fn transition_script_without_device_allows_only_target_core_and_lan() {
+        let out = script(r"C:\umiray\qd.exe", "");
+        assert!(out.contains(r"-Program 'C:\umiray\qd.exe'"));
+        assert!(out.contains("-RemoteAddress LocalSubnet"));
+        assert!(!out.contains("-InterfaceAlias"));
+        assert!(!out.contains(TUN_NET));
+        assert_eq!(out.matches("-Action Allow").count(), 2);
+        assert!(out.rfind("-Action Allow") < out.find("-DefaultOutboundAction Block"));
     }
 }

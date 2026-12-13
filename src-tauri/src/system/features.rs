@@ -22,6 +22,8 @@ pub enum Feature {
     SystemProxy,
     /// Запрет выхода мимо туннеля (D-073).
     KillSwitch,
+    /// Постоянный Kill Switch для qd (Linux: TUN `qd0` + `SO_MARK` в nftables).
+    QdKillSwitch,
     /// Замер задержки ICMP-эхом и запасной ICMP (D-069).
     IcmpPing,
     /// Подбор MTU мастером (S-031).
@@ -72,6 +74,9 @@ impl Features {
             }
             if tool("nft").is_some() {
                 features.push(Feature::KillSwitch);
+                if cfg!(target_arch = "x86_64") {
+                    features.push(Feature::QdKillSwitch);
+                }
             }
             if crate::system::install::Installation::can_self_update() {
                 features.push(Feature::SelfUpdate);

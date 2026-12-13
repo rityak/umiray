@@ -68,6 +68,10 @@ impl Elevation {
 
     pub fn sweep_qd(_binary: &Path) {}
 
+    pub fn takeover_external_qd(_own_binary: &Path) -> bool {
+        false
+    }
+
     pub fn refused(status: std::process::ExitStatus) -> Option<String> {
         (status.code() == Some(126)).then(|| "Запрос прав отклонён — TUN не поднят.".to_string())
     }
@@ -142,6 +146,15 @@ end run"#,
             .unwrap()
             .get(&pid)
             .is_some_and(|files| !files.started_file.exists())
+    }
+
+    pub fn qd_already_running_hint() -> String {
+        "На компьютере уже запущен другой клиент QuickDive — закройте его перед подключением."
+            .into()
+    }
+
+    pub fn autoconnect_delay() -> Option<std::time::Duration> {
+        None
     }
 
     pub fn interrupt(pid: u32) -> bool {

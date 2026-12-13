@@ -57,7 +57,9 @@ type Props = {
   qdLastReplyAt?: number | null;
   qdChecking?: boolean;
   onSelectQd: () => void;
-  onSelectMihomo: () => Promise<boolean> | Promise<void> | void;
+  onSelectMihomo: (
+    beforeSwitch?: () => Promise<boolean>,
+  ) => Promise<boolean> | Promise<void> | void;
   onReloadQd: () => Promise<void> | void;
   onStop?: () => void;
   onElevate: () => void;
@@ -267,11 +269,12 @@ export default function Connection({
 
   const pick = useCallback(
     async (name: string): Promise<boolean> => {
-      if (qdMode && status.active === "qd") {
-        await onSelectMihomo();
-        return false;
-      }
       const next = choice(name);
+      if (status.active === "qd") {
+        return Boolean(
+          await onSelectMihomo(() => choose(next.direction, next.node, fallback !== null)),
+        );
+      }
       const ok = await choose(next.direction, next.node, fallback !== null);
       if (ok && qdMode) {
         await onSelectMihomo();
@@ -390,7 +393,7 @@ export default function Connection({
             ? "error"
             : "off";
   const qdBlockedConnect = qdMode && !canStopQd && Boolean(qdStatus && !qdStatus.elevated);
-  const powerDisabled = (appBusy && !powering) || qdBlockedConnect || Boolean(otherEngine);
+  const powerDisabled = (appBusy && !powering) || qdBlockedConnect;
 
   const runningMode = api.runningMode(status);
   const address = !qdMode && mode !== "tun" ? api.proxyAddress(status) : null;
@@ -425,6 +428,15 @@ export default function Connection({
     : heroHeadline(status, powering, stopping);
 
   const heroDescription = (() => {
+    const killSwitchHeldNote =
+      status.active === null && status.killSwitch ? (
+        <span className="inline-flex flex-wrap items-center gap-2">
+          <span className="text-(--rk-warning)">{t("Kill Switch is blocking internet")}</span>
+          <Button size="xs" variant="soft" disabled={appBusy} onClick={onStop ?? onPower}>
+            {t("Unlock")}
+          </Button>
+        </span>
+      ) : null;
     if (qdMode) {
       if (qdCheckingState) {
         return (
@@ -467,7 +479,10 @@ export default function Connection({
               next: "qd",
             })}
           </span>
-          <Button size="xs" variant="soft" disabled={appBusy} onClick={onStop ?? onPower}>
+          <Button size="xs" variant="soft" disabled={appBusy} onClick={onPower}>
+            {t("Switch")}
+          </Button>
+          <Button size="xs" variant="ghost" disabled={appBusy} onClick={onStop ?? onPower}>
             {t("Disconnect")}
           </Button>
         </span>
@@ -510,13 +525,14 @@ export default function Connection({
           )}
         </span>
       );
-      if (otherNote || problemNote || rightsNote) {
+      if (otherNote || problemNote || rightsNote || killSwitchHeldNote) {
         return (
           <span className="inline-flex min-w-0 flex-wrap items-center gap-x-2.5 gap-y-1">
             {(qdState !== null || !needsRights) && summary}
             {otherNote}
             {problemNote}
             {rightsNote}
+            {killSwitchHeldNote}
           </span>
         );
       }
@@ -531,11 +547,17 @@ export default function Connection({
               next: status.coreInUse,
             })}
           </span>
-          <Button size="xs" variant="soft" disabled={appBusy} onClick={onStop ?? onPower}>
+          <Button size="xs" variant="soft" disabled={appBusy} onClick={onPower}>
+            {t("Switch")}
+          </Button>
+          <Button size="xs" variant="ghost" disabled={appBusy} onClick={onStop ?? onPower}>
             {t("Disconnect")}
           </Button>
         </span>
       );
+    }
+    if (killSwitchHeldNote) {
+      return killSwitchHeldNote;
     }
     if (!status.corePresent) {
       return <span>{t("core missing — download it in Settings")}</span>;

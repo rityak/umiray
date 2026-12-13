@@ -64,6 +64,11 @@ pub trait Engine: Send + Sync {
     fn state(&self) -> EngineState;
     /// Освежить то, что `state` знает со слов ядра: туннель мог упасть и без нас.
     /// Зовётся надзором каждый такт; ядру, которое всё знает само, делать нечего.
+    /// Какие разрешения нужны kill switch при текущем захвате трафика.
+    /// `None` — ядро не держит постоянный kill switch (LocalProxy, WinDivert на Windows).
+    fn kill_switch_allowed(&self) -> Option<crate::system::killswitch::Allowed> {
+        None
+    }
     fn refresh(&self) -> Job<'_> {
         Box::pin(async { Ok(()) })
     }

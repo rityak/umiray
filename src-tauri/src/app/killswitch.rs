@@ -7,13 +7,14 @@
 
 use tauri::AppHandle;
 
-use crate::app::engine::{Capture, Engine};
+use crate::app::engine::Engine;
 use crate::app::settings::Patch;
 use crate::app::state::AppState;
 use crate::app::status::Status;
+use crate::core::EngineId;
 use crate::error::Result;
 use crate::paths::Paths;
-use crate::system::killswitch::{Allowed, Backup, Firewall};
+use crate::system::killswitch::{Allowed, Backup, Firewall, CORE_MARK, QD_DEVICE, QD_MARK};
 
 const GUIDE: &str = include_str!("../../../KILLSWITCH.txt");
 
@@ -43,13 +44,7 @@ impl KillSwitch {
     /// Молчаливый отказ намеренный: не встало правило — VPN всё равно работает, просто без
     /// подстраховки, и ронять из-за этого подключение хуже. Что защиты нет, видно в статусе.
     pub fn follow(&self, state: &AppState, engine: &dyn Engine) -> Result<()> {
-        let tun = match engine.state().capture {
-            Some(Capture::Tun { device }) => Some(Allowed {
-                core: engine.binary().display().to_string(),
-                device,
-            }),
-            _ => None,
-        };
+        let tun = engine.kill_switch_allowed();
         let settings = state.settings.get();
         let held = settings.kill_switch_backup;
         match step(tun.as_ref(), settings.kill_switch, held.as_ref()) {
@@ -82,6 +77,53 @@ impl KillSwitch {
                 )
             }
         }
+    }
+
+    /// Поставить или атомарно переключить переходный замок kill switch до остановки прежнего
+    /// ядра: открыт только выход целевого ядра (и локальные сети), всё остальное заперто.
+    pub fn hold_transition(
+        &self,
+        state: &AppState,
+        target: EngineId,
+        mihomo_device: Option<&str>,
+    ) -> Result<()> {
+        let settings = state.settings.get();
+        if !settings.kill_switch {
+            return Ok(());
+        }
+        let allowed = match target {
+            EngineId::Mihomo => Allowed {
+                core: state.mihomo.binary().display().to_string(),
+                device: mihomo_device.unwrap_or_default().to_string(),
+                mark: CORE_MARK,
+            },
+            EngineId::Qd => Allowed {
+                core: state.qd.binary().display().to_string(),
+                device: QD_DEVICE.unwrap_or_default().to_string(),
+                mark: QD_MARK,
+            },
+        };
+        if let Some(held) = settings.kill_switch_backup {
+            Firewall::renew(&allowed)?;
+            return remember(
+                state,
+                Some(Backup {
+                    allowed: Some(allowed),
+                    ..held
+                }),
+            );
+        }
+        let backup = Backup {
+            profiles: Firewall::profiles()?,
+            allowed: Some(allowed.clone()),
+        };
+        remember(state, Some(backup.clone()))?;
+        if let Err(why) = Firewall::apply(&allowed) {
+            let _ = Firewall::release(&backup);
+            let _ = remember(state, None);
+            return Err(why);
+        }
+        Ok(())
     }
 
     /// Снять запрет и вернуть умолчание брандмауэра. Как и у прокси, зовётся при остановке,
@@ -157,6 +199,15 @@ mod tests {
         Allowed {
             core: r"C:\umiray\mihomo.exe".into(),
             device: device.into(),
+            mark: None,
+        }
+    }
+
+    fn allowed_with_mark(core: &str, device: &str, mark: Option<u32>) -> Allowed {
+        Allowed {
+            core: core.into(),
+            device: device.into(),
+            mark,
         }
     }
 
@@ -208,6 +259,16 @@ mod tests {
             step(Some(&tun), true, Some(&held(None))),
             Step::Renew(tun.clone()),
             "снимок прошлой сборки не знает, кого выпускал, — обновить"
+        );
+        let qd = allowed_with_mark("/usr/bin/qd-client", "qd0", Some(0x5d71));
+        let mihomo_backup = Backup {
+            profiles: Vec::new(),
+            allowed: Some(allowed_with_mark("/usr/bin/miray", "Meta", Some(6666))),
+        };
+        assert_eq!(
+            step(Some(&qd), true, Some(&mihomo_backup)),
+            Step::Renew(qd.clone()),
+            "смена метки ядра (6666 → 0x5d71) обновляет правила без снятия запрета"
         );
     }
 

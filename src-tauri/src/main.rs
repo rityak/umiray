@@ -217,6 +217,7 @@ fn main() {
             commands::updates::updates_install,
             commands::core::core_start,
             commands::core::core_stop,
+            commands::core::core_switch,
             commands::qd::qd_status,
             commands::qd::qd_call,
             commands::qd::qd_adopt,

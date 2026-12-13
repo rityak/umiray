@@ -118,7 +118,7 @@ test("MinimalSettings shows honest Kill Switch state for QD, blocks active QD up
   });
 
   expect(host.textContent).toContain(
-    "Client Kill Switch does not apply to QD — works only in mihomo TUN mode",
+    "Kill Switch blocks traffic during switches between cores, but cannot stay active while QD runs on Windows (WinDivert).",
   );
   expect(host.textContent).toContain("Disconnect qd before updating it.");
   expect(host.textContent).not.toContain("latest qd release");
@@ -130,6 +130,40 @@ test("MinimalSettings shows honest Kill Switch state for QD, blocks active QD up
     (b) => b.textContent?.trim() === "Update",
   );
   expect(updateButton?.disabled).toBe(true);
+});
+
+test("MinimalSettings shows continuous Kill Switch support for QD when qdKillSwitch feature is present", () => {
+  setFeatures(["qd", "mirayCore", "killSwitch", "qdKillSwitch"]);
+
+  act(() => {
+    root.render(
+      <RootikProvider>
+        <ConfirmHost confirmLabel="Confirm" cancelLabel="Cancel">
+          <AppearanceProvider>
+            <MinimalSettings
+              settings={SETTINGS}
+              status={{ ...STATUS, killSwitch: true }}
+              environment={{ os: "linux", niri: false, gpuFallback: false }}
+              busy={false}
+              onOpenUpdate={() => {}}
+              onChange={() => {}}
+              onAutostart={() => {}}
+              onAlwaysAdmin={() => {}}
+              onKillSwitch={() => {}}
+              onQd={() => {}}
+              onQdUpdate={async () => true}
+              onLanguageChange={() => {}}
+              onSetup={() => {}}
+              onOpenAdvanced={() => {}}
+            />
+          </AppearanceProvider>
+        </ConfirmHost>
+      </RootikProvider>,
+    );
+  });
+
+  expect(host.textContent).toContain("Active: all traffic outside the tunnel is blocked");
+  expect(host.textContent).not.toContain("WinDivert");
 });
 
 test.each([true, false])(

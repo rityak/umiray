@@ -1,6 +1,7 @@
 import { useCallback, useState } from "react";
-import { useToast } from "rootik";
+import { useConfirm, useToast } from "rootik";
 import * as api from "../api";
+import { has } from "../features";
 import { t } from "../i18n";
 import * as qd from "../qd/api";
 import { failure, type Message, notice } from "../shell/Banner";
@@ -14,6 +15,7 @@ type Deps = {
   setSettings: (settings: api.Settings) => void;
   /// Ядро, которое показывают разделы и поднимет кнопка (D-154).
   engine: api.Engine;
+  killSwitch?: boolean;
   setJob: (job: Job | null) => void;
   report: (message: Message | null) => void;
   /// После питания состояние qd тоже меняется — его опрос живёт отдельно.
@@ -27,6 +29,7 @@ export function useConnectionActions({
   setStatus,
   setSettings,
   engine,
+  killSwitch = false,
   setJob,
   report,
   afterPower,
@@ -34,23 +37,74 @@ export function useConnectionActions({
   /// Куда пользователь целится, пока идёт запись. Без этого переключатель на мгновение
   /// отскакивал бы обратно: статус ещё прежний, а нажатие уже произошло.
   const { toast, dismiss } = useToast();
+  const { confirm } = useConfirm();
   const [pending, setPending] = useState<api.Choice | null>(null);
 
+  /// Подтверждённое переключение работающего ядра на `target` под замком перехода.
+  const switchEngine = useCallback(
+    async (target: api.Engine, beforeSwitch?: () => Promise<boolean>): Promise<boolean> => {
+      const fromLabel = status.active === "mihomo" ? status.coreInUse : "QD";
+      const toLabel = target === "mihomo" ? status.coreInUse : "QD";
+      const ok = await confirm({
+        title: t("Switch to {next}?", { next: toLabel }),
+        description: killSwitch
+          ? target === "qd" && !has("qdKillSwitch")
+            ? t(
+                "{engine} will be disconnected and {next} will connect. Kill Switch will block internet during the switch and lift once QD connects (continuous Kill Switch is unavailable on Windows WinDivert).",
+                { engine: fromLabel, next: toLabel },
+              )
+            : t(
+                "{engine} will be disconnected and {next} will connect. Kill Switch will keep internet blocked during the switch so your real IP does not leak.",
+                { engine: fromLabel, next: toLabel },
+              )
+          : t("{engine} will be disconnected and {next} will connect.", {
+              engine: fromLabel,
+              next: toLabel,
+            }),
+        confirmLabel: t("Switch"),
+        cancelLabel: t("Cancel"),
+      });
+      if (!ok) return false;
+      setJob("power");
+      report(null);
+      const touchesQd = target === "qd" || engine === "qd" || status.active === "qd";
+      try {
+        if (beforeSwitch) {
+          const prepared = await beforeSwitch();
+          if (!prepared) return false;
+        }
+        setStatus(await api.coreSwitch(target));
+        return true;
+      } catch (e) {
+        report(failure(e));
+        return false;
+      } finally {
+        await api.coreStatus().then(setStatus, () => undefined);
+        await api.settingsGet().then(setSettings, () => undefined);
+        if (touchesQd) afterPower();
+        setJob(null);
+      }
+    },
+    [
+      status.active,
+      status.coreInUse,
+      killSwitch,
+      confirm,
+      engine,
+      afterPower,
+      setJob,
+      report,
+      setStatus,
+      setSettings,
+    ],
+  );
+
   /// Питание. Одна кнопка на оба направления: она же индикатор состояния (D-060).
-  /// Другое работающее ядро требует явной остановки до включения выбранного (D-206).
+  /// Переключение на другое работающее ядро идёт через подтверждение и `switchEngine`.
   const shownOn = status.active === engine;
   const power = useCallback(async () => {
     if (!shownOn && status.active !== null) {
-      const running = status.active === "mihomo" ? status.coreInUse : "qd";
-      const next = engine === "mihomo" ? status.coreInUse : "qd";
-      report({
-        tone: "error",
-        text: t("Disconnect {engine} before switching to {next}.", {
-          engine: running,
-          next,
-        }),
-        details: [],
-      });
+      await switchEngine(engine);
       return;
     }
     setJob("power");
@@ -65,7 +119,7 @@ export function useConnectionActions({
       if (touchesQd) afterPower();
       setJob(null);
     }
-  }, [shownOn, status.active, status.coreInUse, engine, afterPower, setJob, report, setStatus]);
+  }, [shownOn, status.active, engine, switchEngine, afterPower, setJob, report, setStatus]);
 
   /// Явная остановка активного ядра независимо от выбранного вида (D-206).
   const stop = useCallback(async () => {
@@ -217,5 +271,5 @@ export function useConnectionActions({
   /// Режим, который показывает переключатель: целевой, пока идёт запись, иначе выбранный.
   const mode: api.Choice = pending ?? status.desiredMode;
 
-  return { power, stop, restart, choose, install, build, qdSwitch, routing, mode };
+  return { power, stop, switchEngine, restart, choose, install, build, qdSwitch, routing, mode };
 }

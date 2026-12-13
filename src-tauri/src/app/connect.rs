@@ -23,9 +23,14 @@ use crate::app::lifecycle::Phase;
 use crate::app::state::AppState;
 use crate::app::status::Status;
 use crate::app::tray::Tray;
+use crate::config::mode::Mode;
 use crate::core::mihomo::build::Build;
-use crate::core::EngineId;
-use crate::error::Result;
+use crate::core::mihomo::Mihomo;
+use crate::core::{EngineId, Ports};
+use crate::diag::config::DryRun;
+use crate::error::{AppError, Result};
+use crate::render::effective::ConfigRenderer;
+use crate::system::elevation::Elevation;
 
 /// Как часто спрашиваем, живо ли ядро. Опрос из окна для этого не годится: окно прячется
 /// в трей (D-046), а надзор обязан работать и без него.
@@ -76,6 +81,92 @@ impl Connection {
         check_exclusive(&state.busy(), engine)?;
         Lifecycle::phase(Phase::Start, state, engine).await?;
         Ok(self.shown(app, state))
+    }
+
+    /// Переключить работающее ядро на `target` под единым замком перехода.
+    ///
+    /// При включённом Kill Switch брандмауэр заранее ставится в переходный замок
+    /// (открыт только выход целевого ядра и локальные сети), поэтому между остановкой
+    /// прежнего ядра и запуском нового трафик приложений не уходит мимо VPN.
+    pub async fn switch(
+        &self,
+        app: &AppHandle,
+        state: &AppState,
+        target: EngineId,
+    ) -> Result<Status> {
+        let _transition = self.lock().await;
+        let busy = state.busy();
+        if busy.is_empty() {
+            state.settings.update(|settings| settings.engine = target)?;
+            return self.start_locked(app, state, target).await;
+        }
+        if busy == [target] {
+            state.settings.update(|settings| settings.engine = target)?;
+            return Ok(self.shown(app, state));
+        }
+
+        let target_mihomo_device = preflight_switch(state, target)?;
+
+        let previous_engine = state.settings.get().engine;
+        let outgoing = busy.iter().copied().find(|&id| id != target);
+        let outgoing_mihomo_device = state.mihomo.status().device;
+        let kill_switch_on = state.settings.get().kill_switch;
+
+        if kill_switch_on {
+            state
+                .kill_switch
+                .hold_transition(state, target, target_mihomo_device.as_deref())?;
+        }
+
+        let _ = state.proxy.release(state);
+        for &old in &busy {
+            if old != target {
+                if let Err(stop_err) = Lifecycle::phase(Phase::Restart, state, old).await {
+                    let _ = state.kill_switch.follow(state, state.engine(old));
+                    self.shown(app, state);
+                    return Err(stop_err);
+                }
+            }
+        }
+
+        match Lifecycle::phase(Phase::Start, state, target).await {
+            Ok(()) => {
+                state.settings.update(|settings| settings.engine = target)?;
+                Ok(self.shown(app, state))
+            }
+            Err(start_err) => {
+                state
+                    .engine(target)
+                    .log()
+                    .note("error", &format!("переключение не удалось: {start_err}"));
+                let can_rollback = outgoing.is_some()
+                    && !matches!(start_err, AppError::NeedsElevation { .. })
+                    && !is_auth_refused(&start_err);
+                if can_rollback {
+                    if let Some(prev) = outgoing {
+                        if kill_switch_on {
+                            let _ = state.kill_switch.hold_transition(
+                                state,
+                                prev,
+                                outgoing_mihomo_device.as_deref(),
+                            );
+                        }
+                        if Lifecycle::phase(Phase::Start, state, prev).await.is_ok() {
+                            let _ = state
+                                .settings
+                                .update(|settings| settings.engine = previous_engine);
+                            self.shown(app, state);
+                            return Err(with_rollback_note(start_err));
+                        }
+                    }
+                }
+                self.shown(app, state);
+                if state.settings.get().kill_switch_backup.is_some() {
+                    return Err(with_killswitch_held_note(start_err));
+                }
+                Err(start_err)
+            }
+        }
     }
 
     /// Перезапустить: то же, что выключить и включить, но одним действием и без промежуточного
@@ -312,6 +403,9 @@ impl Connection {
             if !state.settings.get().auto_connect {
                 return;
             }
+            if let Some(delay) = crate::system::elevation::Elevation::autoconnect_delay() {
+                tokio::time::sleep(delay).await;
+            }
             if let Err(why) = state.connection.start(&app, &state).await {
                 state.note("error", &format!("автоподключение не удалось: {why}"));
             }
@@ -385,7 +479,95 @@ impl Connection {
     }
 }
 
-/// Смена ядра требует явной остановки. Во время восстановления трафик тоже занят (D-206).
+/// Предварительная проверка готовности целевого ядра до снятия активного подключения.
+fn preflight_switch(state: &AppState, target: EngineId) -> Result<Option<String>> {
+    match target {
+        EngineId::Mihomo => {
+            let core = Mihomo::binary();
+            if !core.exists() {
+                return Err(AppError::CoreMissing {
+                    path: core.display().to_string(),
+                });
+            }
+            let effective = ConfigRenderer::effective(&state.routing.document(state)?, None)?;
+            Mihomo::check_privileges(effective.mode, Elevation::is_elevated())?;
+            let said = DryRun::accepts(&effective.yaml)?;
+            if !said.ok {
+                return Err(AppError::CoreFailed {
+                    message: format!("Ядро не приняло собранный конфиг: {}", said.complaint()),
+                    log: said.lines,
+                });
+            }
+            if let Some(port) = effective.port {
+                let address = Ports::proxy_address(&effective.yaml, port)?;
+                if let Err(why) = Ports::vacant(address) {
+                    let holder = crate::system::net::NetInfo::port_owner(port)
+                        .map(|who| format!(" — его держит {who}"))
+                        .unwrap_or_default();
+                    return Err(AppError::CoreFailed {
+                        message: format!(
+                            "Порт {port} уже занят{holder}. Закройте ту программу или смените порт \
+                             в «Настройки» → «Настройки mihomo» → «Локальный прокси»."
+                        ),
+                        log: vec![format!("{address}: {why}")],
+                    });
+                }
+            }
+            Ok((effective.mode == Mode::Tun)
+                .then_some(effective.device)
+                .flatten())
+        }
+        EngineId::Qd => {
+            if !state.qd.present() {
+                return Err(AppError::invalid("qd ещё не скачан"));
+            }
+            if !Elevation::is_elevated() {
+                return Err(AppError::NeedsElevation {
+                    message: Elevation::qd_missing(),
+                });
+            }
+            Ok(None)
+        }
+    }
+}
+
+fn is_auth_refused(err: &AppError) -> bool {
+    let text = err.to_string();
+    text.contains("Запрос прав отклонён")
+        || text.contains("Система не дала прав")
+        || text.contains("Запуск с правами администратора отклонён")
+}
+
+fn annotate_error(err: AppError, suffix: &str) -> AppError {
+    match err {
+        AppError::CoreMissing { path } => AppError::CoreMissing { path },
+        AppError::NeedsElevation { message } => AppError::NeedsElevation {
+            message: format!("{message} ({suffix})"),
+        },
+        AppError::CoreFailed { message, log } => AppError::CoreFailed {
+            message: format!("{message} ({suffix})"),
+            log,
+        },
+        AppError::Subscription { message, notices } => AppError::Subscription {
+            message: format!("{message} ({suffix})"),
+            notices,
+        },
+        AppError::Invalid(message) => AppError::Invalid(format!("{message} ({suffix})")),
+        AppError::Network(message) => AppError::Network(format!("{message} ({suffix})")),
+        AppError::Io(message) => AppError::Io(format!("{message} ({suffix})")),
+    }
+}
+
+fn with_rollback_note(err: AppError) -> AppError {
+    annotate_error(err, "прежнее подключение восстановлено")
+}
+
+fn with_killswitch_held_note(err: AppError) -> AppError {
+    annotate_error(err, "Kill Switch продолжает блокировать выход в сеть")
+}
+
+/// Смена ядра требует явной остановки при обычном `start` (D-206). Переключение
+/// вживую идёт через `Connection::switch`.
 fn check_exclusive(busy: &[EngineId], engine: EngineId) -> Result<()> {
     if busy.iter().any(|id| *id != engine) {
         return Err(crate::error::AppError::invalid(
@@ -447,6 +629,34 @@ impl Watch {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn switch_error_notes_preserve_kind_details_and_detect_auth_refusal() {
+        assert!(is_auth_refused(&AppError::CoreFailed {
+            message: "Запрос прав отклонён — подключение не поднято.".into(),
+            log: vec![],
+        }));
+        assert!(is_auth_refused(&AppError::io(
+            "Система не дала прав: denied"
+        )));
+        assert!(!is_auth_refused(&AppError::invalid("nothing imported yet")));
+
+        let rolled_back = with_rollback_note(AppError::CoreFailed {
+            message: "qd не запустился".into(),
+            log: vec!["строка 1".into()],
+        });
+        assert_eq!(rolled_back.kind(), "coreFailed");
+        assert_eq!(rolled_back.details(), ["строка 1"]);
+        assert!(rolled_back
+            .to_string()
+            .contains("прежнее подключение восстановлено"));
+
+        let held = with_killswitch_held_note(AppError::invalid("таймаут"));
+        assert_eq!(held.kind(), "invalid");
+        assert!(held
+            .to_string()
+            .contains("Kill Switch продолжает блокировать выход в сеть"));
+    }
 
     #[test]
     fn switching_requires_explicit_stop_in_both_directions() {

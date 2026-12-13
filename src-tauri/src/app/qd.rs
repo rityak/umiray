@@ -71,6 +71,17 @@ impl Engine for Qd {
         Qd::binary()
     }
 
+    fn kill_switch_allowed(&self) -> Option<crate::system::killswitch::Allowed> {
+        if !self.state().on {
+            return None;
+        }
+        crate::system::killswitch::QD_DEVICE.map(|device| crate::system::killswitch::Allowed {
+            core: Qd::binary().display().to_string(),
+            device: device.to_string(),
+            mark: crate::system::killswitch::QD_MARK,
+        })
+    }
+
     fn installing_blocked(&self) -> bool {
         let status = self.status();
         status.on || status.wanted

@@ -328,3 +328,56 @@ test("unsupported DirectoryRow renders non-fixed status slot and hides address t
   expect(host.querySelector(".um-node-ping")).toBeNull();
   expect(host.innerHTML).not.toContain("198.51.100.9");
 });
+
+test("Connection shows Unlock action when Kill Switch holds internet blocked without an active engine", async () => {
+  const onStop = vi.fn();
+
+  await act(async () => {
+    root.render(
+      <RootikProvider>
+        <Connection
+          os="linux"
+          engine="mihomo"
+          status={{ ...BASE_STATUS, active: null, killSwitch: true }}
+          qdStatus={null}
+          mode="tun"
+          busy={false}
+          powering={false}
+          sources={[]}
+          hidden={false}
+          schedule={{ onStart: false, everyMinutes: 0 }}
+          drafts={{}}
+          icons={{}}
+          onSelectQd={() => {}}
+          onSelectMihomo={async () => false}
+          onReloadQd={() => {}}
+          onStop={onStop}
+          onElevate={() => {}}
+          groupEditor={false}
+          onEditGroup={() => {}}
+          onCreateGroup={() => {}}
+          onCloseGroupEditor={() => {}}
+          groupEditorContent={null}
+          onMode={() => {}}
+          onPower={() => {}}
+          onHidden={() => {}}
+          onStatus={() => {}}
+          onAdd={() => {}}
+          onMessage={() => {}}
+          onDraft={() => {}}
+          onDisk={() => {}}
+          onSourcesChanged={async () => {}}
+          onIcons={() => {}}
+        />
+      </RootikProvider>,
+    );
+  });
+
+  expect(host.textContent).toContain("Kill Switch is blocking internet");
+  const unlock = [...host.querySelectorAll("button")].find(
+    (b) => b.textContent?.trim() === "Unlock",
+  );
+  expect(unlock).toBeDefined();
+  act(() => unlock?.click());
+  expect(onStop).toHaveBeenCalledTimes(1);
+});
