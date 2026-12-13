@@ -112,6 +112,13 @@ impl Qd {
         Paths::qd()
     }
 
+    /// Исправить столкновение путей из v1.13.0 на Linux release: бинарь раньше писался
+    /// в `<root>/qd` на место каталога базы `qd/`. Переносим этот ELF-файл на `Paths::qd()`,
+    /// чтобы не перекачивать его и освободить место под папку базы.
+    pub fn repair_legacy_binary_path() -> Result<()> {
+        storage::repair_legacy_binary(&Paths::qd_dir(), &Paths::qd())
+    }
+
     pub fn present(&self) -> bool {
         Self::binary().is_file()
     }
@@ -505,6 +512,7 @@ impl Qd {
         self.shutdown_locked(&guard).await?;
         self.clear_blocked();
         Paths::ensure_root()?;
+        Self::repair_legacy_binary_path()?;
         let dest = Paths::qd();
         crate::atomic::AtomicFile::write(&dest, &binary)
             .map_err(|e| AppError::io(format!("Не удалось записать qd: {e}")))?;
@@ -642,6 +650,7 @@ impl Qd {
 
     async fn spawn(&self, privileged: bool) -> Result<Live> {
         Paths::ensure_root()?;
+        Self::repair_legacy_binary_path()?;
         std::fs::create_dir_all(Paths::qd_dir())
             .map_err(|e| AppError::io(format!("Не удалось создать папку qd: {e}")))?;
 

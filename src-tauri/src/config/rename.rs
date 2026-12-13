@@ -5,7 +5,7 @@
 //! в `umiray` (D-156). Здесь — чистые функции над текстом; кто какие документы правит,
 //! решает сервис.
 
-use crate::config::direction::{AUTO, PROBE, SELECTOR};
+use crate::config::direction::{AUTO, DIRECT, PROBE, SELECTOR};
 use crate::config::groups::GroupsCodec;
 use crate::config::rules::RulesCodec;
 use crate::error::{AppError, Result};
@@ -101,6 +101,95 @@ pub fn in_route(text: &str, from: &str, to: &str) -> Result<Option<String>> {
     RulesCodec::render(text, &routing).map(Some)
 }
 
+/// Убрать ссылки на удалённые группы из `proxies:` остальных групп.
+/// Если после очистки у группы не осталось ни `use`, ни `proxies`, ставим `DIRECT`,
+/// чтобы ядро не отклонило пустую группу. `None` — ссылок не было.
+pub fn unlink_in_groups(text: &str, removed: &[String]) -> Result<Option<String>> {
+    if removed.is_empty() {
+        return Ok(None);
+    }
+    let mut groups = GroupsCodec::parse(text)?;
+    let mut touched = false;
+    for group in &mut groups {
+        let before = group.proxies.len();
+        group
+            .proxies
+            .retain(|name| !removed.iter().any(|gone| gone == name));
+        if group.proxies.len() != before {
+            touched = true;
+            if group.proxies.is_empty() && group.sources.is_empty() {
+                group.proxies.push(DIRECT.to_string());
+            }
+        }
+    }
+    if !touched {
+        return Ok(None);
+    }
+    GroupsCodec::render(text, &groups).map(Some)
+}
+
+/// Убрать ссылки на удалённые группы из документа маршрута: правила и `rule-sets`,
+/// ведущие в них, удаляются; у `ready` снимается переопределённый `target`; `MATCH`
+/// возвращается на `umiray`. `None` — ссылок не было.
+pub fn unlink_in_route(text: &str, removed: &[String]) -> Result<Option<String>> {
+    if removed.is_empty() {
+        return Ok(None);
+    }
+    let mut routing = RulesCodec::parse(text)?;
+    let mut touched = false;
+
+    let before_rules = routing.rules.len();
+    routing
+        .rules
+        .retain(|rule| !removed.iter().any(|gone| gone == &rule.target));
+    if routing.rules.len() != before_rules {
+        touched = true;
+    }
+
+    let before_sets = routing.rule_sets.len();
+    routing
+        .rule_sets
+        .retain(|set| !removed.iter().any(|gone| gone == &set.target));
+    if routing.rule_sets.len() != before_sets {
+        touched = true;
+    }
+
+    for ready in &mut routing.ready {
+        if ready
+            .target
+            .as_deref()
+            .is_some_and(|target| removed.iter().any(|gone| gone == target))
+        {
+            ready.target = None;
+            touched = true;
+        }
+    }
+
+    if removed.iter().any(|gone| gone == &routing.fallback) {
+        routing.fallback = SELECTOR.to_string();
+        touched = true;
+    }
+
+    if !touched {
+        return Ok(None);
+    }
+    RulesCodec::render(text, &routing).map(Some)
+}
+
+/// Упоминается ли группа в документе маршрута (правила, списки, готовые наборы или `MATCH`).
+pub fn route_mentions(text: &str, name: &str) -> bool {
+    let Ok(routing) = RulesCodec::parse(text) else {
+        return false;
+    };
+    routing.rules.iter().any(|rule| rule.target == name)
+        || routing.rule_sets.iter().any(|set| set.target == name)
+        || routing
+            .ready
+            .iter()
+            .any(|ready| ready.target.as_deref() == Some(name))
+        || routing.fallback == name
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -172,5 +261,64 @@ ready:
         assert_eq!(routing.rule_sets[0].target, "Польша");
         assert_eq!(routing.ready[0].target.as_deref(), Some("Польша"));
         assert!(in_route(text, "ДРУГАЯ", "x").unwrap().is_none());
+    }
+
+    #[test]
+    fn unlink_removes_deleted_groups_from_other_groups_and_keeps_empty_group_valid() {
+        let text = "proxy-groups:
+  - name: ALL
+    type: select
+    proxies: [OLD, DIRECT]
+  - name: ONLY_OLD
+    type: select
+    proxies: [OLD]
+  - name: BY_SOURCE
+    type: url-test
+    use: [s1]
+    proxies: [OLD]
+";
+        let out = unlink_in_groups(text, &["OLD".to_string()])
+            .unwrap()
+            .unwrap();
+        let groups = GroupsCodec::parse(&out).unwrap();
+        assert_eq!(groups[0].proxies, ["DIRECT"]);
+        assert_eq!(groups[1].proxies, ["DIRECT"]);
+        assert!(groups[2].proxies.is_empty());
+        assert_eq!(groups[2].sources, ["s1"]);
+        assert!(unlink_in_groups(&out, &["OLD".to_string()])
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
+    fn unlink_cleans_rules_rule_sets_ready_and_match_in_route() {
+        let text = "rules:
+  - DOMAIN-SUFFIX,pl,OLD
+  - DOMAIN-SUFFIX,ru,DIRECT
+  - MATCH,OLD
+rule-sets:
+  - id: antizapret
+    target: OLD
+  - id: ads
+    target: REJECT
+ready:
+  - id: direct-ru
+    target: OLD
+";
+        assert!(route_mentions(text, "OLD"));
+        assert!(!route_mentions(text, "OTHER"));
+
+        let out = unlink_in_route(text, &["OLD".to_string()])
+            .unwrap()
+            .unwrap();
+        let routing = RulesCodec::parse(&out).unwrap();
+        assert_eq!(routing.rules.len(), 1);
+        assert_eq!(routing.rules[0].target, "DIRECT");
+        assert_eq!(routing.rule_sets.len(), 1);
+        assert_eq!(routing.rule_sets[0].id, "ads");
+        assert_eq!(routing.ready.len(), 1);
+        assert_eq!(routing.ready[0].target, None);
+        assert_eq!(routing.fallback, SELECTOR);
+        assert!(!route_mentions(&out, "OLD"));
     }
 }

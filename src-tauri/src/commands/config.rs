@@ -41,7 +41,13 @@ pub async fn config_write(
 ) -> Result<Status> {
     state
         .connection
-        .change(&app, &state, || RouteDocument::write(&id, &text))
+        .change(&app, &state, || {
+            if id == files::GROUPS {
+                state.groups.write_document(&state, &text)
+            } else {
+                RouteDocument::write(&id, &text)
+            }
+        })
         .await
 }
 

@@ -762,6 +762,23 @@ const HANDLERS: Record<string, (args: Args) => unknown> = {
     exclude = next as api.Exclude;
     return status_();
   },
+  groups_references: ({ name }) => {
+    const target = String(name);
+    return {
+      groups: groups
+        .filter((group) => group.name !== target && group.proxies.includes(target))
+        .map((group) => group.name),
+      presets: Object.entries(routing)
+        .filter(
+          ([, doc]) =>
+            doc.rules.some((rule) => rule.target === target) ||
+            doc.ruleSets.some((set) => set.target === target) ||
+            doc.ready.some((set) => set.target === target) ||
+            doc.fallback === target,
+        )
+        .map(([id]) => id),
+    };
+  },
   groups_rename: ({ from, to }) => {
     const name = String(to).trim();
     if (name.includes(",") || groups.some((group) => group.name === name))
