@@ -168,11 +168,12 @@ export default function SourceCard({
             <List variant="inset">
               {nodes.map((node) => {
                 const starred = isStarred(node);
+                const nodeLabel = hide(plainName(node.name), hidden) ?? "";
                 return (
                   <ListRow
                     key={node.name}
                     trailingReveal="hover"
-                    title={hide(plainName(node.name), hidden)}
+                    title={nodeLabel}
                     subtitle={node.kind}
                     meta={
                       !node.supported && (
@@ -191,7 +192,7 @@ export default function SourceCard({
                           data-rk-keep-visible={starred ? "true" : undefined}
                           aria-pressed={starred}
                           active={starred}
-                          aria-label={t("Favorite {name}", { name: node.name })}
+                          aria-label={t("Favorite {name}", { name: nodeLabel })}
                           onClick={() => toggleNode(node)}
                         >
                           <Star fill={starred ? "currentColor" : "none"} />
@@ -206,7 +207,7 @@ export default function SourceCard({
                               if (
                                 await confirm({
                                   title: t("Delete node «{name}»?", {
-                                    name: hide(plainName(node.name), hidden) ?? "",
+                                    name: nodeLabel,
                                   }),
                                   description: t(
                                     "The node and its saved changes will be removed. This cannot be undone.",

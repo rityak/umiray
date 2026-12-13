@@ -11,7 +11,7 @@ import {
   Zap,
 } from "lucide-react";
 import { useEffect, useState } from "react";
-import { Button, Code, RadioGroup, Select, Switch, Tooltip, useConfirm } from "rootik";
+import { Badge, Button, Code, RadioGroup, Select, Switch, Tooltip, useConfirm } from "rootik";
 import * as api from "../api";
 import { ENGINES } from "../engines";
 import { has, unsupportedRows } from "../features";
@@ -19,6 +19,7 @@ import { useCached } from "../hooks/useCached";
 import { type LanguagePreference, languagePreference, t, tk } from "../i18n";
 import { failure, type Message } from "../shell/Banner";
 import SectionBar from "../shell/SectionBar";
+import { selectAccessibleName } from "../shell/SoftSelect";
 import RefreshSchedule from "../sources/RefreshSchedule";
 import ClientUpdate from "./ClientUpdate";
 import MaskForm from "./MaskForm";
@@ -31,6 +32,7 @@ import Page, { type Group } from "./Page";
 /// `ConfigEditor`, которому до них дела нет, и десять транзитных строк в его сигнатуре
 /// были бы чистым шумом.
 export type ClientProps = {
+  os?: "windows" | "linux" | "macos";
   settings: api.Settings;
   status: api.Status;
   /// Окно чем-то занято: пока идёт запуск, скачивание или сброс, отсюда ничего
@@ -190,6 +192,7 @@ const cards = <T extends string>(
  * список решений про клиент, а не три хранилища.
  */
 export default function ClientForm({
+  os,
   settings,
   status,
   busy,
@@ -309,6 +312,36 @@ export default function ClientForm({
     }
   };
 
+  const isLinux = os === "linux";
+  const qdActive = status.active === "qd";
+  const qdSelected = status.qdPresent && settings.engine === "qd";
+  const languageOptions = [
+    { value: "auto", label: t("Automatic") },
+    { value: "en", label: "English" },
+    { value: "ru", label: t("Russian") },
+  ];
+  const currentLanguage = languagePreference();
+  const healthOptions = [
+    ...api.HEALTH_TARGETS.map((target) => ({
+      value: target.url,
+      label: target.label,
+    })),
+    ...(health !== null && !api.HEALTH_TARGETS.some((target) => target.url === health)
+      ? [{ value: health, label: t("Custom URL") }]
+      : []),
+  ];
+  const recheckOptions = [
+    ...RECHECK.map((item) => ({
+      value: String(item.seconds),
+      label: t(item.label),
+    })),
+    ...(recheck !== null && !RECHECK.some((item) => item.seconds === recheck)
+      ? [{ value: String(recheck), label: t("{n} s", { n: recheck }) }]
+      : []),
+  ];
+  const geoOptions = GEO.map((item) => ({ value: String(item.hours), label: t(item.label) }));
+  const buildOptions = api.CoreBuild.options.map((build) => ({ value: build, label: build }));
+
   const groups: Group[] = [
     {
       id: "launch",
@@ -322,20 +355,58 @@ export default function ClientForm({
               id: "autostart",
               label: t("Launch at sign-in"),
               inline: true,
-              hint: status.alwaysAdmin
-                ? t("via Windows Task Scheduler")
-                : t("via the system startup list"),
+              hint:
+                !isLinux && status.alwaysAdmin
+                  ? t("via Windows Task Scheduler")
+                  : t("via the system startup list"),
               control: check(t("Launch at sign-in"), status.autostart, onAutostart),
             },
-            {
-              id: "always-admin",
-              label: t("Always run as administrator"),
-              inline: true,
-              hint: status.alwaysAdmin
-                ? t("Task installed: no UAC prompt, TUN starts right away.")
-                : t("TUN needs admin rights. Creating the task asks for them now."),
-              control: check(t("Always run as administrator"), status.alwaysAdmin, onAlwaysAdmin),
-            },
+            isLinux
+              ? status.alwaysAdmin || has("permanentPolkit")
+                ? {
+                    id: "always-admin",
+                    label: t("Skip password prompts"),
+                    inline: true,
+                    hint: status.alwaysAdmin
+                      ? t(
+                          "A permanent polkit rule is active. Turn it off to require a password per session.",
+                        )
+                      : t(
+                          "Allow TUN, QD and Kill Switch without a password for this local user in future sessions. Requires separate administrator approval.",
+                        ),
+                    control: check(
+                      t("Skip password prompts"),
+                      status.alwaysAdmin,
+                      onAlwaysAdmin,
+                      busy,
+                    ),
+                  }
+                : {
+                    id: "always-admin",
+                    label: t("Session permissions"),
+                    inline: true,
+                    hint: t(
+                      "Privileges are requested via polkit for the current session only (TUN, qd, and Kill Switch).",
+                    ),
+                    control: (
+                      <Badge size="sm" variant="soft">
+                        {t("Per session")}
+                      </Badge>
+                    ),
+                  }
+              : {
+                  id: "always-admin",
+                  label: t("Always run as administrator"),
+                  inline: true,
+                  hint: status.alwaysAdmin
+                    ? t("Task installed: no UAC prompt, TUN starts right away.")
+                    : t("TUN needs admin rights. Creating the task asks for them now."),
+                  control: check(
+                    t("Always run as administrator"),
+                    status.alwaysAdmin,
+                    onAlwaysAdmin,
+                  ),
+                },
           ],
         },
         {
@@ -350,8 +421,11 @@ export default function ClientForm({
               ),
               control: (
                 <Select
-                  aria-label={t("Interface language")}
-                  value={languagePreference()}
+                  aria-label={selectAccessibleName(
+                    t("Interface language"),
+                    languageOptions.find((option) => option.value === currentLanguage)?.label,
+                  )}
+                  value={currentLanguage}
                   onChange={(event) =>
                     onLanguageChange(
                       event.currentTarget.value === "ru"
@@ -362,16 +436,8 @@ export default function ClientForm({
                     )
                   }
                 >
-                  {[
-                    { value: "auto", label: t("Automatic") },
-                    { value: "en", label: "English" },
-                    { value: "ru", label: t("Russian") },
-                  ].map((option) => (
-                    <option
-                      key={option.value}
-                      value={option.value}
-                      title={"hint" in option ? String(option.hint ?? "") : undefined}
-                    >
+                  {languageOptions.map((option) => (
+                    <option key={option.value} value={option.value}>
                       {option.label}
                     </option>
                   ))}
@@ -425,13 +491,16 @@ export default function ClientForm({
               id: "kill-switch",
               label: "Kill-switch",
               inline: true,
-              hint: settings.killSwitch
-                ? status.killSwitch
-                  ? t("Active: all traffic outside the tunnel is blocked")
-                  : t("On but idle: works only in TUN mode while connected")
-                : t(
-                    "Blocks traffic that bypasses the tunnel. If the client crashes, internet stays blocked until restart",
-                  ),
+              hint:
+                qdActive || qdSelected
+                  ? t("Client Kill Switch does not apply to QD — works only in mihomo TUN mode")
+                  : settings.killSwitch
+                    ? status.killSwitch
+                      ? t("Active: all traffic outside the tunnel is blocked")
+                      : t("On but idle: works only in TUN mode while connected")
+                    : t(
+                        "Blocks traffic that bypasses the tunnel. If the client crashes, internet stays blocked until restart",
+                      ),
               // Галка показывает **намерение**, а подпись — в силе ли оно. Снимать галку
               // из-за того, что режим не TUN, значило бы отменять выбор пользователя за него.
               control: check("Kill-switch", settings.killSwitch, onKillSwitch),
@@ -512,26 +581,16 @@ export default function ClientForm({
               hint: t("Groups check availability at this URL. Only HTTP 204 counts as success"),
               control: (
                 <Select
-                  aria-label={t("Availability check URL")}
+                  aria-label={selectAccessibleName(
+                    t("Availability check URL"),
+                    healthOptions.find((option) => option.value === health)?.label,
+                  )}
                   value={health ?? undefined}
                   disabled={health === null}
                   onChange={(event) => setTarget(event.currentTarget.value)}
                 >
-                  {[
-                    ...api.HEALTH_TARGETS.map((target) => ({
-                      value: target.url,
-                      label: target.label,
-                    })),
-                    ...(health !== null &&
-                    !api.HEALTH_TARGETS.some((target) => target.url === health)
-                      ? [{ value: health, label: t("Custom URL") }]
-                      : []),
-                  ].map((option) => (
-                    <option
-                      key={option.value}
-                      value={option.value}
-                      title={"hint" in option ? String(option.hint ?? "") : undefined}
-                    >
+                  {healthOptions.map((option) => (
+                    <option key={option.value} value={option.value}>
                       {option.label}
                     </option>
                   ))}
@@ -592,27 +651,18 @@ export default function ClientForm({
               ),
               control: (
                 <Select
-                  aria-label={t("Group re-check interval")}
+                  aria-label={selectAccessibleName(
+                    t("Group re-check interval"),
+                    recheckOptions.find((option) => option.value === String(recheck ?? 300))?.label,
+                  )}
                   value={String(recheck ?? 300)}
                   disabled={recheck === null}
                   onChange={(event) =>
                     ((value) => setRecheck(Number(value)))(event.currentTarget.value)
                   }
                 >
-                  {[
-                    ...RECHECK.map((item) => ({
-                      value: String(item.seconds),
-                      label: t(item.label),
-                    })),
-                    ...(recheck !== null && !RECHECK.some((item) => item.seconds === recheck)
-                      ? [{ value: String(recheck), label: t("{n} s", { n: recheck }) }]
-                      : []),
-                  ].map((option) => (
-                    <option
-                      key={option.value}
-                      value={option.value}
-                      title={"hint" in option ? String(option.hint ?? "") : undefined}
-                    >
+                  {recheckOptions.map((option) => (
+                    <option key={option.value} value={option.value}>
                       {option.label}
                     </option>
                   ))}
@@ -630,24 +680,21 @@ export default function ClientForm({
                     ),
               control: (
                 <Select
-                  aria-label={t("Country lookup interval")}
+                  aria-label={selectAccessibleName(
+                    t("Country lookup interval"),
+                    geoOptions.find((option) => option.value === String(geo ?? 168))?.label,
+                  )}
                   value={String(geo ?? 168)}
                   disabled={geo === null}
                   onChange={(event) =>
                     ((value) => setGeoHours(Number(value)))(event.currentTarget.value)
                   }
                 >
-                  {GEO.map((item) => ({ value: String(item.hours), label: t(item.label) })).map(
-                    (option) => (
-                      <option
-                        key={option.value}
-                        value={option.value}
-                        title={"hint" in option ? String(option.hint ?? "") : undefined}
-                      >
-                        {option.label}
-                      </option>
-                    ),
-                  )}
+                  {geoOptions.map((option) => (
+                    <option key={option.value} value={option.value}>
+                      {option.label}
+                    </option>
+                  ))}
                 </Select>
               ),
             },
@@ -703,10 +750,18 @@ export default function ClientForm({
               id: "qd",
               label: t("qd engine"),
               inline: true,
-              hint: status.qdPresent
-                ? t("Turning it off deletes the qd program; its link and settings stay")
-                : t("Downloads qd from GitHub and shows the engine switch in the header"),
-              control: check(t("qd engine"), status.qdPresent, onQd, busy),
+              hint:
+                status.qdPresent && qdActive
+                  ? t("Disconnect qd before turning it off.")
+                  : status.qdPresent
+                    ? t("Turning it off deletes the qd program; its link and settings stay")
+                    : t("Downloads the verified qd release from GitHub and adds a QD group"),
+              control: check(
+                t("qd engine"),
+                status.qdPresent,
+                onQd,
+                busy || (status.qdPresent && qdActive),
+              ),
             },
           ],
         },
@@ -726,24 +781,21 @@ export default function ClientForm({
                     }),
               control: (
                 <Select
-                  aria-label={t("Core build")}
+                  aria-label={selectAccessibleName(
+                    t("Core build"),
+                    buildOptions.find((option) => option.value === status.coreBuild)?.label,
+                  )}
                   value={status.coreBuild}
                   disabled={busy}
                   onChange={(event) =>
                     ((value) => onBuild(api.CoreBuild.parse(value)))(event.currentTarget.value)
                   }
                 >
-                  {api.CoreBuild.options
-                    .map((build) => ({ value: build, label: build }))
-                    .map((option) => (
-                      <option
-                        key={option.value}
-                        value={option.value}
-                        title={"hint" in option ? String(option.hint ?? "") : undefined}
-                      >
-                        {option.label}
-                      </option>
-                    ))}
+                  {buildOptions.map((option) => (
+                    <option key={option.value} value={option.value}>
+                      {option.label}
+                    </option>
+                  ))}
                 </Select>
               ),
             },
@@ -816,7 +868,9 @@ export default function ClientForm({
             {
               id: "reset",
               label: t("Reset to defaults"),
-              hint: t("Deletes sources, rules, groups and settings. The core and HWID are kept"),
+              hint: t(
+                "Deletes mihomo sources, rules, groups, client settings and any pending qd link. Cores, HWID and the qd database are kept",
+              ),
               control: (
                 // Двойное подтверждение: действие необратимое и уносит источники.
                 <Button
@@ -824,7 +878,17 @@ export default function ClientForm({
                   disabled={busy}
                   leadingIcon={<RotateCcw />}
                   onClick={async () => {
-                    if (await confirm({ title: t("Reset everything?"), tone: "danger" }))
+                    if (
+                      await confirm({
+                        title: t("Reset everything?"),
+                        description: t(
+                          "Deletes mihomo sources, rules, groups, client settings and any pending qd link. Cores, HWID and the qd database are kept",
+                        ),
+                        confirmLabel: t("Reset"),
+                        cancelLabel: t("Cancel"),
+                        tone: "danger",
+                      })
+                    )
                       await onReset();
                   }}
                 >

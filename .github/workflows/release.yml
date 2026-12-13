@@ -106,11 +106,12 @@ jobs:
           sudo apt-get install -y "./$deb"
           set +e; umiray --helper check; code=$?; set -e
           test "$code" = 1
-          # pkaction из polkit 0.105 (Ubuntu 22.04) отвечает кодом 1 и на найденное действие —
-          # судим по выводу: действие известно polkit и даётся активному сеансу без пароля.
-          action=$(pkaction --verbose --action-id com.umiray.client.helper || true)
-          echo "$action"
-          grep -Eq 'implicit active: +yes' <<<"$action"
+          # polkit 0.105 может вернуть 1 даже для известного действия.
+          for id in helper admin; do
+            action=$(LC_ALL=C pkaction --verbose --action-id "com.umiray.client.$id" || true)
+            echo "$action"
+            grep -Eq 'implicit active: +auth_admin[[:space:]]*$' <<<"$action"
+          done
       - name: Build and sign Arch package
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}

@@ -2,6 +2,7 @@ import { useState } from "react";
 import { Button, NumberInput, Select } from "rootik";
 import * as api from "../api";
 import { t } from "../i18n";
+import { selectAccessibleName } from "../shell/SoftSelect";
 
 type Props = {
   schedule: api.Refresh;
@@ -31,13 +32,29 @@ export default function RefreshSchedule({ schedule, onSchedule }: Props) {
     return { onStart: true, everyMinutes: unit === "hours" ? every * 60 : every };
   };
 
+  const presetOptions = [
+    ...api.REFRESH_PRESETS.map((item, index) => ({
+      value: String(index),
+      label: t(item.label),
+    })),
+    { value: "-1", label: t("Custom…") },
+  ];
+  const presetValue = String(custom ? -1 : preset);
+  const unitOptions = [
+    { value: "minutes", label: t("minutes") },
+    { value: "hours", label: t("hours") },
+  ];
+
   return (
     <>
       <Select
         size="sm"
         wrapperClassName="w-44"
-        aria-label={t("Subscription refresh schedule")}
-        value={String(custom ? -1 : preset)}
+        aria-label={selectAccessibleName(
+          t("Subscription refresh schedule"),
+          presetOptions.find((option) => option.value === presetValue)?.label,
+        )}
+        value={presetValue}
         onChange={(event) =>
           ((value) => {
             const index = Number(value);
@@ -46,18 +63,8 @@ export default function RefreshSchedule({ schedule, onSchedule }: Props) {
           })(event.currentTarget.value)
         }
       >
-        {[
-          ...api.REFRESH_PRESETS.map((item, index) => ({
-            value: String(index),
-            label: t(item.label),
-          })),
-          { value: "-1", label: t("Custom…") },
-        ].map((option) => (
-          <option
-            key={option.value}
-            value={option.value}
-            title={"hint" in option ? String(option.hint ?? "") : undefined}
-          >
+        {presetOptions.map((option) => (
+          <option key={option.value} value={option.value}>
             {option.label}
           </option>
         ))}
@@ -77,21 +84,17 @@ export default function RefreshSchedule({ schedule, onSchedule }: Props) {
           <Select
             size="sm"
             wrapperClassName="w-28"
-            aria-label={t("Interval unit")}
+            aria-label={selectAccessibleName(
+              t("Interval unit"),
+              unitOptions.find((option) => option.value === unit)?.label,
+            )}
             value={unit}
             onChange={(event) =>
               setUnit(event.currentTarget.value === "hours" ? "hours" : "minutes")
             }
           >
-            {[
-              { value: "minutes", label: t("minutes") },
-              { value: "hours", label: t("hours") },
-            ].map((option) => (
-              <option
-                key={option.value}
-                value={option.value}
-                title={"hint" in option ? String(option.hint ?? "") : undefined}
-              >
+            {unitOptions.map((option) => (
+              <option key={option.value} value={option.value}>
                 {option.label}
               </option>
             ))}

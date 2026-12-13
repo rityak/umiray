@@ -5,6 +5,8 @@ import * as api from "../api";
 import type { Drafts } from "../config/draft";
 import { useNow } from "../hooks/useNow";
 import { t } from "../i18n";
+import type * as qd from "../qd/api";
+import QdSourceRow from "../qd/QdSourceRow";
 import { useAppearance } from "../settings/AppearanceProvider";
 import { failure, type Message, notice } from "../shell/Banner";
 import AddMenu, { type AddKind } from "./AddMenu";
@@ -22,6 +24,10 @@ type Props = {
   onChanged: () => Promise<void>;
   onAdd: (kind: AddKind) => void;
   onMessage: (message: Message) => void;
+  qdPresent?: boolean;
+  qdStatus?: qd.Status | null;
+  qdLabel?: string | null;
+  onQdChanged?: () => void;
 };
 
 function nextRefresh(sources: api.Source[], schedule: api.Refresh, now: number): string {
@@ -50,6 +56,10 @@ export default function SourceList({
   onChanged,
   onAdd,
   onMessage,
+  qdPresent = false,
+  qdStatus = null,
+  qdLabel = null,
+  onQdChanged,
 }: Props) {
   const { value: appearance } = useAppearance();
   const [busy, setBusy] = useState<string | null>(null);
@@ -112,7 +122,7 @@ export default function SourceList({
             }
           />
         </div>
-        {sources.length === 0 ? (
+        {sources.length === 0 && !qdPresent ? (
           <EmptyState
             icon={<Rss />}
             title={t("No sources")}
@@ -141,6 +151,20 @@ export default function SourceList({
                 onCode={appearance.developerMode ? () => setCoding(item.id) : undefined}
               />
             ))}
+            {qdPresent && (
+              <QdSourceRow
+                state={qdStatus?.state ?? null}
+                label={qdLabel}
+                elevated={qdStatus?.elevated ?? false}
+                hidden={hidden}
+                onChanged={() => {
+                  onQdChanged?.();
+                  void onChanged();
+                }}
+                onAdd={onAdd}
+                onMessage={onMessage}
+              />
+            )}
           </List>
         )}
       </div>

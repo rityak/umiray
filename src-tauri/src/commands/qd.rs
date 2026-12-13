@@ -6,6 +6,7 @@ use tauri::State;
 
 use crate::app::qd::{Adopted, QdStatus};
 use crate::app::state::AppState;
+use crate::core::qd::{classify_call, QdRoute};
 use crate::error::Result;
 
 #[tauri::command]
@@ -21,7 +22,18 @@ pub async fn qd_call(
     path: String,
     body: Option<Value>,
 ) -> Result<Value> {
-    state.qd.call(&method, &path, body).await
+    let route = classify_call(&method, &path, body)?;
+    let _transition = if matches!(route, QdRoute::Get(_)) {
+        None
+    } else {
+        Some(state.connection.lock().await)
+    };
+    match route {
+        QdRoute::Get(route) => state.qd.call_api("GET", route, None).await,
+        QdRoute::Post { path, body } => state.qd.call_api("POST", path, body).await,
+        QdRoute::Import { uri } => state.qd.import_uri(&uri).await,
+        QdRoute::Reset { subscription } => state.qd.reset(subscription).await,
+    }
 }
 
 /// Ссылка `qd://` из поля добавления (D-161): qd скачивается, если его нет.

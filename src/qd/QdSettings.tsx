@@ -1,22 +1,24 @@
 import { Download } from "lucide-react";
-import { useCallback, useState } from "react";
-import { Button, NumberInput } from "rootik";
+import { useState } from "react";
+import { Badge, Button } from "rootik";
 import Page, { type Group } from "../config/Page";
 import { useCached } from "../hooks/useCached";
 import { unchanged, usePoll } from "../hooks/usePoll";
 import { t } from "../i18n";
-import { failure, type Message, notice } from "../shell/Banner";
+import { failure, type Message } from "../shell/Banner";
 import SectionBar from "../shell/SectionBar";
 import * as qd from "./api";
+import { formatFixedRate } from "./settings";
 
 type Props = {
   live: boolean;
+  active?: boolean;
   start: React.ReactNode;
-  onInstall: () => Promise<void>;
+  onInstall: () => Promise<boolean>;
   onMessage: (message: Message | null) => void;
 };
 
-export default function QdSettings({ live, start, onInstall, onMessage }: Props) {
+export default function QdSettings({ live, active = false, start, onInstall, onMessage }: Props) {
   const [settings, setSettings] = useCached<qd.Settings | null>("qd.settings", null);
   const [updating, setUpdating] = useState(false);
 
@@ -24,16 +26,7 @@ export default function QdSettings({ live, start, onInstall, onMessage }: Props)
     qd.settings().then(unchanged(setSettings), () => {});
   }, live);
 
-  const save = useCallback(
-    async (patch: Partial<Pick<qd.Settings, "fixedRate">>) => {
-      try {
-        setSettings(await qd.saveSettings(patch));
-      } catch (e) {
-        onMessage(failure(e));
-      }
-    },
-    [onMessage],
-  );
+  const current = live ? settings : null;
 
   const groups: Group[] = [
     {
@@ -47,22 +40,16 @@ export default function QdSettings({ live, start, onInstall, onMessage }: Props)
             {
               id: "qd-rate-value",
               label: t("Fixed send rate"),
-              hint: t(
-                "0 lets qd pick the rate itself. A fixed rate ignores loss — set it only on a line you know.",
-              ),
+              hint: t("Managed by the subscription in this qd version (read-only)."),
+              inline: true,
               control: (
-                <NumberInput
-                  size="sm"
-                  aria-label={t("Fixed send rate")}
-                  min={0}
-                  max={10000}
-                  unit={t("Mbit/s")}
-                  disabled={!settings}
-                  value={settings?.fixedRate ?? 0}
-                  onValueChange={(value) => save({ fixedRate: value ?? 0 })}
-                  incrementLabel={t("Increase")}
-                  decrementLabel={t("Decrease")}
-                />
+                <Badge size="sm" variant="soft" tone="neutral">
+                  {formatFixedRate(current, {
+                    auto: t("Automatic"),
+                    unit: t("Mbit/s"),
+                    empty: "—",
+                  })}
+                </Badge>
               ),
             },
           ],
@@ -80,17 +67,22 @@ export default function QdSettings({ live, start, onInstall, onMessage }: Props)
             {
               id: "qd-update-now",
               label: t("Update qd"),
-              hint: t(
-                "Downloads the latest qd release and checks it against the published checksum. The connection drops for a moment.",
-              ),
+              hint: active
+                ? t("Disconnect qd first — a running core cannot be replaced.")
+                : t(
+                    "Downloads the verified qd release and checks its published checksum. Available while qd is disconnected.",
+                  ),
               control: (
                 <Button
                   loading={updating}
+                  disabled={active || updating}
                   onClick={async () => {
+                    if (active || updating) return;
                     setUpdating(true);
                     try {
                       await onInstall();
-                      onMessage(notice(t("qd updated")));
+                    } catch (e) {
+                      onMessage(failure(e));
                     } finally {
                       setUpdating(false);
                     }

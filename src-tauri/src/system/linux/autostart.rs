@@ -7,7 +7,7 @@
 
 use std::path::PathBuf;
 
-use crate::error::{AppError, Result};
+use crate::error::Result;
 
 /// Флаг, с которым клиента поднимает автозапуск: по нему `smart` узнаёт, что окно
 /// показывать не надо (D-129).
@@ -34,13 +34,11 @@ impl Autostart {
     }
 
     pub fn always_admin() -> bool {
-        false
+        crate::system::helper::Helper::passwordless_enabled()
     }
 
-    pub fn set_always_admin(_on: bool) -> Result<()> {
-        Err(AppError::invalid(
-            "На Linux права даются ядру при каждом запуске — отдельной настройки нет",
-        ))
+    pub fn set_always_admin(on: bool) -> Result<()> {
+        crate::system::helper::Helper::set_passwordless(on)
     }
 
     pub fn set(on: bool) -> Result<()> {

@@ -15,7 +15,7 @@ const now = () => Math.floor(Date.now() / 1000);
 
 /// `?fresh` — первый запуск: ни источников, ни qd, мастер не пройден (D-162).
 const fresh = new URLSearchParams(location.search).has("fresh");
-/// `?linux` — возможности Linux (D-174): без qd, «всегда от администратора», ICMP и MTU.
+/// `?linux` — возможности Linux (D-174), включая API qd без прав на TUN.
 const linux = new URLSearchParams(location.search).has("linux");
 
 let status: api.Status = {
@@ -29,7 +29,8 @@ let status: api.Status = {
   corePresent: true,
   coreBuild: "miray",
   coreInUse: "miray",
-  qdPresent: !fresh && !linux,
+  qdPresent: !fresh,
+  qdLabel: fresh ? null : "rityak",
   elevated: true,
   alwaysAdmin: false,
   systemProxy: false,
@@ -447,7 +448,15 @@ const qdNodes = [
   { id: 1, name: "Entry A", role: "ingress", reachable: true, selected: true, latencyMs: 9 },
   { id: 2, name: "Entry B", role: "ingress", reachable: true, selected: false, latencyMs: 41 },
 ];
+// Контракт QD v0.4.5-alpha (D-206). Наборы и правила заменяются целиком.
+const qdVersion = "v0.4.5-alpha";
 let qdRouting = {
+  byDomain: linux,
+  domains: linux ? [{ id: 1, domain: "test.invalid", role: "direct" }] : [],
+  bundles: [
+    { id: "ai", name: "AI", role: "direct" },
+    { id: "games", name: "Games", role: "tunnel" },
+  ],
   defaultRole: "direct",
   allowExit: true,
   rules: [
@@ -455,7 +464,7 @@ let qdRouting = {
       id: 1,
       process: "chrome.exe",
       path: "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
-      role: "tunnel",
+      role: "default",
     },
     { id: 2, process: "Telegram.exe", role: "egress" },
   ],
@@ -466,7 +475,7 @@ const qdState = () => ({
   imported: qdImported,
   connected: qdUp,
   node: qdUp ? qdNodes[0] : null,
-  nodes: { total: qdNodes.length, reachable: qdNodes.length },
+  nodes: { total: qdImported ? qdNodes.length : 0, reachable: qdImported ? qdNodes.length : 0 },
   ...qdFlags,
   allowExit: true,
   subscription: {
@@ -490,7 +499,15 @@ const qdCall = (method: string, path: string, body: Record<string, unknown> | nu
   }
   if (at === "nodes") return qdImported ? qdNodes : [];
   if (at === "reset") {
+    if (method !== "POST" || body?.subscription !== true)
+      throw { kind: "invalid", message: "Подтвердите удаление данных qd", details: [] };
     qdImported = false;
+    qdUp = false;
+    qdSince = null;
+    qdFlags = { egress: false, adblock: false };
+    qdSettings = { refreshMinutes: 60, refreshPinned: false, fixedRate: 0, ratePinned: false };
+    qdRouting = { ...qdRouting, defaultRole: "tunnel", rules: [], domains: [], bundles: [] };
+    status = { ...status, qdLabel: null };
     return qdState();
   }
   if (at.startsWith("history/"))
@@ -511,11 +528,31 @@ const qdCall = (method: string, path: string, body: Record<string, unknown> | nu
       expiresAt: Date.now() + 30 * 86_400_000,
     };
   if (at === "settings") {
-    if (method === "POST") qdSettings = { ...qdSettings, ...body };
+    if (method === "POST" && typeof body?.refreshMinutes === "number") {
+      qdSettings = {
+        ...qdSettings,
+        refreshMinutes: Math.min(1440, Math.max(1, body.refreshMinutes)),
+        refreshPinned:
+          qdSettings.refreshPinned || body.refreshMinutes !== qdSettings.refreshMinutes,
+      };
+    }
     return qdSettings;
   }
   if (at === "routing") {
-    if (method === "POST") qdRouting = { ...qdRouting, ...(body as typeof qdRouting) };
+    if (method === "POST" && body) {
+      const patch = body as Partial<typeof qdRouting>;
+      if (patch.defaultRole) qdRouting.defaultRole = patch.defaultRole;
+      if (patch.rules) qdRouting.rules = patch.rules.map((rule, i) => ({ ...rule, id: i + 1 }));
+      if (patch.domains)
+        qdRouting.domains = patch.domains.map((rule, i) => ({ ...rule, id: i + 1 }));
+      if (patch.bundles) {
+        const roles = new Map(patch.bundles.map(({ id, role }) => [id, role]));
+        qdRouting.bundles = qdRouting.bundles.map((bundle) => ({
+          ...bundle,
+          role: roles.get(bundle.id) ?? "default",
+        }));
+      }
+    }
     return qdRouting;
   }
   if (at === "routing/processes")
@@ -547,9 +584,10 @@ const qdLogs = ["qd  embedded: api on 127.0.0.1:52100", "tunnel  up via Entry A,
 const HANDLERS: Record<string, (args: Args) => unknown> = {
   core_status: status_,
   core_start: () => {
-    // Клиент гасит остальные ядра сам (D-154): поднимается выбранное в шапке.
+    if (status_().active && status_().active !== settings.engine)
+      throw { kind: "invalid", message: "Сначала отключите активное ядро", details: [] };
     if (settings.engine === "qd") {
-      status = { ...status, running: false, mode: null, systemProxy: false, started: null };
+      if (!qdImported) throw { kind: "invalid", message: "Добавьте подписку qd", details: [] };
       qdCall("POST", "/client/api/connect", null);
       return status_();
     }
@@ -576,8 +614,9 @@ const HANDLERS: Record<string, (args: Args) => unknown> = {
       status = { ...status, coreInUse: status.coreBuild };
       return status.coreBuild === "miray" ? "v1.19.33-miray.1" : "v1.19.33";
     }
+    if (qdUp) throw { kind: "invalid", message: "Сначала отключите qd", details: [] };
     status = { ...status, qdPresent: true };
-    return "v0.1.5";
+    return qdVersion;
   },
   core_build_set: ({ build }) => {
     status = { ...status, coreBuild: build as api.CoreBuild, coreInUse: build as api.CoreBuild };
@@ -951,7 +990,7 @@ const HANDLERS: Record<string, (args: Args) => unknown> = {
   system_language: () => (navigator.language.startsWith("ru") ? "ru" : "en"),
   system_features: () =>
     linux
-      ? ["mirayCore", "systemProxy", "killSwitch", "autostart"]
+      ? ["qd", "mirayCore", "alwaysAdmin", "systemProxy", "killSwitch", "autostart"]
       : [
           "qd",
           "mirayCore",
@@ -989,10 +1028,12 @@ const HANDLERS: Record<string, (args: Args) => unknown> = {
   qd_adopt: async ({ link }) => {
     if (!String(link).toLowerCase().startsWith("qd://"))
       throw { kind: "invalid", message: "Это не ссылка qd", details: [] };
-    const downloaded = status.qdPresent ? null : "v0.1.5";
+    if (qdImported)
+      throw { kind: "invalid", message: "Подписка qd уже есть. Удалите её отдельно.", details: [] };
+    const downloaded = status.qdPresent ? null : qdVersion;
     // Загрузка идёт секунды — ровно то, что показывает тост.
     if (downloaded) await new Promise((resolve) => setTimeout(resolve, 1500));
-    status = { ...status, qdPresent: true };
+    status = { ...status, qdPresent: true, qdLabel: "demo" };
     qdImported = true;
     return { downloaded, pending: false };
   },

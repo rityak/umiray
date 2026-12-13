@@ -14,28 +14,37 @@ import {
   Sparkline,
   Text,
 } from "rootik";
-import { formatBytes } from "../api";
+import { formatBytes, formatUptime } from "../api";
 import NodeDelay from "../connection/NodeDelay";
 import { smooth } from "../connection/rate";
 import { useCached } from "../hooks/useCached";
+import { useNow } from "../hooks/useNow";
 import { unchanged, usePoll } from "../hooks/usePoll";
 import { type Speed as Rate, ZERO } from "../hooks/useTraffic";
 import { t } from "../i18n";
 import { failure, type Message, notice } from "../shell/Banner";
 import Flag from "../shell/Flag";
+import { hide } from "../shell/secret";
 import Uptime from "../shell/Uptime";
 import type { AddKind } from "../sources/AddMenu";
 import * as qd from "./api";
 import QdSubscription from "./QdSubscription";
+import { qdHealth } from "./useQd";
 
 type Wish = { egress?: boolean; adblock?: boolean };
 
 type Props = {
+  os?: "windows" | "linux" | "macos";
   status: qd.Status | null;
+  error?: string | null;
+  lastReplyAt?: number | null;
+  checking?: boolean;
+  coreActive?: boolean;
   started: number | null;
   other: string | null;
   powering: boolean;
   onPower: () => void;
+  onStop?: () => void;
   onChanged: () => Promise<void> | void;
   onElevate: () => void;
   onAdd: (kind: AddKind) => void;
@@ -47,11 +56,17 @@ type Props = {
 const perSecond = (value: number) => t("{rate}/s", { rate: formatBytes(value) });
 
 export default function QdConnection({
+  os,
   status,
+  error = null,
+  lastReplyAt = null,
+  checking = false,
+  coreActive = false,
   started,
   other,
   powering,
   onPower,
+  onStop,
   onChanged,
   onElevate,
   onAdd,
@@ -59,11 +74,16 @@ export default function QdConnection({
   onHidden,
   onMessage,
 }: Props) {
+  const isLinux = os === "linux";
   const [nodes, setNodes] = useCached<qd.Node[]>("qd.nodes", []);
   const [history, setHistory] = useCached<Rate[]>("qd.history", []);
   const [wish, setWish] = useState<Wish>({});
-  const state = status?.state ?? null;
-  const connected = state?.connected ?? false;
+  const health = qdHealth(coreActive, { status, error, lastReplyAt });
+  const state = error ? null : (status?.state ?? null);
+  const connected = health.kind === "connected";
+  const checkingState = health.kind === "checking";
+  const canStop = coreActive || connected;
+  const now = useNow(1000, checkingState && health.lastReplyAt !== null);
 
   const reloadNodes = useCallback(() => {
     qd.nodes().then(unchanged(setNodes), () => {});
@@ -113,11 +133,20 @@ export default function QdConnection({
   );
   const powerState: PowerState = powering
     ? "pending"
-    : connected
-      ? "on"
-      : state?.failed
+    : checkingState
+      ? health.problem
         ? "error"
-        : "off";
+        : "pending"
+      : connected
+        ? "on"
+        : state?.failed || (health.kind === "disconnected" && health.problem)
+          ? "error"
+          : "off";
+  const problem = health.kind === "connected" ? null : health.problem;
+  const lastReplyAge =
+    checkingState && health.lastReplyAt !== null
+      ? formatUptime(Math.floor(health.lastReplyAt / 1000), now)
+      : null;
 
   return (
     <div className="flex min-h-0 flex-1 flex-col">
@@ -127,18 +156,26 @@ export default function QdConnection({
           <PowerButton
             variant="tile"
             state={powerState}
-            disabled={Boolean(status && !status.elevated)}
+            disabled={(!canStop && Boolean(status && !status.elevated)) || Boolean(other)}
             onClick={onPower}
-            aria-label={connected ? t("Disconnect") : t("Connect")}
+            aria-label={canStop ? t("Disconnect") : t("Connect")}
           />
         }
-        title={powering ? t("Connecting…") : connected ? t("Connected") : t("Disconnected")}
+        title={
+          powering
+            ? t("Connecting…")
+            : checkingState
+              ? t("Checking connection")
+              : connected
+                ? t("Connected")
+                : t("Disconnected")
+        }
         titleMeta={connected ? <Uptime started={started} fallback={t("just now")} /> : "qd"}
         description={
           <span className="inline-flex min-w-0 items-center gap-1.5">
             <Server className="size-3.5 shrink-0 text-(--rk-fg-muted)" />
             <span className="truncate font-medium text-(--rk-fg-primary)">
-              {face ? face.name : t("No exit selected")}
+              {face ? hide(face.name, hidden) : t("No exit selected")}
             </span>
             {face && face.latencyMs !== undefined && <NodeDelay node={qd.asNode(face)} />}
           </span>
@@ -163,7 +200,7 @@ export default function QdConnection({
               variant="soft"
               aria-label={t("Ads")}
               options={[
-                { value: "allow" as const, label: t("Allow") },
+                { value: "allow" as const, label: t("Don't block") },
                 { value: "block" as const, label: t("Block") },
               ]}
               value={adblock ? "block" : "allow"}
@@ -194,23 +231,72 @@ export default function QdConnection({
       />
 
       <div className="um-scroll flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto px-5 py-4">
-        {status?.problem && <Callout tone="danger" title={status.problem} />}
-        {other && (
-          <Callout tone="info" title={t("{engine} is running now", { engine: other })}>
-            {t("Turning qd on stops {engine} first.", { engine: other })}
+        {(checkingState || problem) && (
+          <Callout
+            tone={problem ? "danger" : "warning"}
+            title={problem ?? t("Checking connection")}
+          >
+            <div className="flex flex-wrap items-center gap-2">
+              {checkingState && (
+                <span>
+                  {lastReplyAge
+                    ? t("Last reply {age} ago", { age: lastReplyAge })
+                    : t("No reply yet")}
+                </span>
+              )}
+              <Button size="xs" variant="soft" loading={checking} onClick={() => void onChanged()}>
+                {t("Try again")}
+              </Button>
+              {canStop && (
+                <Button size="xs" variant="ghost" onClick={onStop ?? onPower}>
+                  {t("Disconnect")}
+                </Button>
+              )}
+            </div>
           </Callout>
         )}
-        {status && !status.elevated ? (
+        {other && (
+          <Callout tone="info" title={t("{engine} is running now", { engine: other })}>
+            {t("Disconnect {engine} before switching to {next}.", { engine: other, next: "qd" })}
+          </Callout>
+        )}
+        {status && !status.elevated && state === null ? (
           <EmptyState
             icon={<ShieldAlert />}
-            title={t("qd needs administrator rights")}
-            action={<Button onClick={onElevate}>{t("Restart as administrator")}</Button>}
-            description={t(
-              "It captures traffic with WinDivert, which only works with admin rights.",
-            )}
+            title={
+              isLinux
+                ? t("Connecting qd requires polkit (pkexec) for this session.")
+                : t("qd needs administrator rights")
+            }
+            action={
+              isLinux ? undefined : (
+                <Button onClick={onElevate}>{t("Restart as administrator")}</Button>
+              )
+            }
+            description={
+              isLinux
+                ? undefined
+                : t("It captures traffic with WinDivert, which only works with admin rights.")
+            }
           />
         ) : (
           <>
+            {status && !status.elevated && (
+              <Callout
+                tone="warning"
+                title={
+                  isLinux
+                    ? t("Connecting qd requires polkit (pkexec) for this session.")
+                    : t("qd needs administrator rights")
+                }
+              >
+                {!isLinux && (
+                  <Button size="xs" variant="soft" onClick={onElevate}>
+                    {t("Restart as administrator")}
+                  </Button>
+                )}
+              </Callout>
+            )}
             <QdSubscription
               state={state}
               hidden={hidden}
@@ -226,14 +312,15 @@ export default function QdConnection({
                     const active = nodes.some(
                       (n) => n.name === item.name && n.selected && connected,
                     );
+                    const nodeName = hide(item.name, hidden) ?? item.name;
                     return (
                       <ListRow
                         key={item.name}
                         active={active}
                         onSelect={pick}
-                        selectLabel={item.name}
+                        selectLabel={nodeName}
                         leading={<Flag country={item.country} />}
-                        title={item.name}
+                        title={nodeName}
                         subtitle={item.kind}
                         meta={<NodeDelay node={item} />}
                       />

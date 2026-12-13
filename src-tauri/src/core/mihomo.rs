@@ -309,7 +309,7 @@ impl Mihomo {
     /// руками в разделе «Настройки» и нажатие в шапке ядро видит одинаково.
     pub async fn start(&self, effective: &Effective) -> Result<()> {
         Mihomo::check_privileges(effective.mode, Elevation::is_elevated())?;
-        self.stop();
+        self.stop()?;
 
         let build = Build::current();
         let core = build.binary();
@@ -372,12 +372,27 @@ impl Mihomo {
     /// Сначала просим выйти самому (S-021): только так ядро сохраняет карту подменных
     /// адресов, а потерянная карта — это тихая подмена маршрута, а не медленный выход.
     /// Не вышло за `GRACE` — гасим как раньше: остановка обязана состояться.
-    pub fn stop(&self) {
+    pub fn stop(&self) -> Result<()> {
         let mut running = self.running.lock().unwrap();
         if let Some(mut child) = running.child.take() {
             let pid = child.id();
             let asked = crate::system::console::Console::interrupt(pid);
-            CoreProcess::finish(&mut child, if asked { GRACE } else { Duration::ZERO });
+            // Брокер даёт дочернему процессу три секунды и только потом подтверждает выход.
+            // Убийство одного лишь посредника оставило бы два ядра при смене подключения.
+            #[cfg(target_os = "linux")]
+            let proxy = running.device.is_some() && !Elevation::client_is_root();
+            #[cfg(not(target_os = "linux"))]
+            let proxy = false;
+            let stopped = if proxy {
+                CoreProcess::wait_exit(&mut child, Duration::from_secs(4))
+            } else {
+                CoreProcess::finish(&mut child, if asked { GRACE } else { Duration::ZERO })
+            };
+            if !stopped {
+                running.child = Some(child);
+                running.wanted = false;
+                return Err(AppError::invalid("Не удалось подтвердить остановку mihomo"));
+            }
             Elevation::clear_privileged(pid);
         }
         running.wanted = false;
@@ -389,6 +404,7 @@ impl Mihomo {
         running.started = None;
         running.build = None;
         running.launched = None;
+        Ok(())
     }
 
     /// `device` — адаптер TUN: такому ядру нужны права, и запускает его система

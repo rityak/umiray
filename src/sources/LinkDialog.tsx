@@ -46,7 +46,9 @@ export default function LinkDialog({ onSubmit, onClose, qdOnly = false }: Props)
       title={t("Link")}
       description={
         qdOnly
-          ? t("Add the qd:// link from your provider. A new link replaces the current one.")
+          ? t(
+              "Add the qd:// link from your provider. Remove the current subscription first to replace it.",
+            )
           : t(
               "A subscription address, a link to one server, or a qd:// link — qd is downloaded if needed.",
             )

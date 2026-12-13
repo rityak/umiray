@@ -1,0 +1,234 @@
+// @vitest-environment happy-dom
+import { act } from "react";
+import { createRoot, type Root } from "react-dom/client";
+import { ConfirmHost, RootikProvider } from "rootik";
+import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import * as api from "../api";
+import ClientForm from "../config/ClientForm";
+import { setFeatures } from "../features";
+import { setLang } from "../i18n";
+import LinkDialog from "../sources/LinkDialog";
+import AppearanceProvider from "./AppearanceProvider";
+import MinimalSettings from "./MinimalSettings";
+
+const SETTINGS: api.Settings = {
+  version: 1,
+  theme: "midnight",
+  scene: true,
+  sceneBlur: 3,
+  effects: true,
+  autoConnect: false,
+  launch: "smart",
+  killSwitch: true,
+  adminOffer: true,
+  private: false,
+  setup: true,
+  engine: "qd",
+  routing: true,
+  refresh: { onStart: true, everyMinutes: 360 },
+  groupIcons: {},
+  windowFloating: false,
+  gpuMode: "auto",
+};
+
+const STATUS: api.Status = {
+  active: "qd",
+  running: false,
+  mode: null,
+  desiredMode: "tun",
+  restartReason: null,
+  trouble: null,
+  port: null,
+  corePresent: true,
+  coreBuild: "miray",
+  coreInUse: "miray",
+  qdPresent: true,
+  qdLabel: null,
+  elevated: true,
+  alwaysAdmin: false,
+  systemProxy: false,
+  foreignProxy: null,
+  autostart: false,
+  killSwitch: false,
+  started: null,
+};
+
+let host: HTMLDivElement;
+let root: Root;
+
+beforeEach(() => {
+  (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+  setLang("en");
+  setFeatures([
+    "qd",
+    "mirayCore",
+    "alwaysAdmin",
+    "systemProxy",
+    "killSwitch",
+    "icmpPing",
+    "mtuProbe",
+    "autostart",
+    "selfUpdate",
+  ]);
+  vi.spyOn(api, "clientPingGet").mockResolvedValue("tcp");
+  vi.spyOn(api, "clientGeoGet").mockResolvedValue(168);
+  vi.spyOn(api, "clientHealthIntervalGet").mockResolvedValue(300);
+  vi.spyOn(api, "clientHealthGet").mockResolvedValue("https://www.gstatic.com/generate_204");
+  vi.spyOn(api, "udpGet").mockResolvedValue({ on: false, nodes: 0 });
+  vi.spyOn(api, "systemDevice").mockResolvedValue("device-id");
+  host = document.createElement("div");
+  document.body.append(host);
+  root = createRoot(host);
+});
+
+afterEach(() => {
+  act(() => root.unmount());
+  host.remove();
+  vi.restoreAllMocks();
+});
+
+test("MinimalSettings shows honest Kill Switch state for QD, blocks active QD update, and scopes Linux permissions (#12, #16, #19)", () => {
+  const onAlwaysAdmin = vi.fn();
+
+  act(() => {
+    root.render(
+      <RootikProvider>
+        <ConfirmHost confirmLabel="Confirm" cancelLabel="Cancel">
+          <AppearanceProvider>
+            <MinimalSettings
+              settings={SETTINGS}
+              status={STATUS}
+              environment={{ os: "linux", niri: false, gpuFallback: false }}
+              busy={false}
+              onOpenUpdate={() => {}}
+              onChange={() => {}}
+              onAutostart={() => {}}
+              onAlwaysAdmin={onAlwaysAdmin}
+              onKillSwitch={() => {}}
+              onQd={() => {}}
+              onQdUpdate={async () => true}
+              onLanguageChange={() => {}}
+              onSetup={() => {}}
+              onOpenAdvanced={() => {}}
+            />
+          </AppearanceProvider>
+        </ConfirmHost>
+      </RootikProvider>,
+    );
+  });
+
+  expect(host.textContent).toContain(
+    "Client Kill Switch does not apply to QD — works only in mihomo TUN mode",
+  );
+  expect(host.textContent).toContain("Disconnect qd before updating it.");
+  expect(host.textContent).not.toContain("latest qd release");
+  expect(host.textContent).not.toContain("drops for a moment");
+  expect(host.textContent).toContain("Session permissions");
+  expect(host.textContent).toContain("Per session");
+
+  const updateButton = [...host.querySelectorAll("button")].find(
+    (b) => b.textContent?.trim() === "Update",
+  );
+  expect(updateButton?.disabled).toBe(true);
+});
+
+test.each([true, false])(
+  "packaged Linux can change its permanent rule, initially %s",
+  (enabled) => {
+    setFeatures(["alwaysAdmin", "permanentPolkit"]);
+    const onAlwaysAdmin = vi.fn();
+
+    act(() => {
+      root.render(
+        <RootikProvider>
+          <ConfirmHost confirmLabel="Confirm" cancelLabel="Cancel">
+            <AppearanceProvider>
+              <MinimalSettings
+                settings={{ ...SETTINGS, engine: "mihomo" }}
+                status={{ ...STATUS, active: null, alwaysAdmin: enabled }}
+                environment={{ os: "linux", niri: false, gpuFallback: false }}
+                busy={false}
+                onOpenUpdate={() => {}}
+                onChange={() => {}}
+                onAutostart={() => {}}
+                onAlwaysAdmin={onAlwaysAdmin}
+                onKillSwitch={() => {}}
+                onQd={() => {}}
+                onQdUpdate={async () => true}
+                onLanguageChange={() => {}}
+                onSetup={() => {}}
+                onOpenAdvanced={() => {}}
+              />
+            </AppearanceProvider>
+          </ConfirmHost>
+        </RootikProvider>,
+      );
+    });
+
+    const toggle = host.querySelector<HTMLButtonElement>(
+      'button[role="switch"][aria-label="Skip password prompts"]',
+    );
+    expect(toggle).not.toBeNull();
+    act(() => toggle?.click());
+    expect(onAlwaysAdmin).toHaveBeenCalledWith(!enabled);
+  },
+);
+
+test("ClientForm reset hint and confirmation mention that the qd database is kept (#8)", async () => {
+  await act(async () => {
+    root.render(
+      <RootikProvider>
+        <ConfirmHost confirmLabel="Confirm" cancelLabel="Cancel">
+          <ClientForm
+            os="linux"
+            settings={{ ...SETTINGS, engine: "mihomo" }}
+            status={{ ...STATUS, active: null }}
+            busy={false}
+            installing={false}
+            updateInfo={null}
+            checkingUpdate={false}
+            updateProgress={null}
+            onCheckUpdate={() => {}}
+            onClientUpdate={() => {}}
+            onUnsavedChange={() => {}}
+            onChange={() => {}}
+            onInstall={() => {}}
+            onBuild={() => {}}
+            onAutostart={() => {}}
+            onAlwaysAdmin={() => {}}
+            onKillSwitch={() => {}}
+            onReset={() => {}}
+            onQd={() => {}}
+            onRouting={() => {}}
+            onSetup={() => {}}
+            onExport={() => {}}
+            onStatus={() => {}}
+            onLanguageChange={() => {}}
+            onMessage={() => {}}
+            onSaved={() => {}}
+            start={null}
+            hint="client"
+          />
+        </ConfirmHost>
+      </RootikProvider>,
+    );
+  });
+
+  expect(host.textContent).toContain("qd database are kept");
+});
+
+test("LinkDialog in qdOnly mode does not promise auto-replacement (#8)", () => {
+  act(() => {
+    root.render(
+      <RootikProvider>
+        <ConfirmHost confirmLabel="Confirm" cancelLabel="Cancel">
+          <LinkDialog onSubmit={async () => {}} onClose={() => {}} qdOnly />
+        </ConfirmHost>
+      </RootikProvider>,
+    );
+  });
+
+  const dialog = document.body.textContent ?? "";
+  expect(dialog).toContain("Remove the current subscription first to replace it.");
+  expect(dialog).not.toContain("replaces the current one");
+});

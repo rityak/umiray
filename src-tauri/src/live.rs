@@ -144,7 +144,7 @@ struct Running<'a>(&'a Mihomo);
 
 impl Drop for Running<'_> {
     fn drop(&mut self) {
-        self.0.stop();
+        let _ = self.0.stop();
     }
 }
 
@@ -1653,7 +1653,7 @@ async fn live_kill_switch_locks_the_way_out_and_gives_it_back() {
     // А теперь то, ради чего всё: ядро умирает, адаптер исчезает — и выхода быть не должно.
     let backup = Firewall::engage(&Paths::core(), &device).unwrap();
     let guard = Unlock(backup);
-    mihomo.stop();
+    mihomo.stop().unwrap();
     tokio::time::sleep(Duration::from_secs(3)).await;
     let after_death = try_direct_ip().await;
     drop(guard);
@@ -1748,7 +1748,7 @@ async fn live_kill_switch_heals_itself_after_the_client_dies() {
     println!("защита встала, снимок лежит в settings.json");
 
     // Клиент умирает, не прибравшись.
-    doomed.mihomo.stop();
+    doomed.mihomo.stop().unwrap();
     drop(doomed);
     tokio::time::sleep(Duration::from_secs(2)).await;
     let while_dead = try_direct_ip().await;
@@ -3800,7 +3800,7 @@ async fn live_qd_link_without_rights_waits_for_qd() {
             adopted["pending"], false,
             "с правами ссылку принимают сразу"
         );
-        state.qd.shutdown().await;
+        state.qd.shutdown().await.unwrap();
     } else {
         assert_eq!(adopted["pending"], true, "без прав ссылка ждёт");
         assert_eq!(

@@ -1,0 +1,409 @@
+//! Безопасное восстановление прав записи для базы `client.db` ядра qd (T-199 #4, D-206).
+//!
+//! qd работает с SQLite в режиме WAL (`client.db` + `client.db-wal` + `client.db-shm`).
+//! Копировать основной файл и удалять `-wal` нельзя — в WAL лежат зафиксированные транзакции.
+//! Если вернуть права на месте нельзя, проверяем копию средствами SQLite.
+//! Подменяем только недоступные для записи файлы побайтово идентичными копиями.
+//! При прерывании между заменами исходный WAL по-прежнему соответствует базе.
+
+use std::fs::{self, File, OpenOptions};
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use rusqlite::Connection;
+
+use crate::error::{AppError, Result};
+
+static STAGE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Убедиться, что база `client.db` и её файлы WAL/SHM доступны текущему пользователю
+/// на запись. Вызывается только после остановки писателей под замком жизненного цикла qd.
+pub(super) fn ensure_writable_db(path: &Path) -> Result<()> {
+    let wal = sidecar(path, "-wal");
+    let shm = sidecar(path, "-shm");
+    let journal = sidecar(path, "-journal");
+    check_files(&[path, &wal, &shm, &journal])?;
+    if exists_no_follow(&journal)? && !is_writable(&journal) {
+        return Err(AppError::io(
+            "Журнал восстановления qd недоступен для записи",
+        ));
+    }
+
+    if !exists_no_follow(path)? {
+        if exists_no_follow(&wal)? || exists_no_follow(&shm)? {
+            return Err(AppError::io("Остался журнал без основной базы qd"));
+        }
+        return Ok(());
+    }
+
+    if all_existing_writable(&[path, &wal, &shm])? {
+        return Ok(());
+    }
+
+    // Шаг 1: исправить права на месте без смены содержимого и без удаления WAL.
+    for file in [path, &wal, &shm] {
+        if exists_no_follow(file)? && !is_writable(file) {
+            let _ = make_user_writable(file);
+        }
+    }
+    if all_existing_writable(&[path, &wal, &shm])? {
+        return Ok(());
+    }
+
+    // Шаг 2: владелец чужой (например, root) — перенос через SQLite с сохранением WAL.
+    migrate_db_via_sqlite(path)
+}
+
+/// Вызывается после остановки писателей. SQLite может изменить файлы при открытии,
+/// поэтому проверяем отдельную копию и никогда не публикуем её вместо исходной пары.
+fn migrate_db_via_sqlite(path: &Path) -> Result<()> {
+    let wal = sidecar(path, "-wal");
+    let shm = sidecar(path, "-shm");
+    let journal = sidecar(path, "-journal");
+    check_files(&[path, &wal, &shm, &journal])?;
+    let parent = path
+        .parent()
+        .ok_or_else(|| AppError::io("Не найден каталог qd"))?;
+    let stage = StageDir::create(parent)?;
+    let mut replacements = Vec::new();
+    for (source, suffix) in [
+        (path, ""),
+        (&wal, "-wal"),
+        (&shm, "-shm"),
+        (&journal, "-journal"),
+    ] {
+        if !exists_no_follow(source)? {
+            continue;
+        }
+        let copy = stage.path.join(format!("copy.db{suffix}"));
+        fs::copy(source, &copy)
+            .map_err(|e| AppError::io(format!("Не удалось прочитать файл qd: {e}")))?;
+        set_private_rw(&copy)?;
+        if suffix != "-shm" {
+            fs::copy(&copy, stage.path.join(format!("check.db{suffix}")))
+                .map_err(|e| AppError::io(e.to_string()))?;
+        }
+        if !is_writable(source) {
+            File::open(&copy)
+                .and_then(|f| f.sync_all())
+                .map_err(|e| AppError::io(e.to_string()))?;
+            replacements.push((copy, source));
+        }
+    }
+    let check = Connection::open(stage.path.join("check.db"))
+        .map_err(|e| AppError::io(format!("Не удалось открыть копию базы qd: {e}")))?;
+    verify_integrity(&check, "базы qd")?;
+    drop(check);
+    for (copy, source) in replacements {
+        fs::rename(copy, source)
+            .map_err(|e| AppError::io(format!("Не удалось восстановить доступ к базе qd: {e}")))?;
+    }
+    Ok(())
+}
+
+fn verify_integrity(conn: &Connection, label: &str) -> Result<()> {
+    let check: String = conn
+        .query_row("PRAGMA quick_check", [], |row| row.get(0))
+        .map_err(|e| AppError::io(format!("Проверка целостности {label} не удалась: {e}")))?;
+    if check != "ok" {
+        return Err(AppError::io(format!(
+            "Проверка целостности {label} вернула ошибку: {check}"
+        )));
+    }
+    Ok(())
+}
+
+fn sidecar(base: &Path, suffix: &str) -> PathBuf {
+    let mut os = base.as_os_str().to_os_string();
+    os.push(suffix);
+    PathBuf::from(os)
+}
+
+fn exists_no_follow(path: &Path) -> Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(AppError::io(format!(
+            "Не удалось проверить {}: {e}",
+            path.display()
+        ))),
+    }
+}
+
+fn check_files(paths: &[&Path]) -> Result<()> {
+    for path in paths {
+        match fs::symlink_metadata(path) {
+            Ok(meta) if !meta.is_file() => {
+                return Err(AppError::invalid(format!(
+                    "Ожидался обычный файл базы qd: {}",
+                    path.display()
+                )));
+            }
+            #[cfg(unix)]
+            Ok(meta) if std::os::unix::fs::MetadataExt::nlink(&meta) != 1 => {
+                return Err(AppError::invalid(
+                    "Обнаружена жёсткая ссылка на файл базы qd",
+                ));
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(AppError::io(format!(
+                    "Не удалось проверить {}: {e}",
+                    path.display()
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn is_writable(path: &Path) -> bool {
+    OpenOptions::new().write(true).open(path).is_ok()
+}
+
+fn all_existing_writable(paths: &[&Path]) -> Result<bool> {
+    for path in paths {
+        if exists_no_follow(path)? && !is_writable(path) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+#[cfg(unix)]
+fn make_user_writable(path: &Path) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = fs::metadata(path)?.permissions().mode();
+    fs::set_permissions(path, fs::Permissions::from_mode(mode | 0o200))
+}
+
+#[cfg(not(unix))]
+fn make_user_writable(path: &Path) -> io::Result<()> {
+    let mut perms = fs::metadata(path)?.permissions();
+    #[allow(clippy::permissions_set_readonly_false)]
+    perms.set_readonly(false);
+    fs::set_permissions(path, perms)
+}
+
+#[cfg(unix)]
+fn set_private_rw(path: &Path) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+        .map_err(|e| AppError::io(format!("Не удалось задать права {}: {e}", path.display())))
+}
+
+#[cfg(not(unix))]
+fn set_private_rw(path: &Path) -> Result<()> {
+    make_user_writable(path)
+        .map_err(|e| AppError::io(format!("Не удалось задать права {}: {e}", path.display())))
+}
+
+struct StageDir {
+    path: PathBuf,
+}
+
+impl StageDir {
+    fn create(parent: &Path) -> Result<Self> {
+        let seq = STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let path = parent.join(format!(".client.db.reclaim.{}.{seq}", std::process::id()));
+        let builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        let builder = {
+            let mut private = builder;
+            std::os::unix::fs::DirBuilderExt::mode(&mut private, 0o700);
+            private
+        };
+        builder
+            .create(&path)
+            .map_err(|e| AppError::io(e.to_string()))?;
+        Ok(Self { path })
+    }
+}
+
+impl Drop for StageDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let seq = STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "umiray-qd-storage-{name}-{}-{seq}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// Создаёт WAL-базу с зафиксированной, но НЕ сброшенной в основной файл строкой
+    /// (точным аналогом внезапного завершения второго процесса из T-199 #4).
+    fn create_uncheckpointed_wal_db(db_path: &Path) {
+        let conn = Connection::open(db_path).unwrap();
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA wal_autocheckpoint = 0;
+             CREATE TABLE items (id INTEGER PRIMARY KEY, val TEXT NOT NULL);",
+        )
+        .unwrap();
+        conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+            .unwrap();
+        // Теперь пишем строку и НЕ закрываем соединение штатно: кадр остаётся только в -wal.
+        conn.execute(
+            "INSERT INTO items (id, val) VALUES (1, 'committed-in-wal')",
+            [],
+        )
+        .unwrap();
+        let wal = sidecar(db_path, "-wal");
+        assert!(
+            fs::metadata(&wal).unwrap().len() > 0,
+            "транзакция должна лежать в WAL"
+        );
+        // Имитация аварийного завершения процесса без чекпойнта: утекаем хендл в тесте нельзя,
+        // поэтому копируем сырые файлы до закрытия, затем закрываем и восстанавливаем пару.
+        let main_bytes = fs::read(db_path).unwrap();
+        let wal_bytes = fs::read(&wal).unwrap();
+        drop(conn);
+        fs::write(db_path, main_bytes).unwrap();
+        fs::write(&wal, wal_bytes).unwrap();
+    }
+
+    #[cfg(unix)]
+    fn set_readonly(path: &Path) {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o444)).unwrap();
+    }
+
+    #[cfg(not(unix))]
+    fn set_readonly(path: &Path) {
+        let mut perms = fs::metadata(path).unwrap().permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(path, perms).unwrap();
+    }
+
+    #[test]
+    fn in_place_repair_preserves_uncheckpointed_wal_transaction() {
+        let dir = temp_dir("in-place");
+        let db_path = dir.join("client.db");
+        create_uncheckpointed_wal_db(&db_path);
+        set_readonly(&db_path);
+
+        ensure_writable_db(&db_path).unwrap();
+
+        let conn = Connection::open(&db_path).unwrap();
+        let val: String = conn
+            .query_row("SELECT val FROM items WHERE id = 1", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(val, "committed-in-wal");
+        conn.execute("INSERT INTO items (id, val) VALUES (2, 'after-repair')", [])
+            .unwrap();
+        drop(conn);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sqlite_migration_preserves_uncheckpointed_wal_transaction_when_readonly() {
+        let dir = temp_dir("migrate");
+        let db_path = dir.join("client.db");
+        let wal = sidecar(&db_path, "-wal");
+        create_uncheckpointed_wal_db(&db_path);
+        set_readonly(&db_path);
+        set_readonly(&wal);
+
+        let original = (fs::read(&db_path).unwrap(), fs::read(&wal).unwrap());
+        migrate_db_via_sqlite(&db_path).unwrap();
+
+        assert!(is_writable(&db_path));
+        assert!(is_writable(&wal));
+        assert_eq!(
+            original,
+            (fs::read(&db_path).unwrap(), fs::read(&wal).unwrap())
+        );
+        let conn = Connection::open(&db_path).unwrap();
+        let val: String = conn
+            .query_row("SELECT val FROM items WHERE id = 1", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(val, "committed-in-wal");
+        conn.execute("INSERT INTO items (id, val) VALUES (2, 'writable-now')", [])
+            .unwrap();
+        drop(conn);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failed_migration_leaves_original_db_and_wal_untouched() {
+        let dir = temp_dir("failure-keeps-wal");
+        let db_path = dir.join("client.db");
+        let wal = sidecar(&db_path, "-wal");
+        let corrupt_main = b"not a valid sqlite database";
+        let original_wal = b"precious-wal-bytes";
+        fs::write(&db_path, corrupt_main).unwrap();
+        fs::write(&wal, original_wal).unwrap();
+
+        assert!(migrate_db_via_sqlite(&db_path).is_err());
+
+        assert_eq!(fs::read(&db_path).unwrap(), corrupt_main);
+        assert_eq!(fs::read(&wal).unwrap(), original_wal);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_wal_aborts_migration_without_losing_files() {
+        use std::os::unix::fs::PermissionsExt;
+        // Тест корректен под обычным пользователем (не root).
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let dir = temp_dir("unreadable-wal");
+        let db_path = dir.join("client.db");
+        let wal = sidecar(&db_path, "-wal");
+        create_uncheckpointed_wal_db(&db_path);
+        let orig_main = fs::read(&db_path).unwrap();
+        let orig_wal = fs::read(&wal).unwrap();
+        fs::set_permissions(&wal, fs::Permissions::from_mode(0o000)).unwrap();
+
+        assert!(migrate_db_via_sqlite(&db_path).is_err());
+
+        fs::set_permissions(&wal, fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(fs::read(&db_path).unwrap(), orig_main);
+        assert_eq!(fs::read(&wal).unwrap(), orig_wal);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_hardlinks_and_orphan_wal() {
+        let dir = temp_dir("orphan");
+        let path = dir.join("client.db");
+        let wal = sidecar(&path, "-wal");
+        fs::write(&wal, b"journal").unwrap();
+        assert!(ensure_writable_db(&path).is_err());
+        fs::hard_link(&wal, &path).unwrap();
+        assert!(ensure_writable_db(&path).is_err());
+        assert_eq!(fs::read(&wal).unwrap(), b"journal");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_db_is_rejected_without_touching_target() {
+        let dir = temp_dir("symlink");
+        let target = dir.join("outside.db");
+        fs::write(&target, b"untouched").unwrap();
+        let link = dir.join("client.db");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        assert!(ensure_writable_db(&link).is_err());
+        assert_eq!(fs::read(&target).unwrap(), b"untouched");
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

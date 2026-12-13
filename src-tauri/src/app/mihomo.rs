@@ -88,10 +88,7 @@ impl Engine for Mihomo {
     }
 
     fn stop(&self) -> Job<'_> {
-        Box::pin(async move {
-            Mihomo::stop(self);
-            Ok(())
-        })
+        Box::pin(async move { Mihomo::stop(self) })
     }
 
     fn state(&self) -> EngineState {

@@ -5,6 +5,8 @@ import type { Node, Source } from "../api";
 import { useCached } from "../hooks/useCached";
 import type { NodeSpeed } from "../hooks/useTraffic";
 import { t } from "../i18n";
+import { useAppearance } from "../settings/AppearanceProvider";
+import { selectAccessibleName } from "../shell/SoftSelect";
 import { hide } from "../shell/secret";
 import DirectoryRow from "./DirectoryRow";
 import { nodeIdentity, useFavorites } from "./favorites";
@@ -37,6 +39,7 @@ export default function NodeDirectory({
   onRename,
   headerEnd,
 }: Props) {
+  const { value: appearance } = useAppearance();
   const { stars, toggleId: toggle } = useFavorites();
   const [only, limit] = useCached("directory.starred", false);
   const [order, sort] = useCached("directory.order", "default");
@@ -65,6 +68,13 @@ export default function NodeDirectory({
   }, [nodes, source, query, order, stars, only, searchable]);
 
   const hasFilter = Boolean(source || only || order !== "default");
+  const selectedSourceLabel = source ? (names.get(source.id) ?? undefined) : t("All sources");
+  const sortOptions = [
+    { value: "default", label: t("Original order") },
+    { value: "latency", label: t("By latency") },
+    { value: "country", label: t("By country") },
+  ];
+  const selectedSortLabel = sortOptions.find((item) => item.value === order)?.label;
 
   return (
     <div className="flex min-h-0 flex-1 flex-col">
@@ -102,7 +112,7 @@ export default function NodeDirectory({
                 <Select
                   size="sm"
                   variant="soft"
-                  aria-label={t("Sources")}
+                  aria-label={selectAccessibleName(t("Sources"), selectedSourceLabel)}
                   value={source?.id ?? ""}
                   onChange={(e) => scope(e.target.value)}
                 >
@@ -127,13 +137,15 @@ export default function NodeDirectory({
               <Select
                 size="sm"
                 variant="soft"
-                aria-label={t("Sort nodes")}
+                aria-label={selectAccessibleName(t("Sort nodes"), selectedSortLabel)}
                 value={order}
                 onChange={(e) => sort(e.target.value)}
               >
-                <option value="default">{t("Original order")}</option>
-                <option value="latency">{t("By latency")}</option>
-                <option value="country">{t("By country")}</option>
+                {sortOptions.map((item) => (
+                  <option key={item.value} value={item.value}>
+                    {item.label}
+                  </option>
+                ))}
               </Select>
               {hasFilter && (
                 <Button
@@ -153,28 +165,54 @@ export default function NodeDirectory({
         </div>
       </div>
       <div className="um-directory px-3 pb-3" key={JSON.stringify([order, sourceId, only])}>
-        <List variant="inset">
-          {rows.map((n) => {
-            const id = nodeIdentity(n);
-            const starred = stars.has(id);
-            const active = n.name === selected;
-            const rate = rates[n.name];
-            return (
-              <DirectoryRow
-                key={id}
-                id={id}
-                n={n}
-                starred={starred}
-                active={active}
-                hidden={hidden}
-                toggle={toggle}
-                onChoose={onChoose}
-                onEdit={onEdit}
-                connections={rate?.connections ?? 0}
-              />
-            );
-          })}
-        </List>
+        {appearance.nodeColumns === 2 ? (
+          <div className="um-node-grid">
+            {rows.map((n) => {
+              const id = nodeIdentity(n);
+              const starred = stars.has(id);
+              const active = n.name === selected;
+              const rate = rates[n.name];
+              return (
+                <div key={id} className="um-node-card" data-selected={active ? "true" : "false"}>
+                  <DirectoryRow
+                    id={id}
+                    n={n}
+                    starred={starred}
+                    active={active}
+                    hidden={hidden}
+                    toggle={toggle}
+                    onChoose={onChoose}
+                    onEdit={onEdit}
+                    connections={rate?.connections ?? 0}
+                  />
+                </div>
+              );
+            })}
+          </div>
+        ) : (
+          <List variant="inset" className="um-node-compact">
+            {rows.map((n) => {
+              const id = nodeIdentity(n);
+              const starred = stars.has(id);
+              const active = n.name === selected;
+              const rate = rates[n.name];
+              return (
+                <DirectoryRow
+                  key={id}
+                  id={id}
+                  n={n}
+                  starred={starred}
+                  active={active}
+                  hidden={hidden}
+                  toggle={toggle}
+                  onChoose={onChoose}
+                  onEdit={onEdit}
+                  connections={rate?.connections ?? 0}
+                />
+              );
+            })}
+          </List>
+        )}
         {!rows.length && nodes.length > 0 && (
           <EmptyState
             title={t("No matching nodes")}

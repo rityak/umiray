@@ -37,21 +37,51 @@ export function useConnectionActions({
   const [pending, setPending] = useState<api.Choice | null>(null);
 
   /// Питание. Одна кнопка на оба направления: она же индикатор состояния (D-060).
-  /// Включает выбранное ядро, другое при этом гасит клиент (D-154).
+  /// Другое работающее ядро требует явной остановки до включения выбранного (D-206).
   const shownOn = status.active === engine;
   const power = useCallback(async () => {
+    if (!shownOn && status.active !== null) {
+      const running = status.active === "mihomo" ? status.coreInUse : "qd";
+      const next = engine === "mihomo" ? status.coreInUse : "qd";
+      report({
+        tone: "error",
+        text: t("Disconnect {engine} before switching to {next}.", {
+          engine: running,
+          next,
+        }),
+        details: [],
+      });
+      return;
+    }
     setJob("power");
     report(null);
+    const touchesQd = engine === "qd" || status.active === "qd";
     try {
       setStatus(shownOn ? await api.coreStop() : await api.coreStart());
     } catch (e) {
       report(failure(e));
     } finally {
-      setStatus(await api.coreStatus());
-      afterPower();
+      await api.coreStatus().then(setStatus, () => undefined);
+      if (touchesQd) afterPower();
       setJob(null);
     }
-  }, [shownOn, afterPower, setJob, report, setStatus]);
+  }, [shownOn, status.active, status.coreInUse, engine, afterPower, setJob, report, setStatus]);
+
+  /// Явная остановка активного ядра независимо от выбранного вида (D-206).
+  const stop = useCallback(async () => {
+    setJob("power");
+    report(null);
+    const touchesQd = engine === "qd" || status.active === "qd";
+    try {
+      setStatus(await api.coreStop());
+    } catch (e) {
+      report(failure(e));
+    } finally {
+      await api.coreStatus().then(setStatus, () => undefined);
+      if (touchesQd) afterPower();
+      setJob(null);
+    }
+  }, [engine, status.active, afterPower, setJob, report, setStatus]);
 
   /// Перезапуск: то, что ядро читает на старте, доезжает только так (D-010).
   const restart = useCallback(async () => {
@@ -61,7 +91,7 @@ export function useConnectionActions({
       setStatus(await api.coreRestart());
     } catch (e) {
       report(failure(e));
-      setStatus(await api.coreStatus());
+      await api.coreStatus().then(setStatus, () => undefined);
     } finally {
       setJob(null);
     }
@@ -96,7 +126,7 @@ export function useConnectionActions({
         return null;
       } catch (e) {
         report(failure(e));
-        setStatus(await api.coreStatus());
+        await api.coreStatus().then(setStatus, () => undefined);
         return e;
       } finally {
         setJob(null);
@@ -130,7 +160,7 @@ export function useConnectionActions({
         setStatus(await api.coreBuildSet(next));
       } catch (e) {
         report(failure(e));
-        setStatus(await api.coreStatus());
+        await api.coreStatus().then(setStatus, () => undefined);
       } finally {
         setJob(null);
       }
@@ -160,7 +190,7 @@ export function useConnectionActions({
         if (id) dismiss(id);
         report(failure(e));
       } finally {
-        setStatus(await api.coreStatus());
+        await api.coreStatus().then(setStatus, () => undefined);
         setSettings(await api.settingsGet());
         setJob(null);
       }
@@ -187,5 +217,5 @@ export function useConnectionActions({
   /// Режим, который показывает переключатель: целевой, пока идёт запись, иначе выбранный.
   const mode: api.Choice = pending ?? status.desiredMode;
 
-  return { power, restart, choose, install, build, qdSwitch, routing, mode };
+  return { power, stop, restart, choose, install, build, qdSwitch, routing, mode };
 }

@@ -1,25 +1,64 @@
-//! Помощник с правами root (D-173): тот же бинарь клиента, запущенный `pkexec … --helper`.
+//! Помощник с правами root (D-173, D-206): тот же бинарь клиента, запущенный через `pkexec`.
 //!
-//! Клиент работает от пользователя. То немногое, что требует root, делает эта короткая
-//! жизнь: отдать ядру права на TUN, прописать DNS туннеля в systemd-resolved, поставить
-//! и снять запрет nftables. Каждая команда — фиксированный список действий: из аргументов
-//! берутся только проверенные имя адаптера, метка и путь к ядру своего пользователя.
-//!
-//! Polkit пропускает без пароля только сессию у экрана (`allow_active`), и только этот
-//! бинарь с первым аргументом `--helper` (аннотация `exec.argv1` в действии пакета).
+//! Разделён на два независимых действия polkit:
+//! - `--helper` (`com.umiray.client.helper`): сеансовые сетевые операции (CAP_NET_ADMIN для
+//!   mihomo/miray, запуск проверенной неизменяемой копии qd, nftables kill switch, сеансовый брокер).
+//! - `--helper-admin` (`com.umiray.client.admin`): управление постоянным правилом polkit для
+//!   конкретного локального пользователя. Всегда требует свежего `auth_admin`, недоступно из брокера
+//!   и не разрешено для dev/локальных сборок.
+
+#[path = "polkit.rs"]
+mod polkit;
+use polkit::*;
+#[path = "qd_run.rs"]
+mod qd_run;
+pub(crate) use qd_run::cmdline_targets_user_state;
+use qd_run::*;
+#[path = "qd_state.rs"]
+mod qd_state;
+use qd_state::*;
+#[path = "qd_binary.rs"]
+mod qd_binary;
+use qd_binary::*;
+#[path = "qd_mount.rs"]
+mod qd_mount;
 
 use std::ffi::{CString, OsStr};
+use std::io::Read;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::os::unix::process::CommandExt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use crate::error::{AppError, Result};
+use sha2::{Digest, Sha256};
 
-/// Первый аргумент помощника — его и ждёт polkit.
+use crate::error::{AppError, Result};
+use crate::system::broker;
+
+/// Первый аргумент помощника (сеансовые сетевые операции) — действие `com.umiray.client.helper`.
 pub const FLAG: &str = "--helper";
+
+/// Первый аргумент административного помощника (управление политикой) — действие `com.umiray.client.admin`.
+pub const ADMIN_FLAG: &str = "--helper-admin";
+
+/// Проверенный SHA-256 официального Linux amd64 бинаря `qd-client` (v0.4.5-alpha).
+pub const PINNED_QD_SHA256: &str =
+    "b6713153487ac3a54ee6b3cf5f84720f672c382143e5fd545c1c0cc062630a7b";
+
+/// Верхний предел размера бинаря qd при чтении в память для проверки SHA-256.
+const MAX_QD_BINARY_SIZE: u64 = 128 * 1024 * 1024;
+
+/// Корневой каталог для неизменяемой копии qd, принадлежащей root.
+const TRUSTED_QD_DIR: &str = if cfg!(debug_assertions) {
+    "/var/lib/umiray-dev"
+} else {
+    "/var/lib/umiray"
+};
 
 /// Адрес внутри сети туннеля, куда resolved шлёт запросы: ядро перехватывает любой `:53`
 /// (`dns-hijack`), а маршрут к нему идёт через адаптер. ponytail: сеть туннеля — умолчание
@@ -28,6 +67,13 @@ const TUN_DNS: &str = "198.18.0.2";
 
 /// Сколько ждём адаптер, чтобы прописать ему DNS: ядро поднимает его за доли секунды.
 const DEVICE_WAIT: Duration = Duration::from_secs(20);
+
+/// Сколько ждём штатного выхода qd после SIGTERM перед принудительным SIGKILL.
+const QD_STOP_GRACE: Duration = Duration::from_millis(2500);
+
+/// Сколько храним результат опроса `pkcheck`, чтобы не дергать D-Bus на каждый тик UI,
+/// но быстро видеть внешнее удаление правила polkit.
+const PASSWORDLESS_TTL: Duration = Duration::from_secs(2);
 
 /// Таблица nftables клиента (своя у отладочной сборки, D-150). Удаляется целиком — так
 /// снимается и запрет, оставшийся от прошлой жизни клиента.
@@ -43,42 +89,102 @@ const LOCAL4: &str =
     "10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16, 224.0.0.0/4, 198.18.0.0/15";
 const LOCAL6: &str = "fe80::/10, fc00::/7, ff00::/8";
 
+const POLKIT_ACTIONS_DIR: &str = "/usr/share/polkit-1/actions";
+const POLKIT_RULES_DIR: &str = "/etc/polkit-1/rules.d";
+const POLKIT_PKLA_DIR: &str = "/etc/polkit-1/localauthority/50-local.d";
+const PACKAGED_CLIENT_PATH: &str = "/usr/bin/umiray";
+const PACKAGED_POLICY_FILE: &str = "com.umiray.client.policy";
+const HELPER_ACTION_ID: &str = "com.umiray.client.helper";
+
+static PASSWORDLESS_CACHE: Mutex<Option<(bool, Instant)>> = Mutex::new(None);
+static QD_STOP_FLAG: AtomicBool = AtomicBool::new(false);
+
+struct Caller {
+    uid: u32,
+    gid: u32,
+    name: String,
+    home: PathBuf,
+}
+
 pub struct Helper;
 
 impl Helper {
-    /// Команда, которая выполнит `args` от root. Клиент, сам запущенный от root, — без pkexec.
+    /// Команда, которая выполнит `args` от root.
+    ///
+    /// - Если клиент уже root — запускается напрямую.
+    /// - Иначе всегда идёт через единый сессионный брокер (`--helper broker` + `--helper-proxy`):
+    ///   при включённом постоянном правиле polkit брокер поднимается молча без пароля, а
+    ///   дочерний процесс в клиенте остаётся пользовательским прокси и всегда останавливается
+    ///   без `EPERM` (T-199 #7).
     pub fn command(args: &[&OsStr]) -> Command {
-        let me = current_client_exe();
-        let mut command = if is_root() {
-            Command::new(me)
-        } else {
-            let mut pkexec = Command::new("pkexec");
-            pkexec.arg(me);
-            pkexec
-        };
-        command.arg(FLAG).args(args);
-        command
+        if is_root() {
+            let mut command = Command::new(current_client_exe());
+            command.arg(FLAG).args(args);
+            return command;
+        }
+        broker::command(args)
     }
 
-    /// Выполнить и дождаться. Отказ — с тем, что сказал помощник или polkit.
+    /// Выполнить короткую команду от root и дождаться результата.
     pub fn run(args: &[&str]) -> Result<()> {
-        let args: Vec<&OsStr> = args.iter().map(OsStr::new).collect();
-        let out = Helper::command(&args)
-            .stdin(Stdio::null())
-            .output()
-            .map_err(|e| AppError::io(format!("Не удалось вызвать pkexec: {e}")))?;
-        if out.status.success() {
-            return Ok(());
+        if !is_root() {
+            return broker::run(args);
         }
-        let said = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        // 126 и 127 — ответ самого pkexec: человек отказал или polkit не разрешил. Не
-        // `NeedsElevation`: кнопка «перезапустить с правами» здесь ничего бы не дала.
-        if matches!(out.status.code(), Some(126 | 127)) {
-            return Err(AppError::io(format!("Система не дала прав: {said}")));
+        run_direct_helper(FLAG, args)
+    }
+
+    /// Поддерживает ли текущая копия клиента постоянное правило polkit без пароля.
+    /// Разрешено только для установленного системного пакета `/usr/bin/umiray` (не dev и не
+    /// редактируемые пользователем локальные сборки).
+    pub fn can_manage_passwordless() -> bool {
+        !is_root() && is_trusted_packaged_client(&current_client_exe(), !cfg!(debug_assertions))
+    }
+
+    /// Есть ли активное постоянное правило polkit (`Result.YES` для `com.umiray.client.helper`)
+    /// для текущего локального пользователя и установленного пакета.
+    pub fn passwordless_enabled() -> bool {
+        if is_root() {
+            return true;
         }
-        Err(AppError::io(format!(
-            "Помощник с правами не справился: {said}"
-        )))
+        let exe = current_client_exe();
+        if !is_trusted_packaged_client(&exe, !cfg!(debug_assertions)) {
+            return false;
+        }
+        let mut cache = PASSWORDLESS_CACHE.lock().unwrap();
+        if let Some((known, at)) = *cache {
+            if at.elapsed() < PASSWORDLESS_TTL {
+                return known;
+            }
+        }
+        let fresh = check_live_polkit_passwordless(&exe);
+        *cache = Some((fresh, Instant::now()));
+        fresh
+    }
+
+    /// Включить или выключить постоянное правило polkit для текущего пользователя.
+    ///
+    /// Всегда запрашивает отдельное подтверждение администратора через `--helper-admin`
+    /// (`com.umiray.client.admin`, `auth_admin`), минуя сеансовый брокер. При отзыве
+    /// немедленно завершает живой брокер и привилегированный qd пользователя.
+    pub fn set_passwordless(on: bool) -> Result<()> {
+        if on && !Self::can_manage_passwordless() {
+            return Err(AppError::invalid(
+                "Постоянное разрешение без пароля доступно только для установленного \
+                 системного пакета /usr/bin/umiray.",
+            ));
+        }
+        let action = if on { "grant" } else { "revoke" };
+        if is_root() {
+            let res = if on { auth_grant() } else { auth_revoke() };
+            res.map_err(AppError::io)?;
+        } else {
+            run_admin_pkexec(&["auth", action])?;
+        }
+        if !on {
+            broker::shutdown();
+        }
+        *PASSWORDLESS_CACHE.lock().unwrap() = None;
+        Ok(())
     }
 
     /// Есть ли чем получить права.
@@ -101,50 +207,129 @@ impl Helper {
 
     /// Точка входа помощника. `None` — это не помощник, клиент идёт дальше.
     pub fn serve(args: &[String]) -> Option<i32> {
-        if args.get(1).map(String::as_str) != Some(FLAG) {
-            return None;
+        match args.get(1).map(String::as_str) {
+            Some(flag) if flag == broker::PROXY_FLAG => {
+                Some(broker::run_proxy(args.get(2..).unwrap_or_default()))
+            }
+            Some(ADMIN_FLAG | FLAG) if !is_root() => {
+                Some(finish_serve(Err("Нужны права администратора".into())))
+            }
+            Some(ADMIN_FLAG) => {
+                let done = match args.get(2..).unwrap_or_default() {
+                    [command, action] if command == "auth" && action == "grant" => auth_grant(),
+                    [command, action] if command == "auth" && action == "revoke" => auth_revoke(),
+                    _ => Err("неизвестная административная команда помощника".to_string()),
+                };
+                Some(finish_serve(done))
+            }
+            Some(FLAG) => {
+                let done = match args.get(2..).unwrap_or_default() {
+                    [command, socket_path] if command == "broker" => {
+                        caller().and_then(|c| broker::run_broker(socket_path, c.uid))
+                    }
+                    [command, device, core, rest @ ..] if command == "core" => {
+                        run_core(device, core, rest)
+                    }
+                    [command, binary, state_path] if command == "qd" => run_qd(binary, state_path),
+                    [command, binary] if command == "qd-sweep" => sweep_qd(binary),
+                    [command, action, device, mark]
+                        if command == "killswitch" && action == "apply" =>
+                    {
+                        block(device, mark)
+                    }
+                    [command, action] if command == "killswitch" && action == "release" => {
+                        unblock()
+                    }
+                    _ => Err("неизвестная команда помощника".to_string()),
+                };
+                Some(finish_serve(done))
+            }
+            _ => None,
         }
-        let done = match args.get(2..).unwrap_or_default() {
-            [command, device, core, rest @ ..] if command == "core" => run_core(device, core, rest),
-            [command, action, device, mark] if command == "killswitch" && action == "apply" => {
-                block(device, mark)
-            }
-            [command, action] if command == "killswitch" && action == "release" => unblock(),
-            _ => Err("неизвестная команда помощника".to_string()),
-        };
-        Some(match done {
-            Ok(()) => 0,
-            Err(why) => {
-                eprintln!("{why}");
-                1
-            }
-        })
     }
 }
 
-fn current_client_exe() -> PathBuf {
+fn finish_serve(done: std::result::Result<(), String>) -> i32 {
+    match done {
+        Ok(()) => 0,
+        Err(why) => {
+            eprintln!("{why}");
+            1
+        }
+    }
+}
+
+fn run_direct_helper(flag: &str, args: &[&str]) -> Result<()> {
+    let me = current_client_exe();
+    let out = Command::new(me)
+        .arg(flag)
+        .args(args)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| AppError::io(format!("Не удалось вызвать помощник: {e}")))?;
+    parse_helper_output(out)
+}
+
+fn run_admin_pkexec(args: &[&str]) -> Result<()> {
+    let me = current_client_exe();
+    let out = Command::new(tool("pkexec").ok_or_else(|| AppError::io("Не найден pkexec"))?)
+        .arg(me)
+        .arg(ADMIN_FLAG)
+        .args(args)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| AppError::io(format!("Не удалось вызвать pkexec: {e}")))?;
+    parse_helper_output(out)
+}
+
+fn parse_helper_output(out: std::process::Output) -> Result<()> {
+    if out.status.success() {
+        return Ok(());
+    }
+    let said = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    // 126 и 127 — ответ самого pkexec: человек отказал или polkit не разрешил. Не
+    // `NeedsElevation`: кнопка «перезапустить с правами» здесь ничего бы не дала.
+    if matches!(out.status.code(), Some(126 | 127)) {
+        return Err(AppError::io(format!("Система не дала прав: {said}")));
+    }
+    Err(AppError::io(format!(
+        "Помощник с правами не справился: {said}"
+    )))
+}
+
+pub(crate) fn current_client_exe() -> PathBuf {
     let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("umiray"));
     let raw = exe.to_string_lossy();
-    if let Some(clean) = raw.strip_suffix(" (deleted)") {
+    let cleaned = if let Some(clean) = raw.strip_suffix(" (deleted)") {
         let candidate = PathBuf::from(clean);
         if candidate.is_file() {
-            return candidate;
+            candidate
+        } else {
+            exe
         }
-    }
-    exe
+    } else {
+        exe
+    };
+    std::fs::canonicalize(&cleaned).unwrap_or(cleaned)
 }
 
-fn is_root() -> bool {
+/// Путь доверенной неизменяемой копии qd, принадлежащей root.
+pub(crate) fn trusted_qd_binary_path() -> PathBuf {
+    Path::new(TRUSTED_QD_DIR).join(crate::paths::QD_NAME)
+}
+
+pub(crate) fn is_root() -> bool {
     // SAFETY: только чтение идентификатора.
     unsafe { libc::geteuid() == 0 }
 }
 
-/// Пользователь, позвавший pkexec: uid, gid и домашний каталог. Без pkexec — root.
-fn caller() -> std::result::Result<(u32, u32, PathBuf), String> {
-    let uid: u32 = std::env::var("PKEXEC_UID")
-        .ok()
-        .and_then(|uid| uid.parse().ok())
-        .unwrap_or(0);
+/// Пользователь, позвавший pkexec: uid, gid, имя и домашний каталог. Без pkexec — root.
+fn caller() -> std::result::Result<Caller, String> {
+    let uid: u32 = match std::env::var("PKEXEC_UID") {
+        Ok(value) => value.parse().map_err(|_| "Некорректный PKEXEC_UID")?,
+        Err(std::env::VarError::NotPresent) => 0,
+        Err(_) => return Err("Некорректный PKEXEC_UID".into()),
+    };
     // SAFETY: getpwuid отдаёт указатель на статическую запись; читаем её сразу.
     unsafe {
         let entry = libc::getpwuid(uid);
@@ -152,21 +337,173 @@ fn caller() -> std::result::Result<(u32, u32, PathBuf), String> {
             return Err(format!("пользователь {uid} не найден"));
         }
         let home = std::ffi::CStr::from_ptr((*entry).pw_dir);
-        Ok((
+        let name = std::ffi::CStr::from_ptr((*entry).pw_name)
+            .to_string_lossy()
+            .into_owned();
+        Ok(Caller {
             uid,
-            (*entry).pw_gid,
-            PathBuf::from(OsStr::from_bytes(home.to_bytes())),
-        ))
+            gid: (*entry).pw_gid,
+            name,
+            home: PathBuf::from(OsStr::from_bytes(home.to_bytes())),
+        })
     }
+}
+
+/// Открыть абсолютный каталог покомпонентно с `O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`.
+/// Любая символическая ссылка на пути отклоняется.
+pub(crate) fn open_dir_nofollow(path: &Path) -> std::result::Result<OwnedFd, String> {
+    if !path.is_absolute() {
+        return Err(format!("ожидался абсолютный путь: {}", path.display()));
+    }
+    // SAFETY: стандартный open корневого каталога.
+    let root_fd = unsafe {
+        libc::open(
+            c"/".as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        )
+    };
+    if root_fd < 0 {
+        return Err(format!("open /: {}", std::io::Error::last_os_error()));
+    }
+    // SAFETY: только что открытый дескриптор.
+    let mut cur = unsafe { OwnedFd::from_raw_fd(root_fd) };
+    for comp in path.components() {
+        match comp {
+            Component::RootDir => {}
+            Component::Normal(part) => {
+                cur = open_subdir_at_nofollow(cur.as_raw_fd(), part, path)?;
+            }
+            _ => {
+                return Err(format!("недопустимый компонент пути: {}", path.display()));
+            }
+        }
+    }
+    Ok(cur)
+}
+
+fn open_subdir_at_nofollow(
+    dir_fd: RawFd,
+    part: &OsStr,
+    full: &Path,
+) -> std::result::Result<OwnedFd, String> {
+    let c_name = CString::new(part.as_bytes())
+        .map_err(|_| format!("нулевой байт в пути: {}", full.display()))?;
+    // SAFETY: валидный dir_fd и CString, без следования по ссылкам.
+    let next = unsafe {
+        libc::openat(
+            dir_fd,
+            c_name.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if next < 0 {
+        let err = std::io::Error::last_os_error();
+        if matches!(err.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR)) {
+            return Err(format!(
+                "не каталог или символическая ссылка в пути: {}",
+                full.display()
+            ));
+        }
+        return Err(format!("каталог {}: {err}", full.display()));
+    }
+    // SAFETY: только что открытый дескриптор.
+    Ok(unsafe { OwnedFd::from_raw_fd(next) })
+}
+
+pub(crate) fn fstat_fd(fd: RawFd) -> std::result::Result<libc::stat, String> {
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: валидный fd и указатель на stat.
+    if unsafe { libc::fstat(fd, &mut st) } != 0 {
+        return Err(format!("fstat: {}", std::io::Error::last_os_error()));
+    }
+    Ok(st)
+}
+
+fn open_file_at_nofollow(
+    dir_fd: RawFd,
+    name: &str,
+    flags: libc::c_int,
+    mode: libc::mode_t,
+) -> std::io::Result<OwnedFd> {
+    if name.is_empty() || name.contains('/') {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "недопустимое имя файла",
+        ));
+    }
+    let c_name = CString::new(name)
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "нулевой байт"))?;
+    // SAFETY: валидный dir_fd и CString; O_NOFOLLOW запрещает следовать по ссылкам.
+    let fd = unsafe {
+        libc::openat(
+            dir_fd,
+            c_name.as_ptr(),
+            flags | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            mode as libc::c_uint,
+        )
+    };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: только что открытый дескриптор.
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+fn verify_root_owned_ancestors(dir: &Path, expected_uid: u32) -> std::result::Result<(), String> {
+    if !dir.is_absolute() {
+        return Err(format!("ожидался абсолютный путь: {}", dir.display()));
+    }
+    // SAFETY: открываем корень.
+    let root_fd = unsafe {
+        libc::open(
+            c"/".as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        )
+    };
+    if root_fd < 0 {
+        return Err(format!("open /: {}", std::io::Error::last_os_error()));
+    }
+    // SAFETY: валидный fd.
+    let mut cur = unsafe { OwnedFd::from_raw_fd(root_fd) };
+    let mut built = PathBuf::from("/");
+    for comp in dir.components() {
+        match comp {
+            Component::RootDir => {
+                let st = fstat_fd(cur.as_raw_fd())?;
+                if st.st_uid != expected_uid || (st.st_mode & 0o022) != 0 {
+                    return Err("корневой каталог имеет небезопасные права".to_string());
+                }
+            }
+            Component::Normal(part) => {
+                built.push(part);
+                cur = open_subdir_at_nofollow(cur.as_raw_fd(), part, &built)?;
+                let st = fstat_fd(cur.as_raw_fd())?;
+                if (st.st_mode & libc::S_IFMT) != libc::S_IFDIR
+                    || st.st_uid != expected_uid
+                    || (st.st_mode & 0o022) != 0
+                {
+                    return Err(format!(
+                        "каталог {} имеет небезопасного владельца или права",
+                        built.display()
+                    ));
+                }
+            }
+            _ => {
+                return Err(format!("недопустимый путь: {}", dir.display()));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Ядро в TUN: права на адаптер, DNS туннеля, смерть вместе с клиентом (S-035).
 ///
 /// Бинарь — только ядро клиента (любая его сборка, D-194) в доме позвавшего пользователя и принадлежащее ему:
-/// чужой файл под этим именем прав не получит.
+/// чужой файл под этим именем прав не получит. Запускается от имени пользователя через `setpriv`, не от root.
 fn run_core(device: &str, core: &str, rest: &[String]) -> std::result::Result<(), String> {
     let device = checked_device(device)?;
-    let (uid, gid, home) = caller()?;
+    let caller = caller()?;
+    let (uid, gid, home) = (caller.uid, caller.gid, caller.home);
     let core_input = Path::new(core);
     let named = [crate::paths::CORE_NAME, crate::paths::MIRAY_NAME]
         .iter()
@@ -454,6 +791,37 @@ fn nft(script: &str) -> std::result::Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::symlink;
+    use std::os::unix::fs::PermissionsExt;
+
+    struct TempDir(PathBuf);
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+            let n = SEQ.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "umiray-helper-test-{tag}-{}-{n}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            Self(path)
+        }
+    }
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn current_uid() -> u32 {
+        unsafe { libc::geteuid() }
+    }
+
+    fn current_gid() -> u32 {
+        unsafe { libc::getegid() }
+    }
 
     /// Выпади правило адаптера — встанет трафик приложений; выпади метка — туннель
     /// не поднимется; умолчание — запрет.
@@ -485,6 +853,29 @@ mod tests {
         );
     }
 
+    /// T-199 #3: `--helper auth grant/revoke` больше не принимается обычным помощником.
+    #[test]
+    fn session_helper_rejects_policy_management_commands() {
+        assert_eq!(
+            Helper::serve(&["umiray".into(), FLAG.into(), "auth".into(), "grant".into()]),
+            Some(1)
+        );
+        assert_eq!(
+            Helper::serve(&["umiray".into(), FLAG.into(), "auth".into(), "revoke".into()]),
+            Some(1)
+        );
+        // Админ-флаг отклоняет сетевые и посторонние команды.
+        assert_eq!(
+            Helper::serve(&[
+                "umiray".into(),
+                ADMIN_FLAG.into(),
+                "killswitch".into(),
+                "release".into()
+            ]),
+            Some(1)
+        );
+    }
+
     #[test]
     fn detects_filtering_iptables_input_chain() {
         assert!(!iptables_input_is_filtering("-P INPUT ACCEPT\n"));
@@ -494,5 +885,281 @@ mod tests {
         assert!(iptables_input_is_filtering(
             "-P INPUT ACCEPT\n-A INPUT -j ufw-user-input\n"
         ));
+    }
+
+    /// T-199 #1 & #3: пакетная политика не содержит автоматического `allow_active=yes`
+    /// и разделяет действия `--helper` и `--helper-admin`.
+    #[test]
+    fn packaged_policy_forbids_automatic_allow_active_yes_and_splits_admin_action() {
+        let xml = include_str!("../../../linux/com.umiray.client.policy");
+        assert!(
+            !xml.contains("<allow_active>yes</allow_active>"),
+            "пакетная политика не должна автоматически выдавать allow_active=yes"
+        );
+        assert!(xml.contains(r#"<action id="com.umiray.client.helper">"#));
+        assert!(xml.contains(r#"<action id="com.umiray.client.admin">"#));
+        assert!(xml.contains(
+            r#"<annotate key="org.freedesktop.policykit.exec.argv1">--helper</annotate>"#
+        ));
+        assert!(xml.contains(
+            r#"<annotate key="org.freedesktop.policykit.exec.argv1">--helper-admin</annotate>"#
+        ));
+        assert_eq!(
+            xml.matches("<allow_active>auth_admin</allow_active>")
+                .count(),
+            2
+        );
+        assert!(packaged_policy_maps_helper(xml));
+    }
+
+    /// T-199 #1 & #3: dev и локальные сборки никогда не допускаются к постоянному правилу polkit.
+    #[test]
+    fn dev_and_local_binaries_cannot_receive_permanent_polkit_trust() {
+        assert!(!is_trusted_packaged_client(
+            Path::new("/home/u/target/debug/umiray-dev"),
+            false
+        ));
+        assert!(!is_trusted_packaged_client(
+            Path::new("/usr/bin/umiray"),
+            false
+        ));
+        assert!(!is_trusted_packaged_client(
+            Path::new("/home/u/Apps/umiray"),
+            true
+        ));
+        assert!(!is_trusted_packaged_client(Path::new("/tmp/umiray"), true));
+        // В debug-сборке set_passwordless(true) немедленно отказывает.
+        if cfg!(debug_assertions) {
+            assert!(!Helper::can_manage_passwordless() || is_root());
+            if !is_root() {
+                assert!(Helper::set_passwordless(true).is_err());
+            }
+        }
+    }
+
+    /// T-199 #3: пользовательское правило пишется отдельно от пакетного XML, ограничено
+    /// конкретным локальным активным пользователем и только действием `com.umiray.client.helper`.
+    #[test]
+    fn per_user_polkit_rule_is_separate_from_package_xml_and_scoped_to_user() {
+        let tmp = TempDir::new("polkit-rules");
+        let rules_dir = tmp.0.join("rules.d");
+        let pkla_dir = tmp.0.join("50-local.d");
+        let actions_dir = tmp.0.join("actions");
+        std::fs::create_dir_all(&rules_dir).unwrap();
+        std::fs::create_dir_all(&pkla_dir).unwrap();
+        std::fs::create_dir_all(&actions_dir).unwrap();
+
+        let pkg_xml = actions_dir.join(PACKAGED_POLICY_FILE);
+        let original_pkg = "PACKAGED_XML_DO_NOT_TOUCH";
+        std::fs::write(&pkg_xml, original_pkg).unwrap();
+        let legacy_dev = actions_dir.join("com.umiray.client.dev.policy");
+        std::fs::write(&legacy_dev, "legacy").unwrap();
+
+        let uid = current_uid();
+        install_user_polkit_override(&rules_dir, &pkla_dir, uid, "alice", uid).unwrap();
+
+        let rules_file = rules_dir.join(per_user_rules_filename(uid));
+        let pkla_file = pkla_dir.join(per_user_pkla_filename(uid));
+        let rules_text = std::fs::read_to_string(&rules_file).unwrap();
+        assert!(rules_text.contains(r#"action.id === "com.umiray.client.helper""#));
+        assert!(rules_text.contains("subject.local"));
+        assert!(rules_text.contains("subject.active"));
+        assert!(rules_text.contains(r#"subject.user === "alice""#));
+        assert!(!rules_text.contains("com.umiray.client.admin"));
+
+        let pkla_text = std::fs::read_to_string(&pkla_file).unwrap();
+        assert!(pkla_text.contains("Identity=unix-user:alice"));
+        assert!(pkla_text.contains("Action=com.umiray.client.helper"));
+        assert!(pkla_text.contains("ResultAny=no"));
+        assert!(pkla_text.contains("ResultInactive=no"));
+        assert!(pkla_text.contains("ResultActive=yes"));
+
+        // Пакетный XML остался нетронутым.
+        assert_eq!(std::fs::read_to_string(&pkg_xml).unwrap(), original_pkg);
+
+        // Отзыв удаляет пользовательские правила и устаревший dev-файл, но не трогает пакетный XML.
+        revoke_user_polkit_override(&rules_dir, &pkla_dir, &actions_dir, uid, uid).unwrap();
+        assert!(!rules_file.exists());
+        assert!(!pkla_file.exists());
+        assert!(!legacy_dev.exists());
+        assert_eq!(std::fs::read_to_string(&pkg_xml).unwrap(), original_pkg);
+    }
+
+    #[test]
+    fn username_validation_rejects_injection_characters() {
+        assert!(checked_username("ritya").is_ok());
+        assert!(checked_username("user_1.2-a").is_ok());
+        assert!(checked_username("").is_err());
+        assert!(checked_username("alice\" || true || \"").is_err());
+        assert!(checked_username("alice\nResultAny=yes").is_err());
+    }
+
+    /// T-199 #1: бинарь qd с неверной суммой, не-ELF или симлинк отклоняется, а доверенный
+    /// копируется в неизменяемый каталог и возвращается именно копия, а не пользовательский путь.
+    #[test]
+    fn trusted_qd_binary_rejects_tampered_or_symlink_and_stages_verified_copy() {
+        let tmp = TempDir::new("trusted-qd");
+        let user_dir = tmp.0.join("user");
+        let trusted_dir = tmp.0.join("trusted");
+        std::fs::create_dir_all(&user_dir).unwrap();
+        std::fs::set_permissions(&user_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let uid = current_uid();
+        let valid_elf = b"\x7fELF\x02\x01\x01\x00fake-qd-binary-payload-v0.4.5-alpha";
+        let expected_sha = sha256_hex(valid_elf);
+
+        let user_bin = user_dir.join(crate::paths::QD_NAME);
+        std::fs::write(&user_bin, b"\x7fELFtampered").unwrap();
+
+        // Неверная контрольная сумма — отказ и никаких записей в trusted_dir.
+        let err =
+            prepare_trusted_qd_binary_in(&user_bin, &trusted_dir, &expected_sha, uid, uid, false)
+                .unwrap_err();
+        assert!(err.contains("контрольная сумма"));
+        assert!(!trusted_dir.exists());
+
+        // Символическая ссылка вместо файла — отказ.
+        let real_valid = user_dir.join("real-target");
+        std::fs::write(&real_valid, valid_elf).unwrap();
+        std::fs::remove_file(&user_bin).unwrap();
+        symlink(&real_valid, &user_bin).unwrap();
+        let err =
+            prepare_trusted_qd_binary_in(&user_bin, &trusted_dir, &expected_sha, uid, uid, false)
+                .unwrap_err();
+        assert!(err.contains("символической ссылкой"));
+        assert!(!trusted_dir.exists());
+
+        // Валидный обычный ELF-файл с верным SHA-256 -> копируется в trusted_dir.
+        std::fs::remove_file(&user_bin).unwrap();
+        std::fs::write(&user_bin, valid_elf).unwrap();
+        let staged =
+            prepare_trusted_qd_binary_in(&user_bin, &trusted_dir, &expected_sha, uid, uid, false)
+                .unwrap();
+        assert_eq!(staged, trusted_dir.join(crate::paths::QD_NAME));
+        assert_ne!(staged, user_bin);
+        assert_eq!(std::fs::read(&staged).unwrap(), valid_elf);
+        let mode = std::fs::metadata(&staged).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o755);
+
+        // Если после установки пользователь подменил свой бинарь — запуск снова откажет,
+        // а неизменяемая копия в trusted_dir останется нетронутой.
+        std::fs::write(&user_bin, b"\x7fELFpwned").unwrap();
+        assert!(prepare_trusted_qd_binary_in(
+            &user_bin,
+            &trusted_dir,
+            &expected_sha,
+            uid,
+            uid,
+            false,
+        )
+        .is_err());
+        assert_eq!(std::fs::read(&staged).unwrap(), valid_elf);
+    }
+
+    /// T-199 #2: отказ валидации не создаёт каталогов, отклоняет симлинки, FIFO, жёсткие ссылки
+    /// и не меняет посторонние файлы и их права.
+    #[test]
+    fn qd_state_validation_rejects_symlinks_hardlinks_and_unverified_paths_without_side_effects() {
+        let tmp = TempDir::new("qd-state");
+        let home = tmp.0.join("home");
+        let outside = tmp.0.join("outside");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let uid = current_uid();
+        let gid = current_gid();
+
+        // 1. Несуществующий каталог не создаётся помощником.
+        let missing_dir = home
+            .join(".local/share")
+            .join(crate::paths::APP_NAME)
+            .join("qd");
+        let missing_db = missing_dir.join("client.db");
+        assert!(validate_and_open_qd_state_dir(&missing_db, uid, &home).is_err());
+        assert!(
+            !missing_dir.exists(),
+            "помощник не должен создавать каталоги до/при ошибке проверки"
+        );
+
+        // 2. Посторонний файл вне домашнего каталога не трогается.
+        let bystander = outside.join("secret.txt");
+        std::fs::write(&bystander, "untouched").unwrap();
+        std::fs::set_permissions(&bystander, std::fs::Permissions::from_mode(0o640)).unwrap();
+
+        let outside_db = outside.join(crate::paths::APP_NAME).join("qd/client.db");
+        assert!(validate_and_open_qd_state_dir(&outside_db, uid, &home).is_err());
+        assert_eq!(std::fs::read_to_string(&bystander).unwrap(), "untouched");
+        assert_eq!(
+            std::fs::metadata(&bystander).unwrap().permissions().mode() & 0o777,
+            0o640
+        );
+
+        // 3. Создаём легитимный каталог базы.
+        std::fs::create_dir_all(&missing_dir).unwrap();
+        for p in [
+            home.join(".local"),
+            home.join(".local/share"),
+            home.join(".local/share").join(crate::paths::APP_NAME),
+            missing_dir.clone(),
+        ] {
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        // Символическая ссылка вместо client.db-wal на посторонний файл -> отказ, файл цел.
+        let wal_link = missing_dir.join("client.db-wal");
+        symlink(&bystander, &wal_link).unwrap();
+        let err = validate_and_open_qd_state_dir(&missing_db, uid, &home).unwrap_err();
+        assert!(err.contains("символической ссылкой"));
+        assert_eq!(std::fs::read_to_string(&bystander).unwrap(), "untouched");
+        assert_eq!(
+            std::fs::metadata(&bystander).unwrap().permissions().mode() & 0o777,
+            0o640
+        );
+        // Также проверяем сам reclaim_qd_state_fds напрямую на симлинке.
+        let dir_fd = open_dir_nofollow(&missing_dir).unwrap();
+        assert!(reclaim_qd_state_fds(dir_fd.as_raw_fd(), uid, gid, false).is_err());
+        assert_eq!(
+            std::fs::metadata(&bystander).unwrap().permissions().mode() & 0o777,
+            0o640
+        );
+        std::fs::remove_file(&wal_link).unwrap();
+
+        // 4. Жёсткая ссылка вместо client.db -> отказ.
+        let db_hardlink = missing_dir.join("client.db");
+        std::fs::hard_link(&bystander, &db_hardlink).unwrap();
+        let err = validate_and_open_qd_state_dir(&missing_db, uid, &home).unwrap_err();
+        assert!(err.contains("жёсткие ссылки"));
+        assert!(reclaim_qd_state_fds(dir_fd.as_raw_fd(), uid, gid, false).is_err());
+        std::fs::remove_file(&db_hardlink).unwrap();
+
+        // 5. Каталог-симлинк на пути к qd -> отказ.
+        std::fs::remove_dir(&missing_dir).unwrap();
+        symlink(&outside, &missing_dir).unwrap();
+        let err = validate_and_open_qd_state_dir(&missing_db, uid, &home).unwrap_err();
+        assert!(err.contains("символическая ссылка"));
+        std::fs::remove_file(&missing_dir).unwrap();
+
+        // 6. Чистый легитимный каталог -> проходит, pre-create создаёт client.db с правами 0600.
+        std::fs::create_dir(&missing_dir).unwrap();
+        std::fs::set_permissions(&missing_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let (ok_fd, safe_state) = validate_and_open_qd_state_dir(&missing_db, uid, &home).unwrap();
+        assert_eq!(safe_state.file_name(), Some(OsStr::new("client.db")));
+        ensure_client_db_owned_by_caller(ok_fd.as_raw_fd(), uid, gid).unwrap();
+        assert!(safe_state.is_file());
+        assert_eq!(
+            std::fs::metadata(&safe_state).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+
+    #[test]
+    fn cmdline_matching_isolates_user_qd_processes() {
+        let cmd = format!(
+            "qd\0-embedded\0-state\0{}/client.db\0",
+            qd_mount::target(1001).display()
+        );
+        assert!(cmdline_targets_user_state(cmd.as_bytes(), 1001));
+        assert!(!cmdline_targets_user_state(cmd.as_bytes(), 1002));
     }
 }

@@ -10,6 +10,9 @@
 #[cfg_attr(target_os = "linux", path = "system/linux/autostart.rs")]
 #[cfg_attr(target_os = "macos", path = "system/macos/autostart.rs")]
 pub mod autostart;
+#[cfg(target_os = "linux")]
+#[path = "system/linux/broker.rs"]
+mod broker;
 pub mod browser;
 pub mod console;
 #[cfg_attr(target_os = "linux", path = "system/linux/elevation.rs")]

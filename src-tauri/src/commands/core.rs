@@ -36,7 +36,7 @@ pub async fn core_start(app: tauri::AppHandle, state: State<'_, AppState>) -> Re
 /// границы, а не признак того, что остановка может не выйти.
 #[tauri::command]
 pub async fn core_stop(app: tauri::AppHandle, state: State<'_, AppState>) -> Result<Status> {
-    Ok(state.connection.stop(&app, &state).await)
+    state.connection.stop(&app, &state).await
 }
 
 /// Перезапустить ядро — чтобы доехало то, что оно читает на старте (D-010): сменённый

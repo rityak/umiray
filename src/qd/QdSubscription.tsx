@@ -48,7 +48,7 @@ function nextRefresh(last: number, minutes: number, now: number): string {
 }
 
 /// Подписка qd — карточка над его узлами в «Соединении». У qd она одна, и узлы видны рядом,
-/// поэтому переключателя «Узлы · Источники» у qd нет: новая ссылка заменяет текущую.
+/// поэтому переключателя «Узлы · Источники» у qd нет: замена требует отдельного удаления.
 export default function QdSubscription({
   state,
   hidden,
@@ -141,7 +141,7 @@ export default function QdSubscription({
               </Button>
             }
             description={t(
-              "Add the qd:// link from your provider. A new link replaces the current one.",
+              "Add a qd:// link from your provider. Remove the current one first to switch.",
             )}
           />
         </div>
@@ -214,7 +214,7 @@ export default function QdSubscription({
                       name: hide(about?.tag || "qd", hidden) ?? "",
                     }),
                     description: t(
-                      "The subscription and its local nodes will be removed. Add its link again to restore them.",
+                      "This disconnects qd and deletes the subscription, its nodes, all qd settings, routing rules, service bundles and relays.",
                     ),
                     confirmLabel: t("Remove subscription"),
                     tone: "danger",

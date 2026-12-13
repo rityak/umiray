@@ -9,12 +9,15 @@ use serde::Serialize;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Feature {
-    /// Второе ядро. Его сборка — только под Windows (WinDivert).
+    /// Второе ядро qd (QuickDive): Windows (WinDivert) и Linux amd64 (TUN + nftables).
     Qd,
     /// Форк ядра miray выпускается только для Windows и Linux.
     MirayCore,
     /// «Всегда от администратора» — задача планировщика (D-087).
     AlwaysAdmin,
+    /// Отдельное правило polkit только для системного пакета (D-206).
+    #[cfg(target_os = "linux")]
+    PermanentPolkit,
     /// Прописать адрес ядра системе (D-047).
     SystemProxy,
     /// Запрет выхода мимо туннеля (D-073).
@@ -57,7 +60,16 @@ impl Features {
         }
         #[cfg(target_os = "linux")]
         {
-            use crate::system::helper::tool;
+            use crate::system::helper::{tool, Helper};
+            if Helper::available() {
+                features.push(Feature::AlwaysAdmin);
+                if Helper::can_manage_passwordless() {
+                    features.push(Feature::PermanentPolkit);
+                }
+            }
+            if cfg!(target_arch = "x86_64") {
+                features.push(Feature::Qd);
+            }
             if tool("nft").is_some() {
                 features.push(Feature::KillSwitch);
             }

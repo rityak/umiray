@@ -39,6 +39,7 @@ export const Appearance = z.object({
   /// Kept as `pureBlack` for seamless migration of existing saved preferences.
   pureBlack: z.boolean().default(false),
   windowStyle: z.enum(["auto", "windows", "macos", "linux", "none"]).default("auto"),
+  nodeColumns: z.union([z.literal(1), z.literal(2)]).default(2),
   developerMode: z.boolean().default(false),
   accent: color.optional(),
   palette: ImagePalette.optional(),

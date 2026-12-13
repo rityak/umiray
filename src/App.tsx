@@ -1,17 +1,18 @@
-import { Activity, Globe, Route, SlidersHorizontal } from "lucide-react";
+import { Activity, Download, Globe, Route, SlidersHorizontal } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { flushSync } from "react-dom";
 import {
   type AmbientTint,
   AppShell,
   Backdrop,
+  Badge,
   BottomBar,
   Button,
-  Callout,
   Modal,
   NavItem,
+  SegmentedControl,
   StatusDot,
   useConfirm,
+  useToast,
 } from "rootik";
 import * as api from "./api";
 import { detectWindowPlatform, type PlatformPreview } from "./chrome/platform";
@@ -37,15 +38,15 @@ import { ENGINES, headline } from "./engines";
 import { has } from "./features";
 import { saveLanguagePreference, t } from "./i18n";
 import * as lifecycle from "./lifecycle";
-import QdConnection from "./qd/QdConnection";
 import QdRouting from "./qd/QdRouting";
-import { useQd } from "./qd/useQd";
+import { qdHealth, useQd } from "./qd/useQd";
 import { useAppearance } from "./settings/AppearanceProvider";
 import MinimalSettings from "./settings/MinimalSettings";
 import Setup from "./setup/Setup";
 import AdminOffer from "./shell/AdminOffer";
 import AdvancedView, { type AdvancedTab } from "./shell/AdvancedView";
 import Banner, { failure, type Message, notice } from "./shell/Banner";
+import NoticeBar from "./shell/NoticeBar";
 import SectionGuard from "./shell/SectionGuard";
 import LinkDialog from "./sources/LinkDialog";
 import NodeDialog from "./sources/NodeDialog";
@@ -69,16 +70,32 @@ export default function App() {
     appearance.windowStyle === "none" && !environment?.niri ? "auto" : appearance.windowStyle;
   const platform =
     previewPlatform !== "auto" ? previewPlatform : preferred !== "auto" ? preferred : hostPlatform;
+  const { toast } = useToast();
+  const toastRef = useRef(toast);
+  toastRef.current = toast;
   const [message, setMessage] = useState<Message | null>(null);
+  const reportMessage = useCallback((next: Message | null) => {
+    if (!next) {
+      setMessage(null);
+      return;
+    }
+    if (next.tone === "info" && !next.kind && next.details.length === 0) {
+      setMessage(null);
+      toastRef.current({ title: next.text, tone: "success", duration: 5000 });
+      return;
+    }
+    setMessage(next);
+  }, []);
   const [tab, setTab] = useState<MainTab>("network");
+  const [routingOverride, setRoutingOverride] = useState<api.Engine | null>(null);
   const [groupEditor, editGroups] = useState(false);
   const [processRule, requestRule] = useState<{ name: string; target: string } | null>(null);
   const [advancedOpen, setAdvancedOpen] = useState(false);
   const [advancedTab, setAdvancedTab] = useState<AdvancedTab>("client");
   const opener = useRef<HTMLElement | null>(null);
 
-  const { status, setStatus } = useStatus(setMessage);
-  const { settings, setSettings, update } = useSettings(setMessage);
+  const { status, setStatus } = useStatus(reportMessage);
+  const { settings, setSettings, update } = useSettings(reportMessage);
   const { sources, setSources, reload: reloadSources } = useSources();
   const {
     sections,
@@ -92,21 +109,26 @@ export default function App() {
     job,
     setJob,
     unsaved: () => formDirty || drafts.unsaved,
-    report: setMessage,
+    report: reportMessage,
     setStatus,
   });
 
   const viewed: api.Engine = status.qdPresent ? settings.engine : "mihomo";
   const engine = ENGINES[viewed];
-  const qd = useQd(viewed === "qd" || status.active === "qd");
+  const routingEngine: api.Engine = status.qdPresent ? (routingOverride ?? viewed) : "mihomo";
+  const qdNeeded =
+    viewed === "qd" || status.active === "qd" || (tab === "routing" && routingEngine === "qd");
+  const qd = useQd(qdNeeded);
   const connection = useConnectionActions({
     status,
     setStatus,
     setSettings,
     engine: viewed,
     setJob,
-    report: setMessage,
-    afterPower: qd.reload,
+    report: reportMessage,
+    afterPower: () => {
+      void qd.reload();
+    },
   });
 
   const { clear: clearDrafts } = drafts;
@@ -116,19 +138,23 @@ export default function App() {
   }, [clearDrafts, reloadSources]);
 
   const { reload: reloadQd } = qd;
-  const afterAdd = useCallback(async () => {
-    await reloadSources();
-    setStatus(await api.coreStatus());
-    reloadQd();
-  }, [reloadSources, setStatus, reloadQd]);
-  const adding = useAdding({ report: setMessage, onAdded: afterAdd });
+  const afterAdd = useCallback(
+    async (qdLink?: boolean) => {
+      await reloadSources();
+      setStatus(await api.coreStatus());
+      if (qdLink || qdNeeded) void reloadQd();
+    },
+    [reloadSources, setStatus, reloadQd, qdNeeded],
+  );
+  const adding = useAdding({ os: environment?.os, report: reportMessage, onAdded: afterAdd });
 
   const [setupOpen, setSetupOpen] = useState(false);
   const system = useSystemActions({
+    os: environment?.os,
     setStatus,
     setSettings,
     setJob,
-    report: setMessage,
+    report: reportMessage,
     afterReset,
   });
 
@@ -161,11 +187,11 @@ export default function App() {
       sections: setSections,
       sources: setSources,
       status: setStatus,
-      message: setMessage,
+      message: reportMessage,
       updates: setUpdateInfo,
       setup: () => setSetupOpen(true),
     });
-  }, [setSettings, setSections, setSources, setStatus, setUpdateInfo]);
+  }, [setSettings, setSections, setSources, setStatus, setUpdateInfo, reportMessage]);
 
   const setupDone = useCallback(
     async (next: api.Engine) => {
@@ -175,40 +201,75 @@ export default function App() {
     [update],
   );
 
-  const chooseEngine = useCallback(
-    (next: api.Engine) => {
-      const swap = () => {
-        editGroups(false);
-        requestRule(null);
-        void update({ engine: next });
-      };
-      if (
-        document.startViewTransition &&
-        appearance.clarity === "rich" &&
-        !matchMedia("(prefers-reduced-motion: reduce), (prefers-reduced-transparency: reduce)")
-          .matches
-      ) {
-        document.startViewTransition(() => flushSync(swap));
-      } else {
-        swap();
-      }
-    },
-    [update, appearance.clarity],
-  );
+  const selectQd = useCallback(async () => {
+    if (!status.qdPresent) return;
+    if (status.active === "mihomo") {
+      reportMessage({
+        tone: "error",
+        text: t("Disconnect {engine} before switching to {next}.", {
+          engine: status.coreInUse,
+          next: "qd",
+        }),
+        details: [],
+      });
+      return;
+    }
+    editGroups(false);
+    requestRule(null);
+    setRoutingOverride(null);
+    await update({ engine: "qd" });
+    void reloadQd();
+  }, [status.qdPresent, status.active, status.coreInUse, update, reloadQd, reportMessage]);
 
-  const qdInstall = useCallback(async () => {
+  const selectMihomo = useCallback(async (): Promise<boolean> => {
+    if (status.active === "qd") {
+      reportMessage({
+        tone: "error",
+        text: t("Disconnect {engine} before switching to {next}.", {
+          engine: "qd",
+          next: status.coreInUse,
+        }),
+        details: [],
+      });
+      return false;
+    }
+    setRoutingOverride(null);
+    await update({ engine: "mihomo" });
+    return true;
+  }, [status.active, status.coreInUse, update, reportMessage]);
+
+  const qdInstall = useCallback(async (): Promise<boolean> => {
+    if (status.active === "qd") {
+      reportMessage({
+        tone: "error",
+        text: t("Disconnect qd before updating it."),
+        details: [],
+      });
+      return false;
+    }
+    setJob("install");
     setMessage(null);
     try {
       const version = await api.coreInstall("qd");
-      setMessage(notice(t("{engine} {version} downloaded", { engine: "qd", version })));
+      setStatus(await api.coreStatus());
+      reportMessage(notice(t("{engine} {version} downloaded", { engine: "qd", version })));
+      return true;
     } catch (e) {
-      setMessage(failure(e));
+      reportMessage(failure(e));
+      return false;
     } finally {
-      qd.reload();
+      if (qdNeeded) void reloadQd();
+      setJob(null);
     }
-  }, [qd]);
+  }, [status.active, qdNeeded, reloadQd, reportMessage, setJob, setStatus]);
 
-  const header = headline({ status, qd: qd.status, powering: job === "power" });
+  const header = headline({
+    status,
+    qd: qd.status,
+    qdError: qd.error,
+    powering: job === "power",
+    hidden: settings.private,
+  });
 
   // Drive RootikProvider ambient top-wash gradient from live connection status.
   const ambientTint: AmbientTint =
@@ -243,8 +304,8 @@ export default function App() {
       : null);
 
   const shownSections = engine.sections(sections);
-  const rulesSection = shownSections.find((s) => s.id === "rules");
-  const groupsSection = shownSections.find((s) => s.id === "groups");
+  const rulesSection = sections.find((s) => s.id === "rules");
+  const groupsSection = sections.find((s) => s.id === "groups");
   const rulesDirty = Boolean(
     rulesSection?.docs.some(
       (doc) =>
@@ -257,6 +318,7 @@ export default function App() {
     setAdvancedOpen(false);
     editGroups(false);
     requestRule(null);
+    if (next === "routing") setRoutingOverride(null);
     setTab(next);
     setMessage((current) => (current?.details.length ? current : null));
   };
@@ -300,6 +362,7 @@ export default function App() {
   };
 
   const clientProps = {
+    os: environment?.os,
     settings,
     status,
     busy,
@@ -340,13 +403,14 @@ export default function App() {
           initialTab={advancedTab}
           engine={viewed}
           qdLive={Boolean(qd.status?.state)}
+          qdActive={status.active === "qd"}
           onQdInstall={qdInstall}
           sections={shownSections}
           drafts={drafts.configs}
           onDraft={drafts.onDraft}
           onDisk={drafts.onDisk}
           onSections={reloadSections}
-          onMessage={setMessage}
+          onMessage={reportMessage}
           client={clientProps}
           onSetup={() => setSetupOpen(true)}
           onClose={closeAdvanced}
@@ -369,6 +433,8 @@ export default function App() {
           onAutostart={system.autostart}
           onAlwaysAdmin={system.alwaysAdmin}
           onKillSwitch={system.killSwitch}
+          onQd={connection.qdSwitch}
+          onQdUpdate={qdInstall}
           onLanguageChange={onLanguageChange}
           onSetup={() => setSetupOpen(true)}
           onOpenAdvanced={() => openAdvanced("client")}
@@ -380,7 +446,12 @@ export default function App() {
       return (
         <MonitorView
           engine={viewed}
-          running={viewed === "qd" ? Boolean(qd.status?.state?.connected) : status.running}
+          qdStatus={qd.status}
+          running={
+            viewed === "qd"
+              ? qdHealth(status.active === "qd", qd).kind === "connected"
+              : status.running
+          }
           hidden={settings.private}
           onRule={(name, target) => {
             navigate("routing");
@@ -391,49 +462,73 @@ export default function App() {
     }
 
     if (tab === "routing") {
-      if (viewed === "qd") {
-        return <QdRouting live={Boolean(qd.status?.state)} onMessage={setMessage} />;
+      const routingHeader = status.qdPresent ? (
+        <div className="flex items-center justify-between gap-2 border-b border-(--rk-hairline-subtle) px-5 py-2">
+          <div className="flex items-center gap-2">
+            <Badge size="sm" variant="plain" tone={routingEngine === "qd" ? "accent" : "neutral"}>
+              {routingEngine === "qd" ? t("QD mode") : status.coreInUse}
+            </Badge>
+          </div>
+          <SegmentedControl
+            size="xs"
+            variant="soft"
+            aria-label={t("Routing engine")}
+            value={routingEngine}
+            onValueChange={(next) => setRoutingOverride(next)}
+            options={[
+              { value: "mihomo" as const, label: status.coreInUse },
+              { value: "qd" as const, label: "QD" },
+            ]}
+          />
+        </div>
+      ) : null;
+
+      if (routingEngine === "qd") {
+        return (
+          <div className="flex min-h-0 flex-1 flex-col">
+            {routingHeader}
+            <QdRouting
+              hidden={settings.private}
+              live={Boolean(qd.status?.state)}
+              onMessage={reportMessage}
+            />
+          </div>
+        );
       }
       if (!rulesSection) return null;
       return (
-        <RoutingView
-          section={rulesSection}
-          processRule={processRule}
-          onRuleConsumed={requestRule}
-          drafts={drafts.configs}
-          onDraft={drafts.onDraft}
-          onDisk={drafts.onDisk}
-          onSections={reloadSections}
-          onMessage={setMessage}
-          client={clientProps}
-          onOpenAdvancedYaml={() => openAdvanced("rules")}
-        />
+        <div className="flex min-h-0 flex-1 flex-col">
+          {routingHeader}
+          <RoutingView
+            section={rulesSection}
+            processRule={processRule}
+            onRuleConsumed={requestRule}
+            drafts={drafts.configs}
+            onDraft={drafts.onDraft}
+            onDisk={drafts.onDisk}
+            onSections={reloadSections}
+            onMessage={reportMessage}
+            client={clientProps}
+            onOpenAdvancedYaml={() => openAdvanced("rules")}
+          />
+        </div>
       );
     }
 
-    // tab === "network"
-    if (viewed === "qd") {
-      return (
-        <QdConnection
-          status={qd.status}
-          started={status.active === "qd" ? status.started : null}
-          other={
-            status.active && status.active !== "qd" ? ENGINES[status.active].carrier(status) : null
-          }
-          powering={job === "power"}
-          onPower={connection.power}
-          onChanged={qd.reload}
-          onElevate={system.elevate}
-          onAdd={adding.pick}
-          hidden={settings.private}
-          onHidden={() => update({ private: !settings.private })}
-          onMessage={setMessage}
-        />
-      );
-    }
-
+    // tab === "network" — единый экран Сети для miray и группы QD
     return (
       <Connection
+        os={environment?.os}
+        engine={viewed}
+        qdStatus={qd.status}
+        qdError={qd.error}
+        qdLastReplyAt={qd.lastReplyAt}
+        qdChecking={qd.checking}
+        onSelectQd={selectQd}
+        onSelectMihomo={selectMihomo}
+        onReloadQd={reloadQd}
+        onStop={connection.stop}
+        onElevate={system.elevate}
         savedGroups={drafts.configs.groups?.saved}
         groupEditor={groupEditor}
         onEditGroup={(name) => {
@@ -454,7 +549,7 @@ export default function App() {
               onDraft={drafts.onDraft}
               onDisk={drafts.onDisk}
               onSections={reloadSections}
-              onMessage={setMessage}
+              onMessage={reportMessage}
               client={clientProps}
             />
           ) : null
@@ -497,11 +592,8 @@ export default function App() {
             platform={platform}
             headline={header}
             showStatus={tab !== "network" || advancedOpen}
-            engine={viewed}
-            engines={status.qdPresent ? ["mihomo", "qd"] : ["mihomo"]}
-            onEngine={chooseEngine}
             onAdd={adding.pick}
-            adds={engine.adds}
+            adds={ENGINES.mihomo.adds}
             showAdvanced={appearance.developerMode}
             advanced={advancedOpen}
             onAdvanced={() => (advancedOpen ? closeAdvanced() : openAdvanced("client"))}
@@ -531,7 +623,7 @@ export default function App() {
         }
       >
         {adding.open === "link" && (
-          <LinkDialog onSubmit={adding.submit} onClose={adding.close} qdOnly={viewed === "qd"} />
+          <LinkDialog onSubmit={adding.submit} onClose={adding.close} qdOnly={false} />
         )}
         {adding.open === "warp" && <WarpDialog onDone={adding.done} onClose={adding.close} />}
         {adding.open === "node" && <NodeDialog onDone={adding.done} onClose={adding.close} />}
@@ -585,37 +677,40 @@ export default function App() {
         )}
 
         <div className="um-content flex min-h-0 flex-1 flex-col">
-          {has("alwaysAdmin") &&
-            status.elevated &&
-            !status.alwaysAdmin &&
-            settings.adminOffer &&
-            !setupOpen && (
-              <div className="px-5 pt-2">
+          <div className="um-notice-stack">
+            {has("alwaysAdmin") &&
+              environment?.os !== "linux" &&
+              status.elevated &&
+              !status.alwaysAdmin &&
+              settings.adminOffer &&
+              !setupOpen && (
                 <AdminOffer
+                  os={environment?.os}
                   onAccept={() => system.alwaysAdmin(true)}
                   onDismiss={() => update({ adminOffer: false })}
                 />
-              </div>
-            )}
-          <Banner
-            message={banner}
-            onInstall={connection.install}
-            onElevate={system.elevate}
-            onRestart={connection.restart}
-            onDismiss={message ? () => setMessage(null) : undefined}
-          />
-          {updates.info?.version && job !== "update" && tab !== "settings" && (
-            <div className="px-5 pt-2">
-              <Callout
+              )}
+            <Banner
+              os={environment?.os}
+              message={banner}
+              onInstall={connection.install}
+              onElevate={system.elevate}
+              onRestart={connection.restart}
+              onDismiss={message ? () => setMessage(null) : undefined}
+            />
+            {updates.info?.version && job !== "update" && tab !== "settings" && (
+              <NoticeBar
                 tone="info"
+                icon={<Download className="size-4" aria-hidden="true" />}
                 title={t("umiray {version} is available", { version: updates.info.version })}
-              >
-                <Button size="sm" variant="soft" onClick={() => updates.setOpen(true)}>
-                  {t("Client updates")}
-                </Button>
-              </Callout>
-            </div>
-          )}
+                actions={
+                  <Button size="sm" variant="primary" onClick={() => updates.setOpen(true)}>
+                    {t("Client updates")}
+                  </Button>
+                }
+              />
+            )}
+          </div>
           <section
             key={advancedOpen ? "advanced" : tab}
             id="section-panel"

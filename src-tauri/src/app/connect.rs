@@ -73,9 +73,7 @@ impl Connection {
         state: &AppState,
         engine: EngineId,
     ) -> Result<Status> {
-        for other in others(&state.busy(), engine) {
-            let _ = Lifecycle::phase(Phase::Stop, state, other).await;
-        }
+        check_exclusive(&state.busy(), engine)?;
         Lifecycle::phase(Phase::Start, state, engine).await?;
         Ok(self.shown(app, state))
     }
@@ -211,22 +209,23 @@ impl Connection {
     /// Гасятся все, кто держит трафик или должен. Никого — всё равно снять обвязку
     /// выбранного: залипший прокси или запрет снимаются тем же нажатием.
     ///
-    /// Отказа не отдаёт, и это свойство самой фазы: «до»-шагов у `stop` нет (D-101), потому
-    /// что не погашенное ядро хуже любой причины, по которой шаг не сработал.
-    pub async fn stop(&self, app: &AppHandle, state: &AppState) -> Status {
+    /// Остановка проходит все шаги, включая уборку после ошибки. Отказ получает окно.
+    pub async fn stop(&self, app: &AppHandle, state: &AppState) -> Result<Status> {
         let _transition = self.lock().await;
         self.stop_locked(app, state).await
     }
 
-    pub(crate) async fn stop_locked(&self, app: &AppHandle, state: &AppState) -> Status {
+    pub(crate) async fn stop_locked(&self, app: &AppHandle, state: &AppState) -> Result<Status> {
         let mut busy = state.busy();
         if busy.is_empty() {
             busy.push(state.settings.get().engine);
         }
+        let mut result = Ok(());
         for engine in busy {
-            let _ = Lifecycle::phase(Phase::Stop, state, engine).await;
+            result = result.and(Lifecycle::phase(Phase::Stop, state, engine).await);
         }
-        self.shown(app, state)
+        let status = self.shown(app, state);
+        result.map(|()| status)
     }
 
     /// Keep start/restart and the tray blocked until the installer has taken over.
@@ -236,7 +235,7 @@ impl Connection {
         state: &AppState,
     ) -> Result<Transition<'a>> {
         let transition = self.lock().await;
-        self.stop_locked(app, state).await;
+        self.stop_locked(app, state).await?;
         let settings = state.settings.get();
         update_safe(
             !state.busy().is_empty(),
@@ -292,8 +291,10 @@ impl Connection {
         let app = app.clone();
         tauri::async_runtime::spawn(async move {
             let state = app.state::<AppState>();
-            if state.running().is_some() {
-                state.connection.stop(&app, &state).await;
+            if !state.busy().is_empty() {
+                if let Err(why) = state.connection.stop(&app, &state).await {
+                    state.note("error", &format!("остановка из трея не удалась: {why}"));
+                }
             } else if let Err(why) = state.connection.start(&app, &state).await {
                 state.note("error", &format!("запуск из трея не удался: {why}"));
             }
@@ -352,7 +353,7 @@ impl Connection {
                         );
                         // Штатная остановка, а не просто «перестали пробовать»: иначе в реестре
                         // остался бы наш адрес, а в трее — цветной значок при мёртвом ядре.
-                        connection.stop(&app, &state).await;
+                        let _ = connection.stop(&app, &state).await;
                     }
                     (Step::Raise, Some(engine)) => {
                         let log = state.engine(engine).log();
@@ -384,10 +385,14 @@ impl Connection {
     }
 }
 
-/// Кого погасить, прежде чем поднять `engine`: всех, кто держит трафик или должен держать.
-/// «Должен» тоже: упавшее ядро с `wanted` надзор поднял бы через секунду рядом с новым.
-fn others(busy: &[EngineId], engine: EngineId) -> Vec<EngineId> {
-    busy.iter().copied().filter(|id| *id != engine).collect()
+/// Смена ядра требует явной остановки. Во время восстановления трафик тоже занят (D-206).
+fn check_exclusive(busy: &[EngineId], engine: EngineId) -> Result<()> {
+    if busy.iter().any(|id| *id != engine) {
+        return Err(crate::error::AppError::invalid(
+            "Перед сменой ядра отключите текущее подключение",
+        ));
+    }
+    Ok(())
 }
 
 fn update_safe(running: bool, proxy_backup: bool, kill_switch_backup: bool) -> Result<()> {
@@ -443,18 +448,14 @@ impl Watch {
 mod tests {
     use super::*;
 
-    /// Трафик держит одно ядро: поднимая одно, гасим всех остальных — и только их.
     #[test]
-    fn starting_one_engine_stops_every_other() {
+    fn switching_requires_explicit_stop_in_both_directions() {
         use EngineId::{Mihomo, Qd};
-        assert_eq!(others(&[Mihomo], Qd), [Mihomo]);
-        assert_eq!(
-            others(&[Qd], Qd),
-            [],
-            "своё ядро не гасим — его поднимает запуск"
-        );
-        assert_eq!(others(&[], Mihomo), []);
-        assert_eq!(others(&[Mihomo, Qd], Qd), [Mihomo]);
+        assert!(check_exclusive(&[Mihomo], Qd).is_err());
+        assert!(check_exclusive(&[Qd], Mihomo).is_err());
+        assert!(check_exclusive(&[Mihomo, Qd], Qd).is_err());
+        assert!(check_exclusive(&[Qd], Qd).is_ok());
+        assert!(check_exclusive(&[], Mihomo).is_ok());
     }
 
     #[test]

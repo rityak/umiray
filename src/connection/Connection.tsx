@@ -1,4 +1,5 @@
-import { ArrowLeft, Eye, EyeOff, Gauge, RefreshCw, Server } from "lucide-react";
+// D-141. Показываем известный выход и состояние соединения над списком узлов.
+import { ArrowLeft, Eye, EyeOff, Gauge, RefreshCw, Server, Zap } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Badge,
@@ -22,11 +23,15 @@ import * as api from "../api";
 import type { Drafts } from "../config/draft";
 import { available } from "../features";
 import { useCached } from "../hooks/useCached";
+import { useNow } from "../hooks/useNow";
 import { unchanged, usePoll } from "../hooks/usePoll";
-import { useLive } from "../hooks/useTraffic";
+import { type Speed as Rate, useLive, ZERO } from "../hooks/useTraffic";
 import { t, tk } from "../i18n";
+import * as qd from "../qd/api";
+import { qdHealth } from "../qd/useQd";
 import { failure, type Message, notice } from "../shell/Banner";
 import Flag from "../shell/Flag";
+import { hide } from "../shell/secret";
 import Uptime from "../shell/Uptime";
 import AddMenu, { type AddKind } from "../sources/AddMenu";
 import SourceDialog from "../sources/SourceDialog";
@@ -36,14 +41,26 @@ import { MODES } from "./ConnectionPath";
 import { choice, chosen } from "./exits";
 import GroupsView from "./GroupsView";
 import { groupName, plainName } from "./groups";
-import { delayTone } from "./NodeDelay";
+import NodeDelay, { delayTone } from "./NodeDelay";
 import NodeEditor from "./NodeEditor";
 import NodesView from "./NodesView";
 import { smooth } from "./rate";
 
 type SubTab = "nodes" | "groups" | "sources";
+type QdWish = { egress?: boolean; adblock?: boolean };
 
 type Props = {
+  os?: "windows" | "linux" | "macos";
+  engine: api.Engine;
+  qdStatus: qd.Status | null;
+  qdError?: string | null;
+  qdLastReplyAt?: number | null;
+  qdChecking?: boolean;
+  onSelectQd: () => void;
+  onSelectMihomo: () => Promise<boolean> | Promise<void> | void;
+  onReloadQd: () => Promise<void> | void;
+  onStop?: () => void;
+  onElevate: () => void;
   savedGroups?: string;
   groupEditor: boolean;
   onEditGroup: (name?: string) => void;
@@ -90,6 +107,17 @@ function heroHeadline(status: api.Status, powering: boolean, stopping: boolean):
  * inline Tabs (Узлы / Группы / Источники) + quiet search & actions directly beneath.
  */
 export default function Connection({
+  os,
+  engine,
+  qdStatus,
+  qdError = null,
+  qdLastReplyAt = null,
+  qdChecking = false,
+  onSelectQd,
+  onSelectMihomo,
+  onReloadQd,
+  onStop,
+  onElevate,
   savedGroups,
   groupEditor,
   onEditGroup,
@@ -135,7 +163,49 @@ export default function Connection({
   const [editing, setEditing] = useState<string | null>(null);
   const [renaming, setRenaming] = useState<api.Source | null>(null);
   const [autoDraft, setAutoDraft] = useCached<api.Exclude | null>("connection.auto.draft", null);
+  const [qdNodes, setQdNodes] = useCached<qd.Node[]>("qd.nodes", []);
+  const [qdHistory, setQdHistory] = useCached<Rate[]>("qd.history", []);
+  const [qdBusy, setQdBusy] = useState(false);
   const live = useLive();
+
+  const isLinux = os === "linux";
+  const qdMode = status.qdPresent && engine === "qd";
+  const health = qdHealth(status.active === "qd", {
+    status: qdStatus,
+    error: qdError,
+    lastReplyAt: qdLastReplyAt,
+  });
+  const qdState = qdError ? null : (qdStatus?.state ?? null);
+  const qdConnected = health.kind === "connected";
+  const qdCheckingState = health.kind === "checking";
+  const now = useNow(1000, qdMode && qdCheckingState && health.lastReplyAt !== null);
+
+  const reloadQdNodes = useCallback(() => {
+    qd.nodes().then(unchanged(setQdNodes), () => {});
+  }, []);
+  usePoll(reloadQdNodes, Boolean(qdState));
+  usePoll(() => {
+    qd.history(1).then(
+      (got) => setQdHistory(got.points.map((point) => ({ down: point.down, up: point.up }))),
+      () => {},
+    );
+  }, qdMode && qdConnected);
+
+  const flipQd = useCallback(
+    async (patch: QdWish) => {
+      setQdBusy(true);
+      try {
+        await qd.toggle(patch);
+        await onReloadQd();
+      } catch (e) {
+        onMessage(failure(e));
+        await onReloadQd();
+      } finally {
+        setQdBusy(false);
+      }
+    },
+    [onReloadQd, onMessage],
+  );
 
   const generation = useRef(0);
   const poll = useCallback(() => {
@@ -197,10 +267,18 @@ export default function Connection({
 
   const pick = useCallback(
     async (name: string): Promise<boolean> => {
+      if (qdMode && status.active === "qd") {
+        await onSelectMihomo();
+        return false;
+      }
       const next = choice(name);
-      return choose(next.direction, next.node, fallback !== null);
+      const ok = await choose(next.direction, next.node, fallback !== null);
+      if (ok && qdMode) {
+        await onSelectMihomo();
+      }
+      return ok;
     },
-    [choose, fallback],
+    [choose, fallback, qdMode, status.active, onSelectMihomo],
   );
 
   const measure = useCallback(
@@ -267,22 +345,55 @@ export default function Connection({
   const exit = path.at(-1) ?? null;
   const exitNode = useMemo(() => nodes.find((item) => item.name === exit) ?? null, [nodes, exit]);
   const selected = fallback ?? chosen(direction, node);
-  const groupsCount = built.length + user.length;
+  const groupsCount = built.length + user.length + (status.qdPresent ? 1 : 0);
+  const sourcesCount =
+    sources.length + (status.qdPresent && (qdState?.imported || status.qdLabel) ? 1 : 0);
 
-  const wasOn = useRef(status.running);
-  if (!powering) wasOn.current = status.running;
+  const qdEgress = qdState?.egress ?? false;
+  const qdAdblock = qdState?.adblock ?? false;
+  const qdFace =
+    (qdConnected ? (qdState?.node ?? null) : null) ??
+    qdNodes.find((item) => item.selected) ??
+    (qdNodes.length === 1 ? qdNodes[0] : null);
+  const qdCurrent = qdHistory.at(-1) ?? ZERO;
+  const qdSpark = useMemo(
+    () => (qdConnected && qdHistory.length > 1 ? smooth(qdHistory.map((p) => p.down)) : []),
+    [qdConnected, qdHistory],
+  );
+
+  const otherEngine =
+    status.active !== null && status.active !== engine
+      ? status.active === "mihomo"
+        ? status.coreInUse
+        : "qd"
+      : null;
+  const canStopQd = status.active === "qd" || qdConnected;
+  const isThisRunning = qdMode ? qdConnected : status.running;
+  const canStopThis = qdMode ? canStopQd : status.running;
+  const wasOn = useRef(canStopThis);
+  if (!powering) wasOn.current = canStopThis;
   const stopping = powering && wasOn.current;
   const view = api.statusView(status, powering);
   const powerState: PowerState = powering
     ? "pending"
-    : status.running
-      ? "on"
-      : view.tone === "error"
+    : qdMode && qdCheckingState
+      ? health.problem
         ? "error"
-        : "off";
+        : "pending"
+      : isThisRunning
+        ? "on"
+        : qdMode
+          ? qdState?.failed || (health.kind === "disconnected" && health.problem)
+            ? "error"
+            : "off"
+          : view.tone === "error"
+            ? "error"
+            : "off";
+  const qdBlockedConnect = qdMode && !canStopQd && Boolean(qdStatus && !qdStatus.elevated);
+  const powerDisabled = (appBusy && !powering) || qdBlockedConnect || Boolean(otherEngine);
 
   const runningMode = api.runningMode(status);
-  const address = mode !== "tun" ? api.proxyAddress(status) : null;
+  const address = !qdMode && mode !== "tun" ? api.proxyAddress(status) : null;
   const isLiveRoute =
     path.length > 0 &&
     (fallback !== null || (direction !== "direct" && (status.running || direction === "manual")));
@@ -293,7 +404,139 @@ export default function Connection({
     return smooth(live.history.map((point) => point.down));
   }, [status.running, live.history]);
 
+  const shownQdLabel = hide(status.qdLabel, hidden);
+  const qdTitle = shownQdLabel ? `${shownQdLabel} · QD` : "QD";
+  const qdProblem = health.kind === "connected" ? null : health.problem;
+  const lastReplyAge =
+    qdCheckingState && health.lastReplyAt !== null
+      ? api.formatUptime(Math.floor(health.lastReplyAt / 1000), now)
+      : null;
+
+  const heroTitle = qdMode
+    ? powering
+      ? stopping
+        ? t("Disconnecting…")
+        : t("Connecting…")
+      : qdCheckingState
+        ? t("Checking connection")
+        : qdConnected
+          ? t("Connected")
+          : t("Disconnected")
+    : heroHeadline(status, powering, stopping);
+
   const heroDescription = (() => {
+    if (qdMode) {
+      if (qdCheckingState) {
+        return (
+          <span className="inline-flex min-w-0 flex-wrap items-center gap-2">
+            {qdProblem && <span className="truncate text-(--rk-danger)">{qdProblem}</span>}
+            <span className="text-(--rk-fg-muted)">
+              {lastReplyAge ? t("Last reply {age} ago", { age: lastReplyAge }) : t("No reply yet")}
+            </span>
+            <Button size="xs" variant="soft" loading={qdChecking} onClick={() => void onReloadQd()}>
+              {t("Try again")}
+            </Button>
+            {canStopQd && (
+              <Button size="xs" variant="ghost" disabled={appBusy} onClick={onStop ?? onPower}>
+                {t("Disconnect")}
+              </Button>
+            )}
+          </span>
+        );
+      }
+      const needsRights = Boolean(qdStatus && !qdStatus.elevated);
+      const rightsNote = needsRights ? (
+        isLinux ? (
+          <span className="text-(--rk-fg-muted)">
+            {t("Connecting qd requires polkit (pkexec) for this session.")}
+          </span>
+        ) : (
+          <span className="inline-flex flex-wrap items-center gap-2">
+            <span>{t("qd needs administrator rights")}</span>
+            <Button size="xs" variant="soft" onClick={onElevate}>
+              {t("Restart as administrator")}
+            </Button>
+          </span>
+        )
+      ) : null;
+      const otherNote = otherEngine ? (
+        <span className="inline-flex flex-wrap items-center gap-2">
+          <span>
+            {t("Disconnect {engine} before switching to {next}.", {
+              engine: otherEngine,
+              next: "qd",
+            })}
+          </span>
+          <Button size="xs" variant="soft" disabled={appBusy} onClick={onStop ?? onPower}>
+            {t("Disconnect")}
+          </Button>
+        </span>
+      ) : null;
+      const problemNote = qdProblem ? (
+        <span className="inline-flex flex-wrap items-center gap-2">
+          <span className="truncate text-(--rk-danger)">{qdProblem}</span>
+          <Button size="xs" variant="soft" loading={qdChecking} onClick={() => void onReloadQd()}>
+            {t("Try again")}
+          </Button>
+        </span>
+      ) : null;
+      const summary = qdFace ? (
+        <span className="inline-flex min-w-0 items-center gap-1.5">
+          <Zap className="size-3.5 shrink-0 text-(--rk-primary)" />
+          <span className="shrink-0 font-medium text-(--rk-fg-secondary)">{qdTitle}</span>
+          <span className="text-(--rk-fg-muted)">→</span>
+          <Badge size="sm" variant="soft" className="shrink-0">
+            {qdFace.role || "ingress"}
+          </Badge>
+          <span className="truncate font-medium text-(--rk-fg-primary)">
+            {hide(qdFace.name, hidden)}
+          </span>
+          {qdState?.allowExit && qdEgress && (
+            <>
+              <span className="text-(--rk-fg-muted)">→</span>
+              <Badge size="sm" variant="soft" tone="accent" className="shrink-0">
+                egress
+              </Badge>
+            </>
+          )}
+          {qdFace.latencyMs !== undefined && <NodeDelay node={qd.asNode(qdFace)} />}
+        </span>
+      ) : (
+        <span className="inline-flex min-w-0 items-center gap-1.5">
+          <Zap className="size-3.5 shrink-0 text-(--rk-primary)" />
+          <span className="truncate font-medium text-(--rk-fg-primary)">{qdTitle}</span>
+          {qdState && !qdState.imported && (
+            <span className="text-(--rk-fg-muted)">· {t("No sources")}</span>
+          )}
+        </span>
+      );
+      if (otherNote || problemNote || rightsNote) {
+        return (
+          <span className="inline-flex min-w-0 flex-wrap items-center gap-x-2.5 gap-y-1">
+            {(qdState !== null || !needsRights) && summary}
+            {otherNote}
+            {problemNote}
+            {rightsNote}
+          </span>
+        );
+      }
+      return summary;
+    }
+    if (otherEngine) {
+      return (
+        <span className="inline-flex flex-wrap items-center gap-2">
+          <span>
+            {t("Disconnect {engine} before switching to {next}.", {
+              engine: otherEngine,
+              next: status.coreInUse,
+            })}
+          </span>
+          <Button size="xs" variant="soft" disabled={appBusy} onClick={onStop ?? onPower}>
+            {t("Disconnect")}
+          </Button>
+        </span>
+      );
+    }
     if (!status.corePresent) {
       return <span>{t("core missing — download it in Settings")}</span>;
     }
@@ -364,39 +607,96 @@ export default function Connection({
           <PowerButton
             variant="tile"
             state={powerState}
-            disabled={appBusy && !powering}
+            disabled={powerDisabled}
             onClick={onPower}
-            aria-label={status.running ? t("Disconnect") : t("Connect")}
+            aria-label={canStopThis ? t("Disconnect") : t("Connect")}
             labels={{
               off: t("Connect"),
               on: t("Disconnect"),
-              pending: stopping ? t("Disconnecting…") : t("Connecting…"),
-              error: t("Connect"),
+              pending: stopping
+                ? t("Disconnecting…")
+                : qdMode && qdCheckingState
+                  ? t("Disconnect")
+                  : t("Connecting…"),
+              error: canStopThis ? t("Disconnect") : t("Connect"),
             }}
           />
         }
-        title={heroHeadline(status, powering, stopping)}
+        title={heroTitle}
         titleMeta={
-          status.running ? <Uptime started={status.started} fallback={t("just now")} /> : undefined
+          isThisRunning ? (
+            <Uptime started={status.started} fallback={t("just now")} />
+          ) : qdMode ? (
+            "QD"
+          ) : undefined
         }
         description={heroDescription}
         end={
-          <SegmentedControl
-            size="xs"
-            variant="soft"
-            aria-label={t("Capture")}
-            options={MODES.filter(available).map((item) => ({
-              value: item.value,
-              label: item.label,
-              hint: t(item.hint),
-            }))}
-            value={mode}
-            disabled={appBusy}
-            onValueChange={onMode}
-          />
+          qdMode ? (
+            <div className="flex flex-wrap items-center justify-end gap-1.5">
+              {qdState?.allowExit && (
+                <SegmentedControl
+                  size="xs"
+                  variant="soft"
+                  aria-label={t("Exit")}
+                  options={[
+                    { value: "entry" as const, label: "Ingress" },
+                    { value: "egress" as const, label: "+Egress" },
+                  ]}
+                  value={qdEgress ? "egress" : "entry"}
+                  disabled={!qdState || qdBusy}
+                  onValueChange={(value) => void flipQd({ egress: value === "egress" })}
+                />
+              )}
+              <SegmentedControl
+                size="xs"
+                variant="soft"
+                aria-label={t("Ads")}
+                options={[
+                  { value: "allow" as const, label: t("Don't block") },
+                  { value: "block" as const, label: "AdBlock" },
+                ]}
+                value={qdAdblock ? "block" : "allow"}
+                disabled={!qdState || qdBusy}
+                onValueChange={(value) => void flipQd({ adblock: value === "block" })}
+              />
+            </div>
+          ) : (
+            <SegmentedControl
+              size="xs"
+              variant="soft"
+              aria-label={t("Capture")}
+              options={MODES.filter(available).map((item) => ({
+                value: item.value,
+                label: item.label,
+                hint: t(item.hint),
+              }))}
+              value={mode}
+              disabled={appBusy}
+              onValueChange={onMode}
+            />
+          )
         }
         endMeta={
-          runningMode !== null && runningMode !== mode ? (
+          qdMode ? (
+            qdConnected ? (
+              <span className="inline-flex items-center gap-1.5">
+                {qdSpark.length > 1 && (
+                  <Sparkline
+                    data={qdSpark}
+                    width={44}
+                    height={14}
+                    tone="accent"
+                    fill={false}
+                    min={0}
+                  />
+                )}
+                <Text size="xs" mono tone="muted" className="um-num">
+                  ↓ {perSecond(qdCurrent.down)}
+                </Text>
+              </span>
+            ) : undefined
+          ) : runningMode !== null && runningMode !== mode ? (
             <Badge size="sm" variant="plain" tone="warning">
               {t("restart pending")}
             </Badge>
@@ -517,7 +817,7 @@ export default function Connection({
             <Tab value="groups" badge={groupsCount}>
               {t("Groups")}
             </Tab>
-            <Tab value="sources" badge={sources.length}>
+            <Tab value="sources" badge={sourcesCount}>
               {t("Sources")}
             </Tab>
           </TabList>
@@ -558,6 +858,12 @@ export default function Connection({
               }}
               onAdd={onAdd}
               onMessage={onMessage}
+              qdPresent={status.qdPresent}
+              qdStatus={qdStatus}
+              qdLabel={status.qdLabel}
+              onQdChanged={() => {
+                void onReloadQd();
+              }}
             />
           ) : subtab === "groups" ? (
             <GroupsView
@@ -566,6 +872,7 @@ export default function Connection({
               sources={sources}
               built={built}
               user={user}
+              hidden={hidden}
               rates={live.rates}
               selected={selected}
               icons={icons}
@@ -580,6 +887,13 @@ export default function Connection({
                 poll();
               }}
               onMessage={onMessage}
+              qdPresent={status.qdPresent}
+              qdSelected={qdMode}
+              qdConnected={qdConnected}
+              qdLabel={status.qdLabel}
+              qdState={qdState}
+              qdNodes={qdNodes}
+              onSelectQd={onSelectQd}
             />
           ) : (
             <>
@@ -594,11 +908,16 @@ export default function Connection({
                 hidden={hidden}
                 rates={live.rates}
                 selected={selected}
+                qdPresent={status.qdPresent}
+                qdSelected={qdMode}
+                qdLabel={status.qdLabel}
+                qdNodesCount={qdState?.nodes.total ?? qdNodes.length}
+                onSelectQd={onSelectQd}
                 onChoose={pick}
                 onEdit={setEditing}
                 onRename={setRenaming}
               />
-              {nodes.length === 0 && (
+              {nodes.length === 0 && !status.qdPresent && (
                 <div className="px-5 py-8">
                   <EmptyState
                     icon={<Server />}
