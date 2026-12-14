@@ -6,7 +6,7 @@
 //! Подменяем только недоступные для записи файлы побайтово идентичными копиями.
 //! При прерывании между заменами исходный WAL по-прежнему соответствует базе.
 
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -42,7 +42,7 @@ pub(super) fn repair_legacy_binary(dir: &Path, binary: &Path) -> Result<()> {
             return Ok(());
         }
         let mut magic = [0u8; 4];
-        let is_elf = File::open(dir)
+        let is_elf = fs::File::open(dir)
             .and_then(|mut file| file.read_exact(&mut magic))
             .is_ok()
             && &magic == b"\x7fELF";
@@ -133,9 +133,7 @@ fn migrate_db_via_sqlite(path: &Path) -> Result<()> {
                 .map_err(|e| AppError::io(e.to_string()))?;
         }
         if !is_writable(source) {
-            File::open(&copy)
-                .and_then(|f| f.sync_all())
-                .map_err(|e| AppError::io(e.to_string()))?;
+            sync_file(&copy).map_err(|e| AppError::io(e.to_string()))?;
             replacements.push((copy, source));
         }
     }
@@ -191,8 +189,7 @@ pub(super) fn snapshot_db(db_path: &Path) -> Result<DbSnapshot> {
     drop(conn);
 
     set_private_rw(&snapshot_path)?;
-    File::open(&snapshot_path)
-        .and_then(|f| f.sync_all())
+    sync_file(&snapshot_path)
         .map_err(|e| AppError::io(format!("Не удалось синхронизировать снимок базы qd: {e}")))?;
     let check = Connection::open(&snapshot_path)
         .map_err(|e| AppError::io(format!("Не удалось проверить снимок базы qd: {e}")))?;
@@ -224,7 +221,7 @@ pub(super) fn restore_db(snapshot: &DbSnapshot, db_path: &Path) -> Result<()> {
         ))
     })?;
     set_private_rw(&staged)?;
-    if let Err(e) = File::open(&staged).and_then(|f| f.sync_all()) {
+    if let Err(e) = sync_file(&staged) {
         let _ = fs::remove_file(&staged);
         return Err(AppError::io(format!(
             "Не удалось синхронизировать восстановление базы qd: {e}"
@@ -330,6 +327,12 @@ fn check_files(paths: &[&Path]) -> Result<()> {
 
 fn is_writable(path: &Path) -> bool {
     OpenOptions::new().write(true).open(path).is_ok()
+}
+
+/// Windows `FlushFileBuffers` (внутри `File::sync_all`) требует `GENERIC_WRITE`:
+/// открытый только на чтение `File::open` возвращает `Access is denied (os error 5)`.
+fn sync_file(path: &Path) -> io::Result<()> {
+    OpenOptions::new().write(true).open(path)?.sync_all()
 }
 
 fn all_existing_writable(paths: &[&Path]) -> Result<bool> {
