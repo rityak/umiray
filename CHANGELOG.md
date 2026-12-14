@@ -3,7 +3,7 @@
 The version comes from `package.json`, is mirrored in `Cargo.toml`, and appears in
 the subscription User-Agent as `umiray/<version>`.
 
-## 1.13.4
+## 1.13.5
 
 ### New
 
@@ -13,18 +13,18 @@ the subscription User-Agent as `umiray/<version>`.
 
 ### Fixes
 
-- Validate full `qd://` URIs (userinfo percent-escapes, host, IPv6, port, path, `k`, `alt`, fragment) before downloading, holding, importing, or replacing a subscription, and take a WAL-consistent SQLite snapshot of `client.db` via `VACUUM INTO` before `reset(true)` so failed replacements restore the previous subscription, settings, and rules intact.
+- Validate full `qd://` URIs (userinfo percent-escapes, host, IPv6, port, path, `k`, `alt`, fragment) before downloading, holding, importing, or replacing a subscription, and take a WAL-consistent SQLite snapshot of `client.db` via `VACUUM INTO` before `reset(true)` so failed replacements restore the previous subscription, settings, and rules intact (opening snapshot handles with write access for Windows `FlushFileBuffers`).
 - Align `.qdr` pre-validation with qd (`CleanDomain` dot check, strict per-section roles forbidding empty roles on processes/domains, raw base64url, 1 MiB deflate limit, pre-read 512 KiB size cap) and persist validated `.qdr` backups in `umiray.db` bound to the subscription fingerprint with post-restore GET verification and privacy-aware structured diffs.
 - Serialize qd routing mutations, imports, restores, and GET refreshes in both the UI and Rust (`routing_lock`), preventing stale section writes while post-import/post-restore GET is pending and locking editing read-only until reloaded on sync failure.
 - Separate qd tunnel failures (`state.failed`), client update errors, initial unreachable checks (`lastRefresh=0`), ambiguous errors, and confirmed provider refusals; keep read/poll/import paths from killing external qd clients.
 - Mask both current and pending subscription labels dynamically in private mode across pending-conflict banners, dialogs, and logs, and preserve qd binary/database access when import state confirmation returns unknown (`None`) with a check-status action.
 
 Install from this release's assets:
-- Windows x64: `umiray_1.13.4_x64-setup.exe`
-- Debian, Ubuntu: `umiray_1.13.4_amd64.deb` (`sudo apt install ./umiray_1.13.4_amd64.deb`)
-- Fedora: `umiray-1.13.4-1.x86_64.rpm` (`sudo dnf install ./umiray-1.13.4-1.x86_64.rpm`)
-- Arch: `umiray-bin-1.13.4-1-x86_64.pkg.tar.zst` (`sudo pacman -U ./umiray-bin-1.13.4-1-x86_64.pkg.tar.zst`)
-- macOS (Apple Silicon): `umiray_1.13.4_aarch64.dmg`
+- Windows x64: `umiray_1.13.5_x64-setup.exe`
+- Debian, Ubuntu: `umiray_1.13.5_amd64.deb` (`sudo apt install ./umiray_1.13.5_amd64.deb`)
+- Fedora: `umiray-1.13.5-1.x86_64.rpm` (`sudo dnf install ./umiray-1.13.5-1.x86_64.rpm`)
+- Arch: `umiray-bin-1.13.5-1-x86_64.pkg.tar.zst` (`sudo pacman -U ./umiray-bin-1.13.5-1-x86_64.pkg.tar.zst`)
+- macOS (Apple Silicon): `umiray_1.13.5_aarch64.dmg`
 
 Existing installations update from within the client.
 
