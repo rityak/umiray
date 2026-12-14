@@ -23,6 +23,7 @@ pub enum Feature {
     /// Запрет выхода мимо туннеля (D-073).
     KillSwitch,
     /// Постоянный Kill Switch для qd (Linux: TUN `qd0` + `SO_MARK` в nftables).
+    #[cfg(target_os = "linux")]
     QdKillSwitch,
     /// Замер задержки ICMP-эхом и запасной ICMP (D-069).
     IcmpPing,
