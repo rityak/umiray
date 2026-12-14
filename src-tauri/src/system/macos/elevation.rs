@@ -72,6 +72,19 @@ impl Elevation {
         false
     }
 
+    pub fn sweep_own_qd(_own_binary: &Path) {}
+
+    pub fn detect_external_qd(
+        _own_binary: &Path,
+        _own_pid: Option<u32>,
+    ) -> Option<crate::system::process::ExternalQd> {
+        None
+    }
+
+    pub fn stop_external_qd(_own_binary: &Path, _own_pid: Option<u32>) -> Result<bool> {
+        Ok(false)
+    }
+
     pub fn refused(status: std::process::ExitStatus) -> Option<String> {
         (status.code() == Some(126)).then(|| "Запрос прав отклонён — TUN не поднят.".to_string())
     }
@@ -149,8 +162,7 @@ end run"#,
     }
 
     pub fn qd_already_running_hint() -> String {
-        "На компьютере уже запущен другой клиент QuickDive — закройте его перед подключением."
-            .into()
+        "На компьютере уже запущен другой клиент qd — закройте его перед подключением.".into()
     }
 
     pub fn autoconnect_delay() -> Option<std::time::Duration> {

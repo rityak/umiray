@@ -23,7 +23,7 @@ type Props = {
   rates: Record<string, NodeSpeed>;
   /// The marked row: DIRECT, AUTO, group or node (D-166).
   selected: string | null;
-  /// Быстрый чип группы QuickDive (qd): виден только при установленном ядре qd.
+  /// Быстрый чип группы qd: виден только при установленном ядре qd.
   qdPresent?: boolean;
   qdSelected?: boolean;
   qdLabel?: string | null;

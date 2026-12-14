@@ -8,6 +8,8 @@
 # Сверено 02.10.2026 с itdoginfo/allow-domains (Categories/geoblock).
 title: Закрытое для России
 title_en: Geo-blocked for Russia
+description: Notion, Canva, JetBrains, Adobe, Netflix, Spotify и другие
+description_en: Notion, Canva, JetBrains, Adobe, Netflix, Spotify & more
 rules:
   # Работа и документы
   - DOMAIN-SUFFIX,notion.so,AUTO

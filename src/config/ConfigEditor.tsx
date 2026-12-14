@@ -39,6 +39,7 @@ type Props = {
   /// A document the engine renders itself — a form over its own API, no file behind it
   /// (D-154). It gets the section bar's start and nothing else: no reading, no code view.
   own?: { id: string; render: (start: React.ReactNode) => React.ReactNode };
+  initialView?: View;
 };
 
 /// Значок документа. Список закрытый: документов в «Настройках» ровно два (D-117),
@@ -94,11 +95,13 @@ export default function ConfigEditor({
   onMessage,
   client,
   own,
+  initialView = "visual",
 }: Props) {
   const [docId, setDocId] = useState(
     () =>
       (processRule ? section.docs.find((item) => item.applied) : undefined)?.id ??
-      section.docs[0].id,
+      section.docs[0]?.id ??
+      "",
   );
   /// Вид — один на раздел, а не на документ (решение пользователя): переключатель стоит
   /// на своём месте в полосе и означает «как смотреть этот раздел», а не «как смотреть
@@ -107,11 +110,11 @@ export default function ConfigEditor({
   /// Умолчание — форма, во всех разделах (D-086). Прежнее «раздел открывается
   /// кодом» держалось на том, что формы у него не было вовсе; теперь она есть у обоих
   /// его документов, и код стал вторым способом смотреть на то же самое.
-  const [view, setView] = useState<View>("visual");
+  const [view, setView] = useState<View>(initialView);
   const [rendering, setRendering] = useState(false);
 
   const doc = section.docs.find((item) => item.id === docId) ?? section.docs[0];
-  const draft = drafts[doc.id];
+  const draft = doc ? drafts[doc.id] : undefined;
   const dirty = isDirty(draft);
   /// Правит ли форма этого документа черновик, а не диск (D-074). У «Групп»
   /// и «Маршрутизации» — черновик, у «Ядра» и «Клиента» — диск (D-052), поэтому кнопок
@@ -127,12 +130,12 @@ export default function ConfigEditor({
   /// поверх него откатывало бы их обратно — то есть окно тихо отменяло бы собственный
   /// переключатель.
   const reload = useCallback(() => {
-    if (doc.id === own?.id) return;
+    if (!doc || doc.id === own?.id) return;
     api.configRead(doc.id).then(
       (text) => onDisk(doc.id, text),
       (e) => onMessage(failure(e)),
     );
-  }, [doc.id, own?.id, onDisk, onMessage]);
+  }, [doc, own?.id, onDisk, onMessage]);
 
   useEffect(reload, [reload]);
 
@@ -142,10 +145,13 @@ export default function ConfigEditor({
   useEffect(() => {
     setDocId(
       (processRule ? section.docs.find((item) => item.applied) : undefined)?.id ??
-        section.docs[0].id,
+        section.docs[0]?.id ??
+        "",
     );
-    setView("visual");
-  }, [section.id]);
+    setView(initialView);
+  }, [section.id, initialView]);
+
+  if (!doc) return null;
 
   const save = async () => {
     if (draft === undefined) return;

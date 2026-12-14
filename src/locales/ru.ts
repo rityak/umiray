@@ -51,10 +51,22 @@ const ru: Record<string, Entry> = {
   "Load rules from .qdr file?": "Загрузить правила из файла .qdr?",
   "This replaces the current MATCH exit, application rules, domain rules and service bundle assignments.":
     "Файл заменит выход MATCH, правила приложений и доменов, а также назначения наборов сервисов.",
-  "Read-only": "Только чтение",
   "Domain routing is inactive on this platform.":
     "На этой платформе маршрутизация по доменам не действует.",
   "No domain rules yet.": "Доменных правил пока нет.",
+  "Enter a valid domain (not an IP address or CIDR), e.g. example.com":
+    "Введите корректный домен (не IP-адрес и не CIDR), например example.com",
+  "A rule for this domain already exists.": "Правило для этого домена уже добавлено.",
+  "Covers the domain and all its subdomains. Depends on observed DNS; explicit application rules take priority over domains and service bundles.":
+    "Охватывает домен и все его поддомены. Зависит от наблюдаемого DNS; явное правило приложения имеет приоритет над доменами и наборами сервисов.",
+  "Domain rule": "Правило для домена",
+  Cores: "Ядра",
+  "System qd-client.service is running": "Запущена системная служба qd-client.service",
+  "Another qd client is running": "Запущен другой клиент qd",
+  "Close it to avoid conflicts with umiray's VPN tunnel and qd mode.":
+    "Закройте его, чтобы избежать конфликтов с VPN-туннелем и режимом qd в umiray.",
+  "Close qd": "Закрыть qd",
+  "External qd client closed.": "Сторонний клиент qd закрыт.",
   "Managed by the subscription in this qd version (read-only).":
     "В этой версии QD скорость задаёт подписка.",
   "Disconnect qd first \u2014 a running core cannot be replaced.":
@@ -967,7 +979,7 @@ const ru: Record<string, Entry> = {
   "Restart as administrator": "Перезапустить от администратора",
   "{engine} is running now": "Сейчас работает {engine}",
   "Adding the qd link…": "Добавляю ссылку qd…",
-  "qd link added": "Ссылка qd добавлена",
+  "qd link saved; checking subscription…": "Ссылка qd сохранена; проверяю подписку…",
   "qd takes the link once the client runs as administrator.":
     "qd примет ссылку, когда клиент запустится от администратора.",
   "qd link": "ссылка qd",
@@ -1056,10 +1068,8 @@ const ru: Record<string, Entry> = {
   "What Recommended does": "Что сделает «Рекомендованная»",
   "Writes the recommended core config, one for Proxy, System and TUN.":
     "Запишет рекомендованный конфиг ядра, один на Proxy, System и TUN.",
-  "Ads and trackers won't load in browsers or apps. DNS and routing rules take care of it.":
-    "Реклама и трекеры не будут грузиться ни в браузере, ни в программах — об этом позаботятся DNS и правила маршрута.",
-  "Ads are blocked": "Реклама блокируется",
-  "Ad blocking is off": "Блокировка рекламы выключена",
+  "Ads and trackers won't load in browsers or apps via filtering DNS.":
+    "Реклама и трекеры не будут грузиться ни в браузере, ни в программах — за счёт фильтрующего DNS.",
   "Fine-tuning": "Тонкости",
   "These usually help but sometimes get in the way. Change them later in Mihomo Settings.":
     "Обычно помогают, но иногда мешают. Поменять их можно потом в «Настройках mihomo».",
@@ -1290,23 +1300,102 @@ const ru: Record<string, Entry> = {
   "QD mode": "Режим QD",
   "Routing engine": "Ядро маршрутизации",
   "Service bundles": "Наборы сервисов",
+  Off: "Выкл",
+  "Hide «{name}» rules": "Скрыть правила «{name}»",
+  "Show «{name}» rules": "Показать правила «{name}»",
   Applications: "Приложения",
   Default: "По умолчанию",
   Direct: "Напрямую",
   "Tunnel (ingress)": "Туннель (ingress)",
   "No exit node in this subscription": "В этой подписке нет выходного узла (egress)",
   "apps without a rule and system traffic": "приложения без правила и системный трафик",
-  "QuickDive subscription": "Подписка QuickDive",
+  "qd subscription": "Подписка qd",
   "Ingress + Egress": "Ingress + Egress",
   "Ingress only": "Только Ingress",
-  "Connect QuickDive to see live traffic and active path.":
-    "Подключите QuickDive, чтобы видеть скорость и активный маршрут.",
+  "Connect qd to see live traffic and active path.":
+    "Подключите qd, чтобы видеть скорость и активный маршрут.",
   "Speed over the last minute": "Скорость за последнюю минуту",
   "Active path": "Активный маршрут",
   unreachable: "недоступен",
   Total: "Всего",
   Details: "Подробности",
   Hide: "Скрыть",
+  "Keeping current qd subscription": "Оставлена текущая подписка qd",
+  "Use current subscription": "Оставить текущую подписку",
+  "Replace existing qd subscription?": "Заменить текущую подписку qd?",
+  "This resets the current qd subscription, its settings and routing rules, and imports the new link.":
+    "Текущая подписка qd, её настройки и правила маршрутизации будут сброшены, после чего импортируется новая ссылка.",
+  "Replace subscription": "Заменить подписку",
+  "qd link saved — connect via qd?": "Ссылка qd добавлена — подключиться через qd?",
+  "Connect via qd": "Подключиться через qd",
+  "Provider rejected subscription": "Провайдер отклонил подписку",
+  "Verifying subscription…": "Проверка подписки…",
+  "Entry nodes unreachable": "Входные узлы недоступны",
+  "Failed to load qd nodes": "Не удалось загрузить узлы qd",
+  "Import failed after modifying part of the routing rules. Review changes below.":
+    "Импорт завершился с ошибкой после изменения части правил маршрутизации. Проверьте отличия ниже.",
+  "Previous routing rules restored": "Прежние правила маршрутизации восстановлены",
+  "Failed to load routing": "Не удалось загрузить маршрутизацию",
+  "Loading routing…": "Загрузка маршрутизации…",
+  "Reading rules from qd.": "Чтение правил из qd.",
+  "Failed to refresh routing": "Не удалось обновить маршрутизацию",
+  "Routing rules were partially changed during the last .qdr import":
+    "Правила маршрутизации были частично изменены при последнем импорте .qdr",
+  "Restore previous rules": "Восстановить прежние правила",
+  "Some routing changes apply after reconnecting qd":
+    "Часть изменений маршрутизации вступит в силу после переподключения qd",
+  "No application rules yet.": "Правил для приложений пока нет.",
+  "Will be saved as: {domain}": "Будет сохранено как: {domain}",
+  "Checking qd status…": "Проверка состояния qd…",
+  "Another qd client is already running.": "На компьютере уже запущен другой клиент qd.",
+  "Failed to read qd status": "Не удалось прочитать состояние qd",
+  Rejected: "Отклонена",
+  Checking: "Проверка",
+  Unreachable: "Недоступна",
+  "Importing qd link…": "Импорт ссылки qd…",
+  "Failed to refresh running processes": "Не удалось обновить список процессов",
+  "Failed to load running processes": "Не удалось загрузить список процессов",
+  "Loading running processes…": "Загрузка списка процессов…",
+  "Couldn't confirm whether qd saved the link. Check status without resending it.":
+    "Не удалось подтвердить, сохранил ли qd ссылку. Проверьте состояние без повторной отправки.",
+  "Couldn't confirm whether qd saved the link. Check status before retrying.":
+    "Не удалось подтвердить, сохранил ли qd ссылку. Сначала проверьте состояние.",
+  "Check status": "Проверить статус",
+  "Subscription status could not be confirmed": "Статус подписки не подтверждён",
+  "Check again": "Проверить снова",
+  "Tunnel error": "Сбой туннеля",
+  "Tunnel disconnected — subscription is active": "Туннель отключён — подписка активна",
+  "Routing rules could not be synced — editing is paused until reloaded":
+    "Не удалось сверить правила маршрутизации — редактирование приостановлено до обновления",
+  "Dismiss backup": "Скрыть копию",
+  "qd already uses «{current}». Keep it or replace with «{incoming}»?":
+    "В qd уже используется «{current}». Оставить её или заменить на «{incoming}»?",
+  "qd already uses «{current}». Keep it or replace with the new link?":
+    "В qd уже используется «{current}». Оставить её или заменить новой ссылкой?",
+  "qd already has a subscription. Keep it or replace with «{incoming}»?":
+    "В qd уже есть подписка. Оставить её или заменить на «{incoming}»?",
+  "qd already has a subscription. Keep it or replace with the new link?":
+    "В qd уже есть подписка. Оставить её или заменить новой ссылкой?",
+  "Pending qd link was rejected: {detail}": "Отложенная ссылка qd отклонена: {detail}",
+  "Pending qd link was rejected.": "Отложенная ссылка qd отклонена.",
+  "Pending qd link was not applied: {detail}": "Отложенная ссылка qd не применена: {detail}",
+  "Pending qd link was not applied.": "Отложенная ссылка qd не применена.",
+  "This resets «{current}», its settings and routing rules, and imports «{incoming}».":
+    "Это сбросит «{current}», её настройки и правила маршрутизации, и импортирует «{incoming}».",
+  "This resets «{current}», its settings and routing rules, and imports the new link.":
+    "Это сбросит «{current}», её настройки и правила маршрутизации, и импортирует новую ссылку.",
+  "This resets the current qd subscription, its settings and routing rules, and imports «{incoming}».":
+    "Это сбросит текущую подписку qd, её настройки и правила маршрутизации, и импортирует «{incoming}».",
+  "MATCH: {before} → {after}": "MATCH: {before} → {after}",
+  "Application {target}: added ({role})": "Приложение {target}: добавлено ({role})",
+  "Application {target}: removed ({role})": "Приложение {target}: удалено ({role})",
+  "Application {target}: {before} → {after}": "Приложение {target}: {before} → {after}",
+  "Domain {domain}: added ({role})": "Домен {domain}: добавлен ({role})",
+  "Domain {domain}: removed ({role})": "Домен {domain}: удалён ({role})",
+  "Domain {domain}: {before} → {after}": "Домен {domain}: {before} → {after}",
+  "Bundle {id}: {before} → {after}": "Набор {id}: {before} → {after}",
+  "Could not re-read routing rules after import failed — review current rules or restore backup.":
+    "Не удалось перечитать правила после ошибки импорта — проверьте маршруты или восстановите копию.",
 };
 
 export default ru;

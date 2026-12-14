@@ -9,7 +9,7 @@ use serde::Serialize;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Feature {
-    /// Второе ядро qd (QuickDive): Windows (WinDivert) и Linux amd64 (TUN + nftables).
+    /// Второе ядро qd (QuicDiver): Windows (WinDivert) и Linux amd64 (TUN + nftables).
     Qd,
     /// Форк ядра miray выпускается только для Windows и Linux.
     MirayCore,

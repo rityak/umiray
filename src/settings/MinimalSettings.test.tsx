@@ -117,6 +117,9 @@ test("MinimalSettings shows honest Kill Switch state for QD, blocks active QD up
     );
   });
 
+  expect(host.textContent).toContain("Cores");
+  expect(host.textContent).toContain("Protection");
+  expect(host.textContent).not.toContain("QuickDive");
   expect(host.textContent).toContain(
     "Kill Switch blocks traffic during switches between cores, but cannot stay active while QD runs on Windows (WinDivert).",
   );

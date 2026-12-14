@@ -244,6 +244,7 @@ impl Helper {
                     }
                     [command, binary, state_path] if command == "qd" => run_qd(binary, state_path),
                     [command, binary] if command == "qd-sweep" => sweep_qd(binary),
+                    [command] if command == "qd-stop-external" => stop_external_qd_only(),
                     [command, action, device, mark]
                         if command == "killswitch" && action == "apply" =>
                     {

@@ -79,7 +79,7 @@ pub(super) fn run_qd(binary: &str, state_path: &str) -> std::result::Result<(), 
     }
 
     // При подключении перехватываем управление: гасим активную службу qd-client.service,
-    // сторонние процессы QuickDive на /run/qd-client.lock и осиротевший доверенный qd этого uid.
+    // сторонние процессы qd на /run/qd-client.lock и осиротевший доверенный qd этого uid.
     takeover_external_qd(uid);
 
     let mut child = cmd.spawn().map_err(|e| format!("qd не запустился: {e}"))?;
@@ -128,8 +128,20 @@ const STANDALONE_QD_STATE: &str = "/var/lib/qd-client/client.db";
 
 /// Перед запуском туннеля перехватываем управление: останавливаем системную службу
 /// `qd-client.service` (чтобы `Restart=on-failure` не поднял её вновь), сторонние процессы
-/// QuickDive на системной блокировке и собственный осиротевший процесс этого пользователя.
+/// qd на системной блокировке и собственный осиротевший процесс этого пользователя.
 fn takeover_external_qd(uid: u32) {
+    if let Err(why) = stop_qd_processes(Some(uid)) {
+        eprintln!("предупреждение: {why}");
+    }
+}
+
+/// Остановить только сторонний (нативный) клиент qd и службу `qd-client.service`,
+/// не трогая собственный встроенный процесс `-embedded` этого клиента.
+pub(super) fn stop_external_qd_only() -> std::result::Result<(), String> {
+    stop_qd_processes(None)
+}
+
+fn stop_qd_processes(include_own_uid: Option<u32>) -> std::result::Result<(), String> {
     stop_qd_service();
 
     let trusted = trusted_qd_binary_path();
@@ -141,7 +153,7 @@ fn takeover_external_qd(uid: u32) {
         .map(|meta| (meta.dev(), meta.ino()));
 
     let Ok(entries) = std::fs::read_dir("/proc") else {
-        return;
+        return Ok(());
     };
     let me = std::process::id();
     let mut victims = Vec::new();
@@ -170,14 +182,20 @@ fn takeover_external_qd(uid: u32) {
         let canon_exe = std::fs::canonicalize(&clean_exe).ok();
         let cmdline = std::fs::read(proc_dir.join("cmdline")).unwrap_or_default();
 
-        let is_own_trusted = (clean_exe == canon_trusted
-            || canon_exe.as_ref() == Some(&canon_trusted))
-            && cmdline_targets_user_state(&cmdline, uid);
-        let is_external_qd = is_qd_exe_path(&clean_exe)
-            && (clean_exe == canon_standalone
-                || canon_exe.as_ref() == Some(&canon_standalone)
-                || cmdline_targets_standalone_state(&cmdline)
-                || proc_holds_qd_lock(&proc_dir, lock_id));
+        let is_own_trusted = include_own_uid.is_some_and(|uid| {
+            (clean_exe == canon_trusted || canon_exe.as_ref() == Some(&canon_trusted))
+                && cmdline_targets_user_state(&cmdline, uid)
+        });
+        let has_embedded = cmdline
+            .split(|&byte| byte == 0)
+            .any(|arg| arg == b"-embedded");
+        let is_external_qd = crate::system::process::ProcessTable::is_external_qd_cmdline(&cmdline)
+            || (is_qd_exe_path(&clean_exe)
+                && !has_embedded
+                && (clean_exe == canon_standalone
+                    || canon_exe.as_ref() == Some(&canon_standalone)
+                    || cmdline_targets_standalone_state(&cmdline)
+                    || proc_holds_qd_lock(&proc_dir, lock_id)));
 
         if !is_own_trusted && !is_external_qd {
             continue;
@@ -189,9 +207,7 @@ fn takeover_external_qd(uid: u32) {
             victims.push(handle);
         }
     }
-    if let Err(why) = terminate_pidfds(victims, Duration::from_secs(4)) {
-        eprintln!("предупреждение: {why}");
-    }
+    terminate_pidfds(victims, Duration::from_secs(4))
 }
 
 fn stop_qd_service() {

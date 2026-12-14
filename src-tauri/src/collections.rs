@@ -34,16 +34,41 @@ const DNS_SHIPPED: &str = include_str!("../../collections/dns.yaml");
 const LISTS_SHIPPED: &str = include_str!("../../collections/lists.yaml");
 
 /// Наборы правил — та же раздача, только папкой. Пара «идентификатор, содержимое».
-const RULES_SHIPPED: [(&str, &str); 4] = [
+/// Адаптированы из каталога QD (v2fly/domain-list-community, ipverse/asn-ip, Telegram CIDR)
+/// под возможности mihomo/miray (`DOMAIN-REGEX`, `IP-CIDR`/`IP-CIDR6`, `GEOIP`).
+const RULES_SHIPPED: [(&str, &str); 12] = [
     (
         "direct-ru",
         include_str!("../../collections/rules/direct-ru.yaml"),
     ),
-    (
-        "block-ads",
-        include_str!("../../collections/rules/block-ads.yaml"),
-    ),
     ("ai", include_str!("../../collections/rules/ai.yaml")),
+    (
+        "streaming",
+        include_str!("../../collections/rules/streaming.yaml"),
+    ),
+    (
+        "social",
+        include_str!("../../collections/rules/social.yaml"),
+    ),
+    (
+        "messengers",
+        include_str!("../../collections/rules/messengers.yaml"),
+    ),
+    ("games", include_str!("../../collections/rules/games.yaml")),
+    ("work", include_str!("../../collections/rules/work.yaml")),
+    ("dev", include_str!("../../collections/rules/dev.yaml")),
+    (
+        "shopping",
+        include_str!("../../collections/rules/shopping.yaml"),
+    ),
+    (
+        "travel",
+        include_str!("../../collections/rules/travel.yaml"),
+    ),
+    (
+        "finance",
+        include_str!("../../collections/rules/finance.yaml"),
+    ),
     (
         "geoblock",
         include_str!("../../collections/rules/geoblock.yaml"),
@@ -57,6 +82,9 @@ const RULES_FIRST: [&str; 2] = ["direct-ru", "block-ads"];
 /// Какие поставляемые наборы эта база уже получала — строкой в той же таблице: отметка
 /// про коллекцию и едет вместе с ней.
 const OFFERED: &str = "rules-offered";
+/// Одноразовая синхронизация перенесённых наборов QD (убрать старый `block-ads`,
+/// обновить нетронутые `ai`/`direct-ru`/`geoblock` до расширенных версий).
+const QD_RULES_SYNCED: &str = "rules-qd-v1";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -150,6 +178,7 @@ impl Collections {
             for (id, shipped) in RULES_SHIPPED {
                 batch.put(Table::Collections, RULES, id, shipped)?;
             }
+            batch.put(Table::Collections, QD_RULES_SYNCED, "", "1")?;
             Ok(())
         })
     }
@@ -161,15 +190,18 @@ impl Collections {
         let given = Db::get(Table::Collections, OFFERED, "")?;
         let present: Vec<String> = Self::folder(RULES).into_iter().map(|(id, _)| id).collect();
         let (missing, marker) = offered(given.as_deref(), &present);
-        if given.as_deref() == Some(marker.as_str()) {
-            return Ok(());
+        if given.as_deref() != Some(marker.as_str()) {
+            Db::batch(|batch| {
+                for (id, shipped) in &missing {
+                    batch.put(Table::Collections, RULES, id, shipped)?;
+                }
+                batch.put(Table::Collections, OFFERED, "", &marker)
+            })?;
         }
-        Db::batch(|batch| {
-            for (id, shipped) in &missing {
-                batch.put(Table::Collections, RULES, id, shipped)?;
-            }
-            batch.put(Table::Collections, OFFERED, "", &marker)
-        })
+        if Db::get(Table::Collections, QD_RULES_SYNCED, "")?.is_none() {
+            sync_shipped_rules_v1()?;
+        }
+        Ok(())
     }
 
     /// Доучить коллекции, перенесённые с файлов (D-170), тому, что новые получают образцом:
@@ -268,6 +300,60 @@ fn offered(given: Option<&str>, present: &[String]) -> (Vec<(&'static str, &'sta
 ",
         ),
     )
+}
+
+/// Одноразовая миграция старой поставки наборов правил (правки пользователя не затираются, D-100):
+/// - убирает нетронутый старый `block-ads` (1 строка `GEOSITE,category-ads-all,REJECT`);
+/// - обновляет нетронутые `ai`, `direct-ru`, `geoblock` без поля `description:` до расширенных
+///   версий с наборами QD, `GEOIP,RU,DIRECT,no-resolve` и описанием сервисов.
+fn sync_shipped_rules_v1() -> Result<()> {
+    let old_ads = Db::get(Table::Collections, RULES, "block-ads")?;
+    let drop_ads = old_ads.as_deref().is_some_and(is_untouched_legacy_ads);
+    let mut updates: Vec<(&'static str, &'static str)> = Vec::new();
+    for id in ["direct-ru", "ai", "geoblock"] {
+        let Some((_, shipped)) = RULES_SHIPPED.iter().find(|(sid, _)| *sid == id) else {
+            continue;
+        };
+        let Some(existing) = Db::get(Table::Collections, RULES, id)? else {
+            continue;
+        };
+        if is_untouched_legacy_set(&existing, shipped) {
+            updates.push((id, *shipped));
+        }
+    }
+    Db::batch(|batch| {
+        if drop_ads {
+            batch.remove(Table::Collections, RULES, "block-ads")?;
+        }
+        for (id, shipped) in &updates {
+            batch.put(Table::Collections, RULES, id, shipped)?;
+        }
+        batch.put(Table::Collections, QD_RULES_SYNCED, "", "1")
+    })
+}
+
+fn is_untouched_legacy_ads(text: &str) -> bool {
+    let Ok(map) = crate::yaml::Yaml::top_mapping(text) else {
+        return false;
+    };
+    let Some(rules) = map
+        .get(serde_yaml::Value::from("rules"))
+        .and_then(serde_yaml::Value::as_sequence)
+    else {
+        return false;
+    };
+    rules.len() == 1 && rules[0].as_str() == Some("GEOSITE,category-ads-all,REJECT")
+}
+
+fn is_untouched_legacy_set(existing: &str, shipped: &str) -> bool {
+    let (Ok(cur), Ok(sample)) = (
+        crate::yaml::Yaml::top_mapping(existing),
+        crate::yaml::Yaml::top_mapping(shipped),
+    ) else {
+        return false;
+    };
+    !cur.contains_key(serde_yaml::Value::from("description"))
+        && cur.get(serde_yaml::Value::from("title")) == sample.get(serde_yaml::Value::from("title"))
 }
 
 fn translated_title(text: &str, shipped: &str) -> Option<String> {
@@ -369,6 +455,14 @@ mod tests {
                 value.get("title_en").is_some(),
                 "{id}: нет английского заголовка"
             );
+            assert!(
+                value.get("description").is_some(),
+                "{id}: нет описания сервисов"
+            );
+            assert!(
+                value.get("description_en").is_some(),
+                "{id}: нет английского описания сервисов"
+            );
             assert!(value.get("rules").is_some(), "{id}: нет правил");
         }
     }
@@ -384,14 +478,25 @@ mod tests {
 
         // Установка до этой отметки: block-ads человек удалил, новых наборов ещё нет.
         let (missing, marker) = offered(None, &have(&["direct-ru"]));
-        assert_eq!(ids(&missing), ["ai", "geoblock"]);
         assert_eq!(
-            marker,
-            "direct-ru
-block-ads
-ai
-geoblock"
+            ids(&missing),
+            [
+                "ai",
+                "streaming",
+                "social",
+                "messengers",
+                "games",
+                "work",
+                "dev",
+                "shopping",
+                "travel",
+                "finance",
+                "geoblock"
+            ]
         );
+        assert!(marker.lines().any(|line| line == "direct-ru"));
+        assert!(marker.lines().any(|line| line == "block-ads"));
+        assert!(marker.lines().any(|line| line == "streaming"));
 
         // Следующий запуск: ai человек тоже удалил — не возвращается.
         let (missing, again) = offered(Some(&marker), &have(&["direct-ru", "geoblock"]));
@@ -399,7 +504,8 @@ geoblock"
         assert_eq!(again, marker);
 
         // Чистая установка: `seed` положил всё — только отметка.
-        let (missing, _) = offered(None, &have(&["ai", "block-ads", "direct-ru", "geoblock"]));
+        let all_shipped: Vec<String> = RULES_SHIPPED.iter().map(|(id, _)| id.to_string()).collect();
+        let (missing, _) = offered(None, &all_shipped);
         assert!(missing.is_empty());
     }
 
@@ -427,15 +533,25 @@ geoblock"
     #[test]
     fn adding_a_translation_preserves_user_rules_and_names() {
         let shipped = RULES_SHIPPED[1].1;
-        let old = "# my comment\ntitle: Блокировка рекламы\nrules: [MATCH,DIRECT]\n";
+        let old = "# my comment\ntitle: Нейросети\nrules: [MATCH,DIRECT]\n";
         let updated = translated_title(old, shipped).unwrap();
         assert!(
             updated.starts_with(old),
             "содержимое и комментарии не переписываются"
         );
-        assert!(updated.contains("title_en: Ad blocking"));
+        assert!(updated.contains("title_en: AI services"));
         assert!(translated_title(&updated, shipped).is_none());
         assert!(translated_title("title: Mine\nrules: [MATCH,DIRECT]", shipped).is_none());
         assert!(translated_title("%%%", shipped).is_none());
+    }
+
+    #[test]
+    fn untouched_legacy_ads_detection_spares_custom_rules() {
+        assert!(is_untouched_legacy_ads(
+            "title: Блокировка рекламы\nrules:\n  - GEOSITE,category-ads-all,REJECT\n"
+        ));
+        assert!(!is_untouched_legacy_ads(
+            "title: Блокировка рекламы\nrules:\n  - GEOSITE,category-ads-all,REJECT\n  - DOMAIN-SUFFIX,ads.example,REJECT\n"
+        ));
     }
 }

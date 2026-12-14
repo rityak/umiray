@@ -156,6 +156,8 @@ on({
       api.sourcesList(),
       api.coreStatus(),
     ]);
-    if (!settings.setup && sources.length === 0 && !status.qdPresent) boot.setup();
+    if (!settings.setup && sources.length === 0 && (!status.qdPresent || status.qdPending)) {
+      boot.setup();
+    }
   },
 });

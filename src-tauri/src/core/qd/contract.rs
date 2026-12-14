@@ -59,6 +59,15 @@ pub fn classify_call(method: &str, path: &str, body: Option<Value>) -> Result<Qd
         ("GET", "/client/api/routing/processes") => {
             ensure_empty_body(body).map(|()| QdRoute::Get("/client/api/routing/processes"))
         }
+        ("GET", "/client/api/notifications") => {
+            ensure_empty_body(body).map(|()| QdRoute::Get("/client/api/notifications"))
+        }
+        ("POST", "/client/api/notifications/read") => {
+            ensure_empty_body(body).map(|()| QdRoute::Post {
+                path: "/client/api/notifications/read",
+                body: None,
+            })
+        }
         ("POST", "/client/api/toggle") => checked_patch(body, path).map(|body| QdRoute::Post {
             path: "/client/api/toggle",
             body: Some(body),
@@ -143,9 +152,12 @@ fn require_object(body: Option<Value>, path: &str) -> Result<Value> {
     }
 }
 
-/// Независимая проверка ссылки `qd://` до обращения к qd (совпадает с `clientstate.ParseLink`
-/// в qd v0.4.5-alpha): схема `qd://` (без учёта регистра, приводится к строчной), непустой ключ
-/// до `@`, непустой хост и корректный порт `1..=65535` (если указан).
+/// Независимая проверка ссылки `qd://` до обращения к qd (совпадает с Go `net/url.Parse`,
+/// `clientstate.ParseLink` и `adoptNetworkKey` в qd v0.4.5-alpha): схема `qd://` (без учёта
+/// регистра, приводится к строчной), валидный userinfo (символы RFC/Go `validUserinfo`,
+/// корректное `%XX`-кодирование без двойного декодирования, непустой ключ до `@`),
+/// валидные хост, IPv6-скобки, порт `1..=65535`, путь, параметры (`k` — 64 hex при непустом
+/// значении, `alt` — валидные адреса) и фрагмент.
 pub fn validate_link(raw: &str) -> Result<String> {
     let trimmed = raw.trim();
     if !trimmed
@@ -154,34 +166,233 @@ pub fn validate_link(raw: &str) -> Result<String> {
     {
         return Err(AppError::invalid("Это не ссылка qd"));
     }
-    let rest = &trimmed[5..];
-    if rest.chars().any(char::is_control) {
+    if trimmed.bytes().any(|b| b < 0x20 || b == 0x7f) {
         return Err(AppError::invalid("Ссылка qd содержит недопустимые символы"));
     }
-    let before_fragment = rest.split('#').next().unwrap_or("");
-    let before_query = before_fragment.split('?').next().unwrap_or("");
-    let authority = before_query.split('/').next().unwrap_or("");
-    let Some((user_info, host_port)) = authority.split_once('@') else {
+    let rest = &trimmed[5..];
+    let (before_fragment, fragment) = match rest.split_once('#') {
+        Some((head, frag)) => (head, Some(frag)),
+        None => (rest, None),
+    };
+    if let Some(frag) = fragment {
+        validate_percent_escapes(frag, "фрагменте")?;
+    }
+    let (before_query, query) = match before_fragment.split_once('?') {
+        Some((head, q)) => (head, Some(q)),
+        None => (before_fragment, None),
+    };
+    let (authority, path) = match before_query.split_once('/') {
+        Some((auth, p)) => (auth, Some(p)),
+        None => (before_query, None),
+    };
+    if let Some(p) = path {
+        validate_percent_escapes(p, "пути")?;
+    }
+    // Go net/url.parseAuthority делит authority по ПОСЛЕДНЕМУ '@'.
+    let Some((user_info, host_port)) = authority.rsplit_once('@') else {
         return Err(AppError::invalid("В ссылке qd отсутствует ключ доступа"));
     };
-    let key = user_info.split(':').next().unwrap_or("");
-    if key.is_empty() || key.chars().any(char::is_whitespace) {
-        return Err(AppError::invalid("В ссылке qd отсутствует ключ доступа"));
+    validate_userinfo(user_info)?;
+    validate_endpoint(host_port, true)?;
+    if let Some(q) = query {
+        validate_query(q)?;
     }
-    validate_endpoint(host_port)?;
     Ok(format!("qd://{rest}"))
 }
 
-fn validate_endpoint(host_port: &str) -> Result<()> {
-    if host_port.is_empty() || host_port.chars().any(char::is_whitespace) {
-        return Err(AppError::invalid("В ссылке qd не указан адрес узла"));
+/// Проверка userinfo по правилам Go `net/url.validUserinfo` + `unescape(..., encodeUserPassword)`.
+/// Не возвращает и не переписывает секрет — только подтверждает, что Go `url.Parse` примет его
+/// и декодированное имя пользователя не пусто.
+fn validate_userinfo(user_info: &str) -> Result<()> {
+    if user_info.is_empty() {
+        return Err(AppError::invalid("В ссылке qd отсутствует ключ доступа"));
+    }
+    if !user_info.bytes().all(is_valid_userinfo_byte) {
+        return Err(AppError::invalid(
+            "Ключ доступа в ссылке qd содержит недопустимые символы",
+        ));
+    }
+    let (raw_user, raw_pass) = match user_info.split_once(':') {
+        Some((u, p)) => (u, Some(p)),
+        None => (user_info, None),
+    };
+    let decoded_len = validate_percent_escapes(raw_user, "ключе доступа")?;
+    if decoded_len == 0 {
+        return Err(AppError::invalid("В ссылке qd отсутствует ключ доступа"));
+    }
+    if let Some(pass) = raw_pass {
+        validate_percent_escapes(pass, "ключе доступа")?;
+    }
+    Ok(())
+}
+
+/// Символы, допускаемые Go `net/url.validUserinfo`.
+fn is_valid_userinfo_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric()
+        || matches!(
+            b,
+            b'-' | b'.'
+                | b'_'
+                | b':'
+                | b'~'
+                | b'!'
+                | b'$'
+                | b'&'
+                | b'\''
+                | b'('
+                | b')'
+                | b'*'
+                | b'+'
+                | b','
+                | b';'
+                | b'='
+                | b'%'
+                | b'@'
+        )
+}
+
+/// Проверяет корректность всех `%XX`-последовательностей (как Go `net/url.unescape`
+/// вне режима query: `+` не преобразуется). Возвращает число декодированных байт.
+fn validate_percent_escapes(raw: &str, where_label: &str) -> Result<usize> {
+    let bytes = raw.as_bytes();
+    let mut i = 0;
+    let mut len = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len()
+                || hex_val(bytes[i + 1]).is_none()
+                || hex_val(bytes[i + 2]).is_none()
+            {
+                return Err(AppError::invalid(format!(
+                    "Некорректное URL-кодирование в {where_label} ссылки qd"
+                )));
+            }
+            i += 3;
+        } else {
+            i += 1;
+        }
+        len += 1;
+    }
+    Ok(len)
+}
+
+fn validate_query(query: &str) -> Result<()> {
+    if query.is_empty() {
+        return Ok(());
+    }
+    // Go net/url.ParseQuery отклоняет ';' как разделитель параметров.
+    if query.contains(';') {
+        return Err(AppError::invalid(
+            "Ссылка qd содержит недопустимый разделитель ';' в параметрах",
+        ));
+    }
+    let mut seen_k: Option<String> = None;
+    for pair in query.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (raw_key, raw_val) = match pair.split_once('=') {
+            Some((k, v)) => (k, v),
+            None => (pair, ""),
+        };
+        let key = decode_query_component(raw_key)?;
+        let val = decode_query_component(raw_val)?;
+        match key.as_str() {
+            "k" => {
+                if !val.is_empty()
+                    && (val.len() != 64 || !val.bytes().all(|b| b.is_ascii_hexdigit()))
+                {
+                    return Err(AppError::invalid(
+                        "Сетевой ключ (параметр k) в ссылке qd повреждён: ожидается ровно 64 шестнадцатеричных символа (32 байта)",
+                    ));
+                }
+                let lowered = val.to_ascii_lowercase();
+                if let Some(prev) = &seen_k {
+                    if prev != &lowered {
+                        return Err(AppError::invalid(
+                            "Ссылка qd содержит конфликтующие значения сетевого ключа k",
+                        ));
+                    }
+                } else {
+                    seen_k = Some(lowered);
+                }
+            }
+            "alt" if !val.is_empty() => {
+                validate_endpoint(&val, false)?;
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn decode_query_component(raw: &str) -> Result<String> {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'%' => {
+                if i + 2 >= bytes.len() {
+                    return Err(AppError::invalid(
+                        "Некорректное URL-кодирование в параметрах ссылки qd",
+                    ));
+                }
+                let hi = hex_val(bytes[i + 1]).ok_or_else(|| {
+                    AppError::invalid("Некорректное URL-кодирование в параметрах ссылки qd")
+                })?;
+                let lo = hex_val(bytes[i + 2]).ok_or_else(|| {
+                    AppError::invalid("Некорректное URL-кодирование в параметрах ссылки qd")
+                })?;
+                out.push((hi << 4) | lo);
+                i += 3;
+            }
+            byte => {
+                out.push(byte);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8(out)
+        .map_err(|_| AppError::invalid("Параметры ссылки qd содержат некорректный UTF-8"))
+}
+
+fn hex_val(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn validate_endpoint(host_port: &str, check_url_escapes: bool) -> Result<()> {
+    if host_port.is_empty()
+        || host_port.chars().any(char::is_whitespace)
+        || host_port.bytes().any(|b| {
+            matches!(
+                b,
+                b'<' | b'>' | b'"' | b'`' | b'{' | b'}' | b'|' | b'\\' | b'^'
+            )
+        })
+    {
+        return Err(AppError::invalid(
+            "В ссылке qd указан некорректный адрес узла",
+        ));
     }
     if let Some(after_open) = host_port.strip_prefix('[') {
         let Some((host, tail)) = after_open.split_once(']') else {
             return Err(AppError::invalid("Некорректный IPv6-адрес в ссылке qd"));
         };
-        if host.is_empty() {
-            return Err(AppError::invalid("В ссылке qd не указан адрес узла"));
+        if host.is_empty() || host.contains('[') || tail.contains('[') || tail.contains(']') {
+            return Err(AppError::invalid("Некорректный IPv6-адрес в ссылке qd"));
+        }
+        if check_url_escapes {
+            validate_percent_escapes(host, "адресе узла")?;
         }
         if tail.is_empty() {
             return Ok(());
@@ -191,9 +402,23 @@ fn validate_endpoint(host_port: &str) -> Result<()> {
         };
         return validate_port(port);
     }
-    if let Some((host, port)) = host_port.rsplit_once(':') {
-        if host.is_empty() {
-            return Err(AppError::invalid("В ссылке qd не указан адрес узла"));
+    if host_port.contains('[') || host_port.contains(']') {
+        return Err(AppError::invalid("Некорректный адрес узла в ссылке qd"));
+    }
+    let (host, port) = match host_port.split_once(':') {
+        Some((h, p)) => (h, Some(p)),
+        None => (host_port, None),
+    };
+    if host.is_empty() {
+        return Err(AppError::invalid("В ссылке qd не указан адрес узла"));
+    }
+    if check_url_escapes {
+        validate_percent_escapes(host, "адресе узла")?;
+    }
+    if let Some(port) = port {
+        // Несколько двоеточий без IPv6-скобок отвергаются net.SplitHostPort и net/url.parseHost.
+        if port.contains(':') {
+            return Err(AppError::invalid("Некорректный порт в ссылке qd"));
         }
         return validate_port(port);
     }
@@ -201,6 +426,11 @@ fn validate_endpoint(host_port: &str) -> Result<()> {
 }
 
 fn validate_port(port: &str) -> Result<()> {
+    if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(AppError::invalid(format!(
+            "Некорректный порт в ссылке qd: {port}"
+        )));
+    }
     let parsed: u16 = port
         .parse()
         .map_err(|_| AppError::invalid(format!("Некорректный порт в ссылке qd: {port}")))?;
@@ -212,12 +442,14 @@ fn validate_port(port: &str) -> Result<()> {
     Ok(())
 }
 
-/// Ответил ли qd ошибкой занятой подписки (`ErrSubscribed`).
+/// Ответил ли qd ошибкой занятой подписки (`ErrSubscribed`), включая локализованное сообщение.
 pub fn is_subscription_in_use(error: &AppError) -> bool {
     match error {
         AppError::Invalid(msg) => {
             let lower = msg.to_ascii_lowercase();
-            lower.contains("already in use") || lower.contains("reset the client")
+            lower.contains("already in use")
+                || lower.contains("reset the client")
+                || msg.contains("уже добавлена подписка")
         }
         _ => false,
     }
@@ -257,23 +489,53 @@ mod tests {
 
     #[test]
     fn validates_and_normalizes_qd_links() {
+        assert!(
+            validate_link("qd://%ZZ@example.invalid:443").is_err(),
+            "accepted invalid escaped username"
+        );
+        let key64 = "0123456789abcdef".repeat(4);
         assert_eq!(
-            validate_link("  QD://secret@example.com:443?k=abc#MySub  ").unwrap(),
-            "qd://secret@example.com:443?k=abc#MySub"
+            validate_link(&format!("  QD://secret@example.com:443?k={key64}#MySub  ")).unwrap(),
+            format!("qd://secret@example.com:443?k={key64}#MySub")
         );
         assert_eq!(
             validate_link("qd://secret@example.com").unwrap(),
             "qd://secret@example.com"
         );
+        // Экранированные символы в ключе и пароле принимаются без двойного декодирования.
         assert_eq!(
-            validate_link("qd://secret@[2001:db8::1]:8443#v6").unwrap(),
-            "qd://secret@[2001:db8::1]:8443#v6"
+            validate_link(
+                "qd://user%2Bkey:pa%3Ass@example.com:443/sub%20path?alt=a.example.com:443#My%20Sub"
+            )
+            .unwrap(),
+            "qd://user%2Bkey:pa%3Ass@example.com:443/sub%20path?alt=a.example.com:443#My%20Sub"
         );
+        assert_eq!(
+            validate_link("qd://secret@[fe80::1%25eth0]:443").unwrap(),
+            "qd://secret@[fe80::1%25eth0]:443"
+        );
+        assert_eq!(
+            validate_link(&format!(
+                "qd://secret@[2001:db8::1]:8443?k={}&alt=backup.example.com:444&alt=[2001:db8::2]#My%20Sub",
+                key64.to_uppercase()
+            ))
+            .unwrap(),
+            format!(
+                "qd://secret@[2001:db8::1]:8443?k={}&alt=backup.example.com:444&alt=[2001:db8::2]#My%20Sub",
+                key64.to_uppercase()
+            )
+        );
+        // Пустой параметр k трактуется QD как отсутствие ключа.
+        assert!(validate_link("qd://secret@example.com:443?k=").is_ok());
+        // URL-кодированный валидный 64-hex ключ.
+        let encoded_valid_k = format!("%30{}", &key64[1..]);
+        assert!(validate_link(&format!("qd://secret@example.com:443?k={encoded_valid_k}")).is_ok());
         assert_eq!(
             validate_link("qd://secret@[2001:db8::1]").unwrap(),
             "qd://secret@[2001:db8::1]"
         );
 
+        let key64_other = "fedcba9876543210".repeat(4);
         for bad in [
             "",
             "https://example.com",
@@ -288,6 +550,33 @@ mod tests {
             "qd://secret@[2001:db8::1",
             "qd://secret@[]:443",
             "qd://secret@example.com\n#bad",
+            "qd://secret@example.com:443?k=zz",
+            "qd://secret@example.com:443?k=abc",
+            "qd://secret@example.com:443?k=%7a%7a",
+            "qd://%ZZ@example.invalid:443",
+            "qd://%2@example.invalid:443",
+            "qd://abc%@example.invalid:443",
+            "qd://user:%ZZ@example.invalid:443",
+            "qd://user space@example.invalid:443",
+            "qd://ключ@example.invalid:443",
+            "qd://secret@ex%ZZ.invalid:443",
+            "qd://secret@[fe80::1%ZZeth0]:443",
+            "qd://secret@example.invalid:443/bad%ZZpath",
+            "qd://secret@example.invalid:443/bad%",
+            "qd://secret@example.invalid:443?alt=bad%ZZ",
+            "qd://secret@example.invalid:443#bad%ZZ",
+            "qd://secret@example.invalid:443#bad%",
+            "qd://secret@example.invalid:",
+            "qd://secret@example.invalid:+443",
+            "qd://secret@2001:db8::1",
+            &format!("qd://secret@example.com:443?k={}g", &key64[..63]),
+            &format!("qd://secret@example.com:443?k={key64}0"),
+            &format!("qd://secret@example.com:443?k=zz&k={key64}"),
+            &format!("qd://secret@example.com:443?k=&k={key64}"),
+            &format!("qd://secret@example.com:443?k={key64}&k={key64_other}"),
+            "qd://secret@example.com:443?k=%ZZ",
+            "qd://secret@example.com:443?alt=bad:99999",
+            "qd://secret@example.com:443?k=abc;alt=x:443",
         ] {
             assert!(
                 validate_link(bad).is_err(),
@@ -301,6 +590,17 @@ mod tests {
         assert_eq!(
             classify_call("GET", "/client/api/nodes", None).unwrap(),
             QdRoute::Get("/client/api/nodes")
+        );
+        assert_eq!(
+            classify_call("GET", "/client/api/notifications", None).unwrap(),
+            QdRoute::Get("/client/api/notifications")
+        );
+        assert_eq!(
+            classify_call("POST", "/client/api/notifications/read", None).unwrap(),
+            QdRoute::Post {
+                path: "/client/api/notifications/read",
+                body: None,
+            }
         );
         assert_eq!(
             classify_call("GET", "/client/api/history/15", None).unwrap(),

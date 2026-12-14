@@ -93,10 +93,10 @@ export default function GroupsView({
 
   const qdOpen = opened.includes("__qd__");
   const shownQdLabel = hide(qdLabel, hidden);
-  const qdTitle = shownQdLabel ? `${shownQdLabel} · QD` : "QuickDive · QD";
+  const qdTitle = shownQdLabel ? `${shownQdLabel} · qd` : "qd";
   const qdCount = qdState?.nodes.total ?? qdNodes.length;
   const qdSubtitle = [
-    "QuickDive",
+    "qd",
     qdState?.allowExit ? "ingress + egress" : qdState ? "ingress" : null,
     qdCount > 0 ? tn(qdCount, "{n} node", "{n} nodes") : null,
   ]

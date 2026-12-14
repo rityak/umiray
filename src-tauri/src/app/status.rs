@@ -17,6 +17,7 @@ use crate::core::mihomo::build::Build;
 use crate::core::EngineId;
 use crate::system::autostart::Autostart;
 use crate::system::elevation::Elevation;
+use crate::system::process::ExternalQd;
 use crate::system::sysproxy::ProxySetting;
 
 #[derive(Serialize)]
@@ -50,6 +51,8 @@ pub struct Status {
     qd_present: bool,
     /// Кэшированное название подписки qd (для подписи чипа/группы без запуска процесса qd).
     qd_label: Option<String>,
+    /// Есть ли отложенная ссылка qd или неразрешённый конфликт её импорта (P1 #5, P2 #7).
+    qd_pending: bool,
     /// TUN без прав администратора не поднимется, интерфейс должен это показывать заранее.
     elevated: bool,
     /// Поднимается ли клиент с правами **всегда** — то есть заведена ли задача (D-087).
@@ -77,6 +80,8 @@ pub struct Status {
     /// тумблер живёт в настройках, а здесь факт, и разойтись им можно — включённый тумблер
     /// в режиме local не запирает ничего.
     kill_switch: bool,
+    /// Обнаруженный запущенный сторонний (нативный) клиент qd (Linux/Windows).
+    external_qd: Option<ExternalQd>,
     /// Значок трея — считается вместе со статусом, из тех же фактов, и окну не уезжает.
     #[serde(skip)]
     look: tray::Look,
@@ -123,6 +128,7 @@ impl Status {
             core_in_use: state.mihomo.running_build().unwrap_or_else(Build::current),
             qd_present: state.qd.present(),
             qd_label: state.qd.label(),
+            qd_pending: state.qd.pending().is_some() || state.qd.pending_conflict().is_some(),
             elevated: Elevation::is_elevated(),
             always_admin: Autostart::always_admin(),
             system_proxy,
@@ -133,6 +139,10 @@ impl Status {
             // на самом деле. Разойтись им можно (тумблер включён, но режим не TUN), и окно
             // обязано показывать работающее — то же правило, что у прокси (D-047, D-073).
             kill_switch: state.settings.get().kill_switch_backup.is_some(),
+            external_qd: Elevation::detect_external_qd(
+                &crate::core::qd::Qd::binary(),
+                state.qd.pid(),
+            ),
         }
     }
 

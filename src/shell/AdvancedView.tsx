@@ -11,11 +11,13 @@ import { t } from "../i18n";
 import QdSettings from "../qd/QdSettings";
 import type { Message } from "./Banner";
 import Debug from "./Debug";
+import type { View } from "./ViewSwitch";
 
 export type AdvancedTab = "client" | "groups" | "rules" | "debug";
 
 type Props = {
   initialTab?: AdvancedTab;
+  initialView?: View;
   engine: api.Engine;
   qdLive: boolean;
   qdActive: boolean;
@@ -39,6 +41,7 @@ type Props = {
  */
 export default function AdvancedView({
   initialTab = "client",
+  initialView = "visual",
   engine,
   qdLive,
   qdActive,
@@ -56,12 +59,13 @@ export default function AdvancedView({
   onPlatform,
 }: Props) {
   const [tab, setTab] = useState<AdvancedTab>(initialTab);
-  const advancedSection = sections.find((s) => s.id === "advanced");
-  const groupsSection = sections.find((s) => s.id === "groups");
-  const rulesSection = sections.find((s) => s.id === "rules");
+  const advancedSection = sections.find((s) => s.id === "advanced" && s.docs.length > 0);
+  const groupsSection = sections.find((s) => s.id === "groups" && s.docs.length > 0);
+  const rulesSection = sections.find((s) => s.id === "rules" && s.docs.length > 0);
 
   const activeSection =
-    tab === "groups" ? groupsSection : tab === "rules" ? rulesSection : advancedSection;
+    (tab === "groups" ? groupsSection : tab === "rules" ? rulesSection : advancedSection) ??
+    advancedSection;
 
   const qdOwn =
     engine === "qd" && activeSection?.id === "advanced"
@@ -101,8 +105,8 @@ export default function AdvancedView({
         <Tabs value={tab} onValueChange={(next) => setTab(next as AdvancedTab)} variant="line">
           <TabList bordered>
             <Tab value="client">{t("Client and core")}</Tab>
-            {engine === "mihomo" && groupsSection && <Tab value="groups">{t("Groups")}</Tab>}
-            {engine === "mihomo" && rulesSection && <Tab value="rules">{t("Routing")}</Tab>}
+            {groupsSection && <Tab value="groups">{t("Groups")}</Tab>}
+            {rulesSection && <Tab value="rules">{t("Routing")}</Tab>}
             {import.meta.env.DEV && <Tab value="debug">{t("Diagnostics")}</Tab>}
           </TabList>
         </Tabs>
@@ -112,7 +116,8 @@ export default function AdvancedView({
           <Debug previewPlatform={previewPlatform} onPlatform={onPlatform} />
         ) : activeSection ? (
           <ConfigEditor
-            key={`${engine}:${activeSection.id}`}
+            key={`${engine}:${activeSection.id}:${tab === initialTab ? initialView : "visual"}`}
+            initialView={tab === initialTab ? initialView : "visual"}
             onRuleConsumed={() => {}}
             section={activeSection}
             own={qdOwn}

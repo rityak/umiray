@@ -2951,7 +2951,7 @@ dependencies = [
 [[package]]
 name = "procs-core"
 version = "0.1.0"
-source = "git+https://github.com/rityak/procs.git?rev=543c249c0dfd0300d483972636108ae65fb7e11d#543c249c0dfd0300d483972636108ae65fb7e11d"
+source = "git+https://github.com/rityak/procs.git?rev=620fe9e9d75db68841cbbcad4f5925db2e2c744d#620fe9e9d75db68841cbbcad4f5925db2e2c744d"
 dependencies = [
  "flate2",
  "libc",
@@ -4690,7 +4690,7 @@ dependencies = [
 
 [[package]]
 name = "umiray"
-version = "1.13.3"
+version = "1.13.4"
 dependencies = [
  "base64 0.22.1",
  "flate2",

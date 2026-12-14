@@ -31,6 +31,7 @@ let status: api.Status = {
   coreInUse: "miray",
   qdPresent: !fresh,
   qdLabel: fresh ? null : "rityak",
+  qdPending: false,
   elevated: true,
   alwaysAdmin: false,
   systemProxy: false,
@@ -255,15 +256,51 @@ const routing: Record<string, api.Routing> = {
 let rulesets: api.Ruleset[] = [
   {
     id: "ai",
-    title: "AI services",
-    target: "umiray",
-    rules: ["DOMAIN-SUFFIX,openai.com,umiray", "DOMAIN-SUFFIX,chatgpt.com,umiray"],
+    title: "ИИ и чат-боты",
+    titleEn: "AI",
+    description: "ChatGPT / OpenAI, Claude, Gemini, Perplexity, Midjourney +22",
+    descriptionEn: "ChatGPT / OpenAI, Claude, Gemini, Perplexity, Midjourney +22",
+    target: "AUTO",
+    rules: [
+      "DOMAIN-SUFFIX,openai.com,AUTO",
+      "DOMAIN-SUFFIX,chatgpt.com,AUTO",
+      "DOMAIN-SUFFIX,anthropic.com,AUTO",
+    ],
   },
   {
     id: "streaming",
-    title: "Streaming",
+    title: "Стриминг и видео",
+    titleEn: "Streaming",
+    description: "YouTube, Netflix, Spotify, Twitch, Disney+ +18",
+    descriptionEn: "YouTube, Netflix, Spotify, Twitch, Disney+ +18",
+    target: "AUTO",
+    rules: ["DOMAIN-REGEX,^(.+\\.)?youtube\\.[a-z]{2,3}$,AUTO", "DOMAIN-SUFFIX,netflix.com,AUTO"],
+  },
+  {
+    id: "messengers",
+    title: "Мессенджеры",
+    titleEn: "Messengers",
+    description: "Telegram, Discord, WhatsApp, Signal, Viber +2",
+    descriptionEn: "Telegram, Discord, WhatsApp, Signal, Viber +2",
+    target: "AUTO",
+    rules: [
+      "DOMAIN-SUFFIX,telegram.org,AUTO",
+      "IP-CIDR,91.108.4.0/22,AUTO,no-resolve",
+      "IP-CIDR6,2001:b28:f23d::/48,AUTO,no-resolve",
+    ],
+  },
+  {
+    id: "direct-ru",
+    title: "Россия напрямую",
+    titleEn: "Russia direct",
+    description: "Зоны .ru/.рф/.su, GeoIP RU, банки, Госуслуги, Яндекс, VK +8",
+    descriptionEn: ".ru/.рф/.su TLDs, GeoIP RU, banks, Gosuslugi, Yandex, VK +8",
     target: "DIRECT",
-    rules: ["DOMAIN-SUFFIX,netflix.com,DIRECT"],
+    rules: [
+      "GEOIP,RU,DIRECT,no-resolve",
+      "DOMAIN-SUFFIX,ru,DIRECT",
+      "DOMAIN-SUFFIX,gosuslugi.ru,DIRECT",
+    ],
   },
 ];
 
@@ -439,8 +476,10 @@ const status_ = (): api.Status => {
   const killSwitch =
     settings.killSwitch &&
     ((active === "mihomo" && status.mode === "tun") || (active === "qd" && linux));
-  return { ...status, active, started, killSwitch };
+  return { ...status, active, started, killSwitch, externalQd };
 };
+
+let externalQd: api.ExternalQd | null = null;
 
 type Args = Record<string, unknown>;
 
@@ -577,6 +616,8 @@ const qdCall = (method: string, path: string, body: Record<string, unknown> | nu
       { name: "svchost.exe", path: "C:\\Windows\\System32\\svchost.exe" },
     ];
   if (at === "subscription/refresh") return { nodes: qdNodes.length };
+  if (at === "notifications") return { items: [], unread: 0 };
+  if (at === "notifications/read") return { ok: true };
   if (at === "routing/export") return { code: "qdr", name: "rules.qdr" };
   if (at === "routing/import") return { rules: 2 };
   return qdState();
@@ -615,6 +656,10 @@ const HANDLERS: Record<string, (args: Args) => unknown> = {
     HANDLERS.core_stop({});
     settings = { ...settings, engine: next };
     return HANDLERS.core_start({});
+  },
+  qd_stop_external: () => {
+    externalQd = null;
+    return status_();
   },
   core_traffic: traffic,
   core_logs: ({ engine }) => (engine === "qd" ? qdLogs : logs),
@@ -677,6 +722,7 @@ const HANDLERS: Record<string, (args: Args) => unknown> = {
           : "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
         isGui: true,
         instances: 6,
+        connections: 4,
         members: linux ? ["chrome", "chrome_crashpad_handler"] : ["chrome.exe", "chrome_proxy.exe"],
         scope,
         iconKey: "mock-chrome",
@@ -1050,6 +1096,10 @@ const HANDLERS: Record<string, (args: Args) => unknown> = {
     running: status.qdPresent,
     state: status.qdPresent ? qdState() : null,
     problem: null,
+    conflict: false,
+    pending: false,
+    pendingConflict: null,
+    hasRulesBackup: false,
   }),
   qd_adopt: async ({ link }) => {
     if (!String(link).toLowerCase().startsWith("qd://"))
@@ -1083,7 +1133,16 @@ const HANDLERS: Record<string, (args: Args) => unknown> = {
   qd_call: ({ method, path, body }) =>
     qdCall(String(method), String(path), (body as Record<string, unknown>) ?? null),
   qd_rules_export: () => "C:\\Users\\demo\\rules.qdr",
-  qd_rules_import: () => ({ rules: 2 }),
+  qd_rules_import: () => ({
+    rules: 2,
+    partial: false,
+    diffs: [],
+    canRestore: false,
+    error: null,
+  }),
+  qd_rules_restore: () => ({ rules: 2 }),
+  qd_rules_dismiss_backup: () => null,
+  qd_resolve_pending: () => qdState(),
   // Те же строки, что пишет бэкенд (`diag/smart.rs`): мастер показывает их как есть.
   diag_apply: ({ id }) => TUNED[String(id)] ?? { tool: id, verdict: "idle", headline: "—" },
 };

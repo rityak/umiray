@@ -106,6 +106,11 @@ impl Elevation {
 
     pub fn sweep_qd(_binary: &std::path::Path) {}
 
+    /// Убрать только собственный осиротевший бинарь qd, не трогая сторонний клиент qd (P1 #4).
+    pub fn sweep_own_qd(own_binary: &std::path::Path) {
+        crate::system::process::ProcessTable::kill_by_path(own_binary);
+    }
+
     /// Перед запуском embedded QD проверяем мьютекс `Global\qdClient`: если он занят
     /// самостоятельным клиентом QD или осиротевшим процессом, мягко просим его выйти через
     /// `Global\qdClientQuit`, а при необходимости завершаем известные процессы QD.
@@ -139,6 +144,50 @@ impl Elevation {
         true
     }
 
+    pub fn detect_external_qd(
+        own_binary: &std::path::Path,
+        own_pid: Option<u32>,
+    ) -> Option<crate::system::process::ExternalQd> {
+        let detected =
+            crate::system::process::ProcessTable::has_external_qd_process(own_binary, own_pid)
+                || (own_pid.is_none() && qd_mutex_exists());
+        detected.then_some(crate::system::process::ExternalQd { service: false })
+    }
+
+    pub fn stop_external_qd(own_binary: &std::path::Path, own_pid: Option<u32>) -> Result<bool> {
+        if Self::detect_external_qd(own_binary, own_pid).is_none() {
+            return Ok(false);
+        }
+        if own_pid.is_none() && signal_qd_quit() {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(4);
+            while std::time::Instant::now() < deadline {
+                if Self::detect_external_qd(own_binary, own_pid).is_none() {
+                    return Ok(true);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+        }
+        for pass in 0..2 {
+            if pass > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(250));
+            }
+            crate::system::process::ProcessTable::terminate_external_qd_only(own_binary, own_pid);
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while std::time::Instant::now() < deadline {
+            if Self::detect_external_qd(own_binary, own_pid).is_none() {
+                return Ok(true);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        if !Self::is_elevated() {
+            return Err(AppError::NeedsElevation {
+                message: "Сторонний клиент qd запущен от администратора — перезапустите umiray от администратора, чтобы закрыть его.".into(),
+            });
+        }
+        Err(AppError::io("Не удалось закрыть сторонний клиент qd."))
+    }
+
     pub fn record_privileged(_pid: u32) {}
 
     pub fn clear_privileged(_pid: u32) {}
@@ -148,8 +197,7 @@ impl Elevation {
     }
 
     pub fn qd_already_running_hint() -> String {
-        "На компьютере уже запущен другой клиент QuickDive — закройте его перед подключением."
-            .into()
+        "На компьютере уже запущен другой клиент qd — закройте его перед подключением.".into()
     }
 
     pub fn autoconnect_delay() -> Option<std::time::Duration> {

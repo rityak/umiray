@@ -22,6 +22,11 @@ export type Engine = z.infer<typeof Engine>;
 export const CoreBuild = z.enum(["miray", "mihomo"]);
 export type CoreBuild = z.infer<typeof CoreBuild>;
 
+export const ExternalQd = z.object({
+  service: z.boolean(),
+});
+export type ExternalQd = z.infer<typeof ExternalQd>;
+
 export const Status = z.object({
   /// Какое ядро держит трафик сейчас; `null` — никакое. Шапка говорит о нём.
   active: Engine.nullable(),
@@ -51,6 +56,8 @@ export const Status = z.object({
   qdPresent: z.boolean(),
   /// Кэшированное название подписки qd (для чипа и группы без запуска процесса qd).
   qdLabel: z.string().nullable().default(null),
+  /// Есть ли отложенная ссылка qd или неразрешённый конфликт её импорта (P1 #5, P2 #7).
+  qdPending: z.boolean().optional(),
   elevated: z.boolean(),
   /// Поднимается ли клиент с правами **всегда** — то есть заведена ли задача в
   /// планировщике (D-087). Факт системы, как и `autostart`: задачу можно убрать мимо нас.
@@ -68,6 +75,8 @@ export const Status = z.object({
   /// намерение живёт в `Settings.killSwitch`, и разойтись им можно — включённый тумблер
   /// в режиме, отличном от TUN, не запирает ничего.
   killSwitch: z.boolean(),
+  /// Обнаруженный запущенный сторонний (нативный) клиент qd (Linux/Windows).
+  externalQd: ExternalQd.nullable().optional(),
   /// Когда ядро поднялось, в секундах эпохи; `null` — не работает. Время работы окно
   /// считает из неё само: готовая длительность в статусе устаревала бы между опросами.
   started: z.number().nullable(),
@@ -127,6 +136,7 @@ export const coreStart = () => call(Status, "core_start");
 export const coreRestart = () => call(Status, "core_restart");
 export const coreStop = () => call(Status, "core_stop");
 export const coreSwitch = (engine: Engine) => call(Status, "core_switch", { engine });
+export const qdStopExternal = () => call(Status, "qd_stop_external");
 export const coreTraffic = () => call(Traffic.nullable(), "core_traffic");
 /// Забыть карту подменных адресов (S-021). Только по нажатию: сброс раздаёт пул заново,
 /// то есть делает ровно то, от чего `store-fake-ip` бережёт.

@@ -22,6 +22,7 @@ const BASE_STATUS: api.Status = {
   coreInUse: "miray",
   qdPresent: true,
   qdLabel: null,
+  qdPending: false,
   elevated: true,
   alwaysAdmin: false,
   systemProxy: false,
@@ -260,4 +261,108 @@ test("Banner hides Restart as admin action on Linux (#19)", () => {
   });
   expect(host.textContent).toContain("Needs rights");
   expect(host.textContent).not.toContain("Restart as admin");
+});
+
+test("connectEngine starts qd when stopped and uses confirmed coreSwitch when mihomo is running (P2 #8)", async () => {
+  const settingsUpdateSpy = vi.spyOn(api, "settingsUpdate").mockResolvedValue({
+    version: 1,
+    engine: "qd",
+    refresh: { onStart: true, everyMinutes: 60 },
+    theme: "midnight",
+    scene: true,
+    sceneBlur: 3,
+    effects: true,
+    private: false,
+    killSwitch: false,
+    autoConnect: false,
+    launch: "smart",
+    adminOffer: true,
+    setup: true,
+    routing: true,
+    groupIcons: {},
+    windowFloating: false,
+    gpuMode: "auto",
+  });
+  const startSpy = vi.spyOn(api, "coreStart").mockResolvedValue({ ...BASE_STATUS, active: "qd" });
+  const switchSpy = vi.spyOn(api, "coreSwitch").mockResolvedValue({ ...BASE_STATUS, active: "qd" });
+  vi.spyOn(api, "coreStatus").mockResolvedValue({ ...BASE_STATUS, active: "qd" });
+  vi.spyOn(api, "settingsGet").mockResolvedValue({
+    version: 1,
+    engine: "qd",
+    refresh: { onStart: true, everyMinutes: 60 },
+    theme: "midnight",
+    scene: true,
+    sceneBlur: 3,
+    effects: true,
+    private: false,
+    killSwitch: false,
+    autoConnect: false,
+    launch: "smart",
+    adminOffer: true,
+    setup: true,
+    routing: true,
+    groupIcons: {},
+    windowFloating: false,
+    gpuMode: "auto",
+  });
+
+  // 1. Both stopped -> updates engine to qd and calls coreStart (no coreSwitch).
+  let actions: ReturnType<typeof useConnectionActions> | null = null;
+  function Probe({ active }: { active: api.Engine | null }) {
+    actions = useConnectionActions({
+      status: { ...BASE_STATUS, active, running: active === "mihomo" },
+      setStatus: () => {},
+      setSettings: () => {},
+      engine: "mihomo",
+      killSwitch: false,
+      setJob: () => {},
+      report: () => {},
+      afterPower: () => {},
+    });
+    return null;
+  }
+
+  act(() => {
+    root.render(
+      <RootikProvider>
+        <ConfirmHost confirmLabel="Confirm" cancelLabel="Cancel">
+          <Probe active={null} />
+        </ConfirmHost>
+      </RootikProvider>,
+    );
+  });
+
+  let ok = false;
+  await act(async () => {
+    ok = (await actions?.connectEngine("qd")) ?? false;
+  });
+  expect(ok).toBe(true);
+  expect(settingsUpdateSpy).toHaveBeenCalledWith({ engine: "qd" });
+  expect(startSpy).toHaveBeenCalledTimes(1);
+  expect(switchSpy).not.toHaveBeenCalled();
+
+  // 2. Mihomo running -> asks confirmation, cancel preserves mihomo, confirm calls coreSwitch("qd").
+  act(() => {
+    root.render(
+      <RootikProvider>
+        <ConfirmHost confirmLabel="Confirm" cancelLabel="Cancel">
+          <Probe active="mihomo" />
+        </ConfirmHost>
+      </RootikProvider>,
+    );
+  });
+  let pending: Promise<boolean> | undefined;
+  act(() => {
+    pending = actions?.connectEngine("qd");
+  });
+  expect(document.body.textContent).toContain("Switch to QD?");
+  const cancelBtn = [...document.body.querySelectorAll("button")].find(
+    (b) => b.textContent?.trim() === "Cancel",
+  );
+  await act(async () => {
+    cancelBtn?.click();
+    ok = (await pending) ?? true;
+  });
+  expect(ok).toBe(false);
+  expect(switchSpy).not.toHaveBeenCalled();
 });

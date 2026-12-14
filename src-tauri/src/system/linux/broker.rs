@@ -78,6 +78,7 @@ fn allowed_broker_args(args: &[String]) -> bool {
         Some("core") => args.len() >= 3,
         Some("qd") => args.len() == 3,
         Some("qd-sweep") => args.len() == 2,
+        Some("qd-stop-external") => args.len() == 1,
         Some("killswitch") => {
             matches!(args.get(1).map(String::as_str), Some("apply") if args.len() == 4)
                 || matches!(args.get(1).map(String::as_str), Some("release") if args.len() == 2)
@@ -935,6 +936,11 @@ mod tests {
             "apply".into(),
             "Meta".into(),
             "6666".into(),
+        ]));
+        assert!(allowed_broker_args(&["qd-stop-external".into()]));
+        assert!(!allowed_broker_args(&[
+            "qd-stop-external".into(),
+            "extra".into()
         ]));
         assert!(!allowed_broker_args(&["auth".into(), "grant".into()]));
         assert!(!allowed_broker_args(&["auth".into(), "revoke".into()]));

@@ -268,8 +268,48 @@ export function useConnectionActions({
     [report, setStatus, setSettings],
   );
 
+  /// Явно подключиться через выбранное ядро `target` (P2 #8): если уже работает другое ядро,
+  /// идёт через подтверждённый `switchEngine` (замок перехода + Kill Switch + откат).
+  const connectEngine = useCallback(
+    async (target: api.Engine): Promise<boolean> => {
+      if (status.active === target) return true;
+      if (status.active !== null) {
+        return switchEngine(target);
+      }
+      setJob("power");
+      report(null);
+      try {
+        const nextSettings = await api.settingsUpdate({ engine: target });
+        setSettings(nextSettings);
+        setStatus(await api.coreStart());
+        return true;
+      } catch (e) {
+        report(failure(e));
+        return false;
+      } finally {
+        await api.coreStatus().then(setStatus, () => undefined);
+        await api.settingsGet().then(setSettings, () => undefined);
+        if (target === "qd") afterPower();
+        setJob(null);
+      }
+    },
+    [status.active, switchEngine, afterPower, setJob, report, setStatus, setSettings],
+  );
+
   /// Режим, который показывает переключатель: целевой, пока идёт запись, иначе выбранный.
   const mode: api.Choice = pending ?? status.desiredMode;
 
-  return { power, stop, switchEngine, restart, choose, install, build, qdSwitch, routing, mode };
+  return {
+    power,
+    stop,
+    switchEngine,
+    connectEngine,
+    restart,
+    choose,
+    install,
+    build,
+    qdSwitch,
+    routing,
+    mode,
+  };
 }

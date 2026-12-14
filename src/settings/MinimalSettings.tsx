@@ -141,32 +141,6 @@ export default function MinimalSettings({
                 />
               }
             />
-            {has("killSwitch") && (
-              <>
-                <SettingsRow
-                  title="Kill Switch"
-                  description={killSwitchDescription}
-                  control={
-                    <Switch
-                      aria-label="Kill Switch"
-                      checked={settings.killSwitch}
-                      disabled={busy}
-                      onCheckedChange={onKillSwitch}
-                    />
-                  }
-                />
-                {settings.killSwitch && (qdActive || qdSelected) && !qdKillSwitch && (
-                  <div className="py-2">
-                    <Callout
-                      tone="warning"
-                      title={t(
-                        "Kill Switch blocks traffic during switches between cores, but cannot stay active while QD runs on Windows (WinDivert).",
-                      )}
-                    />
-                  </div>
-                )}
-              </>
-            )}
             {has("alwaysAdmin") &&
               (isLinux ? (
                 status.alwaysAdmin || has("permanentPolkit") ? (
@@ -216,49 +190,6 @@ export default function MinimalSettings({
                   }
                 />
               ))}
-            {has("qd") && (
-              <>
-                <SettingsRow
-                  title="QuickDive (qd)"
-                  description={
-                    status.qdPresent && qdActive
-                      ? t("Disconnect qd before turning it off.")
-                      : status.qdPresent
-                        ? t("Turning it off deletes the qd program; its link and settings stay")
-                        : t("Downloads the verified qd release from GitHub and adds a QD group")
-                  }
-                  control={
-                    <Switch
-                      aria-label="QuickDive (qd)"
-                      checked={status.qdPresent}
-                      disabled={busy || (status.qdPresent && qdActive)}
-                      onCheckedChange={onQd}
-                    />
-                  }
-                />
-                {status.qdPresent && (
-                  <SettingsRow
-                    title={t("Update qd")}
-                    description={
-                      qdActive
-                        ? t("Disconnect qd before updating it.")
-                        : t("Downloads the verified qd release and checks its published checksum.")
-                    }
-                    control={
-                      <Button
-                        size="sm"
-                        variant="soft"
-                        disabled={busy || qdActive}
-                        leadingIcon={<Download />}
-                        onClick={() => void onQdUpdate()}
-                      >
-                        {t("Update")}
-                      </Button>
-                    }
-                  />
-                )}
-              </>
-            )}
             {(environment?.os === "windows" || environment?.os === "linux") && (
               <>
                 <SettingsRow
@@ -306,6 +237,77 @@ export default function MinimalSettings({
               />
             )}
           </SettingsGroup>
+
+          {has("qd") && (
+            <SettingsGroup title={t("Cores")}>
+              <SettingsRow
+                title="qd"
+                description={
+                  status.qdPresent && qdActive
+                    ? t("Disconnect qd before turning it off.")
+                    : status.qdPresent
+                      ? t("Turning it off deletes the qd program; its link and settings stay")
+                      : t("Downloads the verified qd release from GitHub and adds a QD group")
+                }
+                control={
+                  <Switch
+                    aria-label="qd"
+                    checked={status.qdPresent}
+                    disabled={busy || (status.qdPresent && qdActive)}
+                    onCheckedChange={onQd}
+                  />
+                }
+              />
+              {status.qdPresent && (
+                <SettingsRow
+                  title={t("Update qd")}
+                  description={
+                    qdActive
+                      ? t("Disconnect qd before updating it.")
+                      : t("Downloads the verified qd release and checks its published checksum.")
+                  }
+                  control={
+                    <Button
+                      size="sm"
+                      variant="soft"
+                      disabled={busy || qdActive}
+                      leadingIcon={<Download />}
+                      onClick={() => void onQdUpdate()}
+                    >
+                      {t("Update")}
+                    </Button>
+                  }
+                />
+              )}
+            </SettingsGroup>
+          )}
+
+          {has("killSwitch") && (
+            <SettingsGroup title={t("Protection")}>
+              <SettingsRow
+                title="Kill Switch"
+                description={killSwitchDescription}
+                control={
+                  <Switch
+                    aria-label="Kill Switch"
+                    checked={settings.killSwitch}
+                    disabled={busy}
+                    onCheckedChange={onKillSwitch}
+                  />
+                }
+              />
+              {settings.killSwitch && (qdActive || qdSelected) && !qdKillSwitch && (
+                <div className="py-2">
+                  <Callout
+                    tone="warning"
+                    title={t(
+                      "Kill Switch blocks traffic during switches between cores, but cannot stay active while QD runs on Windows (WinDivert).",
+                    )}
+                  />
+                </div>
+              )}
+            </SettingsGroup>
+          )}
 
           <SettingsGroup
             title={t("Appearance")}

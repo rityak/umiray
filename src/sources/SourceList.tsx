@@ -26,8 +26,11 @@ type Props = {
   onMessage: (message: Message) => void;
   qdPresent?: boolean;
   qdStatus?: qd.Status | null;
+  qdError?: string | null;
+  qdChecking?: boolean;
   qdLabel?: string | null;
   onQdChanged?: () => void;
+  onQdResolvePending?: (action: "keep" | "replace" | "retry") => Promise<void>;
 };
 
 function nextRefresh(sources: api.Source[], schedule: api.Refresh, now: number): string {
@@ -58,8 +61,11 @@ export default function SourceList({
   onMessage,
   qdPresent = false,
   qdStatus = null,
+  qdError = null,
+  qdChecking = false,
   qdLabel = null,
   onQdChanged,
+  onQdResolvePending,
 }: Props) {
   const { value: appearance } = useAppearance();
   const [busy, setBusy] = useState<string | null>(null);
@@ -153,14 +159,17 @@ export default function SourceList({
             ))}
             {qdPresent && (
               <QdSourceRow
-                state={qdStatus?.state ?? null}
+                status={qdStatus}
+                error={qdError}
+                checking={qdChecking}
                 label={qdLabel}
-                elevated={qdStatus?.elevated ?? false}
                 hidden={hidden}
                 onChanged={() => {
                   onQdChanged?.();
                   void onChanged();
                 }}
+                onRetry={onQdChanged}
+                onResolvePending={onQdResolvePending}
                 onAdd={onAdd}
                 onMessage={onMessage}
               />

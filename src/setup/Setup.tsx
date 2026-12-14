@@ -1,11 +1,12 @@
 import { Gauge, SlidersHorizontal } from "lucide-react";
 import { useEffect, useState } from "react";
-import { Button, Callout, Modal, RadioGroup, Stepper, useToast } from "rootik";
+import { Button, Callout, Modal, RadioGroup, Stepper, useConfirm, useToast } from "rootik";
 import * as api from "../api";
 import { MODES } from "../connection/ConnectionPath";
 import { available, has } from "../features";
 import { t, tk } from "../i18n";
 import * as qd from "../qd/api";
+import { formatPendingConflict, formatReplaceConfirmDescription } from "../qd/conflict";
 import { failure, type Message } from "../shell/Banner";
 import Disputed, { ADVISED, type Choices } from "./Disputed";
 import RouteStep from "./RouteStep";
@@ -36,6 +37,11 @@ type Props = {
   again: boolean;
   status: api.Status;
   sources: api.Source[];
+  qdStatus?: qd.Status | null;
+  qdChecking?: boolean;
+  hidden?: boolean;
+  onReloadQd?: () => Promise<void> | void;
+  onResolvePending?: (action: "keep" | "replace" | "retry") => Promise<void>;
   /// Перехват, выбранный сейчас: мастер начинает с него.
   mode: api.Choice;
   onLink: (input: string) => Promise<Message>;
@@ -59,6 +65,11 @@ export default function Setup({
   again,
   status,
   sources,
+  qdStatus = null,
+  qdChecking = false,
+  hidden = false,
+  onReloadQd,
+  onResolvePending,
   mode: current,
   onLink,
   onFile,
@@ -70,14 +81,12 @@ export default function Setup({
   onClose,
 }: Props) {
   const { toast } = useToast();
+  const { confirm } = useConfirm();
   const [way, setWay] = useState<Way>(again ? "manual" : "recommended");
-  /// Блокировать рекламу (D-169): DNS только из блокирующих и готовый набор правил. Три
+  /// Блокировать рекламу (D-169): DNS только из блокирующих. Три
   /// категории фильтра остаются в «Настройках mihomo» — мастеру хватает «да» или «нет».
   const [ads, setAds] = useState(false);
   const dnsFilter: api.DnsFilter = ads ? "ads" : "clean";
-  /// Что набор правил уже получил: снятая галка трогает правила, только если её ставили
-  /// здесь же, — иначе повторный мастер снял бы блокировку, включённую в «Маршрутизации».
-  const [adsSet, setAdsSet] = useState<boolean | null>(null);
   /// Спорные опции (D-169). Первый запуск начинает с совета, повторный — с того, что в файле.
   const [choices, setChoices] = useState<Choices>(ADVISED);
   const [mode, setMode] = useState<api.Choice>(current);
@@ -87,10 +96,13 @@ export default function Setup({
   /// второй раз то же самое, а смена фильтра перемеряет только DNS.
   const [tuned, setTuned] = useState<Partial<Record<api.Tuning, string>>>({});
   /// Добавлена ссылка qd — без источников mihomo мастер настраивает qd.
-  const [qdLinked, setQdLinked] = useState(false);
-  const [at, setAt] = useState(0);
+  /// После перезапуска через UAC восстанавливаем выбор и шаг «Подписка» из `status.qdPending` (P2 #7).
+  const resumedQd = Boolean(status.qdPending && sources.length === 0);
+  const [qdLinked, setQdLinked] = useState(resumedQd);
+  const [at, setAt] = useState(() => (resumedQd ? 1 : 0));
   const [doing, setDoing] = useState<string | null>(null);
   const [failed, setFailed] = useState<string | null>(null);
+  const [resolvingPending, setResolvingPending] = useState(false);
 
   /// Открытый снова, мастер начинает с выбранного выхода, а не с DIRECT: иначе «Готово»
   /// молча сбросило бы настроенный узел.
@@ -120,7 +132,53 @@ export default function Setup({
   const steps = STEPS.filter((step) => step.shows(engine, way));
   const step = steps[Math.min(at, steps.length - 1)];
   const last = step === steps.at(-1);
-  const connectable = engine === "mihomo" ? sources.length > 0 : status.elevated;
+  const qdConflict = qdStatus?.pendingConflict ?? null;
+  const qdWaitingImport =
+    engine === "qd" &&
+    status.elevated &&
+    !qdConflict &&
+    !qdStatus?.problem &&
+    !qdStatus?.conflict &&
+    (qdChecking || qdStatus === null || qdStatus.pending);
+  const connectable =
+    engine === "mihomo"
+      ? sources.length > 0
+      : Boolean(
+          status.elevated &&
+            !qdConflict &&
+            !qdStatus?.pending &&
+            !qdStatus?.conflict &&
+            qdStatus?.state?.imported,
+        );
+
+  useEffect(() => {
+    if (resumedQd && status.elevated) {
+      void onReloadQd?.();
+    }
+  }, [resumedQd, status.elevated, onReloadQd]);
+
+  const resolvePendingInSetup = async (action: "keep" | "replace" | "retry") => {
+    if (!onResolvePending) return;
+    if (action === "replace") {
+      const ok = await confirm({
+        title: t("Replace existing qd subscription?"),
+        description: formatReplaceConfirmDescription(qdConflict, hidden),
+        confirmLabel: t("Replace subscription"),
+        cancelLabel: t("Cancel"),
+        tone: "danger",
+      });
+      if (!ok) return;
+    }
+    setResolvingPending(true);
+    setFailed(null);
+    try {
+      await onResolvePending(action);
+    } catch (e) {
+      setFailed(failure(e).text);
+    } finally {
+      setResolvingPending(false);
+    }
+  };
 
   const link = async (input: string) => {
     const message = await onLink(input);
@@ -146,26 +204,10 @@ export default function Setup({
       done[item.id] = key;
     }
     setTuned(done);
-    if ((ads || adsSet === true) && adsSet !== ads) {
-      setDoing(t("Saving…"));
-      try {
-        onStatus(await api.routingAdsSet(ads));
-        setAdsSet(ads);
-        told.push({
-          tool: "ads",
-          verdict: "ok",
-          headline: ads ? t("Ads are blocked") : t("Ad blocking is off"),
-        });
-      } catch (e) {
-        told.push({ tool: "ads", verdict: "bad", headline: failure(e).text });
-      }
-    }
     if (told.length === 0) return;
     // Одной строкой: что подобрано или что не вышло. Подробности — в «Настройках mihomo».
     const name = (report: api.Report) =>
-      report.tool === "ads"
-        ? t("ads")
-        : (TUNING.find((item) => item.id === report.tool)?.title ?? report.tool);
+      TUNING.find((item) => item.id === report.tool)?.title ?? report.tool;
     const failed = told.filter((report) => report.verdict !== "ok");
     toast({
       title: failed.length === 0 ? t("Settings picked") : t("Not everything was picked"),
@@ -325,7 +367,12 @@ export default function Setup({
               {t("Back")}
             </Button>
           )}
-          <Button variant="primary" loading={doing !== null} onClick={next}>
+          <Button
+            variant="primary"
+            loading={doing !== null || (last && qdWaitingImport)}
+            disabled={last && (qdWaitingImport || Boolean(qdConflict))}
+            onClick={next}
+          >
             {doing ??
               (!last
                 ? t("Next")
@@ -360,6 +407,33 @@ export default function Setup({
           onStepChange={(index) => doing === null && setAt(index)}
         />
         {failed && <Callout tone="danger" title={failed} />}
+        {engine === "qd" && qdWaitingImport && (
+          <Callout tone="info" title={t("Importing qd link…")} />
+        )}
+        {qdConflict && (
+          <Callout tone="warning" title={formatPendingConflict(qdConflict, hidden)}>
+            <div className="flex flex-wrap items-center gap-2">
+              <Button
+                size="xs"
+                variant="soft"
+                loading={resolvingPending}
+                onClick={() => void resolvePendingInSetup("keep")}
+              >
+                {t("Use current subscription")}
+              </Button>
+              {qdConflict.replaceable && (
+                <Button
+                  size="xs"
+                  variant="primary"
+                  loading={resolvingPending}
+                  onClick={() => void resolvePendingInSetup("replace")}
+                >
+                  {t("Replace subscription")}
+                </Button>
+              )}
+            </div>
+          </Callout>
+        )}
         {body[step.id]}
       </div>
     </Modal>
