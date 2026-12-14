@@ -3,7 +3,7 @@
 The version comes from `package.json`, is mirrored in `Cargo.toml`, and appears in
 the subscription User-Agent as `umiray/<version>`.
 
-## 1.13.2
+## 1.13.3
 
 ### New
 
