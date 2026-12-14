@@ -19,7 +19,7 @@ type Props = {
 
 const perSecond = (value: number) => t("{rate}/s", { rate: formatBytes(value) });
 
-/// «Монитор → Трафик» в режиме QuickDive (qd): скорость в реальном времени,
+/// «Монитор → Трафик» в режиме qd: скорость в реальном времени,
 /// суммарный трафик подписки и активный путь ingress / +egress.
 export default function QdTrafficView({ status, running, hidden = false }: Props) {
   const [history, setHistory] = useCached<Speed[]>("qd.history", []);
@@ -52,7 +52,7 @@ export default function QdTrafficView({ status, running, hidden = false }: Props
       <div className="px-5 py-6">
         <EmptyState
           title={t("qd is not running")}
-          description={t("Connect QuickDive to see live traffic and active path.")}
+          description={t("Connect qd to see live traffic and active path.")}
         />
       </div>
     );

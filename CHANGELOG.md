@@ -3,6 +3,31 @@
 The version comes from `package.json`, is mirrored in `Cargo.toml`, and appears in
 the subscription User-Agent as `umiray/<version>`.
 
+## 1.13.4
+
+### New
+
+- Add 12 built-in service routing bundles ported from qd and adapted for mihomo/miray (`DOMAIN-REGEX`, `IP-CIDR`/`IP-CIDR6,no-resolve`, `GEOIP,RU,DIRECT,no-resolve`) directly in the main Routing view with icons, service descriptions, per-bundle exit selectors, and expandable rule breakdowns; remove the legacy ad-blocking ruleset in favor of filtering DNS.
+- Detect standalone native qd clients on Linux and Windows and offer a one-click banner to close them; separate the qd core toggle into a dedicated "Cores" settings group and allow YAML Code mode regardless of the selected core.
+- Add domain routing rules in qd Routes (with IDN punycode normalization and CIDR/IP validation) and active TCP connection counts in the process picker via `procs-core`.
+
+### Fixes
+
+- Validate full `qd://` URIs (userinfo percent-escapes, host, IPv6, port, path, `k`, `alt`, fragment) before downloading, holding, importing, or replacing a subscription, and take a WAL-consistent SQLite snapshot of `client.db` via `VACUUM INTO` before `reset(true)` so failed replacements restore the previous subscription, settings, and rules intact.
+- Align `.qdr` pre-validation with qd (`CleanDomain` dot check, strict per-section roles forbidding empty roles on processes/domains, raw base64url, 1 MiB deflate limit, pre-read 512 KiB size cap) and persist validated `.qdr` backups in `umiray.db` bound to the subscription fingerprint with post-restore GET verification and privacy-aware structured diffs.
+- Serialize qd routing mutations, imports, restores, and GET refreshes in both the UI and Rust (`routing_lock`), preventing stale section writes while post-import/post-restore GET is pending and locking editing read-only until reloaded on sync failure.
+- Separate qd tunnel failures (`state.failed`), client update errors, initial unreachable checks (`lastRefresh=0`), ambiguous errors, and confirmed provider refusals; keep read/poll/import paths from killing external qd clients.
+- Mask both current and pending subscription labels dynamically in private mode across pending-conflict banners, dialogs, and logs, and preserve qd binary/database access when import state confirmation returns unknown (`None`) with a check-status action.
+
+Install from this release's assets:
+- Windows x64: `umiray_1.13.4_x64-setup.exe`
+- Debian, Ubuntu: `umiray_1.13.4_amd64.deb` (`sudo apt install ./umiray_1.13.4_amd64.deb`)
+- Fedora: `umiray-1.13.4-1.x86_64.rpm` (`sudo dnf install ./umiray-1.13.4-1.x86_64.rpm`)
+- Arch: `umiray-bin-1.13.4-1-x86_64.pkg.tar.zst` (`sudo pacman -U ./umiray-bin-1.13.4-1-x86_64.pkg.tar.zst`)
+- macOS (Apple Silicon): `umiray_1.13.4_aarch64.dmg`
+
+Existing installations update from within the client.
+
 ## 1.13.3
 
 ### New

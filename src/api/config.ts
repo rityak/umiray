@@ -157,6 +157,7 @@ export const Process = z.object({
   scope: z.string().optional(),
   cmdline: z.string().optional(),
   iconKey: z.string().optional(),
+  connections: z.number().optional(),
 });
 export type Process = z.infer<typeof Process>;
 export type ProcessScopeMode = "app" | "tree" | "exact";
@@ -206,6 +207,8 @@ export const Ruleset = z.object({
   id: z.string(),
   title: z.string(),
   titleEn: z.string().nullish(),
+  description: z.string().nullish(),
+  descriptionEn: z.string().nullish(),
   target: z.string().nullable(),
   rules: z.array(z.string()),
 });

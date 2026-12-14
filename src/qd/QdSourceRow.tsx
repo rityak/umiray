@@ -1,7 +1,7 @@
 // D-201. Перед удалением источника перечисляем последствия и даём отменить действие.
 import { ChevronDown, ChevronUp, Plus, RefreshCw, Trash2, Zap } from "lucide-react";
-import { useCallback, useState } from "react";
-import { Badge, Button, IconButton, ListRow, MotionLayer, Text, useConfirm } from "rootik";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { Badge, Button, Callout, IconButton, ListRow, MotionLayer, Text, useConfirm } from "rootik";
 import { formatBytes } from "../api";
 import { useCached } from "../hooks/useCached";
 import { unchanged, usePoll } from "../hooks/usePoll";
@@ -11,6 +11,7 @@ import SoftSelect from "../shell/SoftSelect";
 import { hide } from "../shell/secret";
 import type { AddKind } from "../sources/AddMenu";
 import * as qd from "./api";
+import { formatPendingConflict, formatReplaceConfirmDescription } from "./conflict";
 import {
   canEditRefresh,
   clampRefreshMinutes,
@@ -18,43 +19,95 @@ import {
   refreshOptions,
   selectedRefreshMinutes,
 } from "./settings";
+import { deriveStanding } from "./standing";
 
 type Props = {
-  state: qd.State | null;
+  status: qd.Status | null;
+  error?: string | null;
+  checking?: boolean;
   label: string | null;
-  elevated: boolean;
   hidden: boolean;
   onChanged: () => void;
+  onRetry?: () => void;
+  onResolvePending?: (action: "keep" | "replace" | "retry") => Promise<void>;
   onAdd: (kind: AddKind) => void;
   onMessage: (message: Message) => void;
 };
 
-/// Подписка QuickDive (qd) в общем списке «Источники»: срок, трафик, обновление и удаление
+/// Подписка qd в общем списке «Источники»: срок, трафик, обновление и удаление
 /// живут здесь рядом с остальными подписками, не загромождая домашний экран «Узлы».
+/// Различает загрузку, нехватку прав, конфликт, ошибку API, пустую базу и активную подписку (P2 #6).
 export default function QdSourceRow({
-  state,
+  status,
+  error = null,
+  checking = false,
   label,
-  elevated,
   hidden,
   onChanged,
+  onRetry,
+  onResolvePending,
   onAdd,
   onMessage,
 }: Props) {
   const { confirm } = useConfirm();
   const [about, setAbout] = useCached<qd.About | null>("qd.about", null);
   const [settings, setSettings] = useCached<qd.Settings | null>("qd.settings", null);
+  const [notifications, setNotifications] = useState<qd.NotificationItem[]>([]);
   const [open, setOpen] = useState(false);
   const [busy, setBusy] = useState(false);
   const [savingRefresh, setSavingRefresh] = useState(false);
-  const imported = state?.imported ?? Boolean(label);
-  const live = Boolean(state);
+  const [resolving, setResolving] = useState(false);
+  const subGen = useRef(0);
+  const lastCreatedAt = useRef<number | null>(null);
+
+  const state = error ? null : (status?.state ?? null);
+  const live = state !== null;
+  const confirmedImported = state?.imported === true;
+  const confirmedEmpty = state?.imported === false;
+  const displayLabel = label ? (hide(label, hidden) ?? label) : "qd";
+
+  useEffect(() => {
+    subGen.current++;
+    if (confirmedEmpty || !confirmedImported) {
+      lastCreatedAt.current = null;
+      if (confirmedEmpty) {
+        setAbout(null);
+        setNotifications([]);
+      }
+    }
+  }, [confirmedEmpty, confirmedImported]);
 
   usePoll(() => {
-    qd.about().then(unchanged(setAbout), () => {});
-  }, Boolean(state?.imported));
+    const asked = subGen.current;
+    qd.about().then(
+      (got) => {
+        if (asked !== subGen.current) return;
+        const prevCreated = lastCreatedAt.current;
+        const nextCreated = got.createdAt ?? null;
+        if (prevCreated !== null && nextCreated !== null && prevCreated !== nextCreated) {
+          // Subscription changed underneath us: drop stale notifications from the previous sub.
+          subGen.current++;
+          setNotifications([]);
+        }
+        lastCreatedAt.current = nextCreated;
+        unchanged(setAbout)(got);
+      },
+      () => {},
+    );
+  }, confirmedImported);
   usePoll(() => {
     qd.settings().then(unchanged(setSettings), () => {});
   }, live);
+  usePoll(() => {
+    const asked = subGen.current;
+    qd.notifications().then(
+      (got) => {
+        if (asked !== subGen.current) return;
+        unchanged(setNotifications)(got.items);
+      },
+      () => {},
+    );
+  }, confirmedImported);
 
   const refresh = useCallback(async () => {
     setBusy(true);
@@ -73,8 +126,11 @@ export default function QdSourceRow({
     setBusy(true);
     try {
       await qd.unlink();
+      subGen.current++;
+      lastCreatedAt.current = null;
       setAbout(null);
       setSettings(null);
+      setNotifications([]);
       onMessage(notice(t("qd link removed")));
       onChanged();
     } catch (e) {
@@ -98,35 +154,172 @@ export default function QdSourceRow({
     [onMessage],
   );
 
-  if (!imported) {
+  const resolveConflict = useCallback(
+    async (action: "keep" | "replace" | "retry") => {
+      if (!onResolvePending) return;
+      if (action === "replace") {
+        const ok = await confirm({
+          title: t("Replace existing qd subscription?"),
+          description: formatReplaceConfirmDescription(status?.pendingConflict, hidden),
+          confirmLabel: t("Replace subscription"),
+          cancelLabel: t("Cancel"),
+          tone: "danger",
+        });
+        if (!ok) return;
+      }
+      setResolving(true);
+      try {
+        await onResolvePending(action);
+      } finally {
+        setResolving(false);
+      }
+    },
+    [confirm, hidden, onResolvePending, status?.pendingConflict],
+  );
+
+  const conflictBanner = status?.pendingConflict ? (
+    <div className="px-3 pb-2 pt-1">
+      <Callout tone="warning" title={formatPendingConflict(status.pendingConflict, hidden)}>
+        <div className="flex flex-wrap items-center gap-2">
+          <Button
+            size="xs"
+            variant="soft"
+            loading={resolving}
+            onClick={() => void resolveConflict("keep")}
+          >
+            {t("Use current subscription")}
+          </Button>
+          {status.pendingConflict.replaceable && (
+            <Button
+              size="xs"
+              variant="primary"
+              loading={resolving}
+              onClick={() => void resolveConflict("replace")}
+            >
+              {t("Replace subscription")}
+            </Button>
+          )}
+        </div>
+      </Callout>
+    </div>
+  ) : null;
+
+  // 1. Unknown / loading: status not fetched yet and no error.
+  if (status === null && error === null) {
     return (
       <ListRow
         leading={<Zap className="size-4 text-(--rk-primary)" />}
-        title="QuickDive (qd)"
+        title={displayLabel}
         subtitle="qd://"
-        description={t(
-          "Add a qd:// link from your provider. Remove the current one first to switch.",
-        )}
+        description={t("Checking qd status…")}
+      />
+    );
+  }
+
+  // 2. External qd conflict (e.g. standalone qd running on Windows).
+  if (status?.conflict) {
+    return (
+      <ListRow
+        leading={<Zap className="size-4 text-(--rk-warning)" />}
+        title={displayLabel}
+        subtitle="qd://"
+        description={status.problem || t("Another qd client is already running.")}
         trailing={
-          <Button size="xs" variant="soft" leadingIcon={<Plus />} onClick={() => onAdd("link")}>
-            {t("Add source")}
-          </Button>
+          onRetry ? (
+            <Button size="xs" variant="soft" loading={checking} onClick={onRetry}>
+              {t("Try again")}
+            </Button>
+          ) : undefined
         }
       />
     );
   }
 
+  // 3. Needs administrator rights (Windows without elevation — cannot read qd DB yet).
+  if (status !== null && !status.elevated && state === null && !status.problem && !error) {
+    return (
+      <ListRow
+        leading={<Zap className="size-4 text-(--rk-primary)" />}
+        title={displayLabel}
+        subtitle="qd://"
+        description={
+          status.pending
+            ? t("qd takes the link once the client runs as administrator.")
+            : t("qd needs administrator rights")
+        }
+      />
+    );
+  }
+
+  // 4. API / IPC error while reading qd state — never misreport as empty DB or missing rights.
+  if (error !== null || (status !== null && state === null)) {
+    return (
+      <ListRow
+        leading={<Zap className="size-4 text-(--rk-danger)" />}
+        title={displayLabel}
+        subtitle="qd://"
+        description={error || status?.problem || t("Failed to read qd status")}
+        trailing={
+          onRetry ? (
+            <Button size="xs" variant="soft" loading={checking} onClick={onRetry}>
+              {t("Try again")}
+            </Button>
+          ) : undefined
+        }
+      />
+    );
+  }
+
+  // 5. Confirmed empty DB (state.imported === false).
+  if (confirmedEmpty) {
+    return (
+      <div className="flex flex-col">
+        {conflictBanner}
+        <ListRow
+          leading={<Zap className="size-4 text-(--rk-primary)" />}
+          title="qd"
+          subtitle="qd://"
+          description={t(
+            "Add a qd:// link from your provider. Remove the current one first to switch.",
+          )}
+          trailing={
+            <Button size="xs" variant="soft" leadingIcon={<Plus />} onClick={() => onAdd("link")}>
+              {t("Add source")}
+            </Button>
+          }
+        />
+      </div>
+    );
+  }
+
+  // 6. Confirmed imported subscription (state.imported === true).
+  const standing = deriveStanding(state, notifications, {
+    subscriptionCreatedAt: about?.createdAt,
+  });
   const rawName = about?.tag || label;
-  const name = rawName ? (hide(rawName, hidden) ?? rawName) : "QuickDive";
+  const name = rawName ? (hide(rawName, hidden) ?? rawName) : "qd";
   const last = state?.subscription.lastRefresh ?? 0;
   const expiresAt = about?.expiresAt || state?.subscription.expiresAt || 0;
+  const standingNote =
+    standing?.kind === "checking"
+      ? t("Verifying subscription…")
+      : standing?.kind === "unreachable"
+        ? standing.reason || t("Entry nodes unreachable")
+        : standing?.kind === "tunnelFailed"
+          ? t("Tunnel disconnected — subscription is active")
+          : standing?.kind === "uncertain"
+            ? standing.reason || t("Subscription status could not be confirmed")
+            : standing?.kind === "rejected"
+              ? standing.reason || t("Provider rejected subscription")
+              : null;
+  const showRecheckButton = standing?.kind === "unreachable" || standing?.kind === "uncertain";
   const description = [
+    standingNote,
     last > 0 ? new Date(last).toLocaleString(locale()) : null,
     expiresAt > 0
       ? t("until {date}", { date: new Date(expiresAt).toLocaleDateString(locale()) })
       : null,
     about ? `↓ ${formatBytes(about.down)} · ↑ ${formatBytes(about.up)}` : null,
-    !live && !elevated ? t("qd needs administrator rights") : null,
   ]
     .filter(Boolean)
     .join(" · ");
@@ -136,16 +329,37 @@ export default function QdSourceRow({
 
   return (
     <div className="flex flex-col">
+      {conflictBanner}
       <ListRow
         onSelect={() => setOpen((was) => !was)}
         selectLabel={name}
         trailingReveal="hover"
         leading={<Zap className="size-4 text-(--rk-primary)" />}
         title={name}
-        subtitle="QuickDive · qd://"
-        description={description || t("QuickDive subscription")}
+        subtitle="qd://"
+        description={description || t("qd subscription")}
         meta={
-          about?.version ? (
+          standing?.kind === "rejected" ? (
+            <Badge size="sm" variant="soft" tone="danger">
+              {t("Rejected")}
+            </Badge>
+          ) : standing?.kind === "checking" ? (
+            <Badge size="sm" variant="soft" tone="warning">
+              {t("Checking")}
+            </Badge>
+          ) : standing?.kind === "unreachable" ? (
+            <Badge size="sm" variant="soft" tone="warning">
+              {t("Unreachable")}
+            </Badge>
+          ) : standing?.kind === "tunnelFailed" ? (
+            <Badge size="sm" variant="soft" tone="warning">
+              {t("Tunnel error")}
+            </Badge>
+          ) : standing?.kind === "uncertain" ? (
+            <Badge size="sm" variant="soft" tone="warning">
+              {t("Check status")}
+            </Badge>
+          ) : about?.version ? (
             <Badge size="sm" variant="plain">
               {about.version}
             </Badge>
@@ -153,18 +367,31 @@ export default function QdSourceRow({
         }
         trailing={
           <>
-            <IconButton
-              size="sm"
-              variant="ghost"
-              loading={busy}
-              disabled={!live || busy}
-              data-rk-keep-visible={busy ? "true" : undefined}
-              onClick={refresh}
-              aria-label={t("Refresh")}
-              title={t("Refresh")}
-            >
-              <RefreshCw />
-            </IconButton>
+            {showRecheckButton ? (
+              <Button
+                size="xs"
+                variant="soft"
+                loading={busy}
+                disabled={!live || busy}
+                data-rk-keep-visible="true"
+                onClick={refresh}
+              >
+                {t("Check again")}
+              </Button>
+            ) : (
+              <IconButton
+                size="sm"
+                variant="ghost"
+                loading={busy}
+                disabled={!live || busy}
+                data-rk-keep-visible={busy ? "true" : undefined}
+                onClick={refresh}
+                aria-label={t("Refresh")}
+                title={t("Refresh")}
+              >
+                <RefreshCw />
+              </IconButton>
+            )}
             <IconButton
               size="sm"
               variant="ghost"

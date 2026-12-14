@@ -2,16 +2,22 @@
 //! плюс доставка бинаря. Устройство процесса и API — QD.md.
 
 mod contract;
+mod rulesfile;
 mod storage;
 
 use std::process::{Child, ChildStdin, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 
 pub use contract::{classify_call, validate_link, QdRoute};
+pub use rulesfile::{
+    current_qd_os, diff_routing, read_qdr_file, validate_qdr, NormalizedRouting, RulesDiff,
+};
 
 use crate::core::process::{CoreProcess, LogRing};
 use crate::db::{Db, Table};
@@ -26,6 +32,7 @@ const SPAWN_ABORT_GRACE: Duration = Duration::from_millis(500);
 const SWEEP_WAIT: Duration = Duration::from_secs(2);
 const STATE_TIMEOUT: Duration = Duration::from_secs(5);
 const DISCONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const PENDING_RETRY_COOLDOWN: Duration = Duration::from_secs(8);
 const HELLO: &str = "{\"qdEmbedded\"";
 
 const REPO: &str = "https://github.com/jaywehosl/qd";
@@ -73,16 +80,85 @@ pub struct Status {
     pub last_verified: Option<u64>,
 }
 
+/// Нейтральная причина конфликта или отказа отложенной ссылки `qd://` (P2 #6).
+/// Реальные метки подписок передаются отдельными полями и скрываются в UI при `hidden=true`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum PendingConflictReason {
+    AlreadySubscribed,
+    InvalidLink,
+    Rejected,
+}
+
+/// Конфликт или отказ при применении отложенной ссылки `qd://` (P1 #5, P2 #6).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingConflict {
+    pub reason: PendingConflictReason,
+    pub existing_label: Option<String>,
+    pub pending_label: Option<String>,
+    /// Нейтральное пояснение без меток подписок и без секретов `qd://`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    pub replaceable: bool,
+}
+
+impl PendingConflict {
+    /// Нейтральный текст ошибки для Rust/API без раскрытия меток подписок (P2 #6).
+    pub fn neutral_error(&self) -> String {
+        match self.reason {
+            PendingConflictReason::AlreadySubscribed => {
+                "В qd уже используется другая подписка. Выберите, оставить её или заменить новой ссылкой."
+                    .into()
+            }
+            PendingConflictReason::InvalidLink => match &self.detail {
+                Some(detail) => format!("Отложенная ссылка qd отклонена: {detail}"),
+                None => "Отложенная ссылка qd отклонена".into(),
+            },
+            PendingConflictReason::Rejected => match &self.detail {
+                Some(detail) => format!("Отложенная ссылка qd не применена: {detail}"),
+                None => "Отложенная ссылка qd не применена".into(),
+            },
+        }
+    }
+}
+
+/// Результат импорта файла `.qdr` с предварительной проверкой и обнаружением частичной записи (P1 #2, P2 #4).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RulesImportOutcome {
+    pub rules: usize,
+    pub partial: bool,
+    pub diffs: Vec<RulesDiff>,
+    pub can_restore: bool,
+    pub error: Option<String>,
+}
+
+/// Постоянная резервная копия маршрутов `.qdr`, хранимая в `umiray.db` (P2 #4).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct StoredRulesBackup {
+    code: String,
+    expected: NormalizedRouting,
+    subscription_fingerprint: String,
+    partial_pending: bool,
+}
+
 pub struct Qd {
     /// Один переход жизненного цикла процесса за раз: охватывает запуск, смену прав,
     /// подключение/отключение, сброс, остановку, удаление и замену бинаря.
     lifecycle: tokio::sync::Mutex<()>,
+    /// Последовательный доступ к чтению/записи/импорту/восстановлению маршрутов qd (P1 #3).
+    routing_lock: tokio::sync::Mutex<()>,
     live: Mutex<Option<Live>>,
     /// Последняя ошибка запуска процесса: не даёт фоновому опросу `qd_status` каждые 1.5 с
     /// бесконечно повторять падающий запуск. Сбрасывается явным действием.
-    blocked: Mutex<Option<(std::time::Instant, String)>>,
+    blocked: Mutex<Option<(Instant, String)>>,
     /// Время последнего подтверждённого ответа API (сохраняется при обрыве, пока `wanted`).
     last_verified: Mutex<Option<u64>>,
+    /// Неразрешённый конфликт/отказ отложенной ссылки `qd://` (P1 #5, P2 #6).
+    pending_conflict: Mutex<Option<PendingConflict>>,
+    /// Пауза между автоматическими повторами отложенного импорта при временной ошибке.
+    pending_retry_after: Mutex<Option<Instant>>,
     log: LogRing,
     wanted: AtomicBool,
     next_gen: AtomicU64,
@@ -98,9 +174,12 @@ impl Qd {
     pub fn new() -> Self {
         Self {
             lifecycle: tokio::sync::Mutex::new(()),
+            routing_lock: tokio::sync::Mutex::new(()),
             live: Mutex::new(None),
             blocked: Mutex::new(None),
             last_verified: Mutex::new(None),
+            pending_conflict: Mutex::new(None),
+            pending_retry_after: Mutex::new(None),
             log: LogRing::default(),
             wanted: AtomicBool::new(false),
             next_gen: AtomicU64::new(1),
@@ -127,6 +206,15 @@ impl Qd {
     /// непривилегированный процесс ради API, не подключаясь.
     pub fn running(&self) -> bool {
         self.endpoint().is_some()
+    }
+
+    /// PID собственного живого дочернего процесса qd (если запущен).
+    pub fn pid(&self) -> Option<u32> {
+        let mut live = self.live.lock().unwrap();
+        if !alive(&mut live) {
+            return None;
+        }
+        live.as_ref().map(|held| held.child.id())
     }
 
     /// Остался ли живой привилегированный процесс qd (например, если остановка не подтвердила выход).
@@ -166,19 +254,31 @@ impl Qd {
 
     /// Гарантировать, что процесс qd запущен с правами, нужными для поднятия туннеля.
     pub async fn ensure_privileged(&self) -> Result<()> {
+        if let Some(conflict) = self.pending_conflict() {
+            return Err(AppError::invalid(conflict.neutral_error()));
+        }
         self.clear_blocked();
         let guard = self.lifecycle.lock().await;
-        self.ensure_locked(&guard, true).await.map(drop)
+        self.ensure_locked(&guard, true, true).await.map(drop)
     }
 
     /// Поднять туннель: процесс с правами, потом `connect`. Состояние после —
     /// из ответа qd, а не из нашего желания. При отказе привилегированный процесс
     /// на Linux не остаётся работать в фоне (T-199 #3).
     pub async fn connect(&self) -> Result<()> {
+        if let Some(conflict) = self.pending_conflict() {
+            return Err(AppError::invalid(conflict.neutral_error()));
+        }
         self.clear_blocked();
         let guard = self.lifecycle.lock().await;
-        let (api, token, gen) = self.ensure_locked(&guard, true).await?;
+        let (api, token, gen) = self.ensure_locked(&guard, true, true).await?;
         let outcome = async {
+            if let Some(conflict) = self.pending_conflict() {
+                return Err(AppError::invalid(conflict.neutral_error()));
+            }
+            if self.pending().is_some() {
+                adopt_pending(&api, &token, gen, self, true).await?;
+            }
             request(&api, &token, "POST", "/client/api/connect", None, None).await?;
             let state = request(
                 &api,
@@ -331,7 +431,14 @@ impl Qd {
     }
 
     /// Выполнить проверенный контрактом запрос к локальному API qd без повышения прав.
+    /// Операции с `/client/api/routing` сериализуются через `routing_lock`, чтобы GET и POST
+    /// не пересекались с импортом и восстановлением `.qdr` (P1 #3).
     pub async fn call_api(&self, method: &str, path: &str, body: Option<Value>) -> Result<Value> {
+        let _routing = if path.starts_with("/client/api/routing") {
+            Some(self.routing_lock.lock().await)
+        } else {
+            None
+        };
         let (api, token, gen) = self.ensure_unprivileged().await?;
         let obj = request(&api, &token, method, path, body, None).await?;
         if let Some(up) = obj.get("connected").and_then(Value::as_bool) {
@@ -352,32 +459,240 @@ impl Qd {
         Ok(obj)
     }
 
+    pub fn pending_conflict(&self) -> Option<PendingConflict> {
+        self.pending_conflict.lock().unwrap().clone()
+    }
+
+    pub fn has_rules_backup(&self) -> bool {
+        load_rules_backup().is_some_and(|b| b.partial_pending)
+    }
+
+    /// Явный отказ пользователя от сохранённой резервной копии маршрутов `.qdr` (P2 #4).
+    pub fn dismiss_rules_backup(&self) -> Result<()> {
+        clear_rules_backup()
+    }
+
+    /// Проверяет, вызвана ли ошибка конфликтом со сторонним клиентом qd (P1 #4).
+    pub fn is_external_conflict(err: &AppError) -> bool {
+        let text = err.to_string();
+        text == Elevation::qd_already_running_hint()
+            || text.contains("другой клиент qd")
+            || text.contains("qd-client.service")
+    }
+
+    /// Узнать из уже запущенного процесса qd, записана ли в базе подписка (без нового запуска).
+    pub async fn has_imported_subscription(&self) -> Option<bool> {
+        let (api, token, _, _) = self.endpoint()?;
+        let state = request(
+            &api,
+            &token,
+            "GET",
+            "/client/api/state",
+            None,
+            Some(STATE_TIMEOUT),
+        )
+        .await
+        .ok()?;
+        state.get("imported").and_then(Value::as_bool)
+    }
+
     pub async fn export_rules(&self) -> Result<Value> {
         self.call_api("GET", "/client/api/routing/export", None)
             .await
     }
 
-    pub async fn import_rules(&self, code: &str) -> Result<Value> {
-        self.call_api(
+    /// Безопасный импорт файла `.qdr` (P1 #2, P1 #3, P2 #4):
+    /// 1. Проверяет формат, лимиты, ОС, нормализованные домены и роли всех секций до любых запросов.
+    /// 2. Сохраняет проверенный штатный экспорт в `umiray.db` (с отпечатком текущей подписки);
+    ///    если экспорт пуст, повреждён или не сохранился — останавливает импорт до POST.
+    /// 3. Не перезаписывает уже ожидающую рабочую копию после прежней частичной ошибки.
+    /// 4. При отказе сравнивает состояние по целям и ролям и сохраняет копию для восстановления.
+    pub async fn import_rules_safe(&self, code: &str) -> Result<RulesImportOutcome> {
+        validate_qdr(code, current_qd_os())?;
+        let _routing = self.routing_lock.lock().await;
+        let (api, token, _gen) = self.ensure_unprivileged().await?;
+        let fingerprint = subscription_fingerprint(&api, &token).await?;
+        let before_routing =
+            request(&api, &token, "GET", "/client/api/routing", None, None).await?;
+
+        // Не затираем единственную рабочую копию, если предыдущий импорт завершился частично.
+        let existing_pending = load_rules_backup()
+            .filter(|b| b.partial_pending && b.subscription_fingerprint == fingerprint);
+        let prepared_backup = if let Some(existing) = existing_pending {
+            existing
+        } else {
+            let exported = request(
+                &api,
+                &token,
+                "GET",
+                "/client/api/routing/export",
+                None,
+                None,
+            )
+            .await?;
+            let backup_code = exported
+                .get("code")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .trim()
+                .to_string();
+            if backup_code.is_empty() || validate_qdr(&backup_code, current_qd_os()).is_err() {
+                return Err(AppError::invalid(
+                    "Не удалось получить корректную резервную копию текущих маршрутов перед импортом — импорт отменён",
+                ));
+            }
+            let fresh = StoredRulesBackup {
+                code: backup_code,
+                expected: NormalizedRouting::from_view(&before_routing),
+                subscription_fingerprint: fingerprint,
+                partial_pending: false,
+            };
+            save_rules_backup(&fresh)?;
+            fresh
+        };
+        let had_pending_backup = prepared_backup.partial_pending;
+
+        match request(
+            &api,
+            &token,
             "POST",
             "/client/api/routing/import",
             Some(serde_json::json!({ "code": code })),
+            None,
         )
         .await
+        {
+            Ok(obj) => {
+                let _ = clear_rules_backup();
+                let rules = obj.get("rules").and_then(Value::as_u64).unwrap_or(0) as usize;
+                Ok(RulesImportOutcome {
+                    rules,
+                    partial: false,
+                    diffs: Vec::new(),
+                    can_restore: false,
+                    error: None,
+                })
+            }
+            Err(err) => {
+                let err_text = sanitize_qd_text(&err.to_string());
+                match request(&api, &token, "GET", "/client/api/routing", None, None).await {
+                    Ok(after_routing) => {
+                        let diffs = diff_routing(&before_routing, &after_routing);
+                        if diffs.is_empty() && !had_pending_backup {
+                            let _ = clear_rules_backup();
+                            Err(err)
+                        } else {
+                            let mut pending_backup = prepared_backup;
+                            pending_backup.partial_pending = true;
+                            let persisted = save_rules_backup(&pending_backup).is_ok();
+                            Ok(RulesImportOutcome {
+                                rules: 0,
+                                partial: true,
+                                diffs,
+                                can_restore: persisted || had_pending_backup,
+                                error: Some(err_text),
+                            })
+                        }
+                    }
+                    Err(_) => {
+                        let mut pending_backup = prepared_backup;
+                        pending_backup.partial_pending = true;
+                        let persisted = save_rules_backup(&pending_backup).is_ok();
+                        Ok(RulesImportOutcome {
+                            rules: 0,
+                            partial: true,
+                            diffs: vec![RulesDiff::VerifyFailed],
+                            can_restore: persisted || had_pending_backup,
+                            error: Some(err_text),
+                        })
+                    }
+                }
+            }
+        }
     }
 
-    /// Импортировать ссылку `qd://` без автоматического сброса (T-199 #8, D-206).
+    /// Восстановить маршруты из постоянной резервной копии в `umiray.db` (P2 #4).
+    /// Проверяет совпадение подписки до записи и подтверждает восстановленные маршруты
+    /// повторным `GET /client/api/routing` по MATCH, целям и ролям до удаления копии.
+    pub async fn restore_rules_backup(&self) -> Result<Value> {
+        let _routing = self.routing_lock.lock().await;
+        let backup = load_rules_backup()
+            .filter(|b| b.partial_pending)
+            .ok_or_else(|| AppError::invalid("Нет сохранённой резервной копии маршрутов qd"))?;
+        validate_qdr(&backup.code, current_qd_os()).map_err(|_| {
+            AppError::invalid("Сохранённая резервная копия маршрутов qd повреждена")
+        })?;
+        let (api, token, _gen) = self.ensure_unprivileged().await?;
+        let current_fp = subscription_fingerprint(&api, &token).await?;
+        if current_fp != backup.subscription_fingerprint {
+            return Err(AppError::invalid(
+                "Резервная копия маршрутов относится к другой подписке qd и не может быть применена к текущей",
+            ));
+        }
+        let res = request(
+            &api,
+            &token,
+            "POST",
+            "/client/api/routing/import",
+            Some(serde_json::json!({ "code": backup.code })),
+            None,
+        )
+        .await?;
+        let after = request(&api, &token, "GET", "/client/api/routing", None, None)
+            .await
+            .map_err(|e| {
+                AppError::network(format!(
+                    "Не удалось подтвердить восстановление маршрутов (копия сохранена для повтора): {e}"
+                ))
+            })?;
+        let actual = NormalizedRouting::from_view(&after);
+        if !backup.expected.matches(&actual) {
+            return Err(AppError::invalid(
+                "После восстановления маршруты в qd не совпали с резервной копией — копия сохранена для повторной попытки",
+            ));
+        }
+        clear_rules_backup()?;
+        Ok(res)
+    }
+
+    /// Импортировать ссылку `qd://` без автоматического сброса (T-199 #8, D-206, P1 #1).
     /// Если подписка уже занята — возвращает явный отказ с объяснением, ничего не стирая.
+    /// Если API неожиданно отказал, проверяем, не осталась ли на диске частично записанная подписка.
     pub async fn import_uri(&self, link: &str) -> Result<Value> {
         let normalized = validate_link(link)?;
         self.clear_blocked();
         let guard = self.lifecycle.lock().await;
-        let (api, token, gen) = self.ensure_locked(&guard, false).await?;
-        let obj = import_link_only(&api, &token, &normalized).await?;
+        let (api, token, gen) = self.ensure_locked(&guard, false, false).await?;
+        let obj = match import_link_only(&api, &token, &normalized).await {
+            Ok(obj) => obj,
+            Err(err) if contract::is_subscription_in_use(&err) => return Err(err),
+            Err(err) => {
+                if let Ok(state) = request(
+                    &api,
+                    &token,
+                    "GET",
+                    "/client/api/state",
+                    None,
+                    Some(STATE_TIMEOUT),
+                )
+                .await
+                {
+                    if state.get("imported").and_then(Value::as_bool) == Some(true) {
+                        return Err(AppError::invalid(format!(
+                            "Импорт не завершился ({err}), но qd уже успел записать часть данных подписки. Удалите подписку qd в разделе источников и попробуйте снова."
+                        )));
+                    }
+                }
+                return Err(err);
+            }
+        };
         if let Some(up) = obj.get("connected").and_then(Value::as_bool) {
             self.heard_generation(gen, up);
         }
         self.clear_pending()?;
+        let _ = clear_rules_backup();
+        *self.pending_conflict.lock().unwrap() = None;
+        *self.pending_retry_after.lock().unwrap() = None;
         if let Some(label) = label_from_link(&normalized) {
             self.set_label(Some(&label));
         }
@@ -389,13 +704,189 @@ impl Qd {
         Ok(obj)
     }
 
+    /// Подготовить WAL-консистентный снимок `client.db` перед разрушительной заменой подписки.
+    /// Сначала снимает снимок напрямую через SQLite `VACUUM INTO` (работает поверх живого WAL).
+    /// Если база заблокирована или недоступна текущему пользователю, гасит наш процесс qd,
+    /// возвращает права через `ensure_writable_db` и повторяет снимок. При неудаче возвращает
+    /// ошибку — `reset(true)` не вызывается, прежняя подписка A остаётся на месте.
+    async fn prepare_db_snapshot(
+        &self,
+        guard: &LifecycleGuard<'_>,
+        db_path: &std::path::Path,
+    ) -> Result<storage::DbSnapshot> {
+        match storage::snapshot_db(db_path) {
+            Ok(snap) => Ok(snap),
+            Err(first_err) => {
+                if !db_path.exists() {
+                    return Err(first_err);
+                }
+                if self.running() {
+                    let _ = self.stop_live_locked(guard).await;
+                }
+                storage::ensure_writable_db(db_path)?;
+                storage::snapshot_db(db_path)
+            }
+        }
+    }
+
+    /// Разрешить конфликт или повторно применить отложенную ссылку `qd://` (P1 #5):
+    /// - `"keep"` — оставить текущую подписку и отменить отложенную ссылку;
+    /// - `"replace"` — явно сбросить текущую подписку и импортировать отложенную;
+    /// - `"retry"` — повторить попытку импорта без сброса (после временной ошибки).
+    pub async fn resolve_pending(&self, action: &str) -> Result<Value> {
+        self.clear_blocked();
+        match action {
+            "keep" => {
+                self.clear_pending()?;
+                *self.pending_conflict.lock().unwrap() = None;
+                *self.pending_retry_after.lock().unwrap() = None;
+                if let Some((api, token, _, _)) = self.endpoint() {
+                    sync_label_from_about(&api, &token, self).await;
+                    if let Ok(state) = request(
+                        &api,
+                        &token,
+                        "GET",
+                        "/client/api/state",
+                        None,
+                        Some(STATE_TIMEOUT),
+                    )
+                    .await
+                    {
+                        return Ok(state);
+                    }
+                }
+                Ok(serde_json::json!({ "kept": true }))
+            }
+            "replace" => {
+                let Some(link) = self.pending() else {
+                    *self.pending_conflict.lock().unwrap() = None;
+                    return Err(AppError::invalid("Отложенная ссылка qd уже отсутствует"));
+                };
+                // Повторно проверяем весь URI до любых разрушительных операций (P1 #1).
+                let normalized = validate_link(&link)?;
+                let guard = self.lifecycle.lock().await;
+                let db_path = Paths::qd_dir().join("client.db");
+                let prev_label = Db::get(Table::State, LABEL, "")
+                    .ok()
+                    .flatten()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                let prev_conflict = self.pending_conflict();
+
+                // Подготавливаем WAL-консистентный снимок базы A ДО reset(true).
+                // Если безопасный откат подготовить нельзя — оставляем A на месте без reset.
+                let snapshot = self.prepare_db_snapshot(&guard, &db_path).await?;
+
+                let (api, token, gen) = self.ensure_locked(&guard, false, false).await?;
+                request(
+                    &api,
+                    &token,
+                    "POST",
+                    "/client/api/reset",
+                    Some(serde_json::json!({ "subscription": true })),
+                    None,
+                )
+                .await?;
+                self.wanted.store(false, Ordering::Relaxed);
+                self.set_label(None);
+                *self.last_verified.lock().unwrap() = None;
+                {
+                    let mut live = self.live.lock().unwrap();
+                    if let Some(held) = live.as_mut().filter(|held| held.generation == gen) {
+                        held.connected = false;
+                        held.had_tunnel = false;
+                        held.started = None;
+                        held.verified = true;
+                    }
+                }
+                match import_link_only(&api, &token, &normalized).await {
+                    Ok(obj) => {
+                        drop(snapshot);
+                        let _ = clear_rules_backup();
+                        if let Some(up) = obj.get("connected").and_then(Value::as_bool) {
+                            self.heard_generation(gen, up);
+                        }
+                        self.clear_pending()?;
+                        *self.pending_conflict.lock().unwrap() = None;
+                        *self.pending_retry_after.lock().unwrap() = None;
+                        if let Some(label) = label_from_link(&normalized) {
+                            self.set_label(Some(&label));
+                        }
+                        sync_label_from_about(&api, &token, self).await;
+                        Ok(obj)
+                    }
+                    Err(import_err) => {
+                        let clean_err = sanitize_qd_text(&import_err.to_string());
+                        // Гасим процесс qd, чтобы закрыть хендлы SQLite/WAL, и откатываем A из снимка.
+                        let stop_res = self.stop_live_locked(&guard).await;
+                        let restore_res =
+                            stop_res.and_then(|()| storage::restore_db(&snapshot, &db_path));
+                        drop(snapshot);
+                        self.set_label(prev_label.as_deref());
+                        // Сохраняем конфликт, чтобы connect() не подключился к A без выбора пользователя.
+                        let restored_conflict = prev_conflict.unwrap_or(PendingConflict {
+                            reason: PendingConflictReason::AlreadySubscribed,
+                            existing_label: prev_label,
+                            pending_label: label_from_link(&normalized),
+                            detail: None,
+                            replaceable: true,
+                        });
+                        *self.pending_conflict.lock().unwrap() = Some(restored_conflict);
+                        match restore_res {
+                            Ok(()) => {
+                                self.log.note(
+                                    "warning",
+                                    &format!(
+                                        "замена подписки qd не удалась ({clean_err}); прежняя подписка и правила восстановлены"
+                                    ),
+                                );
+                                Err(AppError::invalid(format!(
+                                    "Не удалось записать новую подписку qd ({clean_err}). Прежняя подписка, настройки и маршруты восстановлены."
+                                )))
+                            }
+                            Err(restore_err) => {
+                                self.log.note(
+                                    "error",
+                                    &format!(
+                                        "замена подписки qd не удалась ({clean_err}) и восстановление базы сорвалось: {restore_err}"
+                                    ),
+                                );
+                                Err(AppError::io(format!(
+                                    "Не удалось записать новую подписку qd ({clean_err}), а восстановление прежней базы завершилось ошибкой: {restore_err}"
+                                )))
+                            }
+                        }
+                    }
+                }
+            }
+            "retry" => {
+                *self.pending_retry_after.lock().unwrap() = None;
+                let guard = self.lifecycle.lock().await;
+                let (api, token, gen) = self.ensure_locked(&guard, false, false).await?;
+                adopt_pending(&api, &token, gen, self, true).await?;
+                request(
+                    &api,
+                    &token,
+                    "GET",
+                    "/client/api/state",
+                    None,
+                    Some(STATE_TIMEOUT),
+                )
+                .await
+            }
+            _ => Err(AppError::invalid(format!(
+                "Неизвестное действие для отложенной ссылки qd: {action}"
+            ))),
+        }
+    }
+
     /// Явный сброс qd (`POST /client/api/reset`): при `subscription=true` синхронизирует
     /// `wanted`, состояние туннеля, метку подписки, `pending` и останавливает
     /// привилегированный процесс (T-199 #3, #8).
     pub async fn reset(&self, subscription: bool) -> Result<Value> {
         self.clear_blocked();
         let guard = self.lifecycle.lock().await;
-        let (api, token, gen) = self.ensure_locked(&guard, false).await?;
+        let (api, token, gen) = self.ensure_locked(&guard, false, false).await?;
         let obj = request(
             &api,
             &token,
@@ -409,6 +900,9 @@ impl Qd {
             self.wanted.store(false, Ordering::Relaxed);
             self.set_label(None);
             let cleared = self.clear_pending();
+            *self.pending_conflict.lock().unwrap() = None;
+            *self.pending_retry_after.lock().unwrap() = None;
+            let _ = clear_rules_backup();
             {
                 let mut live = self.live.lock().unwrap();
                 if let Some(held) = live.as_mut().filter(|held| held.generation == gen) {
@@ -432,8 +926,10 @@ impl Qd {
     /// Кэшированное название подписки qd (из `#label` ссылки или `about.tag`), чтобы чип и группа
     /// в «Сети» показывали его сразу, не поднимая процесс qd без надобности.
     pub fn label(&self) -> Option<String> {
-        if let Some(link) = self.pending() {
-            return label_from_link(&link);
+        if self.pending_conflict().is_none() {
+            if let Some(link) = self.pending() {
+                return label_from_link(&link);
+            }
         }
         Db::get(Table::State, LABEL, "")
             .ok()
@@ -457,6 +953,8 @@ impl Qd {
         if Db::get(Table::State, PENDING, "")?.is_some_and(|current| current != normalized) {
             return Err(AppError::invalid("Уже есть ссылка qd, ожидающая импорта"));
         }
+        *self.pending_conflict.lock().unwrap() = None;
+        *self.pending_retry_after.lock().unwrap() = None;
         Db::put(Table::State, PENDING, "", &normalized)
     }
 
@@ -577,13 +1075,14 @@ impl Qd {
 
     async fn ensure_unprivileged(&self) -> Result<(String, String, u64)> {
         let guard = self.lifecycle.lock().await;
-        self.ensure_locked(&guard, false).await
+        self.ensure_locked(&guard, false, false).await
     }
 
     async fn ensure_locked(
         &self,
         guard: &LifecycleGuard<'_>,
         need_privileged: bool,
+        allow_takeover: bool,
     ) -> Result<(String, String, u64)> {
         if let Some((api, token, privileged, gen)) = self.endpoint() {
             if self
@@ -596,6 +1095,14 @@ impl Qd {
                 return Err(AppError::invalid("Остановка qd ещё не завершена"));
             }
             if !need_privileged || privileged {
+                if self.pending().is_some() && self.pending_conflict().is_none() {
+                    if let Err(err) = adopt_pending(&api, &token, gen, self, need_privileged).await
+                    {
+                        if need_privileged {
+                            return Err(err);
+                        }
+                    }
+                }
                 return Ok((api, token, gen));
             }
             // Нужен туннель, а процесс работает от обычного пользователя — останавливаем перед заменой.
@@ -625,15 +1132,14 @@ impl Qd {
                 return Err(AppError::io(reason));
             }
         }
-        let started = match self.spawn(use_privileged).await {
+        let started = match self.spawn(use_privileged, allow_takeover).await {
             Ok(live) => {
                 self.clear_blocked();
                 live
             }
             Err(err) => {
-                if !need_privileged {
-                    *self.blocked.lock().unwrap() =
-                        Some((std::time::Instant::now(), err.to_string()));
+                if !need_privileged && !Self::is_external_conflict(&err) {
+                    *self.blocked.lock().unwrap() = Some((Instant::now(), err.to_string()));
                 }
                 return Err(err);
             }
@@ -644,11 +1150,18 @@ impl Qd {
             started.generation,
         );
         *self.live.lock().unwrap() = Some(started);
-        adopt_pending(&found.0, &found.1, found.2, self).await;
+        if let Err(err) = adopt_pending(&found.0, &found.1, found.2, self, need_privileged).await {
+            if need_privileged {
+                if Elevation::can_run_qd_unprivileged() {
+                    let _ = self.stop_live_locked(guard).await;
+                }
+                return Err(err);
+            }
+        }
         Ok(found)
     }
 
-    async fn spawn(&self, privileged: bool) -> Result<Live> {
+    async fn spawn(&self, privileged: bool, allow_takeover: bool) -> Result<Live> {
         Paths::ensure_root()?;
         Self::repair_legacy_binary_path()?;
         std::fs::create_dir_all(Paths::qd_dir())
@@ -659,12 +1172,18 @@ impl Qd {
             storage::ensure_writable_db(&state_path)?;
         } else {
             let binary = Paths::qd();
-            if tokio::task::spawn_blocking(move || Elevation::takeover_external_qd(&binary))
-                .await
-                .unwrap_or(false)
-            {
-                self.log
-                    .note("info", "остановлен сторонний клиент QuickDive");
+            let took_over = tokio::task::spawn_blocking(move || {
+                prepare_privileged_spawn(
+                    allow_takeover,
+                    || Elevation::detect_external_qd(&binary, None).is_some(),
+                    || Elevation::takeover_external_qd(&binary),
+                    || Elevation::sweep_own_qd(&binary),
+                )
+            })
+            .await
+            .map_err(|e| AppError::io(format!("Проверка процесса qd прервана: {e}")))??;
+            if took_over {
+                self.log.note("info", "остановлен сторонний клиент qd");
             }
         }
         let mut command = if privileged {
@@ -854,6 +1373,120 @@ async fn request(
 const PENDING: &str = "qd-pending";
 /// Кэшированное название подписки qd (из `#label` ссылки или `about.tag`).
 const LABEL: &str = "qd-label";
+/// Постоянная резервная копия маршрутов `.qdr` до подтверждения восстановления (P2 #4).
+const RULES_BACKUP: &str = "qd-rules-backup";
+
+/// Убрать встроенные секреты `qd://...` из текста ошибки перед записью в журнал или UI (P1 #1, P2 #6).
+pub fn sanitize_qd_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(pos) = find_qd_scheme(rest) {
+        out.push_str(&rest[..pos]);
+        out.push_str("qd://***");
+        let after = &rest[pos + 5..];
+        let end = after
+            .find(|c: char| {
+                c.is_whitespace() || matches!(c, '"' | '\'' | ')' | ']' | '}' | ',' | ';')
+            })
+            .unwrap_or(after.len());
+        rest = &after[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
+fn find_qd_scheme(text: &str) -> Option<usize> {
+    let bytes = text.as_bytes();
+    if bytes.len() < 5 {
+        return None;
+    }
+    for i in 0..=bytes.len() - 5 {
+        if bytes[i..i + 5].eq_ignore_ascii_case(b"qd://") {
+            return Some(i);
+        }
+    }
+    None
+}
+
+fn load_rules_backup() -> Option<StoredRulesBackup> {
+    let raw = Db::get(Table::State, RULES_BACKUP, "").ok().flatten()?;
+    serde_json::from_str(&raw).ok()
+}
+
+fn save_rules_backup(backup: &StoredRulesBackup) -> Result<()> {
+    let body = serde_json::to_string(backup)
+        .map_err(|e| AppError::io(format!("Не удалось сериализовать копию маршрутов qd: {e}")))?;
+    Db::put(Table::State, RULES_BACKUP, "", &body)
+}
+
+fn clear_rules_backup() -> Result<()> {
+    Db::remove(Table::State, RULES_BACKUP, "")
+}
+
+/// Отпечаток текущей подписки qd без секретов (SHA-256 от `createdAt`, `tag`, `label`, `allowExit`
+/// и отсортированных имён узлов), связывающий резервную копию маршрутов с подпиской (P2 #4).
+async fn subscription_fingerprint(api: &str, token: &str) -> Result<String> {
+    let state = request(
+        api,
+        token,
+        "GET",
+        "/client/api/state",
+        None,
+        Some(STATE_TIMEOUT),
+    )
+    .await?;
+    if state.get("imported").and_then(Value::as_bool) != Some(true) {
+        return Err(AppError::invalid("В qd сейчас нет активной подписки"));
+    }
+    let about = request(
+        api,
+        token,
+        "GET",
+        "/client/api/about",
+        None,
+        Some(STATE_TIMEOUT),
+    )
+    .await
+    .unwrap_or(Value::Null);
+    let nodes = request(
+        api,
+        token,
+        "GET",
+        "/client/api/nodes",
+        None,
+        Some(STATE_TIMEOUT),
+    )
+    .await
+    .unwrap_or(Value::Null);
+    let created_at = about.get("createdAt").and_then(Value::as_i64).unwrap_or(0);
+    let tag = about.get("tag").and_then(Value::as_str).unwrap_or("");
+    let label = about.get("label").and_then(Value::as_str).unwrap_or("");
+    let allow_exit = state
+        .get("allowExit")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let mut node_names: Vec<&str> = nodes
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|n| n.get("name").and_then(Value::as_str))
+        .collect();
+    node_names.sort_unstable();
+    let mut hasher = Sha256::new();
+    hasher.update(created_at.to_le_bytes());
+    hasher.update(b"\0");
+    hasher.update(tag.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(label.as_bytes());
+    hasher.update(b"\0");
+    hasher.update([u8::from(allow_exit)]);
+    for name in node_names {
+        hasher.update(b"\0");
+        hasher.update(name.as_bytes());
+    }
+    let digest = hasher.finalize();
+    Ok(digest.iter().map(|b| format!("{b:02x}")).collect())
+}
 
 /// Извлечь имя подписки из фрагмента `#label` ссылки `qd://...#label`.
 pub fn label_from_link(link: &str) -> Option<String> {
@@ -890,52 +1523,91 @@ fn hex_nibble(byte: u8) -> Option<u8> {
     }
 }
 
-/// Импортировать ссылку в qd **без** автоматического сброса (T-199 #8, D-206):
-/// если подписка уже занята, возвращаем понятный отказ и не трогаем текущие данные qd.
-async fn import_link_only(api: &str, token: &str, link: &str) -> Result<Value> {
-    let body = serde_json::json!({ "uri": link.trim() });
-    let obj = match request(api, token, "POST", "/client/api/import", Some(body), None).await {
-        Ok(obj) => obj,
-        Err(err) if contract::is_subscription_in_use(&err) => {
-            return Err(contract::subscription_in_use_error());
-        }
-        Err(err) => return Err(err),
-    };
-    let _ = request(
-        api,
-        token,
-        "POST",
-        "/client/api/subscription/refresh",
-        None,
-        None,
-    )
-    .await;
-    Ok(obj)
+/// Разделяет необходимость прав (Windows) и разрешение останавливать сторонний qd (P1 #4).
+/// При `allow_takeover=false` (опрос, чтение, маршруты, импорт) внешний клиент не получает
+/// сигналов выхода и не завершается — возвращается явный конфликт; чистится только свой
+/// осиротевший бинарь, если внешнего клиента нет.
+fn prepare_privileged_spawn(
+    allow_takeover: bool,
+    detect_external: impl FnOnce() -> bool,
+    takeover: impl FnOnce() -> bool,
+    sweep_own: impl FnOnce(),
+) -> Result<bool> {
+    if allow_takeover {
+        return Ok(takeover());
+    }
+    if detect_external() {
+        return Err(AppError::invalid(Elevation::qd_already_running_hint()));
+    }
+    sweep_own();
+    Ok(false)
 }
 
-/// Отдать qd ссылку, которая ждала его подъёма — без авто-сброса. Если ссылка невалидна
-/// или подписка в qd уже занята, устаревший `pending` очищается, а кэш метки синхронизируется
-/// с фактической подпиской qd (T-199 #8).
-async fn adopt_pending(api: &str, token: &str, gen: u64, qd: &Qd) {
+/// Импортировать ссылку в qd **без** автоматического сброса (T-199 #8, D-206, P2 #12):
+/// если подписка уже занята, возвращаем понятный отказ и не трогаем текущие данные qd.
+/// Отдельный `subscription/refresh` после `import` не вызываем: `Import` в qd уже запускает
+/// фоновую проверку статуса подписки у провайдера.
+async fn import_link_only(api: &str, token: &str, link: &str) -> Result<Value> {
+    let body = serde_json::json!({ "uri": link.trim() });
+    match request(api, token, "POST", "/client/api/import", Some(body), None).await {
+        Ok(obj) => Ok(obj),
+        Err(err) if contract::is_subscription_in_use(&err) => {
+            Err(contract::subscription_in_use_error())
+        }
+        Err(err) => Err(err),
+    }
+}
+
+/// Отдать qd ссылку, которая ждала его подъёма — без авто-сброса (P1 #5).
+/// При конфликте `ErrSubscribed` сохраняет `pending` и записывает `PendingConflict`, чтобы
+/// UI показал выбор («оставить текущую» / «заменить») и `connect()` не подключился к старой
+/// подписке без согласия пользователя. При временной ошибке ставит паузу повтора.
+async fn adopt_pending(api: &str, token: &str, gen: u64, qd: &Qd, force_retry: bool) -> Result<()> {
+    if let Some(conflict) = qd.pending_conflict() {
+        return Err(AppError::invalid(conflict.neutral_error()));
+    }
     let Some(link) = qd.pending() else {
-        return;
+        return Ok(());
     };
+    if !force_retry {
+        let cooling_down = qd
+            .pending_retry_after
+            .lock()
+            .unwrap()
+            .is_some_and(|until| Instant::now() < until);
+        if cooling_down {
+            return Ok(());
+        }
+    }
+    let pending_label = label_from_link(&link);
     let normalized = match validate_link(&link) {
         Ok(valid) => valid,
         Err(err) => {
             if let Err(e) = qd.clear_pending() {
-                qd.log.note("warning", &e.to_string());
+                qd.log.note("warning", &sanitize_qd_text(&e.to_string()));
             }
-            qd.log
-                .note("warning", &format!("отложенная ссылка qd отклонена: {err}"));
-            return;
+            let detail = sanitize_qd_text(&err.to_string());
+            let conflict = PendingConflict {
+                reason: PendingConflictReason::InvalidLink,
+                existing_label: qd.label(),
+                pending_label,
+                detail: Some(detail),
+                replaceable: false,
+            };
+            let neutral = conflict.neutral_error();
+            *qd.pending_conflict.lock().unwrap() = Some(conflict);
+            qd.log.note("warning", &neutral);
+            return Err(AppError::invalid(neutral));
         }
     };
     match import_link_only(api, token, &normalized).await {
         Ok(obj) => {
             if let Err(e) = qd.clear_pending() {
-                qd.log.note("warning", &e.to_string());
+                qd.log.note("warning", &sanitize_qd_text(&e.to_string()));
             }
+            let _ = clear_rules_backup();
+            *qd.pending_conflict.lock().unwrap() = None;
+            *qd.pending_retry_after.lock().unwrap() = None;
             if let Some(up) = obj.get("connected").and_then(Value::as_bool) {
                 qd.heard_generation(gen, up);
             }
@@ -943,24 +1615,64 @@ async fn adopt_pending(api: &str, token: &str, gen: u64, qd: &Qd) {
                 qd.set_label(Some(&label));
             }
             sync_label_from_about(api, token, qd).await;
+            Ok(())
+        }
+        Err(err) if contract::is_subscription_in_use(&err) => {
+            sync_label_from_about(api, token, qd).await;
+            let existing_label = Db::get(Table::State, LABEL, "")
+                .ok()
+                .flatten()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let conflict = PendingConflict {
+                reason: PendingConflictReason::AlreadySubscribed,
+                existing_label,
+                pending_label,
+                detail: None,
+                replaceable: true,
+            };
+            let neutral = conflict.neutral_error();
+            *qd.pending_conflict.lock().unwrap() = Some(conflict);
+            // В журнал никогда не пишем реальные метки подписок (P2 #6).
+            qd.log.note(
+                "warning",
+                "отложенная ссылка qd ожидает решения: в qd уже есть подписка",
+            );
+            Err(AppError::invalid(neutral))
         }
         Err(err @ AppError::Invalid(_)) => {
-            // Устаревшая отложенная ссылка (например, подписка уже занята): сбрасывать
-            // существующую подписку нельзя, убираем pending и возвращаем фактическую метку.
             if let Err(e) = qd.clear_pending() {
-                qd.log.note("warning", &e.to_string());
+                qd.log.note("warning", &sanitize_qd_text(&e.to_string()));
             }
-            qd.log.note(
-                "warning",
-                &format!("отложенная ссылка qd не применена: {err}"),
-            );
             sync_label_from_about(api, token, qd).await;
+            let existing_label = Db::get(Table::State, LABEL, "")
+                .ok()
+                .flatten()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let detail = sanitize_qd_text(&err.to_string());
+            let conflict = PendingConflict {
+                reason: PendingConflictReason::Rejected,
+                existing_label,
+                pending_label,
+                detail: Some(detail),
+                replaceable: false,
+            };
+            let neutral = conflict.neutral_error();
+            *qd.pending_conflict.lock().unwrap() = Some(conflict);
+            qd.log.note("warning", &neutral);
+            Err(AppError::invalid(neutral))
         }
         Err(err) => {
+            *qd.pending_retry_after.lock().unwrap() = Some(Instant::now() + PENDING_RETRY_COOLDOWN);
             qd.log.note(
                 "warning",
-                &format!("отложенная ссылка qd не отправлена: {err}"),
+                &format!(
+                    "отложенная ссылка qd не отправлена: {}",
+                    sanitize_qd_text(&err.to_string())
+                ),
             );
+            Err(err)
         }
     }
 }
@@ -1410,6 +2122,7 @@ mod tests {
     /// T-199 #3: отключение гасит живой процесс qd, чтобы права не сохранялись без туннеля.
     #[tokio::test]
     async fn disconnect_stops_the_live_process() {
+        let _sandbox = crate::paths::Sandbox::new("qd-disconnect-stops");
         let (api, calls) = spawn_mock_qd(|_, path, _| match path {
             "/client/api/disconnect" => r#"{"success":true,"obj":{"connected":false}}"#.into(),
             _ => r#"{"success":true,"obj":{}}"#.into(),
@@ -1438,6 +2151,7 @@ mod tests {
     /// Устаревшая ошибка от прежнего поколения не портит новое поколение.
     #[tokio::test]
     async fn poll_failure_drops_verified_connected_and_recovers_on_next_ok() {
+        let _sandbox = crate::paths::Sandbox::new("qd-poll-failure-recovers");
         let fail_flag = Arc::new(AtomicBool::new(false));
         let fail_copy = fail_flag.clone();
         let (api, _) = spawn_mock_qd(move |_, path, _| {
@@ -1513,41 +2227,348 @@ mod tests {
         kill_live(&qd);
     }
 
-    /// T-199 #8: отложенная ссылка при занятой подписке не вызывает reset, очищает
-    /// устаревший `pending` и синхронизирует метку из `/client/api/about`.
+    /// P1 #5: отложенная ссылка при занятой подписке НЕ вызывает reset, сохраняет `pending`
+    /// до явного выбора пользователя, фиксирует `PendingConflict` и блокирует `connect()`
+    /// по старой подписке A (как если первым стартовал `poll_state`, так и если `connect`).
     #[tokio::test]
-    async fn adopt_pending_clears_stale_link_without_reset_on_conflict() {
+    async fn adopt_pending_surfaces_conflict_blocks_connect_and_resolves_explicitly() {
         let _sandbox = crate::paths::Sandbox::new("qd-pending-conflict");
-        let (api, calls) = spawn_mock_qd(|_, path, _| {
-            match path {
+        let reset_done = Arc::new(AtomicBool::new(false));
+        let reset_copy = reset_done.clone();
+        let (api, calls) = spawn_mock_qd(move |_, path, _| match path {
             "/client/api/import" => {
-                r#"{"success":false,"msg":"a subscription is already in use: reset the client before adding another one"}"#.into()
+                if reset_copy.load(Ordering::Relaxed) {
+                    r#"{"success":true,"obj":{"imported":true,"connected":false}}"#.into()
+                } else {
+                    r#"{"success":false,"msg":"a subscription is already in use: reset the client before adding another one"}"#.into()
+                }
             }
-            "/client/api/about" => r#"{"success":true,"obj":{"tag":"ActualSub"}}"#.into(),
+            "/client/api/reset" => {
+                reset_copy.store(true, Ordering::Relaxed);
+                r#"{"success":true,"obj":{"imported":false,"connected":false}}"#.into()
+            }
+            "/client/api/about" => {
+                if reset_copy.load(Ordering::Relaxed) {
+                    r#"{"success":true,"obj":{"tag":"PendingSub"}}"#.into()
+                } else {
+                    r#"{"success":true,"obj":{"tag":"ActualSub"}}"#.into()
+                }
+            }
+            "/client/api/state" => {
+                r#"{"success":true,"obj":{"imported":true,"connected":false}}"#.into()
+            }
+            "/client/api/connect" => r#"{"success":true,"obj":{"connected":true}}"#.into(),
             _ => r#"{"success":true,"obj":{}}"#.into(),
-        }
         });
+
+        // Сценарий 1: первым стартует poll_state(), затем connect().
         let qd = Qd::new();
+        qd.set_label(Some("ActualSub"));
         qd.hold("qd://pendingkey@example.com:443#PendingSub")
             .unwrap();
-        assert!(qd.pending().is_some());
+        attach_live(&qd, api.clone(), true, false, false, true);
 
-        adopt_pending(&api, "tok", 1, &qd).await;
+        let _ = qd.poll_state().await.unwrap();
+        let conflict = qd
+            .pending_conflict()
+            .expect("конфликт должен быть доступен вне логов");
+        assert_eq!(conflict.reason, PendingConflictReason::AlreadySubscribed);
+        assert!(conflict.replaceable);
+        assert_eq!(conflict.existing_label.as_deref(), Some("ActualSub"));
+        assert_eq!(conflict.pending_label.as_deref(), Some("PendingSub"));
+        assert_eq!(conflict.detail, None);
+        // P2 #6: реальные метки подписок и секреты не попадают ни в журнал, ни в нейтральную ошибку.
+        let log_dump = qd.log().tail(50).join("\n");
+        assert!(!log_dump.contains("ActualSub"));
+        assert!(!log_dump.contains("PendingSub"));
+        assert!(!log_dump.contains("pendingkey"));
+        assert!(!conflict.neutral_error().contains("ActualSub"));
+        assert!(!conflict.neutral_error().contains("PendingSub"));
+        assert!(
+            qd.pending().is_some(),
+            "pending сохраняется до явного выбора keep/replace"
+        );
+        assert_eq!(
+            qd.label().as_deref(),
+            Some("ActualSub"),
+            "при конфликте метка отражает фактическую подписку A, а не отложенную B"
+        );
 
+        // Попытка connect() при неразрешённом конфликте обязана сорваться до POST /connect.
+        assert!(qd.connect().await.is_err());
         assert!(
             !calls
                 .lock()
                 .unwrap()
                 .iter()
-                .any(|(_, p)| p == "/client/api/reset"),
-            "adopt_pending не вправе выполнять авто-reset"
+                .any(|(_, p)| p == "/client/api/connect" || p == "/client/api/reset"),
+            "до явного решения не должно быть ни connect, ни reset"
         );
-        assert_eq!(qd.pending(), None, "устаревший pending должен быть очищен");
-        assert_eq!(
-            qd.label().as_deref(),
-            Some("ActualSub"),
-            "метка должна отражать фактическую подписку qd"
+
+        // Явное «оставить текущую» снимает конфликт и pending.
+        qd.resolve_pending("keep").await.unwrap();
+        assert!(qd.pending_conflict().is_none());
+        assert!(qd.pending().is_none());
+        assert_eq!(qd.label().as_deref(), Some("ActualSub"));
+
+        // Сценарий 2: первым стартует connect() без предварительного poll_state().
+        calls.lock().unwrap().clear();
+        qd.hold("qd://pendingkey@example.com:443#PendingSub")
+            .unwrap();
+        assert!(qd.connect().await.is_err());
+        assert!(qd.pending_conflict().is_some());
+        assert!(
+            !calls
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(_, p)| p == "/client/api/connect" || p == "/client/api/reset"),
+            "connect() при конфликте B поверх A не вызывает connect/reset"
         );
+
+        // Явная замена сбрасывает A и импортирует B (с реальной SQLite client.db для снимка).
+        std::fs::create_dir_all(Paths::qd_dir()).unwrap();
+        let db_path = Paths::qd_dir().join("client.db");
+        {
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "PRAGMA journal_mode = WAL; CREATE TABLE sub (name TEXT); INSERT INTO sub VALUES ('A');",
+            )
+            .unwrap();
+        }
+        attach_live(&qd, api, false, false, false, true);
+        qd.resolve_pending("replace").await.unwrap();
+        assert!(qd.pending_conflict().is_none());
+        assert!(qd.pending().is_none());
+        assert_eq!(qd.label().as_deref(), Some("PendingSub"));
+        assert!(calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(m, p)| m == "POST" && p == "/client/api/reset"));
+        kill_live(&qd);
+    }
+
+    /// P1 #5: на пустой базе отложенная ссылка применяется без конфликта.
+    #[tokio::test]
+    async fn adopt_pending_succeeds_on_empty_database() {
+        let _sandbox = crate::paths::Sandbox::new("qd-pending-empty-ok");
+        let (api, calls) = spawn_mock_qd(|_, path, _| match path {
+            "/client/api/import" => {
+                r#"{"success":true,"obj":{"imported":true,"connected":false}}"#.into()
+            }
+            "/client/api/about" => r#"{"success":true,"obj":{"tag":"FreshSub"}}"#.into(),
+            _ => r#"{"success":true,"obj":{}}"#.into(),
+        });
+        let qd = Qd::new();
+        qd.hold("qd://fresh@example.com:443#FreshSub").unwrap();
+        adopt_pending(&api, "tok", 1, &qd, true).await.unwrap();
+        assert!(qd.pending().is_none());
+        assert!(qd.pending_conflict().is_none());
+        assert_eq!(qd.label().as_deref(), Some("FreshSub"));
+        // P2 #12: дублирующий refresh после import больше не отправляется.
+        assert!(
+            !calls
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(_, p)| p == "/client/api/subscription/refresh"),
+            "import_link_only не должен дублировать subscription/refresh"
+        );
+    }
+
+    /// P1 #4: чтение/опрос/импорт (`allow_takeover=false`) при наличии стороннего qd
+    /// не посылают сигнал выхода и не убивают его; при явном подключении (`allow_takeover=true`)
+    /// сохраняется предусмотренный D-206 перехват; при отсутствии внешнего qd чистится только
+    /// собственный осиротевший бинарь.
+    #[test]
+    fn prepare_privileged_spawn_never_kills_external_qd_on_read() {
+        let mut takeover_calls = 0usize;
+        let mut sweep_calls = 0usize;
+        let err = prepare_privileged_spawn(
+            false,
+            || true,
+            || {
+                takeover_calls += 1;
+                true
+            },
+            || sweep_calls += 1,
+        )
+        .unwrap_err();
+        assert!(Qd::is_external_conflict(&err));
+        assert_eq!(takeover_calls, 0, "опрос не вправе завершать сторонний qd");
+        assert_eq!(sweep_calls, 0);
+
+        // Нет внешнего qd, чтение — чистим только свой осиротевший бинарь.
+        let res = prepare_privileged_spawn(
+            false,
+            || false,
+            || {
+                takeover_calls += 1;
+                true
+            },
+            || sweep_calls += 1,
+        )
+        .unwrap();
+        assert!(!res);
+        assert_eq!(takeover_calls, 0);
+        assert_eq!(sweep_calls, 1);
+
+        // Явное подключение — разрешён перехват D-206.
+        let took = prepare_privileged_spawn(
+            true,
+            || true,
+            || {
+                takeover_calls += 1;
+                true
+            },
+            || sweep_calls += 1,
+        )
+        .unwrap();
+        assert!(took);
+        assert_eq!(takeover_calls, 1);
+    }
+
+    /// P1 #1: невалидный параметр `k` отклоняется до любого вызова API; если же API
+    /// неожиданно отказал после частичной записи в БД, ошибка сообщает об этом без авто-сброса.
+    #[tokio::test]
+    async fn import_uri_rejects_bad_network_key_before_api_and_reports_partial_write() {
+        let _sandbox = crate::paths::Sandbox::new("qd-bad-k-and-partial");
+        let (api, calls) = spawn_mock_qd(|_, path, _| match path {
+            "/client/api/import" => {
+                r#"{"success":false,"msg":"unexpected backend failure"}"#.into()
+            }
+            "/client/api/state" => {
+                r#"{"success":true,"obj":{"imported":true,"connected":false}}"#.into()
+            }
+            _ => r#"{"success":true,"obj":{}}"#.into(),
+        });
+        let qd = Qd::new();
+        attach_live(&qd, api, false, false, false, true);
+
+        // 1. Битый ?k=zz отклоняется локально — ноль обращений к API.
+        let err = qd
+            .import_uri("qd://demo@example.invalid:443?k=zz")
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("Сетевой ключ"));
+        assert!(calls.lock().unwrap().is_empty());
+
+        // 2. Неожиданный отказ API после частичной записи в БД не сбрасывает БД сам,
+        // а сообщает пользователю, что часть подписки записана и как очистить её явно.
+        let valid_k = "0123456789abcdef".repeat(4);
+        let err = qd
+            .import_uri(&format!("qd://demo@example.invalid:443?k={valid_k}"))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("часть данных подписки"));
+        assert!(!calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(_, p)| p == "/client/api/reset"));
+        kill_live(&qd);
+    }
+
+    /// P1 #3: битый `.qdr` отклоняется до обращения к API; если же ядро отказало на середине
+    /// и успело изменить маршруты, возвращается `partial: true` с конкретными отличиями и
+    /// рабочей резервной копией (которая сохраняется при отказе восстановления для повтора).
+    #[tokio::test]
+    async fn import_rules_safe_validates_detects_partial_and_restores_backup() {
+        let _sandbox = crate::paths::Sandbox::new("qd-rules-import-safe");
+        use flate2::write::DeflateEncoder;
+        use flate2::Compression;
+        use std::io::Write as _;
+
+        let encode = |val: serde_json::Value| {
+            let mut enc = DeflateEncoder::new(Vec::new(), Compression::default());
+            enc.write_all(val.to_string().as_bytes()).unwrap();
+            let raw = enc.finish().unwrap();
+            format!(
+                "qdr1.{}",
+                base64::Engine::encode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, raw)
+            )
+        };
+        let os = current_qd_os();
+        let backup_code = encode(serde_json::json!({
+            "os": os,
+            "d": "tunnel",
+            "r": [["demo", "/bin/demo", "direct"]]
+        }));
+        let valid_new = encode(serde_json::json!({
+            "os": os,
+            "d": "direct",
+            "r": []
+        }));
+
+        let mutated = Arc::new(AtomicBool::new(false));
+        let restore_fail = Arc::new(AtomicBool::new(true));
+        let m_copy = mutated.clone();
+        let r_copy = restore_fail.clone();
+        let b_copy = backup_code.clone();
+
+        let (api, calls) = spawn_mock_qd(move |method, path, body| match (method, path) {
+            ("GET", "/client/api/state") => {
+                r#"{"success":true,"obj":{"imported":true,"connected":false,"allowExit":true}}"#
+                    .into()
+            }
+            ("GET", "/client/api/about") => {
+                r#"{"success":true,"obj":{"tag":"SubA","label":"SubA","createdAt":1700000000000}}"#
+                    .into()
+            }
+            ("GET", "/client/api/nodes") => {
+                r#"{"success":true,"obj":[{"id":1,"name":"example.invalid:443"}]}"#.into()
+            }
+            ("GET", "/client/api/routing/export") => {
+                serde_json::json!({"success":true,"obj":{"code": b_copy, "name": "backup.qdr"}})
+                    .to_string()
+            }
+            ("GET", "/client/api/routing") => {
+                if m_copy.load(Ordering::Relaxed) {
+                    r#"{"success":true,"obj":{"defaultRole":"direct","rules":[],"domains":[],"bundles":[]}}"#.into()
+                } else {
+                    r#"{"success":true,"obj":{"defaultRole":"tunnel","rules":[{"id":1,"process":"demo","path":"/bin/demo","role":"direct"}],"domains":[],"bundles":[]}}"#.into()
+                }
+            }
+            ("POST", "/client/api/routing/import") => {
+                if body.contains(&b_copy) {
+                    if r_copy.load(Ordering::Relaxed) {
+                        r#"{"success":false,"msg":"temporary restore failure"}"#.into()
+                    } else {
+                        m_copy.store(false, Ordering::Relaxed);
+                        r#"{"success":true,"obj":{"rules":1}}"#.into()
+                    }
+                } else {
+                    m_copy.store(true, Ordering::Relaxed);
+                    r#"{"success":false,"msg":"mid-import failure"}"#.into()
+                }
+            }
+            _ => r#"{"success":true,"obj":{}}"#.into(),
+        });
+
+        let qd = Qd::new();
+        attach_live(&qd, api, false, false, false, true);
+
+        // 1. Битый файл отсекается до любых вызовов API.
+        assert!(qd.import_rules_safe("garbage").await.is_err());
+        assert!(calls.lock().unwrap().is_empty());
+
+        // 2. Валидный файл, на котором ядро отказало после частичной записи.
+        let outcome = qd.import_rules_safe(&valid_new).await.unwrap();
+        assert!(outcome.partial);
+        assert!(outcome.can_restore);
+        assert!(!outcome.diffs.is_empty());
+        assert!(qd.has_rules_backup());
+
+        // 3. Первая попытка восстановления отказала — копия сохранена для повтора.
+        assert!(qd.restore_rules_backup().await.is_err());
+        assert!(qd.has_rules_backup());
+
+        // 4. Повторная попытка восстановления прошла — копия очищена.
+        restore_fail.store(false, Ordering::Relaxed);
+        qd.restore_rules_backup().await.unwrap();
+        assert!(!qd.has_rules_backup());
+        kill_live(&qd);
     }
 
     #[test]
@@ -1594,6 +2615,350 @@ mod tests {
             .unwrap()
             .iter()
             .any(|(m, p)| m == "POST" && p == "/client/api/reset"));
+        kill_live(&qd);
+    }
+
+    /// P1 #1: невалидный pending (`%ZZ` или обрезанный escape) и невозможность снять снимок
+    /// блокируют `replace` с нулём вызовов `reset`; при отказе записи B после `reset`
+    /// SQLite-база подписки A (включая WAL-кадры, настройки и правила) восстанавливается,
+    /// `connect()` остаётся заблокирован без выбора пользователя, а ключи не попадают в журнал.
+    #[tokio::test]
+    async fn resolve_pending_replace_rejects_bad_uri_and_restores_db_on_post_reset_failure() {
+        let _sandbox = crate::paths::Sandbox::new("qd-replace-safe-restore");
+        std::fs::create_dir_all(Paths::qd_dir()).unwrap();
+        let db_path = Paths::qd_dir().join("client.db");
+
+        // 1. Плохой pending с %ZZ (из regression.patch) записан напрямую в state — 0 вызовов reset.
+        let (api_bad, calls_bad) = spawn_mock_qd(|_, _, _| {
+            r#"{"success":true,"obj":{"imported":true,"connected":false}}"#.into()
+        });
+        let qd_bad = Qd::new();
+        Db::put(
+            Table::State,
+            PENDING,
+            "",
+            "qd://%ZZ@example.invalid:443#BadSub",
+        )
+        .unwrap();
+        attach_live(&qd_bad, api_bad, false, false, false, true);
+        assert!(qd_bad.resolve_pending("replace").await.is_err());
+        assert!(
+            calls_bad.lock().unwrap().is_empty(),
+            "при синтаксической ошибке %ZZ не должно быть ни одного вызова API/reset"
+        );
+        kill_live(&qd_bad);
+        qd_bad.clear_pending().unwrap();
+
+        // 2. Валидная B, но client.db отсутствует — безопасное восстановление невозможно -> 0 reset.
+        let (api_nodb, calls_nodb) = spawn_mock_qd(|_, _, _| {
+            r#"{"success":true,"obj":{"imported":true,"connected":false}}"#.into()
+        });
+        let qd_nodb = Qd::new();
+        qd_nodb
+            .hold("qd://validkeyB@example.invalid:443#SubB")
+            .unwrap();
+        attach_live(&qd_nodb, api_nodb, false, false, false, true);
+        assert!(qd_nodb.resolve_pending("replace").await.is_err());
+        assert!(
+            !calls_nodb
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(_, p)| p == "/client/api/reset"),
+            "без подготовленного снимка client.db вызов reset запрещён"
+        );
+        kill_live(&qd_nodb);
+        qd_nodb.clear_pending().unwrap();
+
+        // 3. Валидная B, настоящая WAL-база A на диске; mock reset очищает БД, import B падает ->
+        // база A восстанавливается вместе с правилами и настройками, connect() заблокирован, ключей в логе нет.
+        {
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "PRAGMA journal_mode = WAL;
+                 CREATE TABLE subscription (label TEXT NOT NULL, secret TEXT NOT NULL);
+                 CREATE TABLE rules (process TEXT NOT NULL, role TEXT NOT NULL);
+                 INSERT INTO subscription VALUES ('SubA_SecretLabel', 'keyA');
+                 INSERT INTO rules VALUES ('firefox', 'direct');",
+            )
+            .unwrap();
+        }
+        let db_for_mock = db_path.clone();
+        let (api_fail, calls_fail) = spawn_mock_qd(move |_, path, _| {
+            match path {
+            "/client/api/reset" => {
+                // Имитируем реальный QD reset(true): очищаем таблицы в client.db.
+                let conn = rusqlite::Connection::open(&db_for_mock).unwrap();
+                conn.execute_batch("DELETE FROM subscription; DELETE FROM rules;")
+                    .unwrap();
+                r#"{"success":true,"obj":{"imported":false,"connected":false}}"#.into()
+            }
+            "/client/api/import" => {
+                r#"{"success":false,"msg":"disk full while writing qd://supersecretB@example.invalid:443"}"#.into()
+            }
+            _ => r#"{"success":true,"obj":{}}"#.into(),
+        }
+        });
+
+        let qd = Qd::new();
+        qd.set_label(Some("SubA_SecretLabel"));
+        qd.hold("qd://supersecretB@example.invalid:443#SubB_SecretLabel")
+            .unwrap();
+        attach_live(&qd, api_fail, false, false, false, true);
+
+        let err = qd.resolve_pending("replace").await.unwrap_err();
+        assert!(
+            err.to_string().contains("восстановлены"),
+            "ошибка должна подтверждать восстановление A: {err}"
+        );
+        assert!(
+            calls_fail
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(_, p)| p == "/client/api/reset"),
+            "reset выполнялся после подготовки снимка"
+        );
+        // Проверяем client.db как после перезапуска клиента: подписка A и её правила на месте.
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        let sub_label: String = conn
+            .query_row("SELECT label FROM subscription", [], |r| r.get(0))
+            .unwrap();
+        let rule_role: String = conn
+            .query_row(
+                "SELECT role FROM rules WHERE process = 'firefox'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(sub_label, "SubA_SecretLabel");
+        assert_eq!(rule_role, "direct");
+        drop(conn);
+
+        // connect() заблокирован до явного выбора пользователя, ключи и метки не попали в журнал.
+        assert!(qd.pending_conflict().is_some());
+        assert!(qd.connect().await.is_err());
+        let log_dump = qd.log().tail(50).join("\n");
+        assert!(!log_dump.contains("supersecretB"));
+        assert!(!log_dump.contains("SubA_SecretLabel"));
+        assert!(!log_dump.contains("SubB_SecretLabel"));
+        kill_live(&qd);
+    }
+
+    /// P1 #2 + P2 #4: `.qdr` с `localhost` не уходит в POST; пустой экспорт останавливает импорт;
+    /// копия переживает перезапуск (`Qd::new()`), не затирается повторным импортом, сохраняется
+    /// при несовпадении GET после POST restore, очищается после подтверждённого restore и
+    /// отвергает восстановление в другую подписку.
+    #[tokio::test]
+    async fn rules_backup_persists_across_restart_verifies_restore_and_guards_subscription_switch()
+    {
+        let _sandbox = crate::paths::Sandbox::new("qd-rules-backup-persistent");
+        use flate2::write::DeflateEncoder;
+        use flate2::Compression;
+        use std::io::Write as _;
+
+        let encode = |val: serde_json::Value| {
+            let mut enc = DeflateEncoder::new(Vec::new(), Compression::default());
+            enc.write_all(val.to_string().as_bytes()).unwrap();
+            let raw = enc.finish().unwrap();
+            format!(
+                "qdr1.{}",
+                base64::Engine::encode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, raw)
+            )
+        };
+        let os = current_qd_os();
+        let localhost_bad = encode(serde_json::json!({
+            "os": os,
+            "d": "direct",
+            "r": [],
+            "n": [["localhost", "direct"]]
+        }));
+        let backup_good = encode(serde_json::json!({
+            "os": os,
+            "d": "tunnel",
+            "r": [["demo", "/bin/demo", "direct"]]
+        }));
+        let incoming_1 = encode(serde_json::json!({"os": os, "d": "direct", "r": []}));
+        let incoming_2 =
+            encode(serde_json::json!({"os": os, "d": "direct", "n": [["a.example", "direct"]]}));
+
+        let export_empty = Arc::new(AtomicBool::new(true));
+        let mutated = Arc::new(AtomicBool::new(false));
+        let restore_mismatch = Arc::new(AtomicBool::new(true));
+        let sub_created = Arc::new(AtomicU64::new(1_700_000_000_000));
+
+        let ee = export_empty.clone();
+        let mu = mutated.clone();
+        let rm = restore_mismatch.clone();
+        let sc = sub_created.clone();
+        let bg = backup_good.clone();
+
+        let (api, calls) = spawn_mock_qd(move |method, path, body| {
+            match (method, path) {
+            ("GET", "/client/api/state") => {
+                r#"{"success":true,"obj":{"imported":true,"connected":false,"allowExit":true}}"#.into()
+            }
+            ("GET", "/client/api/about") => {
+                serde_json::json!({"success":true,"obj":{"tag":"SubA","createdAt":sc.load(Ordering::Relaxed)}}).to_string()
+            }
+            ("GET", "/client/api/nodes") => {
+                r#"{"success":true,"obj":[{"id":1,"name":"node-a.invalid:443"}]}"#.into()
+            }
+            ("GET", "/client/api/routing/export") => {
+                if ee.load(Ordering::Relaxed) {
+                    r#"{"success":true,"obj":{"code":"","name":"empty.qdr"}}"#.into()
+                } else {
+                    serde_json::json!({"success":true,"obj":{"code":bg,"name":"backup.qdr"}}).to_string()
+                }
+            }
+            ("GET", "/client/api/routing") => {
+                if mu.load(Ordering::Relaxed) {
+                    r#"{"success":true,"obj":{"defaultRole":"direct","rules":[{"id":9,"process":"demo","path":"/bin/demo","role":"tunnel"}],"domains":[],"bundles":[]}}"#.into()
+                } else {
+                    r#"{"success":true,"obj":{"defaultRole":"tunnel","rules":[{"id":42,"process":"demo","path":"/bin/demo","role":"direct","matched":5}],"domains":[],"bundles":[]}}"#.into()
+                }
+            }
+            ("POST", "/client/api/routing/import") => {
+                if body.contains(&bg) {
+                    if !rm.load(Ordering::Relaxed) {
+                        mu.store(false, Ordering::Relaxed);
+                    }
+                    r#"{"success":true,"obj":{"rules":1}}"#.into()
+                } else {
+                    mu.store(true, Ordering::Relaxed);
+                    r#"{"success":false,"msg":"mid-import error"}"#.into()
+                }
+            }
+            _ => r#"{"success":true,"obj":{}}"#.into(),
+        }
+        });
+
+        let qd = Qd::new();
+        attach_live(&qd, api.clone(), false, false, false, true);
+
+        // 1. P1 #2: файл с localhost отклоняется до любых обращений к QD.
+        assert!(qd.import_rules_safe(&localhost_bad).await.is_err());
+        assert!(calls.lock().unwrap().is_empty());
+
+        // 2. Пустой экспорт останавливает импорт до POST /routing/import.
+        assert!(qd.import_rules_safe(&incoming_1).await.is_err());
+        assert!(!calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(m, p)| m == "POST" && p == "/client/api/routing/import"));
+
+        // 3. Валидный экспорт -> частичная ошибка со сменой роли при равном числе правил (1 -> 1).
+        export_empty.store(false, Ordering::Relaxed);
+        let outcome = qd.import_rules_safe(&incoming_1).await.unwrap();
+        assert!(outcome.partial);
+        assert!(outcome.can_restore);
+        assert!(outcome.diffs.iter().any(|d| matches!(
+            d,
+            RulesDiff::ProcessRoleChanged { target, before, after }
+            if target == "/bin/demo" && before == "direct" && after == "tunnel"
+        )));
+
+        // 4. Повторный неудачный импорт НЕ затирает единственную рабочую копию.
+        let second = qd.import_rules_safe(&incoming_2).await.unwrap();
+        assert!(second.partial);
+        let saved_before_restart = load_rules_backup().unwrap();
+        assert_eq!(saved_before_restart.code, backup_good);
+
+        // 5. Имитируем перезапуск клиента (новый Qd::new()): копия всё ещё доступна из umiray.db!
+        kill_live(&qd);
+        let qd_restarted = Qd::new();
+        assert!(qd_restarted.has_rules_backup());
+        attach_live(&qd_restarted, api, false, false, false, true);
+
+        // 6. Смена подписки (другой createdAt) запрещает восстановление в чужую подписку.
+        calls.lock().unwrap().clear();
+        sub_created.store(1_700_999_999_999, Ordering::Relaxed);
+        assert!(qd_restarted.restore_rules_backup().await.is_err());
+        assert!(!calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(m, p)| m == "POST" && p == "/client/api/routing/import"));
+        assert!(qd_restarted.has_rules_backup());
+
+        // 7. На той же подписке: POST restore вернул Ok, но GET не совпал -> копия остаётся!
+        sub_created.store(1_700_000_000_000, Ordering::Relaxed);
+        assert!(qd_restarted.restore_rules_backup().await.is_err());
+        assert!(qd_restarted.has_rules_backup());
+
+        // 8. Повторное восстановление подтверждается по GET -> копия удаляется.
+        restore_mismatch.store(false, Ordering::Relaxed);
+        qd_restarted.restore_rules_backup().await.unwrap();
+        assert!(!qd_restarted.has_rules_backup());
+
+        // 9. Явный отказ пользователя от копии удаляет её без POST.
+        save_rules_backup(&StoredRulesBackup {
+            code: backup_good,
+            expected: NormalizedRouting::from_view(&serde_json::json!({})),
+            subscription_fingerprint: "any".into(),
+            partial_pending: true,
+        })
+        .unwrap();
+        assert!(qd_restarted.has_rules_backup());
+        qd_restarted.dismiss_rules_backup().unwrap();
+        assert!(!qd_restarted.has_rules_backup());
+        kill_live(&qd_restarted);
+    }
+
+    /// P2 #7: потеря ответа после записи подписки -> `GET /state` недоступен (`None`) ->
+    /// повторная проверка `poll_state` подтверждает `imported=true` без удалений, сбросов и повторного импорта.
+    #[tokio::test]
+    async fn lost_reply_then_state_failure_then_retry_confirms_imported_without_reimport_or_reset()
+    {
+        let _sandbox = crate::paths::Sandbox::new("qd-adopt-unknown-then-confirmed");
+        let state_ready = Arc::new(AtomicBool::new(false));
+        let sr = state_ready.clone();
+        let (api, calls) = spawn_mock_qd(move |method, path, _| match (method, path) {
+            ("POST", "/client/api/import") => {
+                // Имитируем обрыв ответа после записи подписки.
+                r#"{"success":false,"msg":"connection reset after write"}"#.into()
+            }
+            ("GET", "/client/api/state") => {
+                if sr.load(Ordering::Relaxed) {
+                    r#"{"success":true,"obj":{"imported":true,"connected":false}}"#.into()
+                } else {
+                    // Имитируем отказ/недоступность state сразу после сбоя import.
+                    r#"{"success":false,"msg":"state temporarily unavailable"}"#.into()
+                }
+            }
+            _ => r#"{"success":true,"obj":{}}"#.into(),
+        });
+
+        let qd = Qd::new();
+        attach_live(&qd, api, false, false, false, true);
+
+        let err = qd
+            .import_uri("qd://demo@example.invalid:443#Demo")
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("connection reset"));
+        // Первый опрос state недоступен -> None (неизвестный результат, а не Some(false)).
+        assert_eq!(qd.has_imported_subscription().await, None);
+
+        // Затем QD отвечает: повторная проверка state подтверждает imported=true.
+        state_ready.store(true, Ordering::Relaxed);
+        let state = qd.poll_state().await.unwrap();
+        assert_eq!(state["imported"], true);
+
+        let recorded = calls.lock().unwrap();
+        assert_eq!(
+            recorded
+                .iter()
+                .filter(|(m, p)| m == "POST" && p == "/client/api/import")
+                .count(),
+            1,
+            "повторного импорта быть не должно"
+        );
+        assert!(
+            !recorded.iter().any(|(_, p)| p == "/client/api/reset"),
+            "автоматического сброса быть не должно"
+        );
         kill_live(&qd);
     }
 }

@@ -224,6 +224,10 @@ fn main() {
             commands::qd::qd_remove,
             commands::qd::qd_rules_export,
             commands::qd::qd_rules_import,
+            commands::qd::qd_rules_restore,
+            commands::qd::qd_rules_dismiss_backup,
+            commands::qd::qd_resolve_pending,
+            commands::qd::qd_stop_external,
             commands::core::core_restart,
             commands::core::core_traffic,
             commands::core::core_flush_fake_ip

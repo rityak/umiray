@@ -2,15 +2,15 @@
 //! (App / ProcessTree / Exact grouping + `rule_spec_from_group` on Linux, Windows & macOS)
 //! and killing an orphaned core by its full path (D-059, D-154).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use procs_core::{
-    rule_spec_from_group, GroupingMode, IconData, IconLoader, ProcessMatcher, ProcsMonitor,
-    RuleScope, SnapshotOptions,
+    rule_spec_from_group, tcp_connections_by_pid, GroupingMode, IconData, IconLoader, OwnerKind,
+    ProcessMatcher, ProcsMonitor, RuleScope, SnapshotOptions,
 };
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -19,6 +19,14 @@ use crate::error::Result;
 
 const MAX_ALLOWLIST_ENTRIES: usize = 1024;
 const MAX_ICON_URI_CACHE: usize = 256;
+
+/// Обнаруженный сторонний (нативный) клиент qd на машине.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExternalQd {
+    /// Запущен как системная служба (`qd-client.service` на Linux).
+    pub service: bool,
+}
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -45,6 +53,9 @@ pub struct ProcessItem {
     /// Opaque 16-hex identifier mapped server-side to a `procs_core` icon key.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub icon_key: Option<String>,
+    /// Visible active IPv4/IPv6 TCP sockets (excluding LISTEN) summed across unique PIDs (P2 #9).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub connections: Option<usize>,
 }
 
 /// Stateful catalog for listing grouped user apps/process trees/exact processes and lazily loading icons.
@@ -81,32 +92,66 @@ impl ProcessCatalog {
     }
 
     pub fn running(&self, mode: &str) -> Result<Vec<ProcessItem>> {
-        let (grouping, scope_label, rule_scope) = match mode {
-            "tree" => (GroupingMode::ProcessTree, "tree", RuleScope::ProcessTree),
-            "exact" => (GroupingMode::Exact, "exact", RuleScope::Exact),
-            _ => (GroupingMode::App, "app", RuleScope::App),
+        let (options, scope_label, rule_scope, filter_system) = match mode {
+            "tree" => (
+                SnapshotOptions {
+                    include_background: true,
+                    include_processes: true,
+                    include_stats: false,
+                    include_system: false,
+                    grouping: GroupingMode::ProcessTree,
+                },
+                "tree",
+                RuleScope::ProcessTree,
+                false,
+            ),
+            "exact" => (
+                SnapshotOptions::process_picker(),
+                "exact",
+                RuleScope::Exact,
+                true,
+            ),
+            _ => (
+                SnapshotOptions {
+                    include_background: true,
+                    include_processes: true,
+                    include_stats: false,
+                    include_system: false,
+                    grouping: GroupingMode::App,
+                },
+                "app",
+                RuleScope::App,
+                false,
+            ),
         };
         let snapshot = {
             let mut monitor = self.monitor.lock().unwrap_or_else(|e| e.into_inner());
-            monitor.snapshot(SnapshotOptions {
-                include_background: true,
-                include_processes: true,
-                include_stats: false,
-                include_system: false,
-                grouping,
-            })
+            monitor.snapshot(options)
         };
         match snapshot {
             Ok(snapshot) => {
+                let apps: Vec<&procs_core::AppGroup> = snapshot
+                    .apps
+                    .iter()
+                    .filter(|app| !filter_system || app.owner != OwnerKind::System)
+                    .collect();
+                // Collect unique PIDs and query OS TCP table once outside both monitor and cache locks (P2 #9).
+                let unique_pids = collect_unique_pids(&apps);
+                let tcp_counts = if unique_pids.is_empty() {
+                    Some(HashMap::new())
+                } else {
+                    tcp_connections_by_pid(&unique_pids).ok()
+                };
                 let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
                 if cache.allowlist.len() > MAX_ALLOWLIST_ENTRIES {
                     cache.allowlist.clear();
                 }
                 let mut items = collect_snapshot_items(
-                    &snapshot.apps,
+                    &apps,
                     rule_scope,
                     scope_label,
                     &mut cache.allowlist,
+                    tcp_counts.as_ref(),
                 );
                 if cache.by_proc.len() > MAX_ALLOWLIST_ENTRIES * 2 {
                     cache.by_proc.clear();
@@ -337,13 +382,45 @@ fn cmdline_preview(app: &procs_core::AppGroup) -> Option<String> {
     Some(clipped)
 }
 
+fn collect_unique_pids(apps: &[&procs_core::AppGroup]) -> Vec<u32> {
+    let mut seen = HashSet::new();
+    let mut pids = Vec::new();
+    for app in apps {
+        for &pid in &app.pids {
+            if seen.insert(pid) {
+                pids.push(pid);
+            }
+        }
+        for proc in &app.processes {
+            if seen.insert(proc.pid) {
+                pids.push(proc.pid);
+            }
+        }
+    }
+    pids
+}
+
+fn sum_pid_connections(
+    pids: &HashSet<u32>,
+    tcp_counts: Option<&HashMap<u32, usize>>,
+) -> Option<usize> {
+    let counts = tcp_counts?;
+    let total = pids
+        .iter()
+        .map(|pid| counts.get(pid).copied().unwrap_or(0))
+        .sum();
+    Some(total)
+}
+
 fn collect_snapshot_items(
-    apps: &[procs_core::AppGroup],
+    apps: &[&procs_core::AppGroup],
     rule_scope: RuleScope,
     scope_label: &str,
     allowlist: &mut HashMap<String, String>,
+    tcp_counts: Option<&HashMap<u32, usize>>,
 ) -> Vec<ProcessItem> {
     let mut items: Vec<ProcessItem> = Vec::with_capacity(apps.len());
+    let mut item_pids: Vec<HashSet<u32>> = Vec::with_capacity(apps.len());
     let mut app_index: HashMap<String, usize> = HashMap::new();
 
     for app in apps {
@@ -367,7 +444,11 @@ fn collect_snapshot_items(
             allowlist.insert(opaque.clone(), real_key.to_string());
             opaque
         });
-        let instances = app.pids.len().max(1);
+        let mut group_pids: HashSet<u32> = app.pids.iter().copied().collect();
+        for proc in &app.processes {
+            group_pids.insert(proc.pid);
+        }
+        let instances = group_pids.len().max(app.pids.len()).max(1);
         let members = members_from_group(app, rule_scope, &exe_name);
         let cmdline = (rule_scope != RuleScope::App)
             .then(|| cmdline_preview(app))
@@ -380,7 +461,15 @@ fn collect_snapshot_items(
             if let Some(&idx) = app_index.get(&key) {
                 let existing = &mut items[idx];
                 existing.is_gui |= app.is_gui;
-                existing.instances += instances;
+                let pid_set = &mut item_pids[idx];
+                let before = pid_set.len();
+                pid_set.extend(group_pids);
+                if before > 0 || !pid_set.is_empty() {
+                    existing.instances = pid_set.len().max(1);
+                } else {
+                    existing.instances += instances;
+                }
+                existing.connections = sum_pid_connections(pid_set, tcp_counts);
                 for member in members {
                     push_unique_member(&mut existing.members, member);
                 }
@@ -398,6 +487,7 @@ fn collect_snapshot_items(
             app_index.insert(key, items.len());
         }
 
+        let connections = sum_pid_connections(&group_pids, tcp_counts);
         items.push(ProcessItem {
             name: exe_name,
             title,
@@ -408,13 +498,15 @@ fn collect_snapshot_items(
             scope: Some(scope_label.to_string()),
             cmdline,
             icon_key,
+            connections,
         });
+        item_pids.push(group_pids);
     }
 
     // In App scope, subprocesses sharing a desktop `.scope` (e.g. CLI tools started from a terminal
     // or IDE) are also exposed as standalone entries so search/All still finds them directly.
     if rule_scope == RuleScope::App {
-        let mut extras: HashMap<String, ProcessItem> = HashMap::new();
+        let mut extras: HashMap<String, (ProcessItem, HashSet<u32>)> = HashMap::new();
         for app in apps {
             for proc in &app.processes {
                 let Some(proc_name) = proc
@@ -430,30 +522,40 @@ fn collect_snapshot_items(
                     continue;
                 }
                 let clean_path = proc.exe_path.as_deref().map(clean_path_string);
-                if let Some(existing) = extras.get_mut(&key) {
-                    existing.instances += 1;
+                if let Some((existing, pids)) = extras.get_mut(&key) {
+                    if pids.insert(proc.pid) {
+                        existing.instances = pids.len();
+                        existing.connections = sum_pid_connections(pids, tcp_counts);
+                    }
                     if existing.path.is_none() {
                         existing.path = clean_path;
                     }
                 } else {
+                    let mut pids = HashSet::new();
+                    pids.insert(proc.pid);
+                    let connections = sum_pid_connections(&pids, tcp_counts);
                     extras.insert(
                         key,
-                        ProcessItem {
-                            name: proc_name.clone(),
-                            title: None,
-                            path: clean_path,
-                            is_gui: false,
-                            instances: 1,
-                            members: vec![proc_name],
-                            scope: Some("exact".to_string()),
-                            cmdline: None,
-                            icon_key: None,
-                        },
+                        (
+                            ProcessItem {
+                                name: proc_name.clone(),
+                                title: None,
+                                path: clean_path,
+                                is_gui: false,
+                                instances: 1,
+                                members: vec![proc_name],
+                                scope: Some("exact".to_string()),
+                                cmdline: None,
+                                icon_key: None,
+                                connections,
+                            },
+                            pids,
+                        ),
                     );
                 }
             }
         }
-        items.extend(extras.into_values());
+        items.extend(extras.into_values().map(|(item, _)| item));
     }
 
     items
@@ -516,8 +618,10 @@ fn encode_icon_uri(icon: IconData) -> Option<String> {
 
 fn sort_items(items: &mut [ProcessItem]) {
     items.sort_by(|a, b| {
-        b.is_gui
-            .cmp(&a.is_gui)
+        b.connections
+            .unwrap_or(0)
+            .cmp(&a.connections.unwrap_or(0))
+            .then_with(|| b.is_gui.cmp(&a.is_gui))
             .then_with(|| {
                 let left = a.title.as_deref().unwrap_or(&a.name).to_lowercase();
                 let right = b.title.as_deref().unwrap_or(&b.name).to_lowercase();
@@ -569,6 +673,7 @@ fn linux_fallback_running() -> Result<Vec<ProcessItem>> {
                     scope: Some("exact".to_string()),
                     cmdline: None,
                     icon_key: None,
+                    connections: None,
                 },
             );
         }
@@ -606,6 +711,7 @@ fn macos_fallback_running() -> Result<Vec<ProcessItem>> {
                     scope: Some("exact".to_string()),
                     cmdline: None,
                     icon_key: None,
+                    connections: None,
                 },
             );
         }
@@ -733,7 +839,7 @@ impl ProcessTable {
         }
     }
 
-    /// Имя исполняемого файла самостоятельного или встраиваемого клиента QuickDive на Windows.
+    /// Имя исполняемого файла самостоятельного или встраиваемого клиента qd на Windows.
     #[cfg(any(windows, test))]
     pub(crate) fn is_external_qd_exe_name(name: &str) -> bool {
         let lower = name.trim().to_ascii_lowercase();
@@ -750,10 +856,83 @@ impl ProcessTable {
         )
     }
 
-    /// Аварийно завершить сторонние процессы QuickDive (и свой осиротевший `own_binary`)
+    /// Распознать командную строку стороннего (нативного) процесса qd на Linux:
+    /// имя бинаря совпадает с qd и отсутствует флаг `-embedded` (его всегда передаёт umiray).
+    #[cfg(any(target_os = "linux", all(unix, test)))]
+    pub(crate) fn is_external_qd_cmdline(cmdline: &[u8]) -> bool {
+        let mut args = cmdline.split(|&byte| byte == 0).filter(|s| !s.is_empty());
+        let Some(first) = args.next() else {
+            return false;
+        };
+        let argv0 = String::from_utf8_lossy(first);
+        let Some(name) = Path::new(argv0.as_ref())
+            .file_name()
+            .and_then(|s| s.to_str())
+        else {
+            return false;
+        };
+        let is_qd_name = matches!(name, "qd" | "qd-dev" | "qd-client")
+            || name.starts_with("qd-client")
+            || name.starts_with("qd-core");
+        if !is_qd_name {
+            return false;
+        }
+        !args.any(|arg| arg == b"-embedded")
+    }
+
+    /// Есть ли на Windows запущенный сторонний процесс qd (исключая свой `own_pid`/`own_binary`).
+    #[cfg(windows)]
+    pub fn has_external_qd_process(own_binary: &Path, own_pid: Option<u32>) -> bool {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Threading::{
+            OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+        };
+
+        let wanted_own = std::fs::canonicalize(own_binary).ok();
+        let Ok(processes) = snapshot() else {
+            return false;
+        };
+        for (pid, exe) in processes {
+            if pid == std::process::id() || Some(pid) == own_pid {
+                continue;
+            }
+            if !Self::is_external_qd_exe_name(&exe) {
+                continue;
+            }
+            let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+            if handle.is_null() {
+                // Повышенный сторонний qd недоступен без прав — это точно чужой процесс.
+                return true;
+            }
+            let is_own = wanted_own.is_some()
+                && image(handle).and_then(|img| std::fs::canonicalize(img).ok()) == wanted_own;
+            unsafe { CloseHandle(handle) };
+            if !is_own {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Аварийно завершить сторонние процессы qd (и при `include_own` свой осиротевший `own_binary`)
     /// после того, как мягкий сигнал выхода не освободил мьютекс `Global\qdClient`.
     #[cfg(windows)]
     pub fn terminate_external_qd(own_binary: &Path) -> bool {
+        Self::terminate_external_qd_except(own_binary, None, true)
+    }
+
+    /// Завершить только сторонние процессы qd, не трогая живой встроенный процесс `own_pid`/`own_binary`.
+    #[cfg(windows)]
+    pub fn terminate_external_qd_only(own_binary: &Path, own_pid: Option<u32>) -> bool {
+        Self::terminate_external_qd_except(own_binary, own_pid, false)
+    }
+
+    #[cfg(windows)]
+    fn terminate_external_qd_except(
+        own_binary: &Path,
+        skip_pid: Option<u32>,
+        include_own: bool,
+    ) -> bool {
         use windows_sys::Win32::Foundation::CloseHandle;
         use windows_sys::Win32::System::Threading::{
             OpenProcess, TerminateProcess, WaitForSingleObject, PROCESS_QUERY_LIMITED_INFORMATION,
@@ -769,13 +948,14 @@ impl ProcessTable {
         };
         let mut killed = false;
         for (pid, exe) in processes {
-            if pid == std::process::id() {
+            if pid == std::process::id() || Some(pid) == skip_pid {
                 continue;
             }
             let name_match = Self::is_external_qd_exe_name(&exe)
-                || own_name
-                    .as_deref()
-                    .is_some_and(|n| exe.eq_ignore_ascii_case(n));
+                || (include_own
+                    && own_name
+                        .as_deref()
+                        .is_some_and(|n| exe.eq_ignore_ascii_case(n)));
             if !name_match {
                 continue;
             }
@@ -791,9 +971,12 @@ impl ProcessTable {
             }
             let path_match = wanted_own.is_some()
                 && image(handle).and_then(|img| std::fs::canonicalize(img).ok()) == wanted_own;
-            if (Self::is_external_qd_exe_name(&exe) || path_match)
-                && unsafe { TerminateProcess(handle, 1) } != 0
-            {
+            let should_kill = if include_own {
+                Self::is_external_qd_exe_name(&exe) || path_match
+            } else {
+                Self::is_external_qd_exe_name(&exe) && !path_match
+            };
+            if should_kill && unsafe { TerminateProcess(handle, 1) } != 0 {
                 unsafe { WaitForSingleObject(handle, 2000) };
                 killed = true;
             }
@@ -961,6 +1144,135 @@ mod tests {
                     "{miss}"
                 );
             }
+        }
+
+        #[test]
+        fn detects_only_non_embedded_qd_cmdlines_on_linux() {
+            assert!(super::super::ProcessTable::is_external_qd_cmdline(
+                b"/opt/qd-client/qd-client\0-state\0/var/lib/qd-client/client.db\0"
+            ));
+            assert!(super::super::ProcessTable::is_external_qd_cmdline(
+                b"./qd-client-linux-amd64\0"
+            ));
+            assert!(!super::super::ProcessTable::is_external_qd_cmdline(
+                b"/var/lib/umiray/qd-client\0-embedded\0-ui-port\x000\0-state\0/run/umiray-qd-1000/client.db\0"
+            ));
+            assert!(!super::super::ProcessTable::is_external_qd_cmdline(
+                b"/usr/bin/umiray\0"
+            ));
+        }
+
+        #[test]
+        fn merges_unique_pid_tcp_counts_sorts_by_connections_and_survives_stats_failure() {
+            use procs_core::{
+                AppGroup, LinuxAppMeta, OwnerKind, PlatformMeta, ProcessInfo, ProcessOwner,
+                RuleScope,
+            };
+            use std::collections::HashMap;
+            use std::path::PathBuf;
+
+            let proc_info = |pid: u32, name: &str, path: &str| ProcessInfo {
+                pid,
+                ppid: None,
+                name: name.into(),
+                exe_path: Some(PathBuf::from(path)),
+                cmdline: vec![],
+                owner: ProcessOwner::default(),
+                stats: None,
+            };
+            let group_a1 = AppGroup {
+                id: "a1".into(),
+                name: "Foo".into(),
+                exe_path: Some(PathBuf::from("/opt/foo")),
+                is_gui: false,
+                owner: OwnerKind::CurrentUser,
+                // Duplicate pid 100 in pids + processes must NOT be double-counted.
+                pids: vec![100, 100],
+                processes: vec![proc_info(100, "foo", "/opt/foo")],
+                stats: None,
+                icon_key: None,
+                platform: PlatformMeta::Linux(LinuxAppMeta::default()),
+            };
+            let group_a2 = AppGroup {
+                id: "a2".into(),
+                name: "Foo".into(),
+                exe_path: Some(PathBuf::from("/opt/foo")),
+                is_gui: false,
+                owner: OwnerKind::CurrentUser,
+                pids: vec![100, 101],
+                processes: vec![proc_info(101, "foo", "/opt/foo")],
+                stats: None,
+                icon_key: None,
+                platform: PlatformMeta::Linux(LinuxAppMeta::default()),
+            };
+            let group_b = AppGroup {
+                id: "b".into(),
+                name: "Alpha".into(),
+                exe_path: Some(PathBuf::from("/opt/alpha")),
+                is_gui: true,
+                owner: OwnerKind::CurrentUser,
+                pids: vec![200],
+                processes: vec![proc_info(200, "alpha", "/opt/alpha")],
+                stats: None,
+                icon_key: None,
+                platform: PlatformMeta::Linux(LinuxAppMeta::default()),
+            };
+            let refs = vec![&group_a1, &group_a2, &group_b];
+            let counts = HashMap::from([(100u32, 2usize), (101u32, 2usize), (200u32, 3usize)]);
+
+            let mut allowlist = HashMap::new();
+            let mut items = super::super::collect_snapshot_items(
+                &refs,
+                RuleScope::App,
+                "app",
+                &mut allowlist,
+                Some(&counts),
+            );
+            super::super::sort_items(&mut items);
+            assert_eq!(items.len(), 2);
+            // Foo has 2 unique PIDs (100, 101) => 4 TCP connections > Alpha's 3 (even though Alpha is GUI).
+            assert_eq!(items[0].name, "foo");
+            assert_eq!(items[0].instances, 2);
+            assert_eq!(items[0].connections, Some(4));
+            assert_eq!(items[1].name, "alpha");
+            assert_eq!(items[1].connections, Some(3));
+
+            // When tcp_connections_by_pid fails (None), list is still returned cleanly without counts.
+            let mut allowlist2 = HashMap::new();
+            let items_no_stats = super::super::collect_snapshot_items(
+                &refs,
+                RuleScope::App,
+                "app",
+                &mut allowlist2,
+                None,
+            );
+            assert_eq!(items_no_stats.len(), 2);
+            assert!(items_no_stats.iter().all(|item| item.connections.is_none()));
+        }
+
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn process_picker_exact_counts_real_established_tcp_sockets_on_linux() {
+            use std::net::{TcpListener, TcpStream};
+
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let _client = TcpStream::connect(addr).unwrap();
+            let (_server, _) = listener.accept().unwrap();
+
+            let exe = std::env::current_exe().unwrap();
+            let name = exe.file_name().unwrap().to_string_lossy().into_owned();
+            let catalog = super::super::ProcessCatalog::new();
+            let exact = catalog.running("exact").unwrap();
+            let ours = exact
+                .iter()
+                .find(|item| item.name == name)
+                .expect("текущий тестовый процесс должен быть в списке exact");
+            assert!(
+                ours.connections.unwrap_or(0) >= 2,
+                "ожидалось не менее 2 установленных TCP-сокетов у тестового процесса, получено: {:?}",
+                ours.connections
+            );
         }
     }
 

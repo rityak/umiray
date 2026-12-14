@@ -13,7 +13,9 @@ use crate::app::lifecycle::Lifecycle;
 use crate::app::lifecycle::{Hook, Phase, When};
 use crate::app::state::AppState;
 use crate::core::process::LogRing;
-use crate::core::qd::{validate_link, Qd};
+use crate::core::qd::{
+    read_qdr_file, sanitize_qd_text, validate_link, PendingConflict, Qd, RulesImportOutcome,
+};
 use crate::core::EngineId;
 use crate::error::{AppError, Result};
 use crate::system::elevation::Elevation;
@@ -114,17 +116,60 @@ pub struct QdStatus {
     running: bool,
     state: Option<Value>,
     problem: Option<String>,
+    conflict: bool,
+    pending: bool,
+    pending_conflict: Option<PendingConflict>,
+    has_rules_backup: bool,
     last_verified: Option<u64>,
 }
 
-/// Что стало со ссылкой qd (D-161).
-#[derive(Serialize)]
+/// Что стало со ссылкой qd (D-161, P2 #7).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Adopted {
     /// Версия qd, если его пришлось скачать ради этой ссылки.
-    downloaded: Option<String>,
+    pub downloaded: Option<String>,
     /// Ссылка ждёт первого подъёма qd: сейчас нет прав, и принять её некому.
-    pending: bool,
+    pub pending: bool,
+    /// Результат импорта неизвестен (`GET /state` не ответил после отказа `POST /import`):
+    /// бинарь и база сохранены, клиент предлагает повторно прочитать состояние без повторного импорта.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub uncertain: bool,
+    /// Очищенное от секретов пояснение при `uncertain=true`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+/// Разделение трёх исходов проверки состояния qd после сбоя `POST /import` (P2 #7):
+/// - `Some(true)`: подписка уже записана (или частично записана) — сохраняем бинарь и базу;
+/// - `Some(false)`: база точно пуста — при свежей загрузке можно откатить бинарь;
+/// - `None`: состояние неизвестно (API перестал отвечать) — сохраняем бинарь и базу и
+///   возвращаем неопределённый результат, чтобы пользователь перечитал `state` без повторного импорта.
+async fn finalize_adopt_failure<F, Fut>(
+    downloaded: Option<String>,
+    err: AppError,
+    imported_state: Option<bool>,
+    rollback_download: F,
+) -> Result<Adopted>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<()>>,
+{
+    match imported_state {
+        Some(true) => Err(err),
+        Some(false) => {
+            if downloaded.is_some() {
+                let _ = rollback_download().await;
+            }
+            Err(err)
+        }
+        None => Ok(Adopted {
+            downloaded,
+            pending: false,
+            uncertain: true,
+            detail: Some(sanitize_qd_text(&err.to_string())),
+        }),
+    }
 }
 
 const RULES_FILTER: &[(&str, &str)] = &[("Правила qd (*.qdr)", "*.qdr"), ("Все файлы", "*.*")];
@@ -147,17 +192,16 @@ impl QdPanel {
             }
             Ok(_) => false,
             Err(err) => {
-                // Если бинарь скачали только ради этой ссылки, а импорт сорвался —
-                // откатываем скачивание, чтобы тумблер QD не остался включённым сам.
-                if downloaded.is_some() {
-                    let _ = state.qd.remove().await;
-                }
-                return Err(err);
+                let imported = state.qd.has_imported_subscription().await;
+                return finalize_adopt_failure(downloaded, err, imported, || state.qd.remove())
+                    .await;
             }
         };
         Ok(Adopted {
             downloaded,
             pending,
+            uncertain: false,
+            detail: None,
         })
     }
 
@@ -178,24 +222,39 @@ impl QdPanel {
     }
 
     /// Спросить состояние — значит поднять процесс, если он нужен и может встать:
-    /// разделы qd без него пусты.
+    /// разделы qd без него пусты. На Windows чтение никогда не перехватывает сторонний qd (P1 #4).
     pub async fn status(&self, state: &AppState) -> QdStatus {
         let present = state.qd.present();
         let elevated = Elevation::is_elevated();
-        let (reply, problem) = if present && (elevated || Elevation::can_run_qd_unprivileged()) {
-            match state.qd.poll_state().await {
-                Ok(value) => (Some(value), None),
-                Err(why) => (None, Some(why.to_string())),
-            }
-        } else {
-            (None, None)
-        };
+        let (reply, problem, conflict) =
+            if present && (elevated || Elevation::can_run_qd_unprivileged()) {
+                if !Elevation::can_run_qd_unprivileged()
+                    && !state.qd.running()
+                    && Elevation::detect_external_qd(&Qd::binary(), state.qd.pid()).is_some()
+                {
+                    (None, Some(Elevation::qd_already_running_hint()), true)
+                } else {
+                    match state.qd.poll_state().await {
+                        Ok(value) => (Some(value), None, false),
+                        Err(why) => {
+                            let is_conflict = Qd::is_external_conflict(&why);
+                            (None, Some(why.to_string()), is_conflict)
+                        }
+                    }
+                }
+            } else {
+                (None, None, false)
+            };
         QdStatus {
             present,
             elevated,
             running: state.qd.running(),
             state: reply,
             problem,
+            conflict,
+            pending: state.qd.pending().is_some(),
+            pending_conflict: state.qd.pending_conflict(),
+            has_rules_backup: state.qd.has_rules_backup(),
             last_verified: state.qd.status().last_verified,
         }
     }
@@ -231,8 +290,9 @@ impl QdPanel {
         Ok(Some(path.display().to_string()))
     }
 
-    /// Загрузить правила из файла `.qdr`. Пусто — человек передумал.
-    pub async fn import_rules(&self, state: &AppState) -> Result<Option<Value>> {
+    /// Загрузить правила из файла `.qdr` с предварительной проверкой и резервной копией (P1 #3).
+    /// Пусто — человек передумал.
+    pub async fn import_rules(&self, state: &AppState) -> Result<Option<RulesImportOutcome>> {
         let picked = tauri::async_runtime::spawn_blocking(|| {
             crate::system::pick::FileDialog::file("Загрузить правила qd", RULES_FILTER)
         })
@@ -241,11 +301,47 @@ impl QdPanel {
         let Some(path) = picked else {
             return Ok(None);
         };
-        let code = std::fs::read_to_string(&path)
-            .map_err(|e| AppError::io(format!("Не удалось прочитать {}: {e}", path.display())))?;
+        let code = read_qdr_file(&path)?;
         let _transition = state.connection.lock().await;
-        let imported = state.qd.import_rules(&code).await?;
-        Ok(Some(imported))
+        let outcome = state.qd.import_rules_safe(&code).await?;
+        Ok(Some(outcome))
+    }
+
+    /// Восстановить маршруты из резервной копии после частичного сбоя импорта `.qdr` (P2 #4).
+    pub async fn restore_rules(&self, state: &AppState) -> Result<Value> {
+        let _transition = state.connection.lock().await;
+        state.qd.restore_rules_backup().await
+    }
+
+    /// Явный отказ пользователя от сохранённой резервной копии маршрутов `.qdr` (P2 #4).
+    pub async fn dismiss_rules_backup(&self, state: &AppState) -> Result<()> {
+        let _transition = state.connection.lock().await;
+        state.qd.dismiss_rules_backup()
+    }
+
+    /// Явно разрешить конфликт отложенной ссылки `qd://` (`"keep"` | `"replace"` | `"retry"`) (P1 #5).
+    pub async fn resolve_pending(&self, state: &AppState, action: &str) -> Result<Value> {
+        let _transition = state.connection.lock().await;
+        state.qd.resolve_pending(action).await
+    }
+
+    /// Закрыть сторонний (нативный) клиент qd по просьбе пользователя.
+    pub async fn stop_external(&self, state: &AppState) -> Result<bool> {
+        let binary = Qd::binary();
+        let pid = state.qd.pid();
+        let stopped =
+            tauri::async_runtime::spawn_blocking(move || Elevation::stop_external_qd(&binary, pid))
+                .await
+                .map_err(|e| {
+                    AppError::io(format!("Не удалось завершить сторонний клиент qd: {e}"))
+                })??;
+        if stopped {
+            state
+                .qd
+                .log()
+                .note("info", "остановлен сторонний клиент qd");
+        }
+        Ok(stopped)
     }
 }
 
@@ -263,5 +359,77 @@ mod tests {
     fn a_qd_that_never_ran_captures_nothing() {
         let state = Engine::state(&Qd::new());
         assert!(!state.on && !state.wanted && state.capture.is_none());
+    }
+
+    /// P2 #7: разделение трёх исходов `has_imported_subscription()` для ранее установленного
+    /// и только что загруженного бинаря:
+    /// - `Some(true)` сохраняет бинарь и базу;
+    /// - `Some(false)` откатывает только свежее скачивание;
+    /// - `None` (потеря ответа / таймаут state) сохраняет бинарь и базу и возвращает
+    ///   неопределённый исход `uncertain=true` без удаления, сброса и повторного импорта.
+    #[tokio::test]
+    async fn adopt_failure_separates_imported_empty_and_unknown_outcomes() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        for downloaded in [None, Some("v0.4.5-alpha".to_string())] {
+            // 1. Some(true): подписка записана -> бинарь НЕ удаляется.
+            let removals = Arc::new(AtomicUsize::new(0));
+            let r = removals.clone();
+            let res = finalize_adopt_failure(
+                downloaded.clone(),
+                AppError::invalid("partial write"),
+                Some(true),
+                move || async move {
+                    r.fetch_add(1, Ordering::Relaxed);
+                    Ok(())
+                },
+            )
+            .await;
+            assert!(res.is_err());
+            assert_eq!(removals.load(Ordering::Relaxed), 0);
+
+            // 2. Some(false): база подтверждённо пуста -> удаляется только свежескачанный бинарь.
+            let removals = Arc::new(AtomicUsize::new(0));
+            let r = removals.clone();
+            let res = finalize_adopt_failure(
+                downloaded.clone(),
+                AppError::invalid("rejected"),
+                Some(false),
+                move || async move {
+                    r.fetch_add(1, Ordering::Relaxed);
+                    Ok(())
+                },
+            )
+            .await;
+            assert!(res.is_err());
+            assert_eq!(
+                removals.load(Ordering::Relaxed),
+                usize::from(downloaded.is_some())
+            );
+
+            // 3. None: state не ответил -> бинарь и база сохраняются, возвращается uncertain=true,
+            // секреты `qd://` в detail замаскированы.
+            let removals = Arc::new(AtomicUsize::new(0));
+            let r = removals.clone();
+            let adopted = finalize_adopt_failure(
+                downloaded.clone(),
+                AppError::network("timeout sending qd://secretkey@example.invalid:443"),
+                None,
+                move || async move {
+                    r.fetch_add(1, Ordering::Relaxed);
+                    Ok(())
+                },
+            )
+            .await
+            .expect("unknown state must keep access and report uncertain outcome");
+            assert_eq!(removals.load(Ordering::Relaxed), 0);
+            assert!(adopted.uncertain);
+            assert!(!adopted.pending);
+            assert_eq!(adopted.downloaded, downloaded);
+            let detail = adopted.detail.unwrap_or_default();
+            assert!(!detail.contains("secretkey"));
+            assert!(detail.contains("qd://***"));
+        }
     }
 }

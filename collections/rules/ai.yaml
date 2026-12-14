@@ -1,89 +1,158 @@
-# Нейросети, которые закрыты для России или отвечают «недоступно в вашем регионе».
-# Выход — AUTO, а не выбор в «Соединении»: там может стоять DIRECT, и тогда сервис
-# снова увидел бы российский адрес. Сменить выход можно в «Маршрутизации».
-#
-# Сверено 02.10.2026 с itdoginfo/allow-domains (Services/google_ai, Categories/geoblock).
-# Правится как обычный файл; `title` — наше поле, всё остальное ядро читает само.
+# Готовый набор маршрутизации «Нейросети» — адаптирован для mihomo/miray из каталога QD
+# (v2fly/domain-list-community MIT, ipverse/asn-ip CC0, Telegram CIDR).
+# Можно править как обычный YAML; сменить выход или отключить — в разделе «Маршруты».
 title: Нейросети
 title_en: AI services
+description: OpenAI, Claude, Gemini, Microsoft Copilot, GitHub Copilot и ещё 22
+description_en: OpenAI, Claude, Gemini, Microsoft Copilot, GitHub Copilot +22
 rules:
-  # OpenAI: ChatGPT, Sora, API
-  - DOMAIN-SUFFIX,openai.com,AUTO
-  - DOMAIN-SUFFIX,chatgpt.com,AUTO
-  - DOMAIN-SUFFIX,chat.com,AUTO
   - DOMAIN-SUFFIX,ai.com,AUTO
-  - DOMAIN-SUFFIX,sora.com,AUTO
-  - DOMAIN-SUFFIX,oaistatic.com,AUTO
-  - DOMAIN-SUFFIX,oaiusercontent.com,AUTO
-  - DOMAIN,production-openaicom-storage.azureedge.net,AUTO
-  # Anthropic: Claude, API
+  - DOMAIN-SUFFIX,ai.google.dev,AUTO
+  - DOMAIN-SUFFIX,ai.studio,AUTO
+  - DOMAIN-SUFFIX,aicode.googleapis.com,AUTO
+  - DOMAIN-SUFFIX,aida.googleapis.com,AUTO
+  - DOMAIN-SUFFIX,aisandbox-pa.googleapis.com,AUTO
+  - DOMAIN-SUFFIX,aistudio.google.com,AUTO
+  - DOMAIN-SUFFIX,alkalicore-pa.clients6.google.com,AUTO
+  - DOMAIN-SUFFIX,alkalimakersuite-pa.clients6.google.com,AUTO
   - DOMAIN-SUFFIX,anthropic.com,AUTO
+  - DOMAIN-SUFFIX,antigravity-pa.googleapis.com,AUTO
+  - DOMAIN-SUFFIX,antigravity-unleash.goog,AUTO
+  - DOMAIN-SUFFIX,antigravity.google,AUTO
+  - DOMAIN-SUFFIX,antigravity.googleapis.com,AUTO
+  - DOMAIN-SUFFIX,assistant-s3-pa.googleapis.com,AUTO
+  - DOMAIN-SUFFIX,augmentcode.com,AUTO
+  - DOMAIN-SUFFIX,bard.google.com,AUTO
+  - DOMAIN-SUFFIX,browser-intake-datadoghq.com,AUTO
+  - DOMAIN-SUFFIX,cdn.auth0.com,AUTO
+  - DOMAIN-SUFFIX,cerebras.ai,AUTO
+  - DOMAIN-SUFFIX,character.ai,AUTO
+  - DOMAIN-SUFFIX,chat.com,AUTO
+  - DOMAIN-SUFFIX,chatgpt.com,AUTO
+  - DOMAIN-SUFFIX,chatgpt.site,AUTO
+  - DOMAIN-SUFFIX,clau.de,AUTO
   - DOMAIN-SUFFIX,claude.ai,AUTO
   - DOMAIN-SUFFIX,claude.com,AUTO
+  - DOMAIN-SUFFIX,claude.dev,AUTO
+  - DOMAIN-SUFFIX,claudemcpclient.com,AUTO
+  - DOMAIN-SUFFIX,claudemcpcontent.com,AUTO
   - DOMAIN-SUFFIX,claudeusercontent.com,AUTO
-  # Чат поддержки OpenAI и Anthropic
-  - DOMAIN-SUFFIX,intercom.io,AUTO
-  - DOMAIN-SUFFIX,intercomcdn.com,AUTO
-  # Google: Gemini, AI Studio, NotebookLM, Labs, Jules, Antigravity
-  - DOMAIN-SUFFIX,gemini.google.com,AUTO
-  - DOMAIN-SUFFIX,gemini.google,AUTO
-  - DOMAIN-SUFFIX,bard.google.com,AUTO
-  - DOMAIN-SUFFIX,aistudio.google.com,AUTO
-  - DOMAIN-SUFFIX,makersuite.google.com,AUTO
-  - DOMAIN-SUFFIX,ai.google.dev,AUTO
-  - DOMAIN-SUFFIX,generativeai.google,AUTO
-  - DOMAIN-SUFFIX,notebooklm.google.com,AUTO
-  - DOMAIN-SUFFIX,notebooklm.google,AUTO
-  - DOMAIN-SUFFIX,labs.google,AUTO
-  - DOMAIN-SUFFIX,jules.google,AUTO
-  - DOMAIN-SUFFIX,jules.google.com,AUTO
-  - DOMAIN-SUFFIX,stitch.withgoogle.com,AUTO
-  - DOMAIN-SUFFIX,antigravity.google,AUTO
-  - DOMAIN-SUFFIX,deepmind.google,AUTO
-  - DOMAIN-SUFFIX,deepmind.com,AUTO
-  - DOMAIN-SUFFIX,generativelanguage.googleapis.com,AUTO
-  - DOMAIN-SUFFIX,proactivebackend-pa.googleapis.com,AUTO
-  - DOMAIN-SUFFIX,aisandbox-pa.googleapis.com,AUTO
-  - DOMAIN-SUFFIX,geller-pa.googleapis.com,AUTO
-  - DOMAIN-SUFFIX,robinfrontend-pa.googleapis.com,AUTO
-  - DOMAIN-SUFFIX,aida.googleapis.com,AUTO
-  - DOMAIN-SUFFIX,antigravity-pa.googleapis.com,AUTO
-  - DOMAIN-SUFFIX,antigravity.googleapis.com,AUTO
-  - DOMAIN-SUFFIX,speechs3proto2-pa.googleapis.com,AUTO
-  - DOMAIN-SUFFIX,alkalimakersuite-pa.clients6.google.com,AUTO
-  # xAI: Grok
-  - DOMAIN-SUFFIX,x.ai,AUTO
-  - DOMAIN-SUFFIX,grok.com,AUTO
-  # Microsoft Copilot и Designer
+  - DOMAIN-SUFFIX,cline.bot,AUTO
+  - DOMAIN-SUFFIX,cloudaicompanion.googleapis.com,AUTO
+  - DOMAIN-SUFFIX,cloudcode-pa.googleapis.com,AUTO
+  - DOMAIN-SUFFIX,codeium.com,AUTO
+  - DOMAIN-SUFFIX,copilot-proxy.githubusercontent.com,AUTO
+  - DOMAIN-SUFFIX,copilot-telemetry-service.githubusercontent.com,AUTO
+  - DOMAIN-SUFFIX,copilot-telemetry.githubusercontent.com,AUTO
+  - DOMAIN-SUFFIX,copilot-workspace.githubnext.com,AUTO
+  - DOMAIN-SUFFIX,copilot.cloud.microsoft,AUTO
   - DOMAIN-SUFFIX,copilot.microsoft.com,AUTO
-  - DOMAIN-SUFFIX,designer.microsoft.com,AUTO
-  - DOMAIN-SUFFIX,sydney.bing.com,AUTO
-  # Ассистенты для кода
-  - DOMAIN-SUFFIX,githubcopilot.com,AUTO
+  - DOMAIN-SUFFIX,copilotprodattachments.blob.core.windows.net,AUTO
+  - DOMAIN-SUFFIX,crixet.com,AUTO
+  - DOMAIN-SUFFIX,cursor-cdn.com,AUTO
   - DOMAIN-SUFFIX,cursor.com,AUTO
   - DOMAIN-SUFFIX,cursor.sh,AUTO
   - DOMAIN-SUFFIX,cursorapi.com,AUTO
-  - DOMAIN-SUFFIX,cursor-cdn.com,AUTO
-  - DOMAIN-SUFFIX,windsurf.com,AUTO
-  - DOMAIN-SUFFIX,codeium.com,AUTO
-  - DOMAIN-SUFFIX,jetbrains.ai,AUTO
-  - DOMAIN-SUFFIX,augmentcode.com,AUTO
-  - DOMAIN-SUFFIX,trae.ai,AUTO
-  - DOMAIN-SUFFIX,qoder.com,AUTO
-  - DOMAIN-SUFFIX,cline.bot,AUTO
-  # Другие
-  - DOMAIN-SUFFIX,perplexity.ai,AUTO
-  - DOMAIN-SUFFIX,mistral.ai,AUTO
-  - DOMAIN-SUFFIX,meta.ai,AUTO
-  - DOMAIN-SUFFIX,openrouter.ai,AUTO
-  - DOMAIN-SUFFIX,groq.com,AUTO
-  - DOMAIN-SUFFIX,manus.im,AUTO
-  - DOMAIN-SUFFIX,genspark.ai,AUTO
+  - DOMAIN-SUFFIX,daily-cloudcode-pa.googleapis.com,AUTO
   - DOMAIN-SUFFIX,deepl.com,AUTO
+  - DOMAIN-SUFFIX,deepmind.com,AUTO
+  - DOMAIN-SUFFIX,deepmind.google,AUTO
+  - DOMAIN-SUFFIX,deepseek.com,AUTO
+  - DOMAIN-SUFFIX,deepseeksvc.com,AUTO
+  - DOMAIN-SUFFIX,default.exp-tas.com,AUTO
+  - DOMAIN-SUFFIX,designer.microsoft.com,AUTO
+  - DOMAIN-SUFFIX,edgeservices.bing.com,AUTO
+  - DOMAIN-SUFFIX,elevenlabs.com,AUTO
   - DOMAIN-SUFFIX,elevenlabs.io,AUTO
+  - DOMAIN-SUFFIX,featureassets.org,AUTO
+  - DOMAIN-SUFFIX,featuregates.org,AUTO
+  - DOMAIN-SUFFIX,flow.google,AUTO
+  - DOMAIN-SUFFIX,flow.google.com,AUTO
+  - DOMAIN-SUFFIX,geller-pa.googleapis.com,AUTO
+  - DOMAIN-SUFFIX,gemini.google,AUTO
+  - DOMAIN-SUFFIX,gemini.google.com,AUTO
+  - DOMAIN-SUFFIX,gemini.gstatic.com,AUTO
+  - DOMAIN-SUFFIX,geminiweb-pa.clients.google.com,AUTO
+  - DOMAIN-SUFFIX,geminiweb-pa.clients6.google.com,AUTO
+  - DOMAIN-SUFFIX,generativeai.google,AUTO
+  - DOMAIN-SUFFIX,generativelanguage.googleapis.com,AUTO
+  - DOMAIN-SUFFIX,genspark.ai,AUTO
+  - DOMAIN-SUFFIX,githubcopilot.com,AUTO
+  - DOMAIN-SUFFIX,grok.com,AUTO
+  - DOMAIN-SUFFIX,grok.x.com,AUTO
+  - DOMAIN-SUFFIX,grokipedia.com,AUTO
+  - DOMAIN-SUFFIX,groq.com,AUTO
+  - DOMAIN-SUFFIX,hf.co,AUTO
+  - DOMAIN-SUFFIX,hf.space,AUTO
+  - DOMAIN-SUFFIX,huggingface.co,AUTO
   - DOMAIN-SUFFIX,hume.ai,AUTO
-  - DOMAIN-SUFFIX,suno.com,AUTO
+  - DOMAIN-SUFFIX,ideogram.ai,AUTO
+  - DOMAIN-SUFFIX,intercom.io,AUTO
+  - DOMAIN-SUFFIX,intercomcdn.com,AUTO
+  - DOMAIN-SUFFIX,jetbrains.ai,AUTO
+  - DOMAIN-SUFFIX,jules.google,AUTO
+  - DOMAIN-SUFFIX,jules.google.com,AUTO
+  - DOMAIN-SUFFIX,labs.google,AUTO
+  - DOMAIN-SUFFIX,labs.google.com,AUTO
+  - DOMAIN-SUFFIX,labstailwind.pa.googleapis.com,AUTO
+  - DOMAIN-SUFFIX,leonardo.ai,AUTO
+  - DOMAIN-SUFFIX,lightning.ai,AUTO
+  - DOMAIN-SUFFIX,livekit.cloud,AUTO
+  - DOMAIN-SUFFIX,makersuite.google.com,AUTO
+  - DOMAIN-SUFFIX,manus.im,AUTO
+  - DOMAIN-SUFFIX,manuscdn.com,AUTO
+  - DOMAIN-SUFFIX,meta.ai,AUTO
   - DOMAIN-SUFFIX,midjourney.com,AUTO
+  - DOMAIN-SUFFIX,mistral.ai,AUTO
+  - DOMAIN-SUFFIX,notebook.google,AUTO
+  - DOMAIN-SUFFIX,notebook.google.com,AUTO
+  - DOMAIN-SUFFIX,notebooklm-pa.googleapis.com,AUTO
+  - DOMAIN-SUFFIX,notebooklm.google,AUTO
+  - DOMAIN-SUFFIX,notebooklm.google.com,AUTO
+  - DOMAIN-SUFFIX,notebooklm.googleapis.com,AUTO
+  - DOMAIN-SUFFIX,o33249.ingest.sentry.io,AUTO
+  - DOMAIN-SUFFIX,oaistatic.com,AUTO
+  - DOMAIN-SUFFIX,oaistatsig.com,AUTO
+  - DOMAIN-SUFFIX,oaiusercontent.com,AUTO
+  - DOMAIN-SUFFIX,opal.google,AUTO
+  - DOMAIN-SUFFIX,opal.google.com,AUTO
+  - DOMAIN-SUFFIX,openai.com,AUTO
+  - DOMAIN-SUFFIX,openai.com.cdn.cloudflare.net,AUTO
+  - DOMAIN-SUFFIX,openai.org,AUTO
+  - DOMAIN-SUFFIX,openaiapi-site.azureedge.net,AUTO
+  - DOMAIN-SUFFIX,openaiassets.blob.core.windows.net,AUTO
+  - DOMAIN-SUFFIX,openaicom-api-bdcpf8c6d2e9atf6.z01.azurefd.net,AUTO
+  - DOMAIN-SUFFIX,openaicom.imgix.net,AUTO
+  - DOMAIN-SUFFIX,openaicomproductionae4b.blob.core.windows.net,AUTO
+  - DOMAIN-SUFFIX,openrouter.ai,AUTO
+  - DOMAIN-SUFFIX,origin-tracker.githubusercontent.com,AUTO
+  - DOMAIN-SUFFIX,perplexity.ai,AUTO
+  - DOMAIN-SUFFIX,perplexity.com,AUTO
+  - DOMAIN-SUFFIX,pika.art,AUTO
+  - DOMAIN-SUFFIX,poe.com,AUTO
+  - DOMAIN-SUFFIX,poecdn.net,AUTO
+  - DOMAIN-SUFFIX,ppl-ai-file-upload.s3.amazonaws.com,AUTO
+  - DOMAIN-SUFFIX,pplx-res.cloudinary.com,AUTO
+  - DOMAIN-SUFFIX,pplx.ai,AUTO
+  - DOMAIN-SUFFIX,proactivebackend-pa.googleapis.com,AUTO
+  - DOMAIN-SUFFIX,prodregistryv2.org,AUTO
+  - DOMAIN-SUFFIX,production-openaicom-storage.azureedge.net,AUTO
+  - DOMAIN-SUFFIX,qoder.com,AUTO
   - DOMAIN-SUFFIX,recraft.ai,AUTO
   - DOMAIN-SUFFIX,reve.art,AUTO
-  - DOMAIN-SUFFIX,lightning.ai,AUTO
+  - DOMAIN-SUFFIX,revenuecat.com,AUTO
+  - DOMAIN-SUFFIX,robinfrontend-pa.googleapis.com,AUTO
+  - DOMAIN-SUFFIX,runwayml.com,AUTO
+  - DOMAIN-SUFFIX,servd-anthropic-website.b-cdn.net,AUTO
+  - DOMAIN-SUFFIX,sora.com,AUTO
+  - DOMAIN-SUFFIX,speechs3proto2-pa.googleapis.com,AUTO
+  - DOMAIN-SUFFIX,statsigapi.net,AUTO
+  - DOMAIN-SUFFIX,stitch.withgoogle.com,AUTO
+  - DOMAIN-SUFFIX,suno.ai,AUTO
+  - DOMAIN-SUFFIX,suno.com,AUTO
+  - DOMAIN-SUFFIX,sydney.bing.com,AUTO
+  - DOMAIN-SUFFIX,trae.ai,AUTO
+  - DOMAIN-SUFFIX,udio.com,AUTO
+  - DOMAIN-SUFFIX,webchannel-alkalimakersuite-pa.clients6.google.com,AUTO
+  - DOMAIN-SUFFIX,windsurf.com,AUTO
+  - DOMAIN-SUFFIX,x.ai,AUTO

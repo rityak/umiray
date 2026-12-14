@@ -1,7 +1,17 @@
 import { AppWindow, GitBranch, PencilLine, Terminal } from "lucide-react";
-import { useCallback, useEffect, useMemo, useState } from "react";
-import { Badge, EmptyState, Input, List, ListRow, Modal, SegmentedControl } from "rootik";
-import type { ProcessScopeMode } from "../api";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  Badge,
+  Button,
+  Callout,
+  EmptyState,
+  Input,
+  List,
+  ListRow,
+  Modal,
+  SegmentedControl,
+} from "rootik";
+import { asAppError, type ProcessScopeMode } from "../api";
 import { useCached } from "../hooks/useCached";
 import { unchanged, usePoll } from "../hooks/usePoll";
 import { t, tn } from "../i18n";
@@ -22,6 +32,7 @@ export type Process = {
 
 type Props = {
   taken: Set<string>;
+  targetKey?: (target: { process: string; path?: string }) => string;
   onPick: (pick: { process: string; processes: string[]; path?: string }) => void;
   onClose: () => void;
   load: (mode?: ProcessScopeMode) => Promise<Process[]>;
@@ -131,6 +142,7 @@ function ProcessIcon({
 
 export default function ProcessPicker({
   taken,
+  targetKey,
   onPick,
   onClose,
   load,
@@ -146,13 +158,43 @@ export default function ProcessPicker({
     supportsModes ? `${cacheKey}.${mode}` : cacheKey,
     [],
   );
+  const [loadedOnce, setLoadedOnce] = useState(running.length > 0);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [retrying, setRetrying] = useState(false);
   const [term, setTerm] = useState("");
+  const inFlight = useRef(false);
+  const requestSeq = useRef(0);
 
-  const poll = useCallback(() => {
-    load(supportsModes ? mode : undefined).then(unchanged(setRunning), () => {});
-  }, [load, supportsModes, mode]);
+  const poll = useCallback(
+    (force = false) => {
+      if (inFlight.current && !force) return;
+      const mine = ++requestSeq.current;
+      inFlight.current = true;
+      if (force) setRetrying(true);
+      load(supportsModes ? mode : undefined)
+        .then(
+          (list) => {
+            if (mine !== requestSeq.current) return;
+            unchanged(setRunning)(list);
+            setLoadedOnce(true);
+            setLoadError(null);
+          },
+          (error) => {
+            if (mine !== requestSeq.current) return;
+            setLoadError(asAppError(error).message);
+          },
+        )
+        .finally(() => {
+          if (mine === requestSeq.current) {
+            inFlight.current = false;
+            setRetrying(false);
+          }
+        });
+    },
+    [load, supportsModes, mode],
+  );
 
-  usePoll(poll, true, 5000);
+  usePoll(() => poll(false), true, 5000);
 
   const hasLegacyScope = useMemo(
     () =>
@@ -162,6 +204,8 @@ export default function ProcessPicker({
     [running, supportsModes],
   );
   const needle = term.trim().toLowerCase();
+
+  const manualTaken = taken.has(targetKey?.({ process: term.trim() }) ?? needle);
 
   const shown = useMemo(() => {
     const folded = new Map<string, Process & { instances: number }>();
@@ -183,12 +227,15 @@ export default function ProcessPicker({
           members.some((m) => m.toLowerCase().includes(needle));
         if (!matched) continue;
       }
-      const key = keyOf(item);
+      const key = targetKey?.({ process: item.name, path: item.path }) ?? keyOf(item);
       const count = item.instances ?? 1;
       const seen = folded.get(key);
       if (seen) {
         seen.instances += count;
-        seen.connections = (seen.connections ?? 0) + (item.connections ?? 0);
+        seen.connections =
+          seen.connections === undefined && item.connections === undefined
+            ? undefined
+            : (seen.connections ?? 0) + (item.connections ?? 0);
         seen.icon = seen.icon || item.icon;
         seen.iconKey = seen.iconKey || item.iconKey;
         seen.title = seen.title || item.title;
@@ -208,7 +255,7 @@ export default function ProcessPicker({
         Number(Boolean(b.isGui)) - Number(Boolean(a.isGui)) ||
         labelOf(a).localeCompare(labelOf(b)),
     );
-  }, [running, needle, supportsModes, mode, hasLegacyScope, legacyScope]);
+  }, [running, needle, supportsModes, mode, hasLegacyScope, legacyScope, targetKey]);
 
   const listed = running.some(
     (item) =>
@@ -258,7 +305,13 @@ export default function ProcessPicker({
                 { value: "tree" as const, label: t("Process trees") },
                 { value: "exact" as const, label: t("All") },
               ]}
-              onValueChange={(next) => setMode(next)}
+              onValueChange={(next) => {
+                setLoadError(null);
+                setLoadedOnce(false);
+                requestSeq.current++;
+                inFlight.current = false;
+                setMode(next);
+              }}
             />
           ) : (
             hasLegacyScope && (
@@ -276,16 +329,43 @@ export default function ProcessPicker({
             )
           )}
         </div>
+        {loadError && running.length > 0 && (
+          <Callout tone="warning" title={t("Failed to refresh running processes")}>
+            <div className="flex flex-wrap items-center gap-2">
+              <span>{loadError}</span>
+              <Button size="xs" variant="soft" loading={retrying} onClick={() => poll(true)}>
+                {t("Try again")}
+              </Button>
+            </div>
+          </Callout>
+        )}
         {shown.length === 0 && !needle ? (
-          <EmptyState icon={<AppWindow />} title={t("No running apps")} />
+          loadError ? (
+            <EmptyState
+              icon={<AppWindow />}
+              title={t("Failed to load running processes")}
+              description={loadError}
+              action={
+                <Button size="sm" variant="soft" loading={retrying} onClick={() => poll(true)}>
+                  {t("Try again")}
+                </Button>
+              }
+            />
+          ) : !loadedOnce ? (
+            <EmptyState icon={<AppWindow />} title={t("Loading running processes…")} />
+          ) : (
+            <EmptyState icon={<AppWindow />} title={t("No running apps")} />
+          )
         ) : (
           <List variant="inset" style={{ maxHeight: 380, overflowY: "auto" }}>
             {shown.map((item) => {
               const processes = membersOf(item);
               const extras = processes.filter((p) => p.toLowerCase() !== item.name.toLowerCase());
-              const ruled = processes.every(
-                (p) => taken.has(p.toLowerCase()) || taken.has(keyOf(item)),
-              );
+              const target = { process: item.name, path: item.path };
+              const key = targetKey?.(target) ?? keyOf(item);
+              const ruled = targetKey
+                ? taken.has(key)
+                : processes.every((p) => taken.has(p.toLowerCase()) || taken.has(key));
               const display = labelOf(item);
               const baseDesc = item.cmdline
                 ? item.cmdline
@@ -301,9 +381,9 @@ export default function ProcessPicker({
 
               return (
                 <ListRow
-                  key={keyOf(item)}
+                  key={key}
                   disabled={ruled}
-                  onClick={() => take({ process: item.name, processes, path: item.path })}
+                  onClick={() => take({ ...target, processes })}
                   title={item.instances > 1 ? `${display} ×${item.instances}` : display}
                   subtitle={
                     extras.length > 0 ? tn(extras.length, "+{n} child", "+{n} children") : undefined
@@ -332,12 +412,12 @@ export default function ProcessPicker({
             })}
             {needle && !listed && (
               <ListRow
-                disabled={taken.has(needle)}
+                disabled={manualTaken}
                 onClick={() => take({ process: term.trim(), processes: [term.trim()] })}
                 title={term.trim()}
                 description={t("not running — the rule matches the process name")}
                 meta={
-                  taken.has(needle) ? (
+                  manualTaken ? (
                     <Badge size="sm" variant="soft">
                       {t("in rules")}
                     </Badge>

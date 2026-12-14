@@ -5,7 +5,9 @@ import {
   bundleSnapshot,
   createRoutingQueue,
   defaultRoleOptions,
+  domainSnapshot,
   inheritableRoleOptions,
+  normalizeDomain,
   ruleTargetKey,
 } from "./routing";
 
@@ -279,4 +281,123 @@ it("removing a renumbered process leaves the new holder of its old id alone", ()
     key: ruleTargetKey({ process: "Telegram.exe" }),
   });
   expect(view.rules.map((r) => r.process)).toEqual(["chrome.exe", "custom.exe"]);
+});
+
+describe("qd/routing domain rules", () => {
+  it("normalizes valid domains (including IDN punycode) and rejects IPv4, IPv6, CIDR, bad ports and empty labels", () => {
+    expect(normalizeDomain("  HTTPS://Sub.Example.COM:443/path?x=1  ")).toBe("sub.example.com");
+    expect(normalizeDomain("*.youtube.com.")).toBe("youtube.com");
+    expect(normalizeDomain("пример.рф")).toBe("xn--e1afmkfd.xn--p1ai");
+    expect(normalizeDomain("https://пример.рф:8443/page")).toBe("xn--e1afmkfd.xn--p1ai");
+
+    for (const bad of [
+      "",
+      "localhost",
+      "bad domain.com",
+      "-bad.example.com",
+      "192.0.2.1",
+      "192.0.2.0/24",
+      "https://192.0.2.1/foo",
+      "127.1",
+      "0x7f000001",
+      "::1",
+      "[::1]",
+      "http://[::1]:443/test",
+      "2001:db8::/32",
+      "example.com/24",
+      "example.com:0",
+      "example.com:70000",
+      "example.com:abc",
+      "a..b.com",
+      ".example.com",
+      "example.com..",
+      "**.example.com",
+      "user@example.com",
+    ]) {
+      expect(normalizeDomain(bad), `should reject ${bad}`).toBeNull();
+    }
+  });
+
+  it("adds process and domain rules with role=default for both MATCH=direct and MATCH=tunnel (P1 #2)", async () => {
+    for (const defaultRole of ["direct", "tunnel"] as const) {
+      const sentRules: { process: string; role: qd.SavedRole }[][] = [];
+      const sentDomains: { domain: string; role: qd.SavedRole }[][] = [];
+      let latest = makeRouting({ defaultRole, rules: [], domains: [] });
+      const queue = createRoutingQueue({
+        initial: latest,
+        saveRouting: async (nextDefault, rules) => {
+          sentRules.push(rules.map((r) => ({ process: r.process, role: r.role })));
+          return { ...latest, defaultRole: nextDefault, rules };
+        },
+        saveBundles: vi.fn(),
+        saveDomains: async (domains) => {
+          sentDomains.push(domains);
+          return {
+            ...latest,
+            domains: domains.map((d, idx) => ({ id: idx + 1, ...d })),
+          };
+        },
+        onState: (next) => {
+          latest = next;
+        },
+        onError: vi.fn(),
+      });
+
+      await queue.enqueue({ kind: "addRule", process: "firefox" });
+      await queue.enqueue({ kind: "addDomain", domain: "https://GitHub.com/repo" });
+      await queue.enqueue({ kind: "addDomain", domain: "explicit.example", role: "egress" });
+      await queue.enqueue({
+        kind: "defaultRole",
+        role: defaultRole === "direct" ? "tunnel" : "direct",
+      });
+
+      expect(sentRules[0]).toEqual([{ process: "firefox", role: "default" }]);
+      expect(sentDomains[0]).toEqual([{ domain: "github.com", role: "default" }]);
+      expect(sentDomains[1]).toEqual([
+        { domain: "github.com", role: "default" },
+        { domain: "explicit.example", role: "egress" },
+      ]);
+      // Inheriting rules stay "default" after MATCH switches.
+      expect(latest.rules[0]?.role).toBe("default");
+      expect(latest.domains[0]?.role).toBe("default");
+    }
+  });
+
+  it("updates and removes domain rules through saveDomains", async () => {
+    const sent: { domain: string; role: qd.SavedRole }[][] = [];
+    let latest = makeRouting();
+    const queue = createRoutingQueue({
+      initial: latest,
+      saveRouting: vi.fn(),
+      saveBundles: vi.fn(),
+      saveDomains: async (domains) => {
+        sent.push(domains);
+        return {
+          ...latest,
+          domains: domains.map((d, idx) => ({ id: idx + 1, ...d })),
+        };
+      },
+      onState: (next) => {
+        latest = next;
+      },
+      onError: vi.fn(),
+    });
+
+    await queue.enqueue({ kind: "addDomain", domain: "https://GitHub.com/repo" });
+    await queue.enqueue({ kind: "domainRole", domain: "github.com", role: "egress" });
+    await queue.enqueue({ kind: "removeDomain", domain: "example.com" });
+
+    expect(sent).toEqual([
+      [
+        { domain: "example.com", role: "default" },
+        { domain: "github.com", role: "default" },
+      ],
+      [
+        { domain: "example.com", role: "default" },
+        { domain: "github.com", role: "egress" },
+      ],
+      [{ domain: "github.com", role: "egress" }],
+    ]);
+    expect(domainSnapshot(latest.domains)).toEqual([{ domain: "github.com", role: "egress" }]);
+  });
 });

@@ -10,6 +10,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use rusqlite::Connection;
 
@@ -146,6 +147,127 @@ fn migrate_db_via_sqlite(path: &Path) -> Result<()> {
         fs::rename(copy, source)
             .map_err(|e| AppError::io(format!("Не удалось восстановить доступ к базе qd: {e}")))?;
     }
+    Ok(())
+}
+
+/// Защищённый самодостаточный SQLite-снимок базы `client.db`, снятый через `VACUUM INTO`
+/// с учётом WAL-журнала (без копирования главного файла в отрыве от WAL и без открытого
+/// извлечения секретов). Временный каталог `0700` удаляется при выходе из области видимости.
+pub(super) struct DbSnapshot {
+    _stage: StageDir,
+    path: PathBuf,
+}
+
+/// Снять консистентный снимок базы `client.db` (вместе с зафиксированными кадрами WAL)
+/// перед разрушительной заменой подписки (`resolve_pending("replace")`).
+pub(super) fn snapshot_db(db_path: &Path) -> Result<DbSnapshot> {
+    let wal = sidecar(db_path, "-wal");
+    let shm = sidecar(db_path, "-shm");
+    let journal = sidecar(db_path, "-journal");
+    check_files(&[db_path, &wal, &shm, &journal])?;
+    if !exists_no_follow(db_path)? {
+        return Err(AppError::io(
+            "Не найдена база qd для резервной копии перед заменой подписки",
+        ));
+    }
+    let parent = db_path
+        .parent()
+        .ok_or_else(|| AppError::io("Не найден каталог базы qd"))?;
+    let stage = StageDir::create(parent)?;
+    let snapshot_path = stage.path.join("snapshot.db");
+
+    let conn = Connection::open(db_path)
+        .map_err(|e| AppError::io(format!("Не удалось открыть базу qd для снимка: {e}")))?;
+    let _ = conn.busy_timeout(Duration::from_secs(5));
+    verify_integrity(&conn, "исходной базы qd")?;
+    let target_str = snapshot_path
+        .to_str()
+        .ok_or_else(|| AppError::io("Некорректный путь временного снимка базы qd"))?;
+    conn.execute("VACUUM INTO ?1", [target_str]).map_err(|e| {
+        AppError::io(format!(
+            "Не удалось создать консистентный снимок базы qd: {e}"
+        ))
+    })?;
+    drop(conn);
+
+    set_private_rw(&snapshot_path)?;
+    File::open(&snapshot_path)
+        .and_then(|f| f.sync_all())
+        .map_err(|e| AppError::io(format!("Не удалось синхронизировать снимок базы qd: {e}")))?;
+    let check = Connection::open(&snapshot_path)
+        .map_err(|e| AppError::io(format!("Не удалось проверить снимок базы qd: {e}")))?;
+    verify_integrity(&check, "снимка базы qd")?;
+    drop(check);
+
+    Ok(DbSnapshot {
+        _stage: stage,
+        path: snapshot_path,
+    })
+}
+
+/// Восстановить `client.db` из снимка `DbSnapshot` после остановки писателей qd.
+/// Удаляет устаревшие sidecar-файлы `-wal`/`-shm`/`-journal` от прерванного сброса и
+/// проверяет целостность восстановленной базы через `PRAGMA quick_check`.
+pub(super) fn restore_db(snapshot: &DbSnapshot, db_path: &Path) -> Result<()> {
+    let wal = sidecar(db_path, "-wal");
+    let shm = sidecar(db_path, "-shm");
+    let journal = sidecar(db_path, "-journal");
+    check_files(&[db_path, &wal, &shm, &journal])?;
+    let parent = db_path
+        .parent()
+        .ok_or_else(|| AppError::io("Не найден каталог базы qd"))?;
+    let seq = STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let staged = parent.join(format!(".client.db.restore.{}.{seq}", std::process::id()));
+    fs::copy(&snapshot.path, &staged).map_err(|e| {
+        AppError::io(format!(
+            "Не удалось подготовить восстановление базы qd: {e}"
+        ))
+    })?;
+    set_private_rw(&staged)?;
+    if let Err(e) = File::open(&staged).and_then(|f| f.sync_all()) {
+        let _ = fs::remove_file(&staged);
+        return Err(AppError::io(format!(
+            "Не удалось синхронизировать восстановление базы qd: {e}"
+        )));
+    }
+
+    for side in [&wal, &shm, &journal] {
+        if exists_no_follow(side)? {
+            if let Err(e) = fs::remove_file(side) {
+                let _ = fs::remove_file(&staged);
+                return Err(AppError::io(format!(
+                    "Не удалось очистить журнал {} перед восстановлением базы qd: {e}",
+                    side.display()
+                )));
+            }
+        }
+    }
+
+    let renamed = match fs::rename(&staged, db_path) {
+        Ok(()) => Ok(()),
+        #[cfg(windows)]
+        Err(_) => {
+            if exists_no_follow(db_path)? {
+                let _ = fs::remove_file(db_path);
+            }
+            fs::rename(&staged, db_path)
+        }
+        #[cfg(not(windows))]
+        Err(e) => Err(e),
+    };
+    if let Err(e) = renamed {
+        let _ = fs::remove_file(&staged);
+        return Err(AppError::io(format!(
+            "Не удалось восстановить файл базы qd: {e}"
+        )));
+    }
+
+    let check = Connection::open(db_path).map_err(|e| {
+        AppError::io(format!(
+            "Не удалось открыть восстановленную базу qd для проверки: {e}"
+        ))
+    })?;
+    verify_integrity(&check, "восстановленной базы qd")?;
     Ok(())
 }
 
@@ -492,5 +614,48 @@ mod tests {
         assert_eq!(fs::read(&dir).unwrap(), b"plain text");
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn snapshot_and_restore_preserves_uncheckpointed_wal_rows_after_wipe() {
+        let dir = temp_dir("snapshot-wal-restore");
+        let db_path = dir.join("client.db");
+        create_uncheckpointed_wal_db(&db_path);
+
+        // Снимаем WAL-консистентный снимок до разрушительного сброса.
+        let snap = snapshot_db(&db_path).expect("snapshot must succeed on WAL database");
+        // Имитируем reset(true): очищаем таблицу и пишем новые кадры в WAL.
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "DELETE FROM items; INSERT INTO items (id, val) VALUES (2, 'wiped');",
+            )
+            .unwrap();
+        }
+        // Восстанавливаем исходное состояние из снимка и проверяем, что данные из WAL вернулись.
+        restore_db(&snap, &db_path).expect("restore must succeed");
+        let conn = Connection::open(&db_path).unwrap();
+        let rows: Vec<(i64, String)> = conn
+            .prepare("SELECT id, val FROM items ORDER BY id")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .map(std::result::Result::unwrap)
+            .collect();
+        assert_eq!(rows, vec![(1, "committed-in-wal".to_string())]);
+        drop(conn);
+        drop(snap);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn snapshot_db_refuses_missing_or_corrupt_database() {
+        let dir = temp_dir("snapshot-missing");
+        let missing = dir.join("client.db");
+        assert!(snapshot_db(&missing).is_err());
+
+        fs::write(&missing, b"not a sqlite file").unwrap();
+        assert!(snapshot_db(&missing).is_err());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

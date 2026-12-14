@@ -76,9 +76,7 @@ export default function Tuning({ ads, onAds }: Props) {
       </List>
       <Switch
         label={t("Block ads")}
-        description={t(
-          "Ads and trackers won't load in browsers or apps. DNS and routing rules take care of it.",
-        )}
+        description={t("Ads and trackers won't load in browsers or apps via filtering DNS.")}
         checked={ads}
         onCheckedChange={(checked) => onAds(checked)}
       />

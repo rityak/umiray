@@ -30,6 +30,11 @@ pub struct Ruleset {
     pub title: String,
     #[serde(default)]
     pub title_en: Option<String>,
+    /// Краткое описание сервисов внутри набора (для показа в новом UI маршрутов).
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub description_en: Option<String>,
     /// Общий выход строк набора. Пусто — строки ведут в разные выходы (D-158).
     pub target: Option<String>,
     /// Строки правил как есть — окно показывает их, когда набор раскрывают.
@@ -170,6 +175,16 @@ fn parse(id: &str, text: &str) -> Option<Ruleset> {
             .and_then(Value::as_str)
             .filter(|title| !title.trim().is_empty())
             .map(str::to_string),
+        description: map
+            .get(Value::from("description"))
+            .and_then(Value::as_str)
+            .filter(|text| !text.trim().is_empty())
+            .map(str::to_string),
+        description_en: map
+            .get(Value::from("description_en"))
+            .and_then(Value::as_str)
+            .filter(|text| !text.trim().is_empty())
+            .map(str::to_string),
         title: map
             .get(Value::from("title"))
             .and_then(Value::as_str)
@@ -188,8 +203,16 @@ mod tests {
     /// Поставляемые наборы читаются прямо из репозитория — с D-100 они файлы, а не
     /// строковые константы, и разбирать надо ровно то, что уедет пользователю.
     const DIRECT_RU: &str = include_str!("../../../collections/rules/direct-ru.yaml");
-    const BLOCK_ADS: &str = include_str!("../../../collections/rules/block-ads.yaml");
     const AI: &str = include_str!("../../../collections/rules/ai.yaml");
+    const STREAMING: &str = include_str!("../../../collections/rules/streaming.yaml");
+    const SOCIAL: &str = include_str!("../../../collections/rules/social.yaml");
+    const MESSENGERS: &str = include_str!("../../../collections/rules/messengers.yaml");
+    const GAMES: &str = include_str!("../../../collections/rules/games.yaml");
+    const WORK: &str = include_str!("../../../collections/rules/work.yaml");
+    const DEV: &str = include_str!("../../../collections/rules/dev.yaml");
+    const SHOPPING: &str = include_str!("../../../collections/rules/shopping.yaml");
+    const TRAVEL: &str = include_str!("../../../collections/rules/travel.yaml");
+    const FINANCE: &str = include_str!("../../../collections/rules/finance.yaml");
     const GEOBLOCK: &str = include_str!("../../../collections/rules/geoblock.yaml");
 
     #[test]
@@ -197,20 +220,38 @@ mod tests {
         let set = parse("direct-ru", DIRECT_RU).unwrap();
         assert_eq!(set.title, "Россия — напрямую");
         assert_eq!(set.title_en.as_deref(), Some("Russia — direct"));
+        assert!(set.description.is_some());
+        assert!(set.description_en.is_some());
         assert_eq!(set.id, "direct-ru");
         assert!(set
             .rules
             .contains(&"DOMAIN-SUFFIX,ru,DIRECT,no-resolve".to_string()));
+        assert!(set
+            .rules
+            .contains(&"GEOIP,RU,DIRECT,no-resolve".to_string()));
         assert!(
             !set.rules.iter().any(|rule| rule.contains("push")),
             "пуши — не про страну, в этом наборе им места нет"
         );
-        assert_eq!(parse("block-ads", BLOCK_ADS).unwrap().rules.len(), 1);
+        let messengers = parse("messengers", MESSENGERS).unwrap();
+        assert!(messengers
+            .rules
+            .iter()
+            .any(|rule| rule.starts_with("IP-CIDR,")));
+        assert!(messengers
+            .rules
+            .iter()
+            .any(|rule| rule.starts_with("IP-CIDR6,")));
+        let streaming = parse("streaming", STREAMING).unwrap();
+        assert!(streaming
+            .rules
+            .iter()
+            .any(|rule| rule.starts_with("DOMAIN-REGEX,")));
     }
 
     /// Выход набора — общий выход его строк (D-158): у поставляемых он один на весь файл,
     /// иначе его не переопределить в «Маршрутизации». `no-resolve` в хвосте regex выходом
-    /// не считается (B-035). Нейросети и закрытое — в `AUTO`: выбор в «Соединении» бывает
+    /// не считается (B-035). Зарубежные наборы — в `AUTO`: выбор в «Соединении» бывает
     /// `DIRECT`, и сервис снова увидел бы российский адрес.
     #[test]
     fn a_set_s_exit_is_the_one_its_lines_share() {
@@ -218,15 +259,30 @@ mod tests {
             parse("direct-ru", DIRECT_RU).unwrap().target.as_deref(),
             Some("DIRECT")
         );
-        assert_eq!(parse("ai", AI).unwrap().target.as_deref(), Some("AUTO"));
-        assert_eq!(
-            parse("geoblock", GEOBLOCK).unwrap().target.as_deref(),
-            Some("AUTO")
-        );
-        assert_eq!(
-            parse("block-ads", BLOCK_ADS).unwrap().target.as_deref(),
-            Some("REJECT")
-        );
+        for (id, body) in [
+            ("ai", AI),
+            ("streaming", STREAMING),
+            ("social", SOCIAL),
+            ("messengers", MESSENGERS),
+            ("games", GAMES),
+            ("work", WORK),
+            ("dev", DEV),
+            ("shopping", SHOPPING),
+            ("travel", TRAVEL),
+            ("finance", FINANCE),
+            ("geoblock", GEOBLOCK),
+        ] {
+            let parsed = parse(id, body).expect(id);
+            assert_eq!(
+                parsed.target.as_deref(),
+                Some("AUTO"),
+                "у поставляемого набора {id} должен быть общий выход AUTO"
+            );
+            assert!(
+                parsed.description.is_some() && parsed.description_en.is_some(),
+                "у поставляемого набора {id} должно быть описание сервисов"
+            );
+        }
         let mixed = "rules: ['DOMAIN,a.ru,DIRECT', 'DOMAIN,b.ru,REJECT']";
         assert_eq!(parse("mixed", mixed).unwrap().target, None);
     }

@@ -28,6 +28,7 @@ import { unchanged, usePoll } from "../hooks/usePoll";
 import { type Speed as Rate, useLive, ZERO } from "../hooks/useTraffic";
 import { t, tk } from "../i18n";
 import * as qd from "../qd/api";
+import { deriveStanding } from "../qd/standing";
 import { qdHealth } from "../qd/useQd";
 import { failure, type Message, notice } from "../shell/Banner";
 import Flag from "../shell/Flag";
@@ -61,6 +62,8 @@ type Props = {
     beforeSwitch?: () => Promise<boolean>,
   ) => Promise<boolean> | Promise<void> | void;
   onReloadQd: () => Promise<void> | void;
+  onResolvePending?: (action: "keep" | "replace" | "retry") => Promise<void>;
+  onSubtabChange?: (subtab: SubTab) => void;
   onStop?: () => void;
   onElevate: () => void;
   savedGroups?: string;
@@ -118,6 +121,8 @@ export default function Connection({
   onSelectQd,
   onSelectMihomo,
   onReloadQd,
+  onResolvePending,
+  onSubtabChange,
   onStop,
   onElevate,
   savedGroups,
@@ -166,9 +171,19 @@ export default function Connection({
   const [renaming, setRenaming] = useState<api.Source | null>(null);
   const [autoDraft, setAutoDraft] = useCached<api.Exclude | null>("connection.auto.draft", null);
   const [qdNodes, setQdNodes] = useCached<qd.Node[]>("qd.nodes", []);
+  const [qdNodesError, setQdNodesError] = useState<string | null>(null);
+  const [qdNodesLoading, setQdNodesLoading] = useState(false);
+  const [qdAbout, setQdAbout] = useState<qd.About | null>(null);
+  const [qdNotifications, setQdNotifications] = useState<qd.NotificationItem[]>([]);
   const [qdHistory, setQdHistory] = useCached<Rate[]>("qd.history", []);
   const [qdBusy, setQdBusy] = useState(false);
+  const qdNodesGen = useRef(0);
+  const qdSubGen = useRef(0);
   const live = useLive();
+
+  useEffect(() => {
+    onSubtabChange?.(subtab);
+  }, [subtab, onSubtabChange]);
 
   const isLinux = os === "linux";
   const qdMode = status.qdPresent && engine === "qd";
@@ -182,10 +197,62 @@ export default function Connection({
   const qdCheckingState = health.kind === "checking";
   const now = useNow(1000, qdMode && qdCheckingState && health.lastReplyAt !== null);
 
-  const reloadQdNodes = useCallback(() => {
-    qd.nodes().then(unchanged(setQdNodes), () => {});
+  // Clear stale nodes/about/notifications when subscription is removed or replaced (P2 #5, #11, #12).
+  useEffect(() => {
+    void status.qdLabel;
+    qdNodesGen.current++;
+    qdSubGen.current++;
+    if (!qdState?.imported) {
+      setQdNodes([]);
+      setQdNodesError(null);
+      setQdAbout(null);
+      setQdNotifications([]);
+    } else {
+      setQdNodes([]);
+    }
+  }, [qdState?.imported, status.qdLabel]);
+
+  const reloadQdNodes = useCallback((force = false) => {
+    if (force) qdNodesGen.current++;
+    const asked = qdNodesGen.current;
+    if (force) setQdNodesLoading(true);
+    qd.nodes()
+      .then(
+        (list) => {
+          if (asked !== qdNodesGen.current) return;
+          unchanged(setQdNodes)(list);
+          setQdNodesError(null);
+        },
+        (error) => {
+          if (asked !== qdNodesGen.current) return;
+          setQdNodesError(api.asAppError(error).message);
+        },
+      )
+      .finally(() => {
+        if (asked === qdNodesGen.current) setQdNodesLoading(false);
+      });
   }, []);
-  usePoll(reloadQdNodes, Boolean(qdState));
+  usePoll(() => reloadQdNodes(false), Boolean(qdState?.imported));
+  usePoll(() => {
+    const asked = qdSubGen.current;
+    qd.about().then(
+      (got) => {
+        if (asked !== qdSubGen.current) return;
+        unchanged(setQdAbout)(got);
+      },
+      () => {},
+    );
+  }, qdMode && Boolean(qdState?.imported));
+  usePoll(() => {
+    const asked = qdSubGen.current;
+    qd.notifications().then(
+      (got) => {
+        if (asked !== qdSubGen.current) return;
+        unchanged(setQdNotifications)(got.items);
+      },
+      () => {},
+    );
+  }, qdMode && Boolean(qdState?.imported));
   usePoll(() => {
     qd.history(1).then(
       (got) => setQdHistory(got.points.map((point) => ({ down: point.down, up: point.up }))),
@@ -354,6 +421,13 @@ export default function Connection({
 
   const qdEgress = qdState?.egress ?? false;
   const qdAdblock = qdState?.adblock ?? false;
+  const qdStanding = useMemo(
+    () =>
+      deriveStanding(qdState, qdNotifications, {
+        subscriptionCreatedAt: qdAbout?.createdAt,
+      }),
+    [qdState, qdNotifications, qdAbout?.createdAt],
+  );
   const qdFace =
     (qdConnected ? (qdState?.node ?? null) : null) ??
     qdNodes.find((item) => item.selected) ??
@@ -495,6 +569,81 @@ export default function Connection({
           </Button>
         </span>
       ) : null;
+      const standingNote =
+        qdStanding?.kind === "rejected" ? (
+          <span className="inline-flex flex-wrap items-center gap-2">
+            <span className="truncate text-(--rk-danger)">
+              {qdStanding.reason || t("Provider rejected subscription")}
+            </span>
+            <Button
+              size="xs"
+              variant="soft"
+              onClick={() => {
+                void qd.refresh().then(
+                  () => void onReloadQd(),
+                  (e) => onMessage(failure(e)),
+                );
+              }}
+            >
+              {t("Refresh")}
+            </Button>
+          </span>
+        ) : qdStanding?.kind === "uncertain" ? (
+          <span className="inline-flex flex-wrap items-center gap-2">
+            <span className="truncate text-(--rk-warning)">
+              {qdStanding.reason || t("Subscription status could not be confirmed")}
+            </span>
+            <Button
+              size="xs"
+              variant="soft"
+              onClick={() => {
+                void qd.refresh().then(
+                  () => void onReloadQd(),
+                  (e) => onMessage(failure(e)),
+                );
+              }}
+            >
+              {t("Check again")}
+            </Button>
+          </span>
+        ) : qdStanding?.kind === "tunnelFailed" ? (
+          <span className="text-(--rk-warning)">{t("Tunnel error")}</span>
+        ) : qdStanding?.kind === "checking" ? (
+          <span className="text-(--rk-fg-muted)">{t("Verifying subscription…")}</span>
+        ) : qdStanding?.kind === "unreachable" ? (
+          <span className="inline-flex flex-wrap items-center gap-2">
+            <span className="text-(--rk-warning)">
+              {qdStanding.reason || t("Entry nodes unreachable")}
+            </span>
+            <Button
+              size="xs"
+              variant="soft"
+              onClick={() => {
+                void qd.refresh().then(
+                  () => void onReloadQd(),
+                  (e) => onMessage(failure(e)),
+                );
+              }}
+            >
+              {t("Check again")}
+            </Button>
+          </span>
+        ) : null;
+      const nodesErrorNote = qdNodesError ? (
+        <span className="inline-flex flex-wrap items-center gap-2">
+          <span className="truncate text-(--rk-warning)">
+            {t("Failed to load qd nodes")}: {qdNodesError}
+          </span>
+          <Button
+            size="xs"
+            variant="soft"
+            loading={qdNodesLoading}
+            onClick={() => reloadQdNodes(true)}
+          >
+            {t("Try again")}
+          </Button>
+        </span>
+      ) : null;
       const summary = qdFace ? (
         <span className="inline-flex min-w-0 items-center gap-1.5">
           <Zap className="size-3.5 shrink-0 text-(--rk-primary)" />
@@ -525,12 +674,21 @@ export default function Connection({
           )}
         </span>
       );
-      if (otherNote || problemNote || rightsNote || killSwitchHeldNote) {
+      if (
+        otherNote ||
+        problemNote ||
+        standingNote ||
+        nodesErrorNote ||
+        rightsNote ||
+        killSwitchHeldNote
+      ) {
         return (
           <span className="inline-flex min-w-0 flex-wrap items-center gap-x-2.5 gap-y-1">
             {(qdState !== null || !needsRights) && summary}
             {otherNote}
             {problemNote}
+            {standingNote}
+            {nodesErrorNote}
             {rightsNote}
             {killSwitchHeldNote}
           </span>
@@ -882,10 +1040,13 @@ export default function Connection({
               onMessage={onMessage}
               qdPresent={status.qdPresent}
               qdStatus={qdStatus}
+              qdError={qdError}
+              qdChecking={qdChecking}
               qdLabel={status.qdLabel}
               onQdChanged={() => {
                 void onReloadQd();
               }}
+              onQdResolvePending={onResolvePending}
             />
           ) : subtab === "groups" ? (
             <GroupsView

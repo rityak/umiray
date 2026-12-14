@@ -1,6 +1,28 @@
-import { AppWindow, ChevronDown, ChevronUp, Plus, Trash2, X } from "lucide-react";
+import {
+  AppWindow,
+  Briefcase,
+  ChevronDown,
+  ChevronUp,
+  Code2,
+  Folder,
+  Gamepad2,
+  Globe,
+  Landmark,
+  type LucideIcon,
+  MessageCircle,
+  Plane,
+  Plus,
+  ShieldBan,
+  ShoppingBag,
+  Sparkles,
+  Trash2,
+  Tv,
+  Users,
+  X,
+} from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
+  Badge,
   Button,
   EmptyState,
   IconButton,
@@ -37,6 +59,7 @@ const KINDS = [
   "DOMAIN-SUFFIX",
   "DOMAIN",
   "DOMAIN-KEYWORD",
+  "DOMAIN-REGEX",
   "PROCESS-NAME",
   "IP-CIDR",
   "GEOIP",
@@ -49,11 +72,53 @@ const PLACEHOLDER: Record<string, string> = {
   "DOMAIN-SUFFIX": "example.org\nexample.net",
   DOMAIN: "www.example.org",
   "DOMAIN-KEYWORD": "example",
+  "DOMAIN-REGEX": "^(.+\\.)?example\\.(com|org|net)$",
   "IP-CIDR": "192.168.0.0/16",
   GEOIP: "RU",
   "PROCESS-NAME": "chrome\nTelegram",
   "RULE-SET": "antizapret",
 };
+
+const OFF_TARGET = "__off__";
+
+const BUNDLE_ICONS: Record<string, LucideIcon> = {
+  ai: Sparkles,
+  streaming: Tv,
+  social: Users,
+  messengers: MessageCircle,
+  games: Gamepad2,
+  work: Briefcase,
+  dev: Code2,
+  shopping: ShoppingBag,
+  travel: Plane,
+  finance: Landmark,
+  "direct-ru": Globe,
+  geoblock: ShieldBan,
+};
+
+const BUNDLE_ORDER = [
+  "ai",
+  "streaming",
+  "social",
+  "messengers",
+  "games",
+  "work",
+  "dev",
+  "shopping",
+  "travel",
+  "finance",
+  "direct-ru",
+  "geoblock",
+];
+
+const KIND_SAMPLE_PRIORITY = [
+  "GEOIP",
+  "DOMAIN-REGEX",
+  "IP-CIDR",
+  "IP-CIDR6",
+  "DOMAIN-SUFFIX",
+  "DOMAIN",
+];
 
 const EMPTY: api.Routing = { rules: [], fallback: "umiray", ruleSets: [], ready: [] };
 
@@ -81,6 +146,53 @@ function readyName(set: api.Ruleset): string {
   return getLang() === "en" ? (set.titleEn ?? set.title) : set.title;
 }
 
+function readyDescription(set: api.Ruleset): string | null {
+  const value = getLang() === "en" ? (set.descriptionEn ?? set.description) : set.description;
+  return value?.trim() || null;
+}
+
+function orderBundles(sets: api.Ruleset[]): api.Ruleset[] {
+  return [...sets].sort((a, b) => {
+    const ia = BUNDLE_ORDER.indexOf(a.id);
+    const ib = BUNDLE_ORDER.indexOf(b.id);
+    if (ia !== -1 && ib !== -1) return ia - ib;
+    if (ia !== -1) return -1;
+    if (ib !== -1) return 1;
+    return readyName(a).localeCompare(readyName(b), locale());
+  });
+}
+
+function summarizeBundle(rules: string[]): {
+  breakdown: { kind: string; count: number }[];
+  samples: string[];
+} {
+  const byKind = new Map<string, string[]>();
+  for (const rule of rules) {
+    const comma = rule.indexOf(",");
+    const kind = (comma === -1 ? rule : rule.slice(0, comma)).trim() || "OTHER";
+    const bucket = byKind.get(kind);
+    if (bucket) bucket.push(rule);
+    else byKind.set(kind, [rule]);
+  }
+  const order = [...byKind.keys()].sort((a, b) => {
+    const ia = KIND_SAMPLE_PRIORITY.indexOf(a);
+    const ib = KIND_SAMPLE_PRIORITY.indexOf(b);
+    if (ia !== -1 && ib !== -1) return ia - ib;
+    if (ia !== -1) return -1;
+    if (ib !== -1) return 1;
+    return a.localeCompare(b);
+  });
+  const breakdown = order.map((kind) => ({ kind, count: byKind.get(kind)?.length ?? 0 }));
+  const samples: string[] = [];
+  for (const kind of order) {
+    const bucket = byKind.get(kind) ?? [];
+    for (const line of bucket.slice(0, 2)) {
+      if (samples.length < 6) samples.push(line);
+    }
+  }
+  return { breakdown, samples };
+}
+
 /**
  * Minimalist Routing editor: calm SettingsGroups for route lists, custom rules, and default exit.
  * Uses SoftSelect (Rootik Menu popups) instead of native GTK <select>.
@@ -99,6 +211,7 @@ export default function MinimalRulesView({
   const [parsed, setParsed] = useState<string | null>(null);
   const [refused, setRefused] = useState<string | null>(null);
   const [expanded, setExpanded] = useState<number | null>(null);
+  const [expandedBundle, setExpandedBundle] = useState<string | null>(null);
   const [pickingFor, setPickingFor] = useState<number | null>(null);
   const [addingList, setAddingList] = useState(false);
 
@@ -221,6 +334,8 @@ export default function MinimalRulesView({
     ...routing.ready.flatMap((s) => (s.target ? [s.target] : [])),
   ]);
   const targetOptions = allTargets.map((id) => ({ value: id, label: groupName(id) }));
+  const bundleTargetOptions = [{ value: OFF_TARGET, label: t("Off") }, ...targetOptions];
+  const orderedBundles = orderBundles(readyCatalog);
 
   const kindList = unique([...KINDS, ...routing.rules.map((r) => r.kind)]);
   const kindOptions = kindList.map((k) => ({ value: k, label: k }));
@@ -249,8 +364,112 @@ export default function MinimalRulesView({
     });
   };
 
+  const setBundleTarget = (set: api.Ruleset, value: string) => {
+    const rest = routing.ready.filter((item) => item.id !== set.id);
+    if (value === OFF_TARGET) {
+      commit({ ...routing, ready: rest });
+      return;
+    }
+    const existing = routing.ready.find((item) => item.id === set.id);
+    commit({
+      ...routing,
+      ready: [...rest, { id: set.id, target: value, priority: existing?.priority ?? "medium" }],
+    });
+  };
+
   return (
     <div className="mx-auto flex w-full max-w-2xl flex-col gap-6">
+      {orderedBundles.length > 0 && (
+        <SettingsGroup title={t("Service bundles")}>
+          <List variant="inset">
+            {orderedBundles.map((set) => {
+              const Icon = BUNDLE_ICONS[set.id] ?? Folder;
+              const active = routing.ready.find((item) => item.id === set.id);
+              const title = readyName(set);
+              const desc = readyDescription(set);
+              const open = expandedBundle === set.id;
+              const summary = open ? summarizeBundle(set.rules) : null;
+              const countLabel = tn(set.rules.length, "{n} rule", "{n} rules");
+              return (
+                <div key={`ready:${set.id}`} className="flex flex-col">
+                  <ListRow
+                    leading={
+                      <span
+                        className={
+                          active
+                            ? "flex h-7 w-7 shrink-0 items-center justify-center rounded-md bg-(--rk-primary-container) text-(--rk-primary)"
+                            : "flex h-7 w-7 shrink-0 items-center justify-center rounded-md bg-(--rk-bg-recessed) text-(--rk-fg-secondary)"
+                        }
+                      >
+                        <Icon className="size-4" aria-hidden="true" />
+                      </span>
+                    }
+                    onSelect={() => setExpandedBundle(open ? null : set.id)}
+                    selectLabel={title}
+                    title={title}
+                    description={desc ?? countLabel}
+                    trailing={
+                      <div className="flex items-center gap-1.5">
+                        {set.target !== null ? (
+                          <SoftSelect
+                            size="xs"
+                            ariaLabel={t("Where to send «{name}»", { name: title })}
+                            value={active ? (active.target ?? set.target) : OFF_TARGET}
+                            options={bundleTargetOptions}
+                            onValueChange={(value) => setBundleTarget(set, value)}
+                          />
+                        ) : (
+                          <Switch
+                            aria-label={title}
+                            checked={Boolean(active)}
+                            onCheckedChange={(checked) => toggleReady(set, checked)}
+                          />
+                        )}
+                        <IconButton
+                          size="sm"
+                          variant="ghost"
+                          aria-label={
+                            open
+                              ? t("Hide «{name}» rules", { name: title })
+                              : t("Show «{name}» rules", { name: title })
+                          }
+                          onClick={() => setExpandedBundle(open ? null : set.id)}
+                        >
+                          {open ? <ChevronUp /> : <ChevronDown />}
+                        </IconButton>
+                      </div>
+                    }
+                  />
+                  {summary && (
+                    <div className="flex flex-col gap-2 border-t border-(--rk-hairline-subtle) bg-(--rk-bg-recessed) px-3 py-2.5">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <Text size="xs" tone="muted">
+                          {countLabel}
+                        </Text>
+                        {summary.breakdown.map((part) => (
+                          <Badge key={part.kind} size="sm" variant="plain" tone="neutral">
+                            {part.kind}: {part.count.toLocaleString(locale())}
+                          </Badge>
+                        ))}
+                      </div>
+                      {summary.samples.length > 0 && (
+                        <div className="flex flex-col gap-0.5 font-mono text-xs text-(--rk-fg-secondary)">
+                          {summary.samples.map((line) => (
+                            <span key={line} className="truncate">
+                              {line}
+                            </span>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </List>
+        </SettingsGroup>
+      )}
+
       <SettingsGroup
         title={t("Route lists")}
         action={
@@ -307,45 +526,7 @@ export default function MinimalRulesView({
           );
         })}
 
-        {readyCatalog.map((set) => {
-          const active = routing.ready.find((item) => item.id === set.id);
-          const title = readyName(set);
-          const effectiveTarget = active?.target ?? set.target;
-          return (
-            <SettingsRow
-              key={`ready:${set.id}`}
-              title={title}
-              description={tn(set.rules.length, "{n} rule", "{n} rules")}
-              control={
-                <div className="flex items-center gap-2">
-                  {active && effectiveTarget && (
-                    <SoftSelect
-                      size="xs"
-                      ariaLabel={t("Where to send «{name}»", { name: title })}
-                      value={effectiveTarget}
-                      options={targetOptions}
-                      onValueChange={(target) =>
-                        commit({
-                          ...routing,
-                          ready: routing.ready.map((item) =>
-                            item.id === set.id ? { ...item, target } : item,
-                          ),
-                        })
-                      }
-                    />
-                  )}
-                  <Switch
-                    aria-label={title}
-                    checked={Boolean(active)}
-                    onCheckedChange={(checked) => toggleReady(set, checked)}
-                  />
-                </div>
-              }
-            />
-          );
-        })}
-
-        {routing.ruleSets.length === 0 && readyCatalog.length === 0 && (
+        {routing.ruleSets.length === 0 && (
           <Text size="xs" tone="muted" className="py-2">
             {t("No rule sets in this route")}
           </Text>

@@ -1,6 +1,6 @@
 [package]
 name = "umiray"
-version = "1.13.3"
+version = "1.13.4"
 edition = "2021"
 autobins = false
 
@@ -37,14 +37,14 @@ ring = "0.17"
 idna = "1"
 tauri-plugin-updater = "2"
 rusqlite = { version = "0.40.2", features = ["bundled"] }
-# Каталог процессов, группировки (App / ProcessTree / Exact), RuleSpec и иконки на Windows, Linux и macOS (D-195).
-procs-core = { git = "https://github.com/rityak/procs.git", rev = "543c249c0dfd0300d483972636108ae65fb7e11d" }
+# Распаковка `.tar.gz` на Unix и проверка `.qdr` (raw deflate) на всех ОС (P1 #3).
+flate2 = "1"
+# Каталог процессов, группировки (App / ProcessTree / Exact), RuleSpec, TCP-счётчики и иконки на Windows, Linux и macOS (D-195, T-204).
+procs-core = { git = "https://github.com/rityak/procs.git", rev = "620fe9e9d75db68841cbbcad4f5925db2e2c744d" }
 
 # Linux: сигналы ядру, время, netlink, ICMP без прав (D-173). Уже в дереве через tokio.
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
-# Сборка ядра под Unix — `.gz`, а не `.zip`. Уже в дереве через zip.
-flate2 = "1"
 
 # Спрятанному в трей окну WebView2 говорят «тебя не видно» (`IsVisible`): иначе страница
 # считает себя на экране и крутит таймеры и отрисовку часами. Уже в дереве через wry.

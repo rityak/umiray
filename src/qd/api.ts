@@ -42,15 +42,92 @@ export const State = z.object({
 });
 export type State = z.infer<typeof State>;
 
+export const PendingConflictReason = z.enum(["alreadySubscribed", "invalidLink", "rejected"]);
+export type PendingConflictReason = z.infer<typeof PendingConflictReason>;
+
+export const PendingConflict = z.object({
+  reason: PendingConflictReason,
+  existingLabel: z.string().nullable(),
+  pendingLabel: z.string().nullable(),
+  detail: z.string().nullable().optional(),
+  replaceable: z.boolean(),
+});
+export type PendingConflict = z.infer<typeof PendingConflict>;
+
+export const RulesDiff = z.discriminatedUnion("kind", [
+  z.object({ kind: z.literal("defaultRole"), before: z.string(), after: z.string() }),
+  z.object({ kind: z.literal("processAdded"), target: z.string(), role: z.string() }),
+  z.object({ kind: z.literal("processRemoved"), target: z.string(), role: z.string() }),
+  z.object({
+    kind: z.literal("processRoleChanged"),
+    target: z.string(),
+    before: z.string(),
+    after: z.string(),
+  }),
+  z.object({ kind: z.literal("domainAdded"), domain: z.string(), role: z.string() }),
+  z.object({ kind: z.literal("domainRemoved"), domain: z.string(), role: z.string() }),
+  z.object({
+    kind: z.literal("domainRoleChanged"),
+    domain: z.string(),
+    before: z.string(),
+    after: z.string(),
+  }),
+  z.object({
+    kind: z.literal("bundleRoleChanged"),
+    id: z.string(),
+    before: z.string(),
+    after: z.string(),
+  }),
+  z.object({ kind: z.literal("verifyFailed") }),
+]);
+export type RulesDiff = z.infer<typeof RulesDiff>;
+
+export const RulesImportOutcome = z.object({
+  rules: z.number(),
+  partial: z.boolean().optional().default(false),
+  diffs: z.array(RulesDiff).optional().default([]),
+  canRestore: z.boolean().optional().default(false),
+  error: z.string().nullable().optional().default(null),
+});
+export type RulesImportOutcome = z.infer<typeof RulesImportOutcome>;
+
+export const NotificationItem = z.object({
+  id: z.number(),
+  severity: z.string(),
+  text: z.string(),
+  ts: z.number(),
+  read: z.boolean(),
+});
+export type NotificationItem = z.infer<typeof NotificationItem>;
+
+export const Notifications = z.object({
+  items: z
+    .array(NotificationItem)
+    .nullable()
+    .optional()
+    .transform((items) => items ?? []),
+  unread: z.number().optional().default(0),
+});
+export type Notifications = z.infer<typeof Notifications>;
+
 export const Status = z.object({
   present: z.boolean(),
   elevated: z.boolean(),
   running: z.boolean(),
   state: State.nullable(),
   problem: z.string().nullable(),
+  conflict: z.boolean().optional(),
+  pending: z.boolean().optional(),
+  pendingConflict: PendingConflict.nullable().optional(),
+  hasRulesBackup: z.boolean().optional(),
   lastVerified: z.number().nullable().optional(),
 });
 export type Status = z.infer<typeof Status>;
+
+/// Strip any embedded `qd://...` credentials before rendering backend or provider messages.
+export function sanitizeQdText(text: string): string {
+  return text.replace(/qd:\/\/\S+/gi, "qd://***");
+}
 
 export const About = z.object({
   tag: z.string(),
@@ -182,6 +259,9 @@ export const Adopted = z.object({
   downloaded: z.string().nullable(),
   /// Прав нет: ссылка ждёт первого подъёма qd (D-161).
   pending: z.boolean(),
+  /// Не удалось прочитать state после сбоя импорта: бинарь и база сохранены (P2 #7).
+  uncertain: z.boolean().optional(),
+  detail: z.string().nullable().optional(),
 });
 export type Adopted = z.infer<typeof Adopted>;
 
@@ -223,5 +303,12 @@ export const processes = () =>
     "/client/api/routing/processes",
   );
 export const exportRules = () => call(z.string().nullable(), "qd_rules_export");
-export const importRules = () =>
-  call(z.object({ rules: z.number() }).nullable(), "qd_rules_import");
+export const importRules = () => call(RulesImportOutcome.nullable(), "qd_rules_import");
+export const restoreRules = () =>
+  call(z.object({ rules: z.number().optional() }), "qd_rules_restore");
+export const dismissRulesBackup = () => call(done, "qd_rules_dismiss_backup");
+export const resolvePending = (action: "keep" | "replace" | "retry") =>
+  call(z.unknown(), "qd_resolve_pending", { action });
+export const notifications = () => ask(Notifications, "GET", "/client/api/notifications");
+export const markNotificationsRead = () =>
+  ask(z.unknown(), "POST", "/client/api/notifications/read");

@@ -10,7 +10,7 @@ type Deps = {
   os?: "windows" | "linux" | "macos";
   report: (message: Message | null) => void;
   /// Что-то добавилось: источники, статус (qd мог появиться), состояние qd — перечитать.
-  onAdded: (qdLink?: boolean) => Promise<void>;
+  onAdded: (meta?: { qdLink?: boolean; pending?: boolean; uncertain?: boolean }) => Promise<void>;
 };
 
 /// Ссылка `qd://` уходит в qd, остальное — источник mihomo (D-161). qd скачивается, если
@@ -19,30 +19,59 @@ async function addLink(
   input: string,
   { toast, dismiss }: ToastContextValue,
   os?: "windows" | "linux" | "macos",
-): Promise<Message> {
+): Promise<{ message: Message; pending: boolean; uncertain: boolean }> {
   if (!qd.isLink(input)) {
     const result = await api.sourcesAdd(input);
-    return notice(api.importSummary(result), result.notices);
+    return {
+      message: notice(api.importSummary(result), result.notices),
+      pending: false,
+      uncertain: false,
+    };
   }
   const id = toast({ title: t("Adding the qd link…"), duration: 0 });
   try {
     const got = await qd.adopt(input);
-    if (!got.pending) {
-      return notice(
-        t("qd link added"),
-        got.downloaded
-          ? [t("{engine} {version} downloaded", { engine: "qd", version: got.downloaded })]
-          : [],
-      );
-    }
-    return os === "linux"
-      ? notice(t("qd link saved; it will be imported once qd can start."))
-      : {
+    if (got.uncertain) {
+      const details: string[] = [];
+      if (got.downloaded) {
+        details.push(t("{engine} {version} downloaded", { engine: "qd", version: got.downloaded }));
+      }
+      if (got.detail) details.push(qd.sanitizeQdText(got.detail));
+      return {
+        message: {
           tone: "info",
-          text: t("qd takes the link once the client runs as administrator."),
-          details: [],
-          kind: "needsElevation",
-        };
+          text: t("Couldn't confirm whether qd saved the link. Check status before retrying."),
+          details,
+        },
+        pending: false,
+        uncertain: true,
+      };
+    }
+    if (!got.pending) {
+      return {
+        message: notice(
+          t("qd link saved; checking subscription…"),
+          got.downloaded
+            ? [t("{engine} {version} downloaded", { engine: "qd", version: got.downloaded })]
+            : [],
+        ),
+        pending: false,
+        uncertain: false,
+      };
+    }
+    return {
+      message:
+        os === "linux"
+          ? notice(t("qd link saved; it will be imported once qd can start."))
+          : {
+              tone: "info",
+              text: t("qd takes the link once the client runs as administrator."),
+              details: [],
+              kind: "needsElevation",
+            },
+      pending: true,
+      uncertain: false,
+    };
   } finally {
     dismiss(id);
   }
@@ -60,8 +89,8 @@ export function useAdding({ os, report, onAdded }: Deps) {
   const link = useCallback(
     async (input: string) => {
       const isQd = qd.isLink(input);
-      const message = await addLink(input, notifications, os);
-      await onAdded(isQd);
+      const { message, pending, uncertain } = await addLink(input, notifications, os);
+      await onAdded({ qdLink: isQd, pending, uncertain });
       return message;
     },
     [onAdded, notifications, os],

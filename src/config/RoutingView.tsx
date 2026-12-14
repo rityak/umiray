@@ -57,23 +57,27 @@ export default function RoutingView({
     () =>
       (processRule ? section.docs.find((item) => item.applied) : undefined)?.id ??
       section.docs.find((item) => item.applied)?.id ??
-      section.docs[0].id,
+      section.docs[0]?.id ??
+      "",
   );
   const [rendering, setRendering] = useState(false);
   const [addRuleSignal, setAddRuleSignal] = useState(0);
 
   const doc = section.docs.find((item) => item.id === docId) ?? section.docs[0];
-  const draft = drafts[doc.id];
+  const draft = doc ? drafts[doc.id] : undefined;
   const dirty = isDirty(draft);
 
   const reload = useCallback(() => {
+    if (!doc) return;
     api.configRead(doc.id).then(
       (text) => onDisk(doc.id, text),
       (e) => onMessage(failure(e)),
     );
-  }, [doc.id, onDisk, onMessage]);
+  }, [doc, onDisk, onMessage]);
 
   useEffect(reload, [reload]);
+
+  if (!doc) return null;
 
   const save = async () => {
     if (draft === undefined) return;

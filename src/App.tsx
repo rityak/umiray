@@ -1,4 +1,4 @@
-import { Activity, Download, Globe, Route, SlidersHorizontal } from "lucide-react";
+import { Activity, Download, Globe, Route, SlidersHorizontal, Zap } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
   type AmbientTint,
@@ -38,6 +38,8 @@ import { ENGINES, headline } from "./engines";
 import { has } from "./features";
 import { saveLanguagePreference, t } from "./i18n";
 import * as lifecycle from "./lifecycle";
+import * as qdApi from "./qd/api";
+import { formatPendingConflict, formatReplaceConfirmDescription } from "./qd/conflict";
 import QdRouting from "./qd/QdRouting";
 import { qdHealth, useQd } from "./qd/useQd";
 import { useAppearance } from "./settings/AppearanceProvider";
@@ -46,8 +48,10 @@ import Setup from "./setup/Setup";
 import AdminOffer from "./shell/AdminOffer";
 import AdvancedView, { type AdvancedTab } from "./shell/AdvancedView";
 import Banner, { failure, type Message, notice } from "./shell/Banner";
+import ExternalQdOffer from "./shell/ExternalQdOffer";
 import NoticeBar from "./shell/NoticeBar";
 import SectionGuard from "./shell/SectionGuard";
+import type { View } from "./shell/ViewSwitch";
 import LinkDialog from "./sources/LinkDialog";
 import NodeDialog from "./sources/NodeDialog";
 import WarpDialog from "./sources/WarpDialog";
@@ -92,6 +96,14 @@ export default function App() {
   const [processRule, requestRule] = useState<{ name: string; target: string } | null>(null);
   const [advancedOpen, setAdvancedOpen] = useState(false);
   const [advancedTab, setAdvancedTab] = useState<AdvancedTab>("client");
+  const [advancedView, setAdvancedView] = useState<View>("visual");
+  const [externalQdDismissed, setExternalQdDismissed] = useState(false);
+  const [closingExternalQd, setClosingExternalQd] = useState(false);
+  const [sourcesOpen, setSourcesOpen] = useState(false);
+  const [qdConnectOffer, setQdConnectOffer] = useState(false);
+  const [qdUncertainCheck, setQdUncertainCheck] = useState(false);
+  const [resolvingPending, setResolvingPending] = useState(false);
+  const [setupOpen, setSetupOpen] = useState(false);
   const opener = useRef<HTMLElement | null>(null);
 
   const { status, setStatus } = useStatus(reportMessage);
@@ -117,7 +129,14 @@ export default function App() {
   const engine = ENGINES[viewed];
   const routingEngine: api.Engine = status.qdPresent ? (routingOverride ?? viewed) : "mihomo";
   const qdNeeded =
-    viewed === "qd" || status.active === "qd" || (tab === "routing" && routingEngine === "qd");
+    status.qdPresent &&
+    (viewed === "qd" ||
+      status.active === "qd" ||
+      (tab === "routing" && routingEngine === "qd") ||
+      (tab === "network" && sourcesOpen) ||
+      setupOpen ||
+      qdUncertainCheck ||
+      Boolean(status.qdPending));
   const qd = useQd(qdNeeded);
   const connection = useConnectionActions({
     status,
@@ -141,16 +160,55 @@ export default function App() {
 
   const { reload: reloadQd } = qd;
   const afterAdd = useCallback(
-    async (qdLink?: boolean) => {
+    async (meta?: { qdLink?: boolean; pending?: boolean; uncertain?: boolean }) => {
       await reloadSources();
       setStatus(await api.coreStatus());
-      if (qdLink || qdNeeded) void reloadQd();
+      if (meta?.uncertain) {
+        setQdUncertainCheck(true);
+        setQdConnectOffer(false);
+        return;
+      }
+      if (meta?.qdLink || qdNeeded) void reloadQd();
+      if (meta?.qdLink && !meta.pending && !setupOpen && viewed !== "qd") {
+        setQdConnectOffer(true);
+      }
     },
-    [reloadSources, setStatus, reloadQd, qdNeeded],
+    [reloadSources, setStatus, reloadQd, qdNeeded, setupOpen, viewed],
   );
   const adding = useAdding({ os: environment?.os, report: reportMessage, onAdded: afterAdd });
 
-  const [setupOpen, setSetupOpen] = useState(false);
+  const resolvePending = useCallback(
+    async (action: "keep" | "replace" | "retry") => {
+      setResolvingPending(true);
+      try {
+        await qdApi.resolvePending(action);
+        setStatus(await api.coreStatus());
+        await reloadQd();
+        if (action === "replace") {
+          reportMessage(notice(t("qd link saved; checking subscription…")));
+        } else if (action === "keep") {
+          reportMessage(notice(t("Keeping current qd subscription")));
+        }
+      } catch (e) {
+        reportMessage(failure(e));
+      } finally {
+        setResolvingPending(false);
+      }
+    },
+    [setStatus, reloadQd, reportMessage],
+  );
+
+  useEffect(() => {
+    if (qdUncertainCheck && qd.status?.state) {
+      setQdUncertainCheck(false);
+    }
+  }, [qdUncertainCheck, qd.status?.state]);
+
+  useEffect(() => {
+    if (viewed === "qd" || status.active === "qd" || !status.qdPresent) {
+      setQdConnectOffer(false);
+    }
+  }, [viewed, status.active, status.qdPresent]);
   const system = useSystemActions({
     os: environment?.os,
     setStatus,
@@ -300,6 +358,11 @@ export default function App() {
       : null);
 
   const shownSections = engine.sections(sections);
+  const advancedSections = sections.map((section) =>
+    section.id === "advanced"
+      ? (shownSections.find((item) => item.id === "advanced") ?? section)
+      : section,
+  );
   const rulesSection = sections.find((s) => s.id === "rules");
   const groupsSection = sections.find((s) => s.id === "groups");
   const rulesDirty = Boolean(
@@ -319,9 +382,10 @@ export default function App() {
     setMessage((current) => (current?.details.length ? current : null));
   };
 
-  const openAdvanced = (initial: AdvancedTab = "client") => {
+  const openAdvanced = (initial: AdvancedTab = "client", view: View = "visual") => {
     opener.current = document.activeElement as HTMLElement | null;
     setAdvancedTab(initial);
+    setAdvancedView(view);
     setAdvancedOpen(true);
   };
 
@@ -333,6 +397,24 @@ export default function App() {
   useEffect(() => {
     if (!appearance.developerMode && advancedOpen) setAdvancedOpen(false);
   }, [appearance.developerMode, advancedOpen]);
+
+  useEffect(() => {
+    if (!status.externalQd) setExternalQdDismissed(false);
+  }, [status.externalQd]);
+
+  const closeExternalQd = useCallback(async () => {
+    setClosingExternalQd(true);
+    try {
+      const next = await api.qdStopExternal();
+      setStatus(next);
+      void reloadQd();
+      reportMessage(notice(t("External qd client closed.")));
+    } catch (e) {
+      reportMessage(failure(e));
+    } finally {
+      setClosingExternalQd(false);
+    }
+  }, [setStatus, reloadQd, reportMessage]);
 
   const onLanguageChange = async (language: Parameters<typeof saveLanguagePreference>[0]) => {
     const hasUnsaved = Object.values(drafts.configs).some((draft) => draft.text !== draft.saved);
@@ -395,13 +477,14 @@ export default function App() {
     if (advancedOpen) {
       return (
         <AdvancedView
-          key={advancedTab}
+          key={`${advancedTab}:${advancedView}`}
           initialTab={advancedTab}
+          initialView={advancedView}
           engine={viewed}
           qdLive={Boolean(qd.status?.state)}
           qdActive={status.active === "qd"}
           onQdInstall={qdInstall}
-          sections={shownSections}
+          sections={advancedSections}
           drafts={drafts.configs}
           onDraft={drafts.onDraft}
           onDisk={drafts.onDisk}
@@ -486,6 +569,8 @@ export default function App() {
             <QdRouting
               hidden={settings.private}
               live={Boolean(qd.status?.state)}
+              hasRulesBackup={qd.status?.hasRulesBackup}
+              onBackupChanged={() => void reloadQd()}
               onMessage={reportMessage}
             />
           </div>
@@ -505,7 +590,7 @@ export default function App() {
             onSections={reloadSections}
             onMessage={reportMessage}
             client={clientProps}
-            onOpenAdvancedYaml={() => openAdvanced("rules")}
+            onOpenAdvancedYaml={() => openAdvanced("rules", "code")}
           />
         </div>
       );
@@ -523,6 +608,8 @@ export default function App() {
         onSelectQd={selectQd}
         onSelectMihomo={selectMihomo}
         onReloadQd={reloadQd}
+        onResolvePending={resolvePending}
+        onSubtabChange={(sub) => setSourcesOpen(sub === "sources")}
         onStop={connection.stop}
         onElevate={system.elevate}
         savedGroups={drafts.configs.groups?.saved}
@@ -628,6 +715,11 @@ export default function App() {
             again={settings.setup}
             status={status}
             sources={sources}
+            qdStatus={qd.status}
+            qdChecking={qd.checking}
+            hidden={settings.private}
+            onReloadQd={reloadQd}
+            onResolvePending={resolvePending}
             mode={connection.mode}
             onLink={adding.link}
             onFile={adding.file}
@@ -685,6 +777,96 @@ export default function App() {
                   onDismiss={() => update({ adminOffer: false })}
                 />
               )}
+            {status.externalQd && !externalQdDismissed && !setupOpen && (
+              <ExternalQdOffer
+                external={status.externalQd}
+                busy={busy || closingExternalQd}
+                onCloseQd={() => void closeExternalQd()}
+                onDismiss={() => setExternalQdDismissed(true)}
+              />
+            )}
+            {qd.status?.pendingConflict && !setupOpen && (
+              <NoticeBar
+                tone="warning"
+                icon={<Zap className="size-4" aria-hidden="true" />}
+                title={formatPendingConflict(qd.status.pendingConflict, settings.private)}
+                actions={
+                  <>
+                    <Button
+                      size="sm"
+                      variant="soft"
+                      loading={resolvingPending}
+                      onClick={() => void resolvePending("keep")}
+                    >
+                      {t("Use current subscription")}
+                    </Button>
+                    {qd.status.pendingConflict.replaceable && (
+                      <Button
+                        size="sm"
+                        variant="primary"
+                        loading={resolvingPending}
+                        onClick={async () => {
+                          const ok = await confirm({
+                            title: t("Replace existing qd subscription?"),
+                            description: formatReplaceConfirmDescription(
+                              qd.status?.pendingConflict,
+                              settings.private,
+                            ),
+                            confirmLabel: t("Replace subscription"),
+                            cancelLabel: t("Cancel"),
+                            tone: "danger",
+                          });
+                          if (ok) await resolvePending("replace");
+                        }}
+                      >
+                        {t("Replace subscription")}
+                      </Button>
+                    )}
+                  </>
+                }
+              />
+            )}
+            {qdUncertainCheck && !setupOpen && status.qdPresent && (
+              <NoticeBar
+                tone="warning"
+                icon={<Zap className="size-4" aria-hidden="true" />}
+                title={t(
+                  "Couldn't confirm whether qd saved the link. Check status without resending it.",
+                )}
+                actions={
+                  <Button
+                    size="sm"
+                    variant="primary"
+                    loading={qd.checking}
+                    onClick={() => void reloadQd()}
+                  >
+                    {t("Check status")}
+                  </Button>
+                }
+                onDismiss={() => setQdUncertainCheck(false)}
+              />
+            )}
+            {qdConnectOffer && !setupOpen && status.qdPresent && viewed !== "qd" && (
+              <NoticeBar
+                tone="info"
+                icon={<Zap className="size-4" aria-hidden="true" />}
+                title={t("qd link saved — connect via qd?")}
+                actions={
+                  <Button
+                    size="sm"
+                    variant="primary"
+                    disabled={busy}
+                    onClick={async () => {
+                      const ok = await connection.connectEngine("qd");
+                      if (ok) setQdConnectOffer(false);
+                    }}
+                  >
+                    {t("Connect via qd")}
+                  </Button>
+                }
+                onDismiss={() => setQdConnectOffer(false)}
+              />
+            )}
             <Banner
               os={environment?.os}
               message={banner}
