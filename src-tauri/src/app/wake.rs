@@ -43,6 +43,7 @@ impl Wake {
     /// Перепроверить часы, узлы и сторожа. Часы — первыми и независимо от ядра: они уезжают
     /// именно во сне, а не в работе.
     pub async fn look(state: &AppState) {
+        let _ = state.kill_switch.periodic_verify(state).await;
         clock(state).await;
         if !state.mihomo.status().running {
             return;

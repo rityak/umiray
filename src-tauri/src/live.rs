@@ -1632,8 +1632,23 @@ async fn live_kill_switch_locks_the_way_out_and_gives_it_back() {
         }
     }
 
+    let policy = killswitch::Policy {
+        kind: killswitch::PolicyKind::Mihomo {
+            core: Paths::core().display().to_string(),
+            device: device.clone(),
+            mark: killswitch::CORE_MARK,
+        },
+        allow_lan: true,
+        allow_qd_nodes: true,
+    };
     let через_туннель = {
-        let guard = Unlock(Firewall::engage(&Paths::core(), &device).unwrap());
+        let profiles_before = killswitch::Firewall::profiles().unwrap();
+        killswitch::Firewall::apply(&policy).unwrap();
+        let guard = Unlock(killswitch::Backup {
+            profiles: profiles_before,
+            allowed: None,
+            policy: Some(policy.clone()),
+        });
         // Прогон, убитый снаружи (Ctrl+C), до `Drop` не доходит и оставит машину запертой.
         // Печатаем лекарство **по снятому снимку**, а не общими словами: искать его
         // в панике и без интернета будет неоткуда.
@@ -1651,7 +1666,13 @@ async fn live_kill_switch_locks_the_way_out_and_gives_it_back() {
     println!("под защитой при живом ядре: {через_туннель:?}");
 
     // А теперь то, ради чего всё: ядро умирает, адаптер исчезает — и выхода быть не должно.
-    let backup = Firewall::engage(&Paths::core(), &device).unwrap();
+    let profiles_before = killswitch::Firewall::profiles().unwrap();
+    killswitch::Firewall::apply(&policy).unwrap();
+    let backup = killswitch::Backup {
+        profiles: profiles_before,
+        allowed: None,
+        policy: Some(policy),
+    };
     let guard = Unlock(backup);
     mihomo.stop().unwrap();
     tokio::time::sleep(Duration::from_secs(3)).await;
@@ -1710,9 +1731,9 @@ async fn live_kill_switch_heals_itself_after_the_client_dies() {
     let doomed = AppState::new();
     doomed
         .settings
-        .patch(crate::app::settings::Patch {
-            kill_switch: Some(true),
-            ..Default::default()
+        .update(|s| {
+            s.kill_switch = true;
+            s.kill_switch_persistent_ack = true;
         })
         .unwrap();
     let effective = crate::render::effective::ConfigRenderer::effective(
@@ -1729,7 +1750,7 @@ async fn live_kill_switch_heals_itself_after_the_client_dies() {
     assert_eq!(doomed.mihomo.status().mode, Some(Mode::Tun));
     doomed
         .kill_switch
-        .follow(&doomed, &doomed.mihomo)
+        .protect_active(&doomed, crate::core::EngineId::Mihomo, &doomed.mihomo)
         .expect("защита должна встать");
 
     // Страховка на случай, если проверка развалится посередине: сеть обязана вернуться.
@@ -1760,7 +1781,7 @@ async fn live_kill_switch_heals_itself_after_the_client_dies() {
     if carried {
         reborn
             .kill_switch
-            .release(&reborn)
+            .release_and_disable(&reborn)
             .expect("защита должна сняться");
     }
     let after_restart = try_direct_ip().await;

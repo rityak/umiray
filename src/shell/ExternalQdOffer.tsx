@@ -25,15 +25,23 @@ export default function ExternalQdOffer({ external, busy = false, onCloseQd, onD
           ? t("System qd-client.service is running")
           : t("Another qd client is running")
       }
-      description={t("Close it to avoid conflicts with umiray's VPN tunnel and qd mode.")}
+      description={
+        external.service
+          ? t(
+              "umiray keeps native qd-client.service paused while running and restores it on full exit.",
+            )
+          : t("Close it to avoid conflicts with umiray's VPN tunnel and qd mode.")
+      }
       actions={
         <>
           <Button size="sm" variant="ghost" disabled={busy} onClick={onDismiss}>
             {t("Not now")}
           </Button>
-          <Button size="sm" variant="primary" loading={busy} onClick={onCloseQd}>
-            {t("Close qd")}
-          </Button>
+          {!external.service && (
+            <Button size="sm" variant="primary" loading={busy} onClick={onCloseQd}>
+              {t("Close qd")}
+            </Button>
+          )}
         </>
       }
       onDismiss={onDismiss}

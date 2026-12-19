@@ -25,6 +25,19 @@ const INITIAL: api.Status = {
   foreignProxy: null,
   autostart: false,
   killSwitch: false,
+  protection: {
+    enabled: false,
+    state: "disabled",
+    engine: null,
+    verified: false,
+    rebootPersistent: false,
+    needsPersistentAck: false,
+    generation: 0,
+    reason: null,
+    allowLan: true,
+    allowQdNodes: true,
+  },
+  nativeQdPaused: false,
   started: null,
 };
 

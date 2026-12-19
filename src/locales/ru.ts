@@ -19,15 +19,8 @@ const ru: Record<string, Entry> = {
     "{engine} отключится, и подключится {next}.",
   "{engine} will be disconnected and {next} will connect. Kill Switch will keep internet blocked during the switch so your real IP does not leak.":
     "{engine} отключится, и подключится {next}. Kill Switch удержит выход в сеть заблокированным на время переключения, чтобы не утёк настоящий IP.",
-  "{engine} will be disconnected and {next} will connect. Kill Switch will block internet during the switch and lift once QD connects (continuous Kill Switch is unavailable on Windows WinDivert).":
-    "{engine} отключится, и подключится {next}. Kill Switch заблокирует сеть на время переключения и снимется после подключения QD (на Windows WinDivert постоянный Kill Switch несовместим с перехватом QD).",
   Switch: "Переключить",
-  "Kill Switch is blocking internet": "Kill Switch блокирует выход в сеть",
-  Unlock: "Разблокировать",
-  "On but idle: works in TUN mode and QD while connected":
-    "Включён, но ждёт: действует в режиме TUN и при подключённом QD",
-  "Blocks traffic outside the tunnel in TUN mode and QD":
-    "Блокирует трафик в обход туннеля в режиме TUN и QD",
+  "Kill Switch is blocking internet": "Kill Switch блокирует интернет",
   "Kill Switch blocks traffic during switches between cores, but cannot stay active while QD runs on Windows (WinDivert).":
     "Kill Switch блокирует сеть при переключении ядер, но не может оставаться включённым во время работы QD на Windows (WinDivert).",
   "Disconnect qd before turning it off.": "Перед удалением отключите QD.",
@@ -61,6 +54,8 @@ const ru: Record<string, Entry> = {
     "Охватывает домен и все его поддомены. Зависит от наблюдаемого DNS; явное правило приложения имеет приоритет над доменами и наборами сервисов.",
   "Domain rule": "Правило для домена",
   Cores: "Ядра",
+  "umiray keeps native qd-client.service paused while running and restores it on full exit.":
+    "umiray приостанавливает нативную службу qd-client.service на время своей работы и запускает её снова при полном выходе.",
   "System qd-client.service is running": "Запущена системная служба qd-client.service",
   "Another qd client is running": "Запущен другой клиент qd",
   "Close it to avoid conflicts with umiray's VPN tunnel and qd mode.":
@@ -879,12 +874,6 @@ const ru: Record<string, Entry> = {
   "Window behavior on launch": "Как открывать окно при запуске",
   Protection: "Защита",
   Firewall: "Брандмауэр",
-  "Active: all traffic outside the tunnel is blocked":
-    "работает: трафик в обход туннеля заблокирован",
-  "On but idle: works only in TUN mode while connected":
-    "включён, но не действует — работает только в режиме TUN при подключении",
-  "Blocks traffic that bypasses the tunnel. If the client crashes, internet stays blocked until restart":
-    "блокирует трафик в обход туннеля. Если клиент упадёт, интернета не будет до перезапуска",
   "WireGuard can be spotted and blocked by its first packet. Junk packets before the handshake hide it.":
     "WireGuard распознают и блокируют по первому пакету. Мусорные пакеты перед рукопожатием мешают распознаванию.",
   "Latency check": "Замер задержки",
@@ -1251,8 +1240,6 @@ const ru: Record<string, Entry> = {
   "Gathering speed data…": "Собираем данные о скорости…",
   Filters: "Фильтры",
   "Launch and system": "Запуск и система",
-  "Blocks traffic outside the tunnel while in TUN mode":
-    "Блокирует трафик в обход туннеля в режиме TUN",
   Advanced: "Расширенное",
   "Advanced mode and core": "Расширенный режим и ядро",
   "DNS, latency check, UDP, raw YAML configs, setup wizard and maintenance":
@@ -1396,6 +1383,68 @@ const ru: Record<string, Entry> = {
   "Bundle {id}: {before} → {after}": "Набор {id}: {before} → {after}",
   "Could not re-read routing rules after import failed — review current rules or restore backup.":
     "Не удалось перечитать правила после ошибки импорта — проверьте маршруты или восстановите копию.",
+  "Native qd-client.service is paused while umiray is running and will resume on full exit.":
+    "Нативная служба qd-client.service приостановлена на время работы umiray и запустится снова при полном выходе.",
+  "Kill Switch is active": "Kill Switch активен",
+  "If you quit with protection enabled, internet stays blocked until you open umiray again or turn off Kill Switch.":
+    "При выходе с включённой защитой интернет останется заблокирован, пока вы снова не откроете umiray или не выключите Kill Switch.",
+  "Turn off Kill Switch and quit": "Выключить Kill Switch и выйти",
+  "Quit with protection": "Выйти с защитой",
+  "Emergency recovery command: umiray --killswitch-off":
+    "Аварийная команда восстановления сети: umiray --killswitch-off",
+  "Protection unverified": "Защита не подтверждена",
+  "Kill Switch active": "Kill Switch активен",
+  "Internet blocked": "Интернет заблокирован",
+  "Kill Switch now keeps internet blocked even after disconnecting, exiting, or rebooting. Confirm to enable permanent protection or turn it off.":
+    "Теперь Kill Switch блокирует интернет даже после отключения VPN, выхода из приложения и перезагрузки. Подтвердите постоянную защиту или выключите её.",
+  "OS rules could not be verified as active.":
+    "Не удалось подтвердить, что правила ОС действительно активны.",
+  "Kill Switch is not supported on this platform.":
+    "Kill Switch не поддерживается на этой платформе.",
+  "All traffic outside the active tunnel is blocked.":
+    "Весь трафик мимо активного туннеля заблокирован.",
+  "Internet is blocked until you connect a VPN or turn off Kill Switch.":
+    "Интернет заблокирован, пока вы не подключите VPN или не выключите Kill Switch.",
+  "Internet stays blocked while the tunnel is connecting or switching.":
+    "Интернет остаётся заблокированным во время подключения или переключения ядер.",
+  "Verify again": "Проверить снова",
+  "Enable permanent Kill Switch": "Включить постоянный Kill Switch",
+  "Turn off Kill Switch": "Выключить Kill Switch",
+  "Blocks internet without an active VPN. Stays active after disconnecting and exiting.":
+    "Блокирует интернет без активного VPN. Продолжает действовать после отключения и выхода.",
+  "Blocks internet without an active VPN. Stays active after disconnecting, exiting, and rebooting.":
+    "Блокирует интернет без активного VPN. Продолжает действовать после отключения, выхода и перезагрузки.",
+  "Local network access": "Доступ к локальной сети",
+  "Allow LAN devices (except DNS ports 53 and 853) while Kill Switch is on.":
+    "Разрешает локальную сеть (кроме DNS-портов 53 и 853), пока включён Kill Switch.",
+  "QD node access": "Доступ к нодам QD",
+  "While built-in QD is active, allows all TCP ports except 53 to verified QD node IPs, including other services sharing that IP.":
+    "Пока активен встроенный QD, разрешает все TCP-порты, кроме 53, к подтверждённым IP нод QD, включая другие сервисы на том же IP.",
+  "Continuous Kill Switch is unavailable while QD runs on Windows (WinDivert). Turn off Kill Switch to switch from {engine} to {next}?":
+    "Непрерывный Kill Switch недоступен во время работы QD на Windows (WinDivert). Выключить Kill Switch и переключиться с {engine} на {next}?",
+  "Disable Kill Switch and switch": "Выключить Kill Switch и переключиться",
+  "Kill Switch requires TUN mode": "Kill Switch требует режим TUN",
+  "System and local proxy modes cannot guarantee blocking traffic outside the VPN.":
+    "Режимы системного и локального прокси не позволяют гарантированно блокировать трафик мимо VPN.",
+  "Stay in TUN": "Остаться в TUN",
+  "Kill Switch requires supported core": "Kill Switch требует поддерживаемое ядро",
+  "Continuous Kill Switch is unavailable while QD runs on Windows (WinDivert). Turn off Kill Switch to connect via QD?":
+    "Непрерывный Kill Switch недоступен во время работы QD на Windows (WinDivert). Выключить Kill Switch и подключиться через QD?",
+  "Disable Kill Switch and connect": "Выключить Kill Switch и подключиться",
+  "Enable permanent Kill Switch?": "Включить постоянный Kill Switch?",
+  "Switch to TUN mode and enable permanent Kill Switch. Internet stays blocked whenever VPN is disconnected, after exiting umiray, and after rebooting until you turn Kill Switch off.":
+    "Переключиться в режим TUN и включить постоянный Kill Switch? Интернет будет заблокирован при отключении VPN, выходе из umiray и перезагрузке, пока вы не выключите защиту.",
+  "Switch to TUN mode and enable permanent Kill Switch. Internet stays blocked whenever VPN is disconnected and after exiting umiray until you turn Kill Switch off.":
+    "Переключиться в режим TUN и включить постоянный Kill Switch? Интернет будет заблокирован при отключении VPN и выходе из umiray, пока вы не выключите защиту.",
+  "Internet stays blocked whenever VPN is disconnected, after exiting umiray, and after rebooting until you turn Kill Switch off.":
+    "Интернет будет заблокирован при отключении VPN, выходе из umiray и перезагрузке, пока вы не выключите Kill Switch.",
+  "Internet stays blocked whenever VPN is disconnected and after exiting umiray until you turn Kill Switch off.":
+    "Интернет будет заблокирован при отключении VPN и выходе из umiray, пока вы не выключите Kill Switch.",
+  "Switch to TUN and enable": "Переключиться в TUN и включить",
+  "Confirmation needed": "Нужно подтверждение",
+  "Protection active": "Защита активна",
+  Unavailable: "Недоступно",
+  "Confirm permanent Kill Switch": "Подтвердите постоянный Kill Switch",
 };
 
 export default ru;

@@ -7,9 +7,19 @@
 //!   конкретного локального пользователя. Всегда требует свежего `auth_admin`, недоступно из брокера
 //!   и не разрешено для dev/локальных сборок.
 
+#[path = "killswitch.rs"]
+mod linux_killswitch;
 #[path = "polkit.rs"]
 mod polkit;
 use polkit::*;
+#[path = "qd_native.rs"]
+mod qd_native;
+pub(crate) use qd_native::{
+    has_owner_record as native_qd_owner_exists, read_proc_start_ticks,
+    reclaim_args as reclaim_native_qd,
+};
+#[path = "qd_peers.rs"]
+mod qd_peers;
 #[path = "qd_run.rs"]
 mod qd_run;
 pub(crate) use qd_run::cmdline_targets_user_state;
@@ -83,12 +93,6 @@ const TABLE: &str = if cfg!(debug_assertions) {
     "umiray"
 };
 
-/// Локальные сети и сеть туннеля: принтер, роутер, NAS остаются доступны и при запрете,
-/// как на Windows.
-const LOCAL4: &str =
-    "10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16, 224.0.0.0/4, 198.18.0.0/15";
-const LOCAL6: &str = "fe80::/10, fc00::/7, ff00::/8";
-
 const POLKIT_ACTIONS_DIR: &str = "/usr/share/polkit-1/actions";
 const POLKIT_RULES_DIR: &str = "/etc/polkit-1/rules.d";
 const POLKIT_PKLA_DIR: &str = "/etc/polkit-1/localauthority/50-local.d";
@@ -127,10 +131,15 @@ impl Helper {
 
     /// Выполнить короткую команду от root и дождаться результата.
     pub fn run(args: &[&str]) -> Result<()> {
+        Self::run_output(args).map(|_| ())
+    }
+
+    /// Выполнить короткую команду от root и вернуть её stdout.
+    pub fn run_output(args: &[&str]) -> Result<String> {
         if !is_root() {
-            return broker::run(args);
+            return broker::run_output(args);
         }
-        run_direct_helper(FLAG, args)
+        run_direct_helper_output(FLAG, args)
     }
 
     /// Поддерживает ли текущая копия клиента постоянное правило polkit без пароля.
@@ -245,13 +254,40 @@ impl Helper {
                     [command, binary, state_path] if command == "qd" => run_qd(binary, state_path),
                     [command, binary] if command == "qd-sweep" => sweep_qd(binary),
                     [command] if command == "qd-stop-external" => stop_external_qd_only(),
-                    [command, action, device, mark]
+                    [command, action, kind, device, mark, lan, qd_nodes]
                         if command == "killswitch" && action == "apply" =>
                     {
-                        block(device, mark)
+                        linux_killswitch::apply_args(kind, device, mark, lan, qd_nodes)
+                    }
+                    [command, action, kind, device, mark, lan, qd_nodes]
+                        if command == "killswitch" && action == "verify" =>
+                    {
+                        linux_killswitch::verify_args(kind, device, mark, lan, qd_nodes)
                     }
                     [command, action] if command == "killswitch" && action == "release" => {
-                        unblock()
+                        linux_killswitch::release()
+                    }
+                    [command, action, owner_pid, owner_ticks, session_id]
+                        if command == "qd-native" && action == "acquire" =>
+                    {
+                        caller().and_then(|c| {
+                            qd_native::acquire_args(owner_pid, owner_ticks, session_id, c.uid)
+                        })
+                    }
+                    [command, action, session_id]
+                        if command == "qd-native" && action == "release" =>
+                    {
+                        caller().and_then(|c| qd_native::release_args(session_id, c.uid))
+                    }
+                    [command, action, owner_pid, owner_ticks, session_id, owner_uid]
+                        if command == "qd-native" && action == "watch" =>
+                    {
+                        qd_native::watch_args(owner_pid, owner_ticks, session_id, owner_uid)
+                    }
+                    [command, action, session_id, owner_uid]
+                        if command == "qd-native" && action == "reclaim" =>
+                    {
+                        qd_native::reclaim_args(session_id, owner_uid)
                     }
                     _ => Err("неизвестная команда помощника".to_string()),
                 };
@@ -272,7 +308,7 @@ fn finish_serve(done: std::result::Result<(), String>) -> i32 {
     }
 }
 
-fn run_direct_helper(flag: &str, args: &[&str]) -> Result<()> {
+fn run_direct_helper_output(flag: &str, args: &[&str]) -> Result<String> {
     let me = current_client_exe();
     let out = Command::new(me)
         .arg(flag)
@@ -292,12 +328,12 @@ fn run_admin_pkexec(args: &[&str]) -> Result<()> {
         .stdin(Stdio::null())
         .output()
         .map_err(|e| AppError::io(format!("Не удалось вызвать pkexec: {e}")))?;
-    parse_helper_output(out)
+    parse_helper_output(out).map(|_| ())
 }
 
-fn parse_helper_output(out: std::process::Output) -> Result<()> {
+fn parse_helper_output(out: std::process::Output) -> Result<String> {
     if out.status.success() {
-        return Ok(());
+        return Ok(String::from_utf8_lossy(&out.stdout).trim().to_string());
     }
     let said = String::from_utf8_lossy(&out.stderr).trim().to_string();
     // 126 и 127 — ответ самого pkexec: человек отказал или polkit не разрешил. Не
@@ -755,48 +791,6 @@ fn checked_mark(raw: &str) -> std::result::Result<u32, String> {
     Ok(mark)
 }
 
-/// Текст запрета. Отдельно ради проверки: состав разрешений **и есть** защита (как
-/// `killswitch::script` на Windows). При `device == None` (переходный замок перед сменой
-/// ядра на не-TUN цель) выпускаем только исходящие самого целевого ядра и локальные сети.
-fn ruleset(device: Option<&str>, mark: u32) -> String {
-    let tun_rule = device
-        .map(|dev| format!("    oifname \"{dev}\" accept\n"))
-        .unwrap_or_default();
-    format!(
-        "table inet {TABLE} {{
-  chain output {{
-    type filter hook output priority 0; policy drop;
-    oif \"lo\" accept
-{tun_rule}    meta mark {mark} accept
-    ip daddr {{ {LOCAL4} }} accept
-    ip6 daddr {{ {LOCAL6} }} accept
-  }}
-}}
-"
-    )
-}
-
-/// Поставить запрет одним файлом nft: прежняя таблица заменяется атомарно, без мгновения,
-/// в котором машина открыта (B-042).
-fn block(device: &str, mark: &str) -> std::result::Result<(), String> {
-    let device = if device == "-" {
-        None
-    } else {
-        Some(checked_device(device)?)
-    };
-    let mark = checked_mark(mark)?;
-    nft(&format!(
-        "table inet {TABLE}\ndelete table inet {TABLE}\n{}",
-        ruleset(device, mark)
-    ))
-}
-
-/// Снять запрет. Пустая таблица заводится и удаляется — так снятие успешно и тогда,
-/// когда запрета не было.
-fn unblock() -> std::result::Result<(), String> {
-    nft(&format!("table inet {TABLE}\ndelete table inet {TABLE}\n"))
-}
-
 fn nft(script: &str) -> std::result::Result<(), String> {
     use std::io::Write;
     let nft = tool("nft").ok_or("nft не найден — поставьте пакет nftables")?;
@@ -854,28 +848,6 @@ mod tests {
 
     fn current_gid() -> u32 {
         unsafe { libc::getegid() }
-    }
-
-    /// Выпади правило адаптера — встанет трафик приложений; выпади метка — туннель
-    /// не поднимется; умолчание — запрет.
-    #[test]
-    fn the_block_lets_out_only_the_tunnel_the_core_and_the_local_network() {
-        let rules = ruleset(Some("Meta"), 6666);
-        assert!(rules.contains("policy drop;"));
-        assert!(rules.contains("oifname \"Meta\" accept"));
-        assert!(rules.contains("meta mark 6666 accept"));
-        assert!(rules.contains("192.168.0.0/16"));
-        assert!(rules.contains("198.18.0.0/15"), "сеть туннеля");
-
-        let qd_rules = ruleset(Some("qd0"), 0x5d71);
-        assert!(qd_rules.contains("policy drop;"));
-        assert!(qd_rules.contains("oifname \"qd0\" accept"));
-        assert!(qd_rules.contains("meta mark 23921 accept"));
-
-        let transition_rules = ruleset(None, 6666);
-        assert!(transition_rules.contains("policy drop;"));
-        assert!(!transition_rules.contains("oifname"));
-        assert!(transition_rules.contains("meta mark 6666 accept"));
     }
 
     #[test]
@@ -1217,6 +1189,8 @@ mod tests {
 
     #[test]
     fn external_qd_matchers_distinguish_qd_from_unrelated_apps() {
+        let is_qd_executable_name = crate::system::process::ProcessTable::is_qd_engine_name;
+        assert!(!is_qd_executable_name("qd-client-window"));
         assert!(is_qd_executable_name("qd-client"));
         assert!(is_qd_executable_name("qd-client-linux-amd64"));
         assert!(is_qd_executable_name("qd"));

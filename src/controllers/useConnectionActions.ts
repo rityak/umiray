@@ -45,12 +45,13 @@ export function useConnectionActions({
     async (target: api.Engine, beforeSwitch?: () => Promise<boolean>): Promise<boolean> => {
       const fromLabel = status.active === "mihomo" ? status.coreInUse : "QD";
       const toLabel = target === "mihomo" ? status.coreInUse : "QD";
+      const disableFirst = killSwitch && target === "qd" && !has("qdKillSwitch");
       const ok = await confirm({
         title: t("Switch to {next}?", { next: toLabel }),
         description: killSwitch
-          ? target === "qd" && !has("qdKillSwitch")
+          ? disableFirst
             ? t(
-                "{engine} will be disconnected and {next} will connect. Kill Switch will block internet during the switch and lift once QD connects (continuous Kill Switch is unavailable on Windows WinDivert).",
+                "Continuous Kill Switch is unavailable while QD runs on Windows (WinDivert). Turn off Kill Switch to switch from {engine} to {next}?",
                 { engine: fromLabel, next: toLabel },
               )
             : t(
@@ -61,14 +62,19 @@ export function useConnectionActions({
               engine: fromLabel,
               next: toLabel,
             }),
-        confirmLabel: t("Switch"),
+        confirmLabel: disableFirst ? t("Disable Kill Switch and switch") : t("Switch"),
         cancelLabel: t("Cancel"),
+        ...(disableFirst ? { tone: "danger" as const } : {}),
       });
       if (!ok) return false;
       setJob("power");
       report(null);
       const touchesQd = target === "qd" || engine === "qd" || status.active === "qd";
       try {
+        if (disableFirst) {
+          setStatus(await api.systemKillSwitchSet(false));
+          setSettings(await api.settingsGet());
+        }
         if (beforeSwitch) {
           const prepared = await beforeSwitch();
           if (!prepared) return false;
@@ -107,10 +113,27 @@ export function useConnectionActions({
       await switchEngine(engine);
       return;
     }
+    const disableFirst = !shownOn && engine === "qd" && killSwitch && !has("qdKillSwitch");
+    if (disableFirst) {
+      const ok = await confirm({
+        title: t("Kill Switch requires supported core"),
+        description: t(
+          "Continuous Kill Switch is unavailable while QD runs on Windows (WinDivert). Turn off Kill Switch to connect via QD?",
+        ),
+        confirmLabel: t("Disable Kill Switch and connect"),
+        cancelLabel: t("Cancel"),
+        tone: "danger",
+      });
+      if (!ok) return;
+    }
     setJob("power");
     report(null);
     const touchesQd = engine === "qd" || status.active === "qd";
     try {
+      if (disableFirst) {
+        setStatus(await api.systemKillSwitchSet(false));
+        setSettings(await api.settingsGet());
+      }
       setStatus(shownOn ? await api.coreStop() : await api.coreStart());
     } catch (e) {
       report(failure(e));
@@ -119,7 +142,19 @@ export function useConnectionActions({
       if (touchesQd) afterPower();
       setJob(null);
     }
-  }, [shownOn, status.active, engine, switchEngine, afterPower, setJob, report, setStatus]);
+  }, [
+    shownOn,
+    status.active,
+    engine,
+    killSwitch,
+    confirm,
+    switchEngine,
+    afterPower,
+    setJob,
+    report,
+    setStatus,
+    setSettings,
+  ]);
 
   /// Явная остановка активного ядра независимо от выбранного вида (D-206).
   const stop = useCallback(async () => {
@@ -157,9 +192,36 @@ export function useConnectionActions({
   /// под модальным окном, а шаг без этого шёл дальше, будто режим встал.
   const choose = useCallback(
     async (choice: api.Choice): Promise<unknown> => {
-      setJob("mode");
-      setPending(choice);
-      report(null);
+      if (choice !== "tun" && killSwitch) {
+        const ok = await confirm({
+          title: t("Kill Switch requires TUN mode"),
+          description: t(
+            "System and local proxy modes cannot guarantee blocking traffic outside the VPN.",
+          ),
+          confirmLabel: t("Disable Kill Switch and switch"),
+          cancelLabel: t("Stay in TUN"),
+          tone: "danger",
+        });
+        if (!ok) return null;
+        setJob("mode");
+        setPending(choice);
+        report(null);
+        try {
+          setStatus(await api.systemKillSwitchSet(false));
+          setSettings(await api.settingsGet());
+        } catch (e) {
+          report(failure(e));
+          await api.coreStatus().then(setStatus, () => undefined);
+          await api.settingsGet().then(setSettings, () => undefined);
+          setJob(null);
+          setPending(null);
+          return e;
+        }
+      } else {
+        setJob("mode");
+        setPending(choice);
+        report(null);
+      }
       try {
         const next = await api.modeSet(choice);
         setStatus(next);
@@ -187,7 +249,7 @@ export function useConnectionActions({
         setPending(null);
       }
     },
-    [status.foreignProxy, setJob, report, setStatus],
+    [killSwitch, confirm, status.foreignProxy, setJob, report, setStatus, setSettings],
   );
 
   /// Скачать выбранную сборку mihomo — из баннера «ядра нет» и из формы клиента.
@@ -276,9 +338,26 @@ export function useConnectionActions({
       if (status.active !== null) {
         return switchEngine(target);
       }
+      const disableFirst = killSwitch && target === "qd" && !has("qdKillSwitch");
+      if (disableFirst) {
+        const ok = await confirm({
+          title: t("Kill Switch requires supported core"),
+          description: t(
+            "Continuous Kill Switch is unavailable while QD runs on Windows (WinDivert). Turn off Kill Switch to connect via QD?",
+          ),
+          confirmLabel: t("Disable Kill Switch and connect"),
+          cancelLabel: t("Cancel"),
+          tone: "danger",
+        });
+        if (!ok) return false;
+      }
       setJob("power");
       report(null);
       try {
+        if (disableFirst) {
+          setStatus(await api.systemKillSwitchSet(false));
+          setSettings(await api.settingsGet());
+        }
         const nextSettings = await api.settingsUpdate({ engine: target });
         setSettings(nextSettings);
         setStatus(await api.coreStart());
@@ -293,7 +372,17 @@ export function useConnectionActions({
         setJob(null);
       }
     },
-    [status.active, switchEngine, afterPower, setJob, report, setStatus, setSettings],
+    [
+      status.active,
+      killSwitch,
+      confirm,
+      switchEngine,
+      afterPower,
+      setJob,
+      report,
+      setStatus,
+      setSettings,
+    ],
   );
 
   /// Режим, который показывает переключатель: целевой, пока идёт запись, иначе выбранный.

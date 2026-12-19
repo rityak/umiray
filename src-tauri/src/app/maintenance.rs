@@ -37,7 +37,11 @@ impl Maintenance {
         }
         let state = AppState::new();
         let _ = state.proxy.release(&state);
-        let _ = state.kill_switch.release(&state);
+        let ks_settings = state.settings.get();
+        if ks_settings.kill_switch || ks_settings.kill_switch_backup.is_some() {
+            // При удалении постоянную блокировку снимаем всегда, чтобы машина не осталась без сети.
+            let _ = state.kill_switch.release_and_disable(&state);
+        }
     }
 
     /// Сброс всего, кроме скачанных ядер и идентификатора устройства.
@@ -53,7 +57,10 @@ impl Maintenance {
             state.engine(id).stop().await?;
         }
         state.qd.clear_pending()?;
-        state.kill_switch.release(state)?;
+        let ks_settings = state.settings.get();
+        if ks_settings.kill_switch || ks_settings.kill_switch_backup.is_some() {
+            state.kill_switch.release_and_disable(state)?;
+        }
         state.proxy.release(state)?;
         factory()?;
         state.settings.reload();

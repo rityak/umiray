@@ -34,6 +34,8 @@ type Props = {
   onAutostart: (on: boolean) => void;
   onAlwaysAdmin: (on: boolean) => void;
   onKillSwitch: (on: boolean) => void;
+  onKillSwitchOptions: (allowLan: boolean, allowQdNodes: boolean) => void;
+  onVerifyKillSwitch: () => void;
   onQd: (on: boolean) => void;
   onQdUpdate: () => Promise<boolean>;
   onLanguageChange: (language: LanguagePreference) => void;
@@ -57,6 +59,8 @@ export default function MinimalSettings({
   onAutostart,
   onAlwaysAdmin,
   onKillSwitch,
+  onKillSwitchOptions,
+  onVerifyKillSwitch,
   onQd,
   onQdUpdate,
   onLanguageChange,
@@ -69,27 +73,34 @@ export default function MinimalSettings({
   const niri = isLinux && environment.niri;
   const qdActive = status.active === "qd";
   const qdSelected = status.qdPresent && settings.engine === "qd";
+  const protection = status.protection;
   const qdKillSwitch = has("qdKillSwitch");
-  const killSwitchDescription =
-    qdActive || qdSelected
-      ? qdKillSwitch
-        ? settings.killSwitch
-          ? status.killSwitch
-            ? t("Active: all traffic outside the tunnel is blocked")
-            : t("On but idle: works in TUN mode and QD while connected")
-          : t("Blocks traffic outside the tunnel in TUN mode and QD")
-        : t(
-            "Kill Switch blocks traffic during switches between cores, but cannot stay active while QD runs on Windows (WinDivert).",
-          )
-      : settings.killSwitch
-        ? status.killSwitch
-          ? t("Active: all traffic outside the tunnel is blocked")
-          : qdKillSwitch
-            ? t("On but idle: works in TUN mode and QD while connected")
-            : t("On but idle: works only in TUN mode while connected")
-        : qdKillSwitch
-          ? t("Blocks traffic outside the tunnel in TUN mode and QD")
-          : t("Blocks traffic outside the tunnel while in TUN mode");
+  const protectionBadge = (() => {
+    if (protection.needsPersistentAck)
+      return { tone: "warning" as const, label: t("Confirmation needed") };
+    switch (protection.state) {
+      case "protected":
+        return { tone: "success" as const, label: t("Protection active") };
+      case "blocked":
+      case "applying":
+        return { tone: "danger" as const, label: t("Internet blocked") };
+      case "connecting":
+      case "switching":
+      case "recovering":
+        return { tone: "warning" as const, label: t("Internet blocked") };
+      case "degraded":
+        return { tone: "warning" as const, label: t("Protection unverified") };
+      case "unsupported":
+        return { tone: "neutral" as const, label: t("Unavailable") };
+      default:
+        return { tone: "neutral" as const, label: t("Off") };
+    }
+  })();
+  const killSwitchDescription = protection.rebootPersistent
+    ? t(
+        "Blocks internet without an active VPN. Stays active after disconnecting, exiting, and rebooting.",
+      )
+    : t("Blocks internet without an active VPN. Stays active after disconnecting and exiting.");
   const accent = `#${oklchToSrgb(parseColorToOklch(value.accent ?? theme.tokens.primary))
     .map((channel) => channel.toString(16).padStart(2, "0"))
     .join("")}`;
@@ -288,14 +299,94 @@ export default function MinimalSettings({
                 title="Kill Switch"
                 description={killSwitchDescription}
                 control={
+                  <div className="flex items-center gap-2">
+                    <Badge size="sm" variant="soft" tone={protectionBadge.tone}>
+                      {protectionBadge.label}
+                    </Badge>
+                    <Switch
+                      aria-label="Kill Switch"
+                      checked={settings.killSwitch}
+                      disabled={busy}
+                      onCheckedChange={onKillSwitch}
+                    />
+                  </div>
+                }
+              />
+              {protection.needsPersistentAck && (
+                <div className="py-2">
+                  <Callout tone="warning" title={t("Confirm permanent Kill Switch")}>
+                    <p>
+                      {t(
+                        "Kill Switch now keeps internet blocked even after disconnecting, exiting, or rebooting. Confirm to enable permanent protection or turn it off.",
+                      )}
+                    </p>
+                    <div className="mt-2 flex flex-wrap gap-2">
+                      <Button
+                        size="xs"
+                        variant="primary"
+                        disabled={busy}
+                        onClick={() => onKillSwitch(true)}
+                      >
+                        {t("Enable permanent Kill Switch")}
+                      </Button>
+                      <Button
+                        size="xs"
+                        variant="ghost"
+                        disabled={busy}
+                        onClick={() => onKillSwitch(false)}
+                      >
+                        {t("Turn off Kill Switch")}
+                      </Button>
+                    </div>
+                  </Callout>
+                </div>
+              )}
+              {protection.state === "degraded" && !protection.needsPersistentAck && (
+                <div className="py-2">
+                  <Callout tone="warning" title={t("Protection unverified")}>
+                    <p>{protection.reason ?? t("OS rules could not be verified as active.")}</p>
+                    <div className="mt-2 flex flex-wrap gap-2">
+                      <Button size="xs" variant="soft" disabled={busy} onClick={onVerifyKillSwitch}>
+                        {t("Verify again")}
+                      </Button>
+                    </div>
+                  </Callout>
+                </div>
+              )}
+              <SettingsRow
+                title={t("Local network access")}
+                description={t(
+                  "Allow LAN devices (except DNS ports 53 and 853) while Kill Switch is on.",
+                )}
+                control={
                   <Switch
-                    aria-label="Kill Switch"
-                    checked={settings.killSwitch}
+                    aria-label={t("Local network access")}
+                    checked={settings.killSwitchAllowLan}
                     disabled={busy}
-                    onCheckedChange={onKillSwitch}
+                    onCheckedChange={(allowLan) =>
+                      onKillSwitchOptions(allowLan, settings.killSwitchAllowQdNodes)
+                    }
                   />
                 }
               />
+              {qdKillSwitch && (
+                <SettingsRow
+                  title={t("QD node access")}
+                  description={t(
+                    "While built-in QD is active, allows all TCP ports except 53 to verified QD node IPs, including other services sharing that IP.",
+                  )}
+                  control={
+                    <Switch
+                      aria-label={t("QD node access")}
+                      checked={settings.killSwitchAllowQdNodes}
+                      disabled={busy}
+                      onCheckedChange={(allowQdNodes) =>
+                        onKillSwitchOptions(settings.killSwitchAllowLan, allowQdNodes)
+                      }
+                    />
+                  }
+                />
+              )}
               {settings.killSwitch && (qdActive || qdSelected) && !qdKillSwitch && (
                 <div className="py-2">
                   <Callout

@@ -17,6 +17,9 @@ const BASE_SETTINGS: api.Settings = {
   autoConnect: false,
   launch: "smart",
   killSwitch: false,
+  killSwitchAllowLan: true,
+  killSwitchAllowQdNodes: true,
+  killSwitchPersistentAck: false,
   adminOffer: false,
   private: false,
   setup: true,
@@ -47,6 +50,19 @@ const BASE_STATUS: api.Status = {
   foreignProxy: null,
   autostart: false,
   killSwitch: false,
+  protection: {
+    enabled: false,
+    state: "disabled",
+    engine: null,
+    verified: false,
+    rebootPersistent: false,
+    needsPersistentAck: false,
+    generation: 0,
+    reason: null,
+    allowLan: true,
+    allowQdNodes: true,
+  },
+  nativeQdPaused: false,
   started: null,
 };
 
@@ -119,6 +135,8 @@ test("AdvancedView opens routing YAML in code mode even when qd is active and ne
               onAutostart: () => {},
               onAlwaysAdmin: () => {},
               onKillSwitch: () => {},
+              onKillSwitchOptions: () => {},
+              onVerifyKillSwitch: () => {},
               onReset: () => {},
               onQd: () => {},
               onRouting: () => {},
@@ -180,6 +198,8 @@ test("AdvancedView opens routing YAML in code mode even when qd is active and ne
               onAutostart: () => {},
               onAlwaysAdmin: () => {},
               onKillSwitch: () => {},
+              onKillSwitchOptions: () => {},
+              onVerifyKillSwitch: () => {},
               onReset: () => {},
               onQd: () => {},
               onRouting: () => {},
@@ -215,8 +235,8 @@ test("ExternalQdOffer distinguishes systemd service vs standalone qd and wires c
   const closeBtn = [...host.querySelectorAll("button")].find(
     (b) => b.textContent?.trim() === "Close qd",
   );
-  act(() => closeBtn?.click());
-  expect(onCloseQd).toHaveBeenCalledTimes(1);
+  expect(closeBtn).toBeUndefined();
+  expect(host.textContent).toContain("restores it on full exit.");
 
   act(() => {
     root.render(
@@ -230,6 +250,11 @@ test("ExternalQdOffer distinguishes systemd service vs standalone qd and wires c
     );
   });
   expect(host.textContent).toContain("Another qd client is running");
+  const standalone = [...host.querySelectorAll("button")].find(
+    (b) => b.textContent?.trim() === "Close qd",
+  );
+  act(() => standalone?.click());
+  expect(onCloseQd).toHaveBeenCalledTimes(1);
   const dismissBtn = [...host.querySelectorAll("button")].find(
     (b) => b.textContent?.trim() === "Not now",
   );

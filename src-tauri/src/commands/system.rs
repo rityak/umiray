@@ -59,6 +59,41 @@ pub async fn system_kill_switch_set(
 }
 
 #[tauri::command]
+pub async fn system_kill_switch_options_set(
+    allow_lan: bool,
+    allow_qd_nodes: bool,
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+) -> Result<Status> {
+    state
+        .kill_switch
+        .set_options(&app, &state, allow_lan, allow_qd_nodes)
+        .await
+}
+
+#[tauri::command]
+pub async fn system_kill_switch_verify(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+) -> Result<Status> {
+    state.kill_switch.verify_now(&app, &state).await
+}
+
+#[tauri::command]
+pub async fn system_quit(
+    disable_kill_switch: bool,
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+) -> Result<()> {
+    state
+        .connection
+        .shutdown_for_exit(&app, &state, disable_kill_switch)
+        .await?;
+    app.exit(0);
+    Ok(())
+}
+
+#[tauri::command]
 pub async fn system_relaunch_elevated(
     app: tauri::AppHandle,
     state: State<'_, AppState>,

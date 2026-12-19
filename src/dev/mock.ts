@@ -38,6 +38,19 @@ let status: api.Status = {
   foreignProxy: null,
   autostart: true,
   killSwitch: false,
+  protection: {
+    enabled: false,
+    state: "disabled",
+    engine: null,
+    verified: false,
+    rebootPersistent: false,
+    needsPersistentAck: false,
+    generation: 0,
+    reason: null,
+    allowLan: true,
+    allowQdNodes: true,
+  },
+  nativeQdPaused: false,
   started: null,
 };
 
@@ -51,6 +64,9 @@ let settings: api.Settings = {
   effects: true,
   private: false,
   killSwitch: false,
+  killSwitchAllowLan: true,
+  killSwitchAllowQdNodes: true,
+  killSwitchPersistentAck: false,
   autoConnect: false,
   launch: "smart",
   adminOffer: true,
@@ -469,14 +485,45 @@ const TUNED: Record<string, api.Report> = {
   pmtu: { tool: "pmtu", verdict: "ok", headline: "MTU: 1440" },
 };
 
+let ksGeneration = 0;
+
 /// Работающее ядро — одно (D-154): mihomo, если запущен, иначе qd, если поднят.
 const status_ = (): api.Status => {
   const active = status.running ? "mihomo" : qdUp ? "qd" : null;
   const started = active === "mihomo" ? status.started : active === "qd" ? qdSince : null;
-  const killSwitch =
-    settings.killSwitch &&
-    ((active === "mihomo" && status.mode === "tun") || (active === "qd" && linux));
-  return { ...status, active, started, killSwitch, externalQd };
+  const enforced = settings.killSwitch && settings.killSwitchPersistentAck;
+  const protState: api.ProtectionState = !settings.killSwitch
+    ? "disabled"
+    : !settings.killSwitchPersistentAck
+      ? "degraded"
+      : active === "mihomo" && status.mode === "tun"
+        ? "protected"
+        : active === "qd" && linux
+          ? "protected"
+          : "blocked";
+  const verified = enforced && (protState === "protected" || protState === "blocked");
+  return {
+    ...status,
+    active,
+    started,
+    killSwitch: verified,
+    protection: {
+      enabled: settings.killSwitch,
+      state: protState,
+      engine: active,
+      verified,
+      rebootPersistent: verified && linux,
+      needsPersistentAck: settings.killSwitch && !settings.killSwitchPersistentAck,
+      generation: ksGeneration,
+      reason:
+        settings.killSwitch && !settings.killSwitchPersistentAck
+          ? "Confirm permanent Kill Switch mode."
+          : null,
+      allowLan: settings.killSwitchAllowLan,
+      allowQdNodes: settings.killSwitchAllowQdNodes,
+    },
+    externalQd,
+  };
 };
 
 let externalQd: api.ExternalQd | null = null;
@@ -678,6 +725,13 @@ const HANDLERS: Record<string, (args: Args) => unknown> = {
   },
   core_flush_fake_ip: () => null,
   mode_set: ({ mode }) => {
+    if (mode !== "tun" && settings.killSwitch) {
+      throw {
+        kind: "invalid",
+        message: "Kill Switch requires TUN mode. Turn off Kill Switch or stay in TUN.",
+        details: [],
+      };
+    }
     status = { ...status, desiredMode: mode as api.Choice };
     status.restartReason =
       status.running && (mode === "tun") !== (status.mode === "tun")
@@ -1084,8 +1138,38 @@ const HANDLERS: Record<string, (args: Args) => unknown> = {
     return status_();
   },
   system_kill_switch_set: ({ on }) => {
-    settings = { ...settings, killSwitch: Boolean(on) };
+    const enable = Boolean(on);
+    if (enable && settings.engine === "mihomo" && status.desiredMode !== "tun") {
+      throw {
+        kind: "invalid",
+        message: "Kill Switch requires TUN mode. Switch to TUN first.",
+        details: [],
+      };
+    }
+    ksGeneration += 1;
+    settings = {
+      ...settings,
+      killSwitch: enable,
+      killSwitchPersistentAck: enable ? true : settings.killSwitchPersistentAck,
+    };
     return status_();
+  },
+  system_kill_switch_options_set: ({ allowLan, allowQdNodes }) => {
+    ksGeneration += 1;
+    settings = {
+      ...settings,
+      killSwitchAllowLan: Boolean(allowLan),
+      killSwitchAllowQdNodes: Boolean(allowQdNodes),
+    };
+    return status_();
+  },
+  system_kill_switch_verify: () => status_(),
+  system_quit: ({ disableKillSwitch }) => {
+    if (disableKillSwitch) {
+      ksGeneration += 1;
+      settings = { ...settings, killSwitch: false };
+    }
+    return null;
   },
   system_relaunch_elevated: () => null,
   updates_check: () => ({ enabled: false, version: null, notes: null }),

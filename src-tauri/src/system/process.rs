@@ -856,6 +856,14 @@ impl ProcessTable {
         )
     }
 
+    // qd-client-window (в том числе --tray) — оболочка, она не держит lock.
+    #[cfg(any(target_os = "linux", all(unix, test)))]
+    pub(crate) fn is_qd_engine_name(name: &str) -> bool {
+        matches!(name, "qd" | "qd-dev" | "qd-client" | "qd-core")
+            || name.starts_with("qd-client-linux-")
+            || name.starts_with("qd-core-linux-")
+    }
+
     /// Распознать командную строку стороннего (нативного) процесса qd на Linux:
     /// имя бинаря совпадает с qd и отсутствует флаг `-embedded` (его всегда передаёт umiray).
     #[cfg(any(target_os = "linux", all(unix, test)))]
@@ -871,9 +879,7 @@ impl ProcessTable {
         else {
             return false;
         };
-        let is_qd_name = matches!(name, "qd" | "qd-dev" | "qd-client")
-            || name.starts_with("qd-client")
-            || name.starts_with("qd-core");
+        let is_qd_name = Self::is_qd_engine_name(name);
         if !is_qd_name {
             return false;
         }
@@ -919,12 +925,6 @@ impl ProcessTable {
     #[cfg(windows)]
     pub fn terminate_external_qd(own_binary: &Path) -> bool {
         Self::terminate_external_qd_except(own_binary, None, true)
-    }
-
-    /// Завершить только сторонние процессы qd, не трогая живой встроенный процесс `own_pid`/`own_binary`.
-    #[cfg(windows)]
-    pub fn terminate_external_qd_only(own_binary: &Path, own_pid: Option<u32>) -> bool {
-        Self::terminate_external_qd_except(own_binary, own_pid, false)
     }
 
     #[cfg(windows)]
@@ -1148,6 +1148,9 @@ mod tests {
 
         #[test]
         fn detects_only_non_embedded_qd_cmdlines_on_linux() {
+            assert!(!super::super::ProcessTable::is_external_qd_cmdline(
+                b"/opt/qd-client/qd-client-window\0"
+            ));
             assert!(super::super::ProcessTable::is_external_qd_cmdline(
                 b"/opt/qd-client/qd-client\0-state\0/var/lib/qd-client/client.db\0"
             ));

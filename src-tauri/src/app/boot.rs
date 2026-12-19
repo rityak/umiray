@@ -175,8 +175,8 @@ const STEPS: &[Step] = &[
     },
     Step {
         id: "kill-switch",
-        label: "снятие залипшего запрета",
-        run: unlock,
+        label: "подготовка Kill Switch",
+        run: reconcile_startup,
     },
     Step {
         id: "autoconnect",
@@ -271,7 +271,8 @@ fn session(app: &AppHandle) -> Done {
 /// Что делает пункт питания, трей не знает: действие приходит отсюда, из места сборки
 /// приложения.
 fn icon(app: &AppHandle) -> Done {
-    Tray::build(app, Connection::toggle).map_err(|why| why.to_string())
+    Tray::build(app, Connection::toggle, Connection::disable_kill_switch)
+        .map_err(|why| why.to_string())
 }
 
 /// Запись в `Run` из прошлой сборки получает флаг, по которому `smart` узнаёт вход
@@ -280,10 +281,38 @@ fn autostart_flag(_app: &AppHandle) -> Done {
     crate::system::autostart::Autostart::refresh().map_err(|why| why.to_string())
 }
 
-/// Подключаемся сами, если так велят настройки (D-088). После трея: значок должен уже
-/// существовать, чтобы догнать состояние.
+/// После показа окна по порядку выполняем: сверку Kill Switch, захват нативного QD
+/// на время работы umiray и (если включено) автоподключение.
 fn autoconnect(app: &AppHandle) -> Done {
-    Connection::autoconnect(app.clone());
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let state = app.state::<AppState>();
+        if let Err(why) = state.kill_switch.reconcile_on_boot(&app, &state).await {
+            state.note(
+                "error",
+                &format!("сверка Kill Switch при старте не удалась: {why}"),
+            );
+        }
+        if let Err(why) = state.native_qd.acquire_on_boot(&state).await {
+            state.note(
+                "warning",
+                &format!("захват нативного QD при старте не удался: {why}"),
+            );
+        }
+        state.connection.shown(&app, &state);
+        if !state.settings.get().auto_connect {
+            return;
+        }
+        if let Some(delay) = crate::system::elevation::Elevation::autoconnect_delay() {
+            tokio::time::sleep(delay).await;
+        }
+        if state.connection.is_shutting_down() {
+            return;
+        }
+        if let Err(why) = state.connection.start(&app, &state).await {
+            state.note("error", &format!("автоподключение не удалось: {why}"));
+        }
+    });
     Ok(())
 }
 
@@ -295,14 +324,16 @@ fn proxy(app: &AppHandle) -> Done {
     state.proxy.release(&state).map_err(|why| why.to_string())
 }
 
-/// То же лекарство для брандмауэра, и оно важнее: с залипшим запретом машина остаётся
-/// без интернета вовсе, и «починить» для пользователя означает просто открыть umiray
-/// ещё раз (D-073).
-fn unlock(app: &AppHandle) -> Done {
+/// Записывает `KILLSWITCH.txt` и снимает только оставшийся снимок при выключенном тумблере.
+/// Включённый постоянный Kill Switch при запуске **не** снимается (D-207).
+fn reconcile_startup(app: &AppHandle) -> Done {
     let _ = crate::app::killswitch::KillSwitch::write_guide();
     let state = app.state::<AppState>();
-    let released = state.kill_switch.release(&state);
-    // Запись возврата при входе могла пережить свои снимки (D-175).
+    let released = if !state.settings.get().kill_switch {
+        state.kill_switch.release_stale(&state)
+    } else {
+        Ok(())
+    };
     crate::app::leftovers::Leftovers::mark(&state);
     released.map_err(|why| why.to_string())
 }

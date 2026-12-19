@@ -78,14 +78,19 @@ pub(super) fn run_qd(binary: &str, state_path: &str) -> std::result::Result<(), 
         });
     }
 
-    // При подключении перехватываем управление: гасим активную службу qd-client.service,
-    // сторонние процессы qd на /run/qd-client.lock и осиротевший доверенный qd этого uid.
-    takeover_external_qd(uid);
+    // При подключении перехватываем управление на случай, если сторонняя служба или процесс
+    // ещё живы; возврат службы выполняет только `qd-native release`/`reclaim` при полном выходе (D-207).
+    let _ = stop_qd_service()?;
+    stop_qd_processes(Some(uid))?;
+    qd_mount::private_pane()?;
 
     let mut child = cmd.spawn().map_err(|e| format!("qd не запустился: {e}"))?;
     let child_pid = child.id();
     let mut kill_deadline: Option<Instant> = None;
 
+    let mut peers_due = Instant::now();
+    let mut next_check = Instant::now();
+    let mut had_tun = false;
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break Ok(status),
@@ -107,9 +112,23 @@ pub(super) fn run_qd(binary: &str, state_path: &str) -> std::result::Result<(), 
                 _ => {}
             }
         }
+        let now = Instant::now();
+        if now >= next_check {
+            let up = Path::new("/sys/class/net/qd0").exists()
+                && interface_is_up("/sys/class/net/qd0/flags");
+            if !up && had_tun {
+                qd_peers::sync(false);
+            } else if up && (!had_tun || now >= peers_due) {
+                qd_peers::sync(true);
+                peers_due = now + Duration::from_secs(5);
+            }
+            had_tun = up;
+            next_check = now + Duration::from_millis(250);
+        }
         std::thread::sleep(Duration::from_millis(25));
     };
 
+    qd_peers::sync(false);
     // Только после реального запуска и выхода qd безопасно возвращаем root-созданные WAL/SHM.
     if let Err(err) = reclaim_qd_state_fds(state_dir_fd.as_raw_fd(), uid, gid, is_root()) {
         eprintln!("предупреждение: {err}");
@@ -122,28 +141,18 @@ pub(super) fn run_qd(binary: &str, state_path: &str) -> std::result::Result<(), 
     }
 }
 
-const STANDALONE_QD_LOCK: &str = "/run/qd-client.lock";
+pub(super) const STANDALONE_QD_LOCK: &str = "/run/qd-client.lock";
 const STANDALONE_QD_BIN: &str = "/opt/qd-client/qd-client";
 const STANDALONE_QD_STATE: &str = "/var/lib/qd-client/client.db";
-
-/// Перед запуском туннеля перехватываем управление: останавливаем системную службу
-/// `qd-client.service` (чтобы `Restart=on-failure` не поднял её вновь), сторонние процессы
-/// qd на системной блокировке и собственный осиротевший процесс этого пользователя.
-fn takeover_external_qd(uid: u32) {
-    if let Err(why) = stop_qd_processes(Some(uid)) {
-        eprintln!("предупреждение: {why}");
-    }
-}
 
 /// Остановить только сторонний (нативный) клиент qd и службу `qd-client.service`,
 /// не трогая собственный встроенный процесс `-embedded` этого клиента.
 pub(super) fn stop_external_qd_only() -> std::result::Result<(), String> {
+    stop_qd_service()?;
     stop_qd_processes(None)
 }
 
-fn stop_qd_processes(include_own_uid: Option<u32>) -> std::result::Result<(), String> {
-    stop_qd_service();
-
+pub(super) fn stop_qd_processes(include_own_uid: Option<u32>) -> std::result::Result<(), String> {
     let trusted = trusted_qd_binary_path();
     let canon_trusted = std::fs::canonicalize(&trusted).unwrap_or(trusted);
     let canon_standalone = std::fs::canonicalize(STANDALONE_QD_BIN)
@@ -210,48 +219,45 @@ fn stop_qd_processes(include_own_uid: Option<u32>) -> std::result::Result<(), St
     terminate_pidfds(victims, Duration::from_secs(4))
 }
 
-fn stop_qd_service() {
+fn service_action(systemctl: &Path, action: &str) -> std::result::Result<(), String> {
+    let out = Command::new(systemctl)
+        .args([action, "qd-client.service"])
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("systemctl {action} qd-client.service: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "systemctl {action} qd-client.service: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok(())
+}
+
+fn stop_qd_service() -> std::result::Result<Option<PathBuf>, String> {
     if !Path::new("/run/systemd/system").is_dir() {
-        return;
+        return Ok(None);
     }
     let Some(systemctl) = tool("systemctl") else {
-        return;
+        return Ok(None);
     };
-    let active = Command::new(&systemctl)
+    pause_if_active(systemctl)
+}
+
+fn pause_if_active(systemctl: PathBuf) -> std::result::Result<Option<PathBuf>, String> {
+    let out = Command::new(&systemctl)
         .args(["show", "-p", "ActiveState", "--value", "qd-client.service"])
         .stdin(Stdio::null())
-        .stderr(Stdio::null())
         .output()
-        .ok()
-        .filter(|out| out.status.success())
-        .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string());
+        .map_err(|e| format!("systemctl show qd-client.service: {e}"))?;
     if !matches!(
-        active.as_deref(),
-        Some("active" | "activating" | "reloading")
+        String::from_utf8_lossy(&out.stdout).trim(),
+        "active" | "activating" | "reloading"
     ) {
-        return;
+        return Ok(None);
     }
-    match Command::new(&systemctl)
-        .args(["stop", "qd-client.service"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .output()
-    {
-        Ok(out) if out.status.success() => {
-            eprintln!("umiray: остановлена внешняя служба qd-client.service");
-        }
-        Ok(out) => {
-            let why = String::from_utf8_lossy(&out.stderr);
-            eprintln!(
-                "предупреждение: не удалось остановить qd-client.service: {}",
-                why.trim()
-            );
-        }
-        Err(err) => {
-            eprintln!("предупреждение: systemctl stop qd-client.service: {err}");
-        }
-    }
+    service_action(&systemctl, "stop")?;
+    Ok(Some(systemctl))
 }
 
 fn read_clean_exe(proc_dir: &Path) -> Option<PathBuf> {
@@ -262,7 +268,7 @@ fn read_clean_exe(proc_dir: &Path) -> Option<PathBuf> {
     ))
 }
 
-fn proc_holds_qd_lock(proc_dir: &Path, lock_id: Option<(u64, u64)>) -> bool {
+pub(super) fn proc_holds_qd_lock(proc_dir: &Path, lock_id: Option<(u64, u64)>) -> bool {
     let Ok(fds) = std::fs::read_dir(proc_dir.join("fd")) else {
         return false;
     };
@@ -284,16 +290,10 @@ fn proc_holds_qd_lock(proc_dir: &Path, lock_id: Option<(u64, u64)>) -> bool {
     false
 }
 
-pub(crate) fn is_qd_executable_name(name: &str) -> bool {
-    matches!(name, "qd" | "qd-dev" | "qd-client")
-        || name.starts_with("qd-client")
-        || name.starts_with("qd-core")
-}
-
 fn is_qd_exe_path(path: &Path) -> bool {
     path.file_name()
         .and_then(OsStr::to_str)
-        .is_some_and(is_qd_executable_name)
+        .is_some_and(crate::system::process::ProcessTable::is_qd_engine_name)
 }
 
 pub(crate) fn fd_target_is_qd_lock(target: &Path) -> bool {
@@ -434,4 +434,19 @@ fn pending_exit(handle: &OwnedFd) -> bool {
     // SAFETY: один живой pollfd, без ожидания.
     let rc = unsafe { libc::poll(&mut check, 1, 0) };
     rc <= 0 || check.revents & libc::POLLIN == 0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cmdline_match_distinguishes_standalone_qd_state() {
+        assert!(cmdline_targets_standalone_state(
+            b"/opt/qd-client/qd-client\0-state\0/var/lib/qd-client/client.db\0"
+        ));
+        assert!(!cmdline_targets_standalone_state(
+            b"/opt/qd-client/qd-client\0-embedded\0-state\0/var/lib/umiray/state-1000/client.db\0"
+        ));
+    }
 }

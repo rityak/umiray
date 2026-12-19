@@ -94,7 +94,6 @@ export const ENGINES: Record<api.Engine, Engine> = {
           };
         }),
     hiddenClientSettings: new Set([
-      "guard",
       "antidpi",
       "nodes",
       "service-rules",

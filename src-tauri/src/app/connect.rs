@@ -14,6 +14,7 @@
 //! Ядер несколько, трафик держит одно, и следит за этим клиент, а не ядра (D-154): перед
 //! подъёмом выбранного остальные гасятся штатно, под тем же замком перехода (D-134).
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use tauri::{AppHandle, Manager};
@@ -51,6 +52,7 @@ const FAREWELL: usize = 3;
 #[derive(Default)]
 pub struct Connection {
     transition: tokio::sync::Mutex<()>,
+    shutting_down: AtomicBool,
 }
 
 pub type Transition<'a> = tokio::sync::MutexGuard<'a, ()>;
@@ -66,6 +68,10 @@ impl Connection {
     ///
     /// Отказ «до»-шага уезжает наружу как есть: вариант ошибки — это кнопка, которую покажет
     /// окно (D-028).
+    pub fn is_shutting_down(&self) -> bool {
+        self.shutting_down.load(Ordering::SeqCst)
+    }
+
     pub async fn start(&self, app: &AppHandle, state: &AppState) -> Result<Status> {
         let _transition = self.lock().await;
         self.start_locked(app, state, state.settings.get().engine)
@@ -79,7 +85,13 @@ impl Connection {
         engine: EngineId,
     ) -> Result<Status> {
         check_exclusive(&state.busy(), engine)?;
-        Lifecycle::phase(Phase::Start, state, engine).await?;
+        if let Err(why) = Lifecycle::phase(Phase::Start, state, engine).await {
+            let _ = state.engine(engine).stop().await;
+            let _ = state.proxy.release(state);
+            let _ = state.kill_switch.enter_blocked(state);
+            self.shown(app, state);
+            return Err(why);
+        }
         Ok(self.shown(app, state))
     }
 
@@ -105,24 +117,40 @@ impl Connection {
             return Ok(self.shown(app, state));
         }
 
-        let target_mihomo_device = preflight_switch(state, target)?;
+        preflight_switch(state, target)?;
 
         let previous_engine = state.settings.get().engine;
         let outgoing = busy.iter().copied().find(|&id| id != target);
-        let outgoing_mihomo_device = state.mihomo.status().device;
-        let kill_switch_on = state.settings.get().kill_switch;
+        let settings = state.settings.get();
+        let kill_switch_on = settings.kill_switch && settings.kill_switch_persistent_ack;
 
         if kill_switch_on {
-            state
-                .kill_switch
-                .hold_transition(state, target, target_mihomo_device.as_deref())?;
+            state.kill_switch.hold_transition(state, target)?;
         }
 
         let _ = state.proxy.release(state);
         for &old in &busy {
             if old != target {
-                if let Err(stop_err) = Lifecycle::phase(Phase::Restart, state, old).await {
-                    let _ = state.kill_switch.follow(state, state.engine(old));
+                let began = std::time::Instant::now();
+                let outcome = state.engine(old).stop().await;
+                let (level, text) = Lifecycle::line(
+                    "switch",
+                    "stop-engine",
+                    "остановка прежнего ядра",
+                    began.elapsed(),
+                    &outcome,
+                );
+                state.engine(old).log().note(level, &text);
+                if let Err(stop_err) = outcome {
+                    if kill_switch_on {
+                        if state.engine(old).state().on {
+                            let _ = state
+                                .kill_switch
+                                .protect_active(state, old, state.engine(old));
+                        } else {
+                            let _ = state.kill_switch.enter_blocked(state);
+                        }
+                    }
                     self.shown(app, state);
                     return Err(stop_err);
                 }
@@ -135,6 +163,8 @@ impl Connection {
                 Ok(self.shown(app, state))
             }
             Err(start_err) => {
+                let _ = state.engine(target).stop().await;
+                let _ = state.proxy.release(state);
                 state
                     .engine(target)
                     .log()
@@ -145,11 +175,7 @@ impl Connection {
                 if can_rollback {
                     if let Some(prev) = outgoing {
                         if kill_switch_on {
-                            let _ = state.kill_switch.hold_transition(
-                                state,
-                                prev,
-                                outgoing_mihomo_device.as_deref(),
-                            );
+                            let _ = state.kill_switch.hold_transition(state, prev);
                         }
                         if Lifecycle::phase(Phase::Start, state, prev).await.is_ok() {
                             let _ = state
@@ -158,12 +184,15 @@ impl Connection {
                             self.shown(app, state);
                             return Err(with_rollback_note(start_err));
                         }
+                        let _ = state.engine(prev).stop().await;
                     }
                 }
-                self.shown(app, state);
-                if state.settings.get().kill_switch_backup.is_some() {
+                if kill_switch_on {
+                    let _ = state.kill_switch.enter_blocked(state);
+                    self.shown(app, state);
                     return Err(with_killswitch_held_note(start_err));
                 }
+                self.shown(app, state);
                 Err(start_err)
             }
         }
@@ -268,6 +297,11 @@ impl Connection {
         choice: crate::app::mode::Choice,
     ) -> Result<Status> {
         let _transition = self.lock().await;
+        if choice != crate::app::mode::Choice::Tun && state.settings.get().kill_switch {
+            return Err(AppError::invalid(
+                "Kill Switch требует режим TUN. Выключите Kill Switch или останьтесь в TUN.",
+            ));
+        }
         let running = state.mihomo.status().running;
         // Права — до записи режима и до снятия системного прокси (B-041): отказ на полпути
         // оставлял ядро в Proxy без прокси в Windows, TUN в конфиге и зелёное окно —
@@ -328,12 +362,52 @@ impl Connection {
         let transition = self.lock().await;
         self.stop_locked(app, state).await?;
         let settings = state.settings.get();
+        let permanent_ks = settings.kill_switch && settings.kill_switch_persistent_ack;
         update_safe(
             !state.busy().is_empty(),
             settings.proxy_backup.is_some(),
-            settings.kill_switch_backup.is_some(),
+            !permanent_ks && settings.kill_switch_backup.is_some(),
         )?;
         Ok(transition)
+    }
+
+    /// Штатное завершение приложения (один раз за жизнь процесса):
+    /// гасит все ядра, включая фоновый процесс API QD, удерживает `Blocked` либо
+    /// снимает Kill Switch (если пользователь выбрал выход с выключением защиты),
+    /// возвращает системный прокси, освобождает нативный QD и останавливает брокер Linux.
+    pub async fn shutdown_for_exit(
+        &self,
+        app: &AppHandle,
+        state: &AppState,
+        disable_kill_switch: bool,
+    ) -> Result<()> {
+        if self.shutting_down.swap(true, Ordering::SeqCst) {
+            return Ok(());
+        }
+        let _transition = self.lock().await;
+        if disable_kill_switch {
+            if let Err(why) = state.kill_switch.release_and_disable(state) {
+                self.shutting_down.store(false, Ordering::SeqCst);
+                self.shown(app, state);
+                return Err(why);
+            }
+        }
+        let mut busy = state.busy();
+        if busy.is_empty() {
+            busy.push(state.settings.get().engine);
+        }
+        for engine in busy {
+            let _ = Lifecycle::phase(Phase::Stop, state, engine).await;
+        }
+        let _ = state.qd.shutdown().await;
+        if !disable_kill_switch {
+            let _ = state.kill_switch.enter_blocked(state);
+        }
+        let _ = state.proxy.release(state);
+        let _ = state.native_qd.release_on_exit(state).await;
+        #[cfg(target_os = "linux")]
+        crate::system::broker::shutdown();
+        Ok(())
     }
 
     /// Скачать ядро. Отдаёт версию. Пока ядро держит трафик, файл занят — сначала отключаемся.
@@ -369,7 +443,7 @@ impl Connection {
     /// как «не сработало».
     pub fn shown(&self, app: &AppHandle, state: &AppState) -> Status {
         let current = Status::gather(state);
-        Tray::refresh(app, current.look());
+        Tray::refresh(app, current.look(), current.protection_state());
         current
     }
 
@@ -392,22 +466,16 @@ impl Connection {
         });
     }
 
-    /// Подключиться сразу при запуске клиента, если так велят настройки (D-088).
-    ///
-    /// Что поднимать, помнить не нужно: ядро и направление лежат в настройках (D-056, D-154),
-    /// режим перехвата — в конфиге ядра (D-060). Отдельной задачей, а не прямо в `setup`:
-    /// запуск ядра ждёт ответа от него, и держать на этом открытие окна нельзя.
-    pub fn autoconnect(app: AppHandle) {
+    /// Выключение Kill Switch из меню трея.
+    pub fn disable_kill_switch(app: &AppHandle) {
+        let app = app.clone();
         tauri::async_runtime::spawn(async move {
             let state = app.state::<AppState>();
-            if !state.settings.get().auto_connect {
-                return;
-            }
-            if let Some(delay) = crate::system::elevation::Elevation::autoconnect_delay() {
-                tokio::time::sleep(delay).await;
-            }
-            if let Err(why) = state.connection.start(&app, &state).await {
-                state.note("error", &format!("автоподключение не удалось: {why}"));
+            if let Err(why) = state.kill_switch.set(&app, &state, false).await {
+                state.note(
+                    "error",
+                    &format!("выключение Kill Switch из трея не удалось: {why}"),
+                );
             }
         });
     }
@@ -420,14 +488,33 @@ impl Connection {
         tauri::async_runtime::spawn(async move {
             let mut watch = Watch::default();
             let mut seen = Vec::new();
+            let mut last_recovering = Vec::new();
             loop {
                 tokio::time::sleep(TICK).await;
                 let state = app.state::<AppState>();
                 let connection = &state.connection;
+                if connection.is_shutting_down() {
+                    break;
+                }
                 for engine in EngineId::ALL {
                     let _ = state.engine(engine).refresh().await;
                 }
                 let now = EngineId::ALL.map(|engine| (engine, state.engine(engine).state()));
+                let recovering = now
+                    .iter()
+                    .filter(|(_, engine)| engine.recovering)
+                    .map(|(id, _)| *id)
+                    .collect::<Vec<_>>();
+                for &engine in &recovering {
+                    if !last_recovering.contains(&engine) {
+                        state.kill_switch.enter_recovering(
+                            &state,
+                            engine,
+                            "туннель потерян, выполняется восстановление",
+                        );
+                    }
+                }
+                last_recovering = recovering;
                 // Ядро сменило состояние само — значок догоняет, даже если окно спрятано.
                 let on: Vec<_> = now.iter().map(|(_, engine)| engine.on).collect();
                 if on != seen {
@@ -438,6 +525,17 @@ impl Connection {
                     .iter()
                     .find(|(_, engine)| engine.crashed())
                     .map(|(id, _)| *id);
+                if let Some(engine) = crashed {
+                    if state.kill_switch.status(&state).state
+                        == crate::system::killswitch::ProtectionState::Protected
+                    {
+                        state.kill_switch.enter_recovering(
+                            &state,
+                            engine,
+                            "процесс ядра аварийно завершился",
+                        );
+                    }
+                }
                 match (watch.step(crashed.is_some()), crashed) {
                     (Step::Idle, _) | (_, None) => continue,
                     (Step::GiveUp, Some(engine)) => {
@@ -481,6 +579,10 @@ impl Connection {
 
 /// Предварительная проверка готовности целевого ядра до снятия активного подключения.
 fn preflight_switch(state: &AppState, target: EngineId) -> Result<Option<String>> {
+    let settings = state.settings.get();
+    if settings.kill_switch && settings.kill_switch_persistent_ack {
+        crate::app::killswitch::KillSwitch::check_compatibility(state, target)?;
+    }
     match target {
         EngineId::Mihomo => {
             let core = Mihomo::binary();
@@ -678,6 +780,10 @@ mod tests {
         ] {
             assert!(update_safe(flags.0, flags.1, flags.2).is_err());
         }
+        // Постоянный Kill Switch (D-207) не мешает обновлению.
+        let permanent_ks = true;
+        let kill_switch_backup = true;
+        assert!(update_safe(false, false, !permanent_ks && kill_switch_backup).is_ok());
     }
 
     fn quiet(watch: &mut Watch, ticks: u32) {

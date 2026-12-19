@@ -161,6 +161,7 @@ pub struct Qd {
     pending_retry_after: Mutex<Option<Instant>>,
     log: LogRing,
     wanted: AtomicBool,
+    ever_started: AtomicBool,
     next_gen: AtomicU64,
 }
 
@@ -182,8 +183,14 @@ impl Qd {
             pending_retry_after: Mutex::new(None),
             log: LogRing::default(),
             wanted: AtomicBool::new(false),
+            ever_started: AtomicBool::new(false),
             next_gen: AtomicU64::new(1),
         }
+    }
+
+    /// Запускался ли встроенный процесс QD в этой сессии приложения.
+    pub fn was_ever_started(&self) -> bool {
+        self.ever_started.load(Ordering::Relaxed)
     }
 
     /// Бинарь qd. Где он лежит, знает только qd (D-155).
@@ -983,8 +990,7 @@ impl Qd {
         }
     }
 
-    /// Погасить процесс совсем: закрыть stdin — qd выходит сам, — через `STOP_GRACE` убить.
-    #[cfg(all(windows, test))]
+    /// Погасить процесс совсем (включая непривилегированный API-процесс при выходе).
     pub async fn shutdown(&self) -> Result<()> {
         let guard = self.lifecycle.lock().await;
         self.shutdown_locked(&guard).await
@@ -1150,6 +1156,7 @@ impl Qd {
             started.generation,
         );
         *self.live.lock().unwrap() = Some(started);
+        self.ever_started.store(true, Ordering::Relaxed);
         if let Err(err) = adopt_pending(&found.0, &found.1, found.2, self, need_privileged).await {
             if need_privileged {
                 if Elevation::can_run_qd_unprivileged() {

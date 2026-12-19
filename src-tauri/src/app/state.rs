@@ -12,6 +12,7 @@ use crate::app::groups::Groups;
 use crate::app::killswitch::KillSwitch;
 use crate::app::lists::Lists;
 use crate::app::maintenance::Maintenance;
+use crate::app::native_qd::NativeQdSession;
 use crate::app::notice::Notices;
 use crate::app::presets::Presets;
 use crate::app::proxy::SystemProxy;
@@ -44,6 +45,8 @@ pub struct AppState {
     pub proxy: SystemProxy,
     /// Kill switch вокруг ядра — с памятью о том, как было.
     pub kill_switch: KillSwitch,
+    /// Владение нативным клиентом QD на весь жизненный цикл приложения (D-207).
+    pub native_qd: NativeQdSession,
     /// Инструменты на том, что сейчас работает.
     pub diagnostics: Diagnostics,
     /// Сброс и перезапуск с правами.
@@ -72,7 +75,8 @@ impl AppState {
             sources: Sources,
             lists: Lists,
             proxy: SystemProxy,
-            kill_switch: KillSwitch,
+            kill_switch: KillSwitch::default(),
+            native_qd: NativeQdSession::new(),
             diagnostics: Diagnostics,
             maintenance: Maintenance,
             notices: Notices::default(),

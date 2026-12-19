@@ -29,6 +29,19 @@ const BASE_STATUS: api.Status = {
   foreignProxy: null,
   autostart: false,
   killSwitch: false,
+  protection: {
+    enabled: false,
+    state: "disabled",
+    engine: null,
+    verified: false,
+    rebootPersistent: false,
+    needsPersistentAck: false,
+    generation: 0,
+    reason: null,
+    allowLan: true,
+    allowQdNodes: true,
+  },
+  nativeQdPaused: false,
   started: null,
 };
 
@@ -65,6 +78,9 @@ test("power asks confirmation and switches engines via coreSwitch while another 
     effects: true,
     private: false,
     killSwitch: true,
+    killSwitchAllowLan: true,
+    killSwitchAllowQdNodes: true,
+    killSwitchPersistentAck: true,
     autoConnect: false,
     launch: "smart",
     adminOffer: true,
@@ -274,6 +290,9 @@ test("connectEngine starts qd when stopped and uses confirmed coreSwitch when mi
     effects: true,
     private: false,
     killSwitch: false,
+    killSwitchAllowLan: true,
+    killSwitchAllowQdNodes: true,
+    killSwitchPersistentAck: false,
     autoConnect: false,
     launch: "smart",
     adminOffer: true,
@@ -296,6 +315,9 @@ test("connectEngine starts qd when stopped and uses confirmed coreSwitch when mi
     effects: true,
     private: false,
     killSwitch: false,
+    killSwitchAllowLan: true,
+    killSwitchAllowQdNodes: true,
+    killSwitchPersistentAck: false,
     autoConnect: false,
     launch: "smart",
     adminOffer: true,
@@ -365,4 +387,168 @@ test("connectEngine starts qd when stopped and uses confirmed coreSwitch when mi
   });
   expect(ok).toBe(false);
   expect(switchSpy).not.toHaveBeenCalled();
+});
+
+test("switching mode away from TUN with Kill Switch on requires confirmation and never silently disables", async () => {
+  const disableSpy = vi.spyOn(api, "systemKillSwitchSet").mockResolvedValue(BASE_STATUS);
+  const modeSpy = vi
+    .spyOn(api, "modeSet")
+    .mockResolvedValue({ ...BASE_STATUS, desiredMode: "local" });
+  vi.spyOn(api, "settingsGet").mockResolvedValue({
+    version: 1,
+    engine: "mihomo",
+    refresh: { onStart: true, everyMinutes: 60 },
+    theme: "midnight",
+    scene: true,
+    sceneBlur: 3,
+    effects: true,
+    private: false,
+    killSwitch: false,
+    killSwitchAllowLan: true,
+    killSwitchAllowQdNodes: true,
+    killSwitchPersistentAck: true,
+    autoConnect: false,
+    launch: "smart",
+    adminOffer: true,
+    setup: true,
+    routing: true,
+    groupIcons: {},
+    windowFloating: false,
+    gpuMode: "auto",
+  });
+
+  let actions: ReturnType<typeof useConnectionActions> | null = null;
+  function Probe() {
+    actions = useConnectionActions({
+      status: { ...BASE_STATUS, desiredMode: "tun" },
+      setStatus: () => {},
+      setSettings: () => {},
+      engine: "mihomo",
+      killSwitch: true,
+      setJob: () => {},
+      report: () => {},
+      afterPower: () => {},
+    });
+    return null;
+  }
+
+  act(() => {
+    root.render(
+      <RootikProvider>
+        <ConfirmHost confirmLabel="Confirm" cancelLabel="Cancel">
+          <Probe />
+        </ConfirmHost>
+      </RootikProvider>,
+    );
+  });
+
+  let pending: Promise<unknown> | undefined;
+  act(() => {
+    pending = actions?.choose("local");
+  });
+  expect(document.body.textContent).toContain("Kill Switch requires TUN mode");
+  const stayBtn = [...document.body.querySelectorAll("button")].find(
+    (b) => b.textContent?.trim() === "Stay in TUN",
+  );
+  await act(async () => {
+    stayBtn?.click();
+    await pending;
+  });
+  expect(disableSpy).not.toHaveBeenCalled();
+  expect(modeSpy).not.toHaveBeenCalled();
+
+  act(() => {
+    pending = actions?.choose("local");
+  });
+  const confirmBtn = [...document.body.querySelectorAll("button")].find(
+    (b) => b.textContent?.trim() === "Disable Kill Switch and switch",
+  );
+  await act(async () => {
+    confirmBtn?.click();
+    await pending;
+  });
+  expect(disableSpy).toHaveBeenCalledWith(false);
+  expect(modeSpy).toHaveBeenCalledWith("local");
+});
+
+test("power asks confirmation before connecting QD without qdKillSwitch when Kill Switch is on", async () => {
+  setFeatures(["qd", "mirayCore", "killSwitch"]);
+  const disableSpy = vi.spyOn(api, "systemKillSwitchSet").mockResolvedValue(BASE_STATUS);
+  const startSpy = vi.spyOn(api, "coreStart").mockResolvedValue({ ...BASE_STATUS, active: "qd" });
+  vi.spyOn(api, "coreStatus").mockResolvedValue({ ...BASE_STATUS, active: "qd" });
+  vi.spyOn(api, "settingsGet").mockResolvedValue({
+    version: 1,
+    engine: "qd",
+    refresh: { onStart: true, everyMinutes: 60 },
+    theme: "midnight",
+    scene: true,
+    sceneBlur: 3,
+    effects: true,
+    private: false,
+    killSwitch: false,
+    killSwitchAllowLan: true,
+    killSwitchAllowQdNodes: true,
+    killSwitchPersistentAck: true,
+    autoConnect: false,
+    launch: "smart",
+    adminOffer: true,
+    setup: true,
+    routing: true,
+    groupIcons: {},
+    windowFloating: false,
+    gpuMode: "auto",
+  });
+
+  let actions: ReturnType<typeof useConnectionActions> | null = null;
+  function Probe() {
+    actions = useConnectionActions({
+      status: BASE_STATUS,
+      setStatus: () => {},
+      setSettings: () => {},
+      engine: "qd",
+      killSwitch: true,
+      setJob: () => {},
+      report: () => {},
+      afterPower: () => {},
+    });
+    return null;
+  }
+
+  act(() => {
+    root.render(
+      <RootikProvider>
+        <ConfirmHost confirmLabel="Confirm" cancelLabel="Cancel">
+          <Probe />
+        </ConfirmHost>
+      </RootikProvider>,
+    );
+  });
+
+  let pending: Promise<void> | undefined;
+  act(() => {
+    pending = actions?.power();
+  });
+  expect(document.body.textContent).toContain("Kill Switch requires supported core");
+  const cancelBtn = [...document.body.querySelectorAll("button")].find(
+    (b) => b.textContent?.trim() === "Cancel",
+  );
+  await act(async () => {
+    cancelBtn?.click();
+    await pending;
+  });
+  expect(disableSpy).not.toHaveBeenCalled();
+  expect(startSpy).not.toHaveBeenCalled();
+
+  act(() => {
+    pending = actions?.power();
+  });
+  const confirmBtn = [...document.body.querySelectorAll("button")].find(
+    (b) => b.textContent?.trim() === "Disable Kill Switch and connect",
+  );
+  await act(async () => {
+    confirmBtn?.click();
+    await pending;
+  });
+  expect(disableSpy).toHaveBeenCalledWith(false);
+  expect(startSpy).toHaveBeenCalledTimes(1);
 });

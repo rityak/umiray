@@ -27,6 +27,47 @@ export const ExternalQd = z.object({
 });
 export type ExternalQd = z.infer<typeof ExternalQd>;
 
+/// Подтверждённое состояние постоянного Kill Switch (D-207).
+export const ProtectionState = z.enum([
+  "disabled",
+  "applying",
+  "blocked",
+  "connecting",
+  "protected",
+  "switching",
+  "recovering",
+  "degraded",
+  "unsupported",
+]);
+export type ProtectionState = z.infer<typeof ProtectionState>;
+
+export const ProtectionStatus = z.object({
+  enabled: z.boolean(),
+  state: ProtectionState,
+  engine: Engine.nullable(),
+  verified: z.boolean(),
+  rebootPersistent: z.boolean(),
+  needsPersistentAck: z.boolean(),
+  generation: z.number(),
+  reason: z.string().nullable(),
+  allowLan: z.boolean(),
+  allowQdNodes: z.boolean(),
+});
+export type ProtectionStatus = z.infer<typeof ProtectionStatus>;
+
+const DEFAULT_PROTECTION: ProtectionStatus = {
+  enabled: false,
+  state: "disabled",
+  engine: null,
+  verified: false,
+  rebootPersistent: false,
+  needsPersistentAck: false,
+  generation: 0,
+  reason: null,
+  allowLan: true,
+  allowQdNodes: true,
+};
+
 export const Status = z.object({
   /// Какое ядро держит трафик сейчас; `null` — никакое. Шапка говорит о нём.
   active: Engine.nullable(),
@@ -75,6 +116,10 @@ export const Status = z.object({
   /// намерение живёт в `Settings.killSwitch`, и разойтись им можно — включённый тумблер
   /// в режиме, отличном от TUN, не запирает ничего.
   killSwitch: z.boolean(),
+  /// Подробное состояние постоянного Kill Switch, подтверждённое проверкой ОС (D-207).
+  protection: ProtectionStatus.default(DEFAULT_PROTECTION),
+  /// Приостановлена ли нативная служба QD текущей сессией umiray (D-207).
+  nativeQdPaused: z.boolean().default(false),
   /// Обнаруженный запущенный сторонний (нативный) клиент qd (Linux/Windows).
   externalQd: ExternalQd.nullable().optional(),
   /// Когда ядро поднялось, в секундах эпохи; `null` — не работает. Время работы окно

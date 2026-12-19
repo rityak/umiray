@@ -3,6 +3,29 @@
 The version comes from `package.json`, is mirrored in `Cargo.toml`, and appears in
 the subscription User-Agent as `umiray/<version>`.
 
+## 1.14.0
+
+### New
+
+- Rework Kill Switch into a permanent firewall lifecycle: once enabled (with explicit confirmation for existing users), internet stays blocked across manual disconnects, core crashes, core switching, and full application exit — plus across reboots on Linux via `umiray-killswitch.service` and `nftables` (and through Windows Firewall default outbound block on Windows; on macOS the `com.umiray` PF anchor persists across exit until reboot).
+- Show live OS-verified Kill Switch status in the header, tray menu, and Settings with Connect, Verify, and Turn Off actions, explicit LAN access and Linux QD node-access toggles, quit confirmation while permanent Kill Switch is active, and an emergency `umiray --killswitch-off` CLI unlock.
+- Hold native QuickDive (QD) ownership for the lifetime of the Umiray session: pause an active native QD client or `qd-client.service` on startup, keep ownership across disconnects and core switches, restore `qd-client.service` cleanly on full exit, and reclaim it automatically on crash via Linux broker EOF cleanup and a transient `systemd` watcher.
+
+### Fixes
+
+- Require TUN mode whenever Kill Switch is active (preventing silent switches to System or Local Proxy) and enforce fail-closed verification of live OS firewall rules before reporting protection as active.
+- Fix macOS PF Kill Switch verification and rule loading: preserve Unix line endings from `osascript` (`without altering line endings`), accept canonical `pfctl -sr` output (`block drop`, `flags S/SA keep state`, `user = 0`, expanded `domain`/`domain-s` DNS/DoT rules), verify `anchor "com.umiray"` in the main ruleset, pre-validate with `pfctl -nf`, and flush PF states (`pfctl -Fs`) when entering blocked or transition states with stateless `lo0`.
+- Fix Windows Firewall Kill Switch `-RemotePort` array quoting, require elevation before applying or releasing rules, verify all enabled LAN rules, and ensure Linux `nftables` canonical verification and uninstall scripts clean up systemd boot units and native QD ownership files.
+
+Install from this release's assets:
+- Windows x64: `umiray_1.14.0_x64-setup.exe`
+- Debian, Ubuntu: `umiray_1.14.0_amd64.deb` (`sudo apt install ./umiray_1.14.0_amd64.deb`)
+- Fedora: `umiray-1.14.0-1.x86_64.rpm` (`sudo dnf install ./umiray-1.14.0-1.x86_64.rpm`)
+- Arch: `umiray-bin-1.14.0-1-x86_64.pkg.tar.zst` (`sudo pacman -U ./umiray-bin-1.14.0-1-x86_64.pkg.tar.zst`)
+- macOS (Apple Silicon): `umiray_1.14.0_aarch64.dmg`
+
+Existing installations update from within the client.
+
 ## 1.13.5
 
 ### New

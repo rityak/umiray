@@ -104,6 +104,9 @@ export default function App() {
   const [qdUncertainCheck, setQdUncertainCheck] = useState(false);
   const [resolvingPending, setResolvingPending] = useState(false);
   const [setupOpen, setSetupOpen] = useState(false);
+  const [quitOpen, setQuitOpen] = useState(false);
+  const [quitting, setQuitting] = useState(false);
+  const prevNativeQdPaused = useRef(false);
   const opener = useRef<HTMLElement | null>(null);
 
   const { status, setStatus } = useStatus(reportMessage);
@@ -211,12 +214,66 @@ export default function App() {
   }, [viewed, status.active, status.qdPresent]);
   const system = useSystemActions({
     os: environment?.os,
+    status,
+    settings,
     setStatus,
     setSettings,
     setJob,
     report: reportMessage,
     afterReset,
   });
+
+  useEffect(() => {
+    if (status.nativeQdPaused && !prevNativeQdPaused.current) {
+      toastRef.current({
+        title: t(
+          "Native qd-client.service is paused while umiray is running and will resume on full exit.",
+        ),
+        tone: "info",
+        duration: 6000,
+      });
+    }
+    prevNativeQdPaused.current = status.nativeQdPaused;
+  }, [status.nativeQdPaused]);
+
+  useEffect(() => {
+    if (!("__TAURI_INTERNALS__" in window) || document.documentElement.dataset.demo === "true") {
+      return;
+    }
+    let active = true;
+    let unlisten: (() => void) | undefined;
+    void import("@tauri-apps/api/event")
+      .then(({ listen }) =>
+        listen("umiray://confirm-quit", () => {
+          if (active) setQuitOpen(true);
+        }),
+      )
+      .then((stop) => {
+        if (active) unlisten = stop;
+        else stop();
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+      unlisten?.();
+    };
+  }, []);
+
+  const confirmQuit = useCallback(
+    async (disableKillSwitch: boolean) => {
+      setQuitting(true);
+      reportMessage(null);
+      try {
+        await api.systemQuit(disableKillSwitch);
+      } catch (e) {
+        setQuitOpen(false);
+        reportMessage(failure(e));
+      } finally {
+        setQuitting(false);
+      }
+    },
+    [reportMessage],
+  );
 
   useEffect(() => {
     let cancelled = false;
@@ -457,6 +514,8 @@ export default function App() {
     onAutostart: system.autostart,
     onAlwaysAdmin: system.alwaysAdmin,
     onKillSwitch: system.killSwitch,
+    onKillSwitchOptions: system.killSwitchOptions,
+    onVerifyKillSwitch: system.verifyKillSwitch,
     onReset: system.reset,
     onQd: connection.qdSwitch,
     onRouting: connection.routing,
@@ -512,6 +571,8 @@ export default function App() {
           onAutostart={system.autostart}
           onAlwaysAdmin={system.alwaysAdmin}
           onKillSwitch={system.killSwitch}
+          onKillSwitchOptions={system.killSwitchOptions}
+          onVerifyKillSwitch={system.verifyKillSwitch}
           onQd={connection.qdSwitch}
           onQdUpdate={qdInstall}
           onLanguageChange={onLanguageChange}
@@ -611,6 +672,7 @@ export default function App() {
         onResolvePending={resolvePending}
         onSubtabChange={(sub) => setSourcesOpen(sub === "sources")}
         onStop={connection.stop}
+        onDisableKillSwitch={() => void system.killSwitch(false)}
         onElevate={system.elevate}
         savedGroups={drafts.configs.groups?.saved}
         groupEditor={groupEditor}
@@ -675,6 +737,13 @@ export default function App() {
             platform={platform}
             headline={header}
             showStatus={tab !== "network" || advancedOpen}
+            protection={status.protection}
+            active={status.active}
+            busy={busy}
+            onConnect={() => void connection.power()}
+            onVerifyKillSwitch={() => void system.verifyKillSwitch()}
+            onEnablePersistentKillSwitch={() => void system.killSwitch(true)}
+            onDisableKillSwitch={() => void system.killSwitch(false)}
             onAdd={adding.pick}
             adds={ENGINES.mihomo.adds}
             showAdvanced={appearance.developerMode}
@@ -738,6 +807,52 @@ export default function App() {
               update({ setup: true });
             }}
           />
+        )}
+        {quitOpen && (
+          <Modal
+            open
+            size="sm"
+            title={t("Kill Switch is active")}
+            description={t(
+              "If you quit with protection enabled, internet stays blocked until you open umiray again or turn off Kill Switch.",
+            )}
+            closeLabel={t("Cancel")}
+            onOpenChange={(open) => {
+              if (!open && !quitting) setQuitOpen(false);
+            }}
+            footer={
+              <div className="flex flex-wrap justify-end gap-2">
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  disabled={quitting}
+                  onClick={() => setQuitOpen(false)}
+                >
+                  {t("Cancel")}
+                </Button>
+                <Button
+                  size="sm"
+                  variant="soft"
+                  disabled={quitting}
+                  onClick={() => void confirmQuit(true)}
+                >
+                  {t("Turn off Kill Switch and quit")}
+                </Button>
+                <Button
+                  size="sm"
+                  variant="primary"
+                  loading={quitting}
+                  onClick={() => void confirmQuit(false)}
+                >
+                  {t("Quit with protection")}
+                </Button>
+              </div>
+            }
+          >
+            <p className="text-xs text-(--rk-fg-secondary)">
+              {t("Emergency recovery command: umiray --killswitch-off")}
+            </p>
+          </Modal>
         )}
         {(updates.open || updates.progress) && (
           <Modal

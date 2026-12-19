@@ -81,10 +81,6 @@ impl Elevation {
         None
     }
 
-    pub fn stop_external_qd(_own_binary: &Path, _own_pid: Option<u32>) -> Result<bool> {
-        Ok(false)
-    }
-
     pub fn refused(status: std::process::ExitStatus) -> Option<String> {
         (status.code() == Some(126)).then(|| "Запрос прав отклонён — TUN не поднят.".to_string())
     }
@@ -138,6 +134,14 @@ end run"#,
             .arg(stop_file)
             .arg(binary);
         command
+    }
+
+    pub fn acquire_native_qd(_session_id: &str, _own_binary: &Path) -> Result<(bool, bool)> {
+        Ok((false, false))
+    }
+
+    pub fn release_native_qd(_session_id: &str) -> Result<()> {
+        Ok(())
     }
 
     pub fn record_privileged(pid: u32) {

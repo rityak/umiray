@@ -118,14 +118,21 @@ impl Engine for Mihomo {
             .map_or_else(Mihomo::binary, |build| build.binary())
     }
 
-    fn kill_switch_allowed(&self) -> Option<crate::system::killswitch::Allowed> {
+    fn kill_switch_policy_kind(&self) -> Option<crate::system::killswitch::PolicyKind> {
         match self.state().capture {
-            Some(Capture::Tun { device }) => Some(crate::system::killswitch::Allowed {
+            Some(Capture::Tun { device }) => Some(crate::system::killswitch::PolicyKind::Mihomo {
                 core: self.binary().display().to_string(),
                 device,
                 mark: crate::system::killswitch::CORE_MARK,
             }),
             _ => None,
+        }
+    }
+
+    fn kill_switch_connect_policy_kind(&self) -> crate::system::killswitch::PolicyKind {
+        crate::system::killswitch::PolicyKind::Connecting {
+            core: self.binary().display().to_string(),
+            mark: crate::system::killswitch::CORE_MARK,
         }
     }
 

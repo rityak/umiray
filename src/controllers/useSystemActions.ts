@@ -1,11 +1,15 @@
 import { useCallback } from "react";
+import { useConfirm } from "rootik";
 import * as api from "../api";
+import { has } from "../features";
 import { t } from "../i18n";
 import { failure, type Message, notice } from "../shell/Banner";
 import type { Job } from "./useJob";
 
 type Deps = {
   os?: "windows" | "linux" | "macos";
+  status: api.Status;
+  settings: api.Settings;
   setStatus: (status: api.Status) => void;
   setSettings: (settings: api.Settings) => void;
   setJob: (job: Job | null) => void;
@@ -15,8 +19,19 @@ type Deps = {
 };
 
 /// ОС вокруг клиента как действие человека: автозапуск, постоянные права,
-/// kill switch, сброс, перезапуск с правами.
-export function useSystemActions({ os, setStatus, setSettings, setJob, report, afterReset }: Deps) {
+/// постоянный kill switch, сброс, перезапуск с правами.
+export function useSystemActions({
+  os,
+  status,
+  settings,
+  setStatus,
+  setSettings,
+  setJob,
+  report,
+  afterReset,
+}: Deps) {
+  const { confirm } = useConfirm();
+
   const autostart = useCallback(
     async (on: boolean) => {
       report(null);
@@ -30,14 +45,11 @@ export function useSystemActions({ os, setStatus, setSettings, setJob, report, a
   );
 
   /// «Всегда от администратора» — заведение или снятие задачи в планировщике (D-087).
-  /// Оба действия требуют прав, поэтому отказ приезжает `NeedsElevation` — у баннера
-  /// на него уже есть кнопка.
   const alwaysAdmin = useCallback(
     async (on: boolean) => {
       report(null);
       try {
         setStatus(await api.systemAlwaysAdminSet(on));
-        // Предлагать больше нечего: решение принято в любую сторону.
         setSettings(await api.settingsUpdate({ adminOffer: false }));
         if (os === "linux") {
           report(
@@ -64,23 +76,108 @@ export function useSystemActions({ os, setStatus, setSettings, setJob, report, a
     [os, report, setStatus, setSettings],
   );
 
-  /// Kill switch меняет и настройку, и брандмауэр, поэтому перечитываем оба: галка живёт
-  /// в настройках (намерение), а «в силе ли» приходит в статусе (D-073).
+  /// Постоянный Kill Switch (D-073, D-207): включение всегда объясняет последствия
+  /// и при необходимости предлагает переключиться в TUN перед установкой правил.
   const killSwitch = useCallback(
     async (on: boolean) => {
       report(null);
+      if (!on) {
+        try {
+          setStatus(await api.systemKillSwitchSet(false));
+          setSettings(await api.settingsGet());
+        } catch (e) {
+          report(failure(e));
+          await api.coreStatus().then(setStatus, () => undefined);
+          await api.settingsGet().then(setSettings, () => undefined);
+        }
+        return;
+      }
+
+      const targetEngine = status.active ?? settings.engine;
+      if (targetEngine === "qd" && !has("qdKillSwitch")) {
+        report({
+          tone: "error",
+          text: t(
+            "Kill Switch blocks traffic during switches between cores, but cannot stay active while QD runs on Windows (WinDivert).",
+          ),
+          details: [],
+        });
+        return;
+      }
+
+      const needsTun = targetEngine === "mihomo" && status.desiredMode !== "tun";
+      const isMac = os === "macos";
+      const ok = await confirm({
+        title: needsTun ? t("Kill Switch requires TUN mode") : t("Enable permanent Kill Switch?"),
+        description: needsTun
+          ? isMac
+            ? t(
+                "Switch to TUN mode and enable permanent Kill Switch. Internet stays blocked whenever VPN is disconnected and after exiting umiray until you turn Kill Switch off.",
+              )
+            : t(
+                "Switch to TUN mode and enable permanent Kill Switch. Internet stays blocked whenever VPN is disconnected, after exiting umiray, and after rebooting until you turn Kill Switch off.",
+              )
+          : isMac
+            ? t(
+                "Internet stays blocked whenever VPN is disconnected and after exiting umiray until you turn Kill Switch off.",
+              )
+            : t(
+                "Internet stays blocked whenever VPN is disconnected, after exiting umiray, and after rebooting until you turn Kill Switch off.",
+              ),
+        confirmLabel: needsTun ? t("Switch to TUN and enable") : t("Enable permanent Kill Switch"),
+        cancelLabel: t("Cancel"),
+      });
+      if (!ok) return;
+
       try {
-        setStatus(await api.systemKillSwitchSet(on));
+        if (needsTun) {
+          setStatus(await api.modeSet("tun"));
+        }
+        setStatus(await api.systemKillSwitchSet(true));
         setSettings(await api.settingsGet());
       } catch (e) {
         report(failure(e));
+        await api.coreStatus().then(setStatus, () => undefined);
+        await api.settingsGet().then(setSettings, () => undefined);
+      }
+    },
+    [
+      os,
+      status.active,
+      status.desiredMode,
+      settings.engine,
+      confirm,
+      report,
+      setStatus,
+      setSettings,
+    ],
+  );
+
+  const killSwitchOptions = useCallback(
+    async (allowLan: boolean, allowQdNodes: boolean) => {
+      report(null);
+      try {
+        setStatus(await api.systemKillSwitchOptionsSet(allowLan, allowQdNodes));
+        setSettings(await api.settingsGet());
+      } catch (e) {
+        report(failure(e));
+        await api.coreStatus().then(setStatus, () => undefined);
+        await api.settingsGet().then(setSettings, () => undefined);
       }
     },
     [report, setStatus, setSettings],
   );
 
-  /// Сброс останавливает ядра и стирает источники, поэтому после него перечитываем всё:
-  /// в окне не должно остаться ничего от прошлой жизни.
+  const verifyKillSwitch = useCallback(async () => {
+    report(null);
+    try {
+      setStatus(await api.systemKillSwitchVerify());
+    } catch (e) {
+      report(failure(e));
+    }
+  }, [report, setStatus]);
+
+  /// Сброс останавливает ядра и стирает источники, поэтому после него перечитываем всё.
   const reset = useCallback(async () => {
     setJob("reset");
     report(null);
@@ -105,7 +202,6 @@ export function useSystemActions({ os, setStatus, setSettings, setJob, report, a
     }
   }, [report]);
 
-  /// Настройки архивом (D-163). Закрыли окно сохранения — сказать нечего.
   const exportSettings = useCallback(async () => {
     report(null);
     try {
@@ -116,5 +212,14 @@ export function useSystemActions({ os, setStatus, setSettings, setJob, report, a
     }
   }, [report]);
 
-  return { autostart, alwaysAdmin, killSwitch, reset, elevate, exportSettings };
+  return {
+    autostart,
+    alwaysAdmin,
+    killSwitch,
+    killSwitchOptions,
+    verifyKillSwitch,
+    reset,
+    elevate,
+    exportSettings,
+  };
 }

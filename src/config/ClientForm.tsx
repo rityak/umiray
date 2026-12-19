@@ -54,6 +54,8 @@ export type ClientProps = {
   onAutostart: (on: boolean) => void;
   onAlwaysAdmin: (on: boolean) => void;
   onKillSwitch: (on: boolean) => void;
+  onKillSwitchOptions: (allowLan: boolean, allowQdNodes: boolean) => void;
+  onVerifyKillSwitch: () => void;
   onReset: () => void;
   /// Тумблер «qd»: включить — скачать, выключить — удалить бинарь (D-161).
   onQd: (on: boolean) => void;
@@ -209,6 +211,8 @@ export default function ClientForm({
   onAutostart,
   onAlwaysAdmin,
   onKillSwitch,
+  onKillSwitchOptions,
+  onVerifyKillSwitch,
   onReset,
   onQd,
   onSetup,
@@ -314,7 +318,6 @@ export default function ClientForm({
 
   const isLinux = os === "linux";
   const qdActive = status.active === "qd";
-  const qdSelected = status.qdPresent && settings.engine === "qd";
   const languageOptions = [
     { value: "auto", label: t("Automatic") },
     { value: "en", label: "English" },
@@ -489,32 +492,64 @@ export default function ClientForm({
           settings: [
             {
               id: "kill-switch",
-              label: "Kill-switch",
+              label: "Kill Switch",
               inline: true,
-              hint:
-                qdActive || qdSelected
-                  ? has("qdKillSwitch")
-                    ? settings.killSwitch
-                      ? status.killSwitch
-                        ? t("Active: all traffic outside the tunnel is blocked")
-                        : t("On but idle: works in TUN mode and QD while connected")
-                      : t("Blocks traffic outside the tunnel in TUN mode and QD")
-                    : t(
-                        "Kill Switch blocks traffic during switches between cores, but cannot stay active while QD runs on Windows (WinDivert).",
-                      )
-                  : settings.killSwitch
-                    ? status.killSwitch
-                      ? t("Active: all traffic outside the tunnel is blocked")
-                      : has("qdKillSwitch")
-                        ? t("On but idle: works in TUN mode and QD while connected")
-                        : t("On but idle: works only in TUN mode while connected")
-                    : t(
-                        "Blocks traffic that bypasses the tunnel. If the client crashes, internet stays blocked until restart",
-                      ),
-              // Галка показывает **намерение**, а подпись — в силе ли оно. Снимать галку
-              // из-за того, что режим не TUN, значило бы отменять выбор пользователя за него.
-              control: check("Kill-switch", settings.killSwitch, onKillSwitch),
+              hint: status.protection.needsPersistentAck
+                ? t(
+                    "Kill Switch now keeps internet blocked even after disconnecting, exiting, or rebooting. Confirm to enable permanent protection or turn it off.",
+                  )
+                : status.protection.state === "degraded"
+                  ? (status.protection.reason ?? t("OS rules could not be verified as active."))
+                  : status.protection.state === "protected"
+                    ? t("All traffic outside the active tunnel is blocked.")
+                    : status.protection.state === "blocked"
+                      ? t("Internet is blocked until you connect a VPN or turn off Kill Switch.")
+                      : t(
+                          "Blocks internet without an active VPN. Stays active after disconnecting and exiting.",
+                        ),
+              control: (
+                <span className="inline-flex items-center gap-2">
+                  {status.protection.state === "degraded" &&
+                    !status.protection.needsPersistentAck && (
+                      <Button size="xs" variant="soft" disabled={busy} onClick={onVerifyKillSwitch}>
+                        {t("Verify again")}
+                      </Button>
+                    )}
+                  {check("Kill Switch", settings.killSwitch, onKillSwitch, busy)}
+                </span>
+              ),
             },
+            {
+              id: "kill-switch-lan",
+              label: t("Local network access"),
+              inline: true,
+              hint: t("Allow LAN devices (except DNS ports 53 and 853) while Kill Switch is on."),
+              control: check(
+                t("Local network access"),
+                settings.killSwitchAllowLan,
+                (allowLan) => onKillSwitchOptions(allowLan, settings.killSwitchAllowQdNodes),
+                busy,
+              ),
+            },
+            ...(has("qdKillSwitch")
+              ? [
+                  {
+                    id: "kill-switch-qd-nodes",
+                    label: t("QD node access"),
+                    inline: true,
+                    hint: t(
+                      "While built-in QD is active, allows all TCP ports except 53 to verified QD node IPs, including other services sharing that IP.",
+                    ),
+                    control: check(
+                      t("QD node access"),
+                      settings.killSwitchAllowQdNodes,
+                      (allowQdNodes) =>
+                        onKillSwitchOptions(settings.killSwitchAllowLan, allowQdNodes),
+                      busy,
+                    ),
+                  },
+                ]
+              : []),
           ],
         },
       ],
