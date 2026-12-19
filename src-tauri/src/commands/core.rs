@@ -18,7 +18,7 @@ use crate::error::Result;
 pub fn core_status(app: tauri::AppHandle, state: State<AppState>) -> Status {
     let current = Status::gather(&state);
     // Значок догоняет здесь же: ядро может упасть само, и об этом никто больше не скажет.
-    Tray::refresh(&app, current.look());
+    Tray::refresh(&app, current.look(), current.protection_state());
     current
 }
 

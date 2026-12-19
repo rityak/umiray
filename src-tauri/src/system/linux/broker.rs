@@ -72,7 +72,7 @@ fn broker_slot() -> &'static Mutex<Option<BrokerHandle>> {
 }
 
 /// Разрешённые команды брокера (тот же фиксированный белый список, что у `Helper::serve`,
-/// без рекурсивного `broker`).
+/// без рекурсивного `broker` и без системных `qd-native watch`/`reclaim`).
 fn allowed_broker_args(args: &[String]) -> bool {
     match args.first().map(String::as_str) {
         Some("core") => args.len() >= 3,
@@ -80,11 +80,25 @@ fn allowed_broker_args(args: &[String]) -> bool {
         Some("qd-sweep") => args.len() == 2,
         Some("qd-stop-external") => args.len() == 1,
         Some("killswitch") => {
-            matches!(args.get(1).map(String::as_str), Some("apply") if args.len() == 4)
+            matches!(args.get(1).map(String::as_str), Some("apply" | "verify") if args.len() == 7)
                 || matches!(args.get(1).map(String::as_str), Some("release") if args.len() == 2)
+        }
+        Some("qd-native") => {
+            matches!(args.get(1).map(String::as_str), Some("acquire") if args.len() == 5)
+                || matches!(args.get(1).map(String::as_str), Some("release") if args.len() == 3)
         }
         _ => false,
     }
+}
+
+/// Готов ли брокер выполнять команды без диалога пароля прямо сейчас.
+pub fn is_ready() -> bool {
+    let slot = broker_slot().lock().unwrap();
+    let Some(handle) = slot.as_ref() else {
+        return false;
+    };
+    let (lock, _) = &*handle.phase;
+    matches!(*lock.lock().unwrap(), BrokerPhase::Ready) && process_alive(handle.broker_pid)
 }
 
 /// Закрытие keepalive велит брокеру остановить все дочерние процессы.
@@ -235,8 +249,8 @@ fn watch_broker(
     }
 }
 
-/// Выполнить короткую команду через единый брокер и дождаться результата.
-pub fn run(args: &[&str]) -> Result<()> {
+/// Выполнить короткую команду через единый брокер и вернуть её stdout.
+pub fn run_output(args: &[&str]) -> Result<String> {
     let started = ensure_started()?;
     let (lock, cv) = &*started.phase;
     let (guard, timed) = cv
@@ -261,9 +275,9 @@ pub fn run(args: &[&str]) -> Result<()> {
     }
     drop(guard);
 
+    let (out_read, out_write) = make_pipe()?;
     let (err_read, err_write) = make_pipe()?;
     let dev_null_in = open_dev_null()?;
-    let dev_null_out = open_dev_null()?;
 
     let mut stream = connect_broker(&started.socket_path)
         .map_err(|e| AppError::io(format!("Не удалось подключиться к брокеру прав: {e}")))?;
@@ -276,13 +290,22 @@ pub fn run(args: &[&str]) -> Result<()> {
         &req,
         [
             dev_null_in.as_raw_fd(),
-            dev_null_out.as_raw_fd(),
+            out_write.as_raw_fd(),
             err_write.as_raw_fd(),
         ],
     )?;
     drop(dev_null_in);
-    drop(dev_null_out);
+    drop(out_write);
     drop(err_write);
+
+    let (send_out, receive_out) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut buf = String::new();
+        // SAFETY: владеем уникальным `out_read`.
+        let mut file = unsafe { std::fs::File::from_raw_fd(out_read.into_raw_fd()) };
+        let _ = file.read_to_string(&mut buf);
+        let _ = send_out.send(buf);
+    });
 
     let (send, receive) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
@@ -298,6 +321,11 @@ pub fn run(args: &[&str]) -> Result<()> {
         .map_err(|e| AppError::io(e.to_string()))?;
     let code = read_exit_code(&mut stream)
         .ok_or_else(|| AppError::io("Брокер не подтвердил выполнение команды"))?;
+    let stdout = receive_out
+        .recv_timeout(Duration::from_millis(500))
+        .unwrap_or_default()
+        .trim()
+        .to_string();
     let said = receive
         .recv_timeout(Duration::from_millis(500))
         .unwrap_or_default()
@@ -305,7 +333,7 @@ pub fn run(args: &[&str]) -> Result<()> {
         .to_string();
 
     if code == 0 {
-        return Ok(());
+        return Ok(stdout);
     }
     if matches!(code, 126 | 127) {
         return Err(AppError::io(format!("Система не дала прав: {said}")));
@@ -424,6 +452,7 @@ pub fn run_broker(socket_str: &str, uid: u32) -> std::result::Result<(), String>
         .map_err(|e| format!("nonblocking сокета брокера: {e}"))?;
 
     let stop = Arc::new(AtomicBool::new(false));
+    let active_native_qd: Arc<Mutex<Option<(String, u32)>>> = Arc::new(Mutex::new(None));
     let mut handlers: Vec<std::thread::JoinHandle<()>> = Vec::new();
     install_broker_signal_handlers(Arc::clone(&stop));
 
@@ -466,8 +495,9 @@ pub fn run_broker(socket_str: &str, uid: u32) -> std::result::Result<(), String>
                     continue;
                 }
                 let stop_ref = Arc::clone(&stop);
+                let native_ref = Arc::clone(&active_native_qd);
                 handlers.push(std::thread::spawn(move || {
-                    handle_client(stream, uid, stop_ref);
+                    handle_client(stream, uid, stop_ref, native_ref);
                 }));
             }
             Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
@@ -489,10 +519,20 @@ pub fn run_broker(socket_str: &str, uid: u32) -> std::result::Result<(), String>
     while handlers.iter().any(|h| !h.is_finished()) && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(25));
     }
+    // Если GUI умер (EOF/SIGKILL), не успев выполнить штатный qd-native release,
+    // брокер восстанавливает нативный QD после завершения всех встроенных ядер (D-207).
+    if let Some((session_id, owner_uid)) = active_native_qd.lock().unwrap().take() {
+        let _ = crate::system::helper::reclaim_native_qd(&session_id, &owner_uid.to_string());
+    }
     Ok(())
 }
 
-fn handle_client(mut stream: UnixStream, uid: u32, stop: Arc<AtomicBool>) {
+fn handle_client(
+    mut stream: UnixStream,
+    uid: u32,
+    stop: Arc<AtomicBool>,
+    active_native_qd: Arc<Mutex<Option<(String, u32)>>>,
+) {
     let Ok((req, fds)) = recv_request(&stream) else {
         return;
     };
@@ -580,6 +620,20 @@ fn handle_client(mut stream: UnixStream, uid: u32, stop: Arc<AtomicBool>) {
     };
 
     let _ = stream.set_nonblocking(false);
+    if exit_code == 0 {
+        match req.args.as_slice() {
+            [cmd, action, _, _, session_id] if cmd == "qd-native" && action == "acquire" => {
+                *active_native_qd.lock().unwrap() = Some((session_id.clone(), uid));
+            }
+            [cmd, action, session_id] if cmd == "qd-native" && action == "release" => {
+                let mut slot = active_native_qd.lock().unwrap();
+                if slot.as_ref().is_some_and(|(id, _)| id == session_id) {
+                    *slot = None;
+                }
+            }
+            _ => {}
+        }
+    }
     let _ = write_exit_code(&mut stream, exit_code);
 }
 
@@ -934,8 +988,52 @@ mod tests {
         assert!(allowed_broker_args(&[
             "killswitch".into(),
             "apply".into(),
+            "mihomo".into(),
             "Meta".into(),
             "6666".into(),
+            "1".into(),
+            "0".into(),
+        ]));
+        assert!(allowed_broker_args(&[
+            "killswitch".into(),
+            "verify".into(),
+            "blocked".into(),
+            "-".into(),
+            "0".into(),
+            "1".into(),
+            "0".into(),
+        ]));
+        assert!(!allowed_broker_args(&[
+            "killswitch".into(),
+            "apply".into(),
+            "Meta".into(),
+            "6666".into(),
+        ]));
+        assert!(allowed_broker_args(&[
+            "qd-native".into(),
+            "acquire".into(),
+            "123".into(),
+            "456".into(),
+            "sess-1".into(),
+        ]));
+        assert!(allowed_broker_args(&[
+            "qd-native".into(),
+            "release".into(),
+            "sess-1".into(),
+        ]));
+        assert!(!allowed_broker_args(&[
+            "qd-native".into(),
+            "watch".into(),
+            "123".into(),
+            "456".into(),
+            "sess-1".into(),
+            "1000".into(),
+        ]));
+        assert!(!allowed_broker_args(&[
+            "qd-native".into(),
+            "reclaim".into(),
+            "sess-1".into(),
+            "1000".into(),
         ]));
         assert!(allowed_broker_args(&["qd-stop-external".into()]));
         assert!(!allowed_broker_args(&[

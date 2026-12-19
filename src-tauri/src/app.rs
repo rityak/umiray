@@ -24,6 +24,7 @@ pub mod measure;
 pub mod migrate;
 pub mod mihomo;
 pub mod mode;
+pub mod native_qd;
 pub mod node_check;
 pub mod notice;
 pub mod presets;

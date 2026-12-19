@@ -71,8 +71,8 @@ const TICKS: &[Tick] = &[
     },
     Tick {
         id: "firewall",
-        label: "исполняет ли кто-то запрет",
-        every: Duration::from_secs(300),
+        label: "проверка правил Kill Switch",
+        every: Duration::from_secs(if cfg!(target_os = "linux") { 15 } else { 45 }),
         run: firewall,
     },
     Tick {
@@ -162,34 +162,9 @@ fn routes(state: &AppState, _first: bool) -> Job<'_> {
     })
 }
 
-/// Правда ли запрет выхода мимо туннеля кто-то исполняет (B-012, D-115).
-///
-/// Защита включает брандмауэр сама, но выключить его после этого может кто угодно —
-/// человек, политика, другая программа, — и запрет останется лежать настройкой, которую
-/// никто не применяет. Снаружи это выглядит как работающая защита, и в этом вся беда.
-/// Спрашиваем только пока запрет стоит: нет запрета — нечего и исполнять.
+/// Живая проверка фактического состояния правил Kill Switch в ОС (B-012, D-115, D-207).
 fn firewall(state: &AppState, _first: bool) -> Job<'_> {
-    Box::pin(async move {
-        if state.settings.get().kill_switch_backup.is_none() {
-            state.notices.set(crate::app::notice::FIREWALL, None);
-            return Ok(());
-        }
-        let off: Vec<String> = crate::system::killswitch::Firewall::profiles()?
-            .into_iter()
-            .filter(|profile| !profile.enabled.eq_ignore_ascii_case("true"))
-            .map(|profile| profile.name)
-            .collect();
-        state.notices.set(
-            crate::app::notice::FIREWALL,
-            (!off.is_empty()).then(|| {
-                crate::app::notice::Notice::about(format!(
-                    "Запрет выхода мимо туннеля стоит, но исполнять его некому: брандмауэр выключен ({}).",
-                    off.join(", ")
-                ))
-            }),
-        );
-        Ok(())
-    })
+    Box::pin(async move { state.kill_switch.periodic_verify(state).await })
 }
 
 fn lists(state: &AppState, _first: bool) -> Job<'_> {

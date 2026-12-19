@@ -203,6 +203,9 @@ fn main() {
             commands::nodes::nodes_reset,
             commands::system::system_relaunch_elevated,
             commands::system::system_kill_switch_set,
+            commands::system::system_kill_switch_options_set,
+            commands::system::system_kill_switch_verify,
+            commands::system::system_quit,
             commands::system::system_autostart_set,
             commands::system::system_always_admin_set,
             commands::system::system_reset,
@@ -240,9 +243,10 @@ fn main() {
             if let tauri::RunEvent::Exit = event {
                 system::webview::Webview::mark_ready();
                 let state = app.state::<AppState>();
-                // Выход приходит на главный поток, а фаза остановки асинхронна (D-101):
-                // ждём её здесь, иначе процесс уйдёт раньше, чем ядро погашено.
-                let _ = tauri::async_runtime::block_on(state.connection.stop(app, &state));
+                // Выход приходит на главный поток, а остановка и возврат нативного QD асинхронны.
+                let _ = tauri::async_runtime::block_on(
+                    state.connection.shutdown_for_exit(app, &state, false),
+                );
             }
         });
 }

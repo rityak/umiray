@@ -11,10 +11,13 @@ use std::sync::Mutex;
 use tauri::image::Image;
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Manager, Runtime};
+use tauri::{AppHandle, Emitter, Manager, Runtime};
+
+use crate::system::killswitch::ProtectionState;
 
 const TRAY_ID: &str = "main";
 const POWER: &str = "power";
+const DISABLE_KS: &str = "disable_ks";
 const SHOW: &str = "show";
 const QUIT: &str = "quit";
 
@@ -37,7 +40,7 @@ impl Look {
     ///
     /// Имена те же, что в шапке (D-066): значок и переключатель говорят об одном, и звать
     /// один и тот же режим в двух местах по-разному нельзя.
-    fn tooltip(self) -> String {
+    fn tooltip(self, protection: ProtectionState) -> String {
         let state = match self {
             Look::Off => "отключено",
             Look::Local => "Proxy",
@@ -45,7 +48,18 @@ impl Look {
             Look::System => "System: системный прокси включён",
             Look::Divert => "по приложениям",
         };
-        format!("{} — {state}", crate::paths::APP_NAME)
+        let suffix = match protection {
+            ProtectionState::Blocked | ProtectionState::Applying => {
+                " · Kill Switch блокирует интернет"
+            }
+            ProtectionState::Connecting
+            | ProtectionState::Switching
+            | ProtectionState::Recovering => " · интернет заблокирован",
+            ProtectionState::Protected => " · Kill Switch активен",
+            ProtectionState::Degraded => " · защита Kill Switch не подтверждена",
+            ProtectionState::Disabled | ProtectionState::Unsupported => "",
+        };
+        format!("{} — {state}{suffix}", crate::paths::APP_NAME)
     }
 
     /// Значки различаются только цветом луча — форма одна, иначе в трее они читались бы
@@ -68,7 +82,7 @@ impl Look {
 
 /// Последнее показанное состояние. Статус опрашивается раз в 1.5 с, и перерисовывать
 /// значок на каждый такт незачем — меняем, только когда действительно изменилось.
-static SHOWN: Mutex<Option<(Look, bool)>> = Mutex::new(None);
+static SHOWN: Mutex<Option<(Look, ProtectionState, bool)>> = Mutex::new(None);
 
 fn light_taskbar() -> bool {
     crate::system::taskbar::Taskbar::is_light()
@@ -78,7 +92,11 @@ fn light_taskbar() -> bool {
 /// пункт питания один на оба направления (D-060, как и кнопка в шапке), и его подпись —
 /// это состояние. Пересборка трёх пунктов раз в несколько минут дешевле, чем хранить
 /// ссылку на пункт в ещё одном глобальном месте.
-fn menu<R: Runtime>(app: &AppHandle<R>, running: bool) -> tauri::Result<Menu<R>> {
+fn menu<R: Runtime>(
+    app: &AppHandle<R>,
+    running: bool,
+    protection: ProtectionState,
+) -> tauri::Result<Menu<R>> {
     let power = MenuItem::with_id(
         app,
         POWER,
@@ -92,7 +110,16 @@ fn menu<R: Runtime>(app: &AppHandle<R>, running: bool) -> tauri::Result<Menu<R>>
     )?;
     let show = MenuItem::with_id(app, SHOW, "Показать окно", true, None::<&str>)?;
     let quit = MenuItem::with_id(app, QUIT, "Выход", true, None::<&str>)?;
-    Menu::with_items(app, &[&power, &show, &quit])
+    if !matches!(
+        protection,
+        ProtectionState::Disabled | ProtectionState::Unsupported
+    ) {
+        let disable_ks =
+            MenuItem::with_id(app, DISABLE_KS, "Выключить Kill Switch", true, None::<&str>)?;
+        Menu::with_items(app, &[&power, &disable_ks, &show, &quit])
+    } else {
+        Menu::with_items(app, &[&power, &show, &quit])
+    }
 }
 
 pub struct Tray;
@@ -102,10 +129,14 @@ impl Tray {
     /// `connect`, и знать про `connect` в ответ он не должен (иначе модули ссылаются друг
     /// на друга по кругу). Указатель на функцию, а не абстракция: реализация
     /// ровно одна, и живёт она там, где собирается приложение.
-    pub fn build<R: Runtime>(app: &AppHandle<R>, power: fn(&AppHandle<R>)) -> tauri::Result<()> {
+    pub fn build<R: Runtime>(
+        app: &AppHandle<R>,
+        power: fn(&AppHandle<R>),
+        disable_kill_switch: fn(&AppHandle<R>),
+    ) -> tauri::Result<()> {
         let mut tray = TrayIconBuilder::with_id(TRAY_ID)
-            .tooltip(Look::Off.tooltip())
-            .menu(&menu(app, false)?)
+            .tooltip(Look::Off.tooltip(ProtectionState::Disabled))
+            .menu(&menu(app, false, ProtectionState::Disabled)?)
             // Левая кнопка показывает окно, меню — по правой. Иначе основное действие
             // («покажи окно») требовало бы двух нажатий вместо одного.
             .show_menu_on_left_click(false)
@@ -113,10 +144,19 @@ impl Tray {
                 // Питание доступно, не открывая окна: закрытый крестиком клиент живёт
                 // в трее (D-046), и включать VPN из него — то же основное действие.
                 POWER => power(app),
+                DISABLE_KS => disable_kill_switch(app),
                 SHOW => Tray::show(app),
-                // Выход именно здесь: `RunEvent::Exit` по-прежнему гасит ядро, иначе
-                // осиротевший mihomo держал бы порт (GOTCHAS).
-                QUIT => app.exit(0),
+                QUIT => {
+                    if app
+                        .try_state::<crate::app::state::AppState>()
+                        .is_some_and(|s| s.kill_switch.blocks_after_exit(&s))
+                    {
+                        Tray::show(app);
+                        let _ = app.emit("umiray://confirm-quit", ());
+                    } else {
+                        app.exit(0);
+                    }
+                }
                 _ => {}
             })
             .on_tray_icon_event(|tray, event| {
@@ -140,7 +180,7 @@ impl Tray {
         );
 
         tray.build(app)?;
-        *SHOWN.lock().unwrap() = Some((Look::Off, light));
+        *SHOWN.lock().unwrap() = Some((Look::Off, ProtectionState::Disabled, light));
         Ok(())
     }
 
@@ -168,16 +208,16 @@ impl Tray {
     ///
     /// Ошибки глотаем: значок в трее — это индикация, и её пропажа не повод завалить
     /// запуск или остановку ядра.
-    pub fn refresh<R: Runtime>(app: &AppHandle<R>, look: Look) {
+    pub fn refresh<R: Runtime>(app: &AppHandle<R>, look: Look, protection: ProtectionState) {
         let handle = app.clone();
         let light = light_taskbar();
-        let _ = app.run_on_main_thread(move || apply(&handle, look, light));
+        let _ = app.run_on_main_thread(move || apply(&handle, look, protection, light));
     }
 }
 
-fn apply<R: Runtime>(app: &AppHandle<R>, look: Look, light: bool) {
+fn apply<R: Runtime>(app: &AppHandle<R>, look: Look, protection: ProtectionState, light: bool) {
     let mut shown = SHOWN.lock().unwrap();
-    if *shown == Some((look, light)) {
+    if *shown == Some((look, protection, light)) {
         return;
     }
     let Some(tray) = app.tray_by_id(TRAY_ID) else {
@@ -186,13 +226,11 @@ fn apply<R: Runtime>(app: &AppHandle<R>, look: Look, light: bool) {
     if let Ok(icon) = Image::from_bytes(look.png(light)) {
         crate::system::taskbar::Taskbar::set_tray_icon(&tray, icon, look == Look::Off);
     }
-    let _ = tray.set_tooltip(Some(look.tooltip()));
-    // Подпись питания — часть состояния: «Подключить» при работающем ядре врала бы
-    // ровно там, где окна на экране может не быть вовсе.
-    if let Ok(next) = menu(app, look != Look::Off) {
+    let _ = tray.set_tooltip(Some(look.tooltip(protection)));
+    if let Ok(next) = menu(app, look != Look::Off, protection) {
         let _ = tray.set_menu(Some(next));
     }
-    *shown = Some((look, light));
+    *shown = Some((look, protection, light));
 }
 
 #[cfg(test)]

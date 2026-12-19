@@ -31,6 +31,19 @@ const BASE_STATUS: api.Status = {
   foreignProxy: null,
   autostart: false,
   killSwitch: false,
+  protection: {
+    enabled: false,
+    state: "disabled",
+    engine: null,
+    verified: false,
+    rebootPersistent: false,
+    needsPersistentAck: false,
+    generation: 0,
+    reason: null,
+    allowLan: true,
+    allowQdNodes: true,
+  },
+  nativeQdPaused: false,
   started: 1_700_000_000,
 };
 
@@ -329,8 +342,9 @@ test("unsupported DirectoryRow renders non-fixed status slot and hides address t
   expect(host.innerHTML).not.toContain("198.51.100.9");
 });
 
-test("Connection shows Unlock action when Kill Switch holds internet blocked without an active engine", async () => {
+test("Connection shows Turn off Kill Switch action when Kill Switch holds internet blocked without an active engine", async () => {
   const onStop = vi.fn();
+  const onDisableKillSwitch = vi.fn();
 
   await act(async () => {
     root.render(
@@ -338,7 +352,17 @@ test("Connection shows Unlock action when Kill Switch holds internet blocked wit
         <Connection
           os="linux"
           engine="mihomo"
-          status={{ ...BASE_STATUS, active: null, killSwitch: true }}
+          status={{
+            ...BASE_STATUS,
+            active: null,
+            killSwitch: true,
+            protection: {
+              ...BASE_STATUS.protection,
+              enabled: true,
+              state: "blocked",
+              verified: true,
+            },
+          }}
           qdStatus={null}
           mode="tun"
           busy={false}
@@ -352,6 +376,7 @@ test("Connection shows Unlock action when Kill Switch holds internet blocked wit
           onSelectMihomo={async () => false}
           onReloadQd={() => {}}
           onStop={onStop}
+          onDisableKillSwitch={onDisableKillSwitch}
           onElevate={() => {}}
           groupEditor={false}
           onEditGroup={() => {}}
@@ -375,9 +400,10 @@ test("Connection shows Unlock action when Kill Switch holds internet blocked wit
 
   expect(host.textContent).toContain("Kill Switch is blocking internet");
   const unlock = [...host.querySelectorAll("button")].find(
-    (b) => b.textContent?.trim() === "Unlock",
+    (b) => b.textContent?.trim() === "Turn off Kill Switch",
   );
   expect(unlock).toBeDefined();
   act(() => unlock?.click());
-  expect(onStop).toHaveBeenCalledTimes(1);
+  expect(onDisableKillSwitch).toHaveBeenCalledTimes(1);
+  expect(onStop).not.toHaveBeenCalled();
 });

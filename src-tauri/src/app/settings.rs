@@ -158,13 +158,20 @@ pub struct Settings {
     /// это не предложение, а требование.
     #[serde(default = "enabled")]
     pub admin_offer: bool,
-    /// Запирать ли выход мимо туннеля, пока работает TUN (D-073). Выключено по умолчанию:
-    /// правило переживает падение клиента, и отнимать сеть у того, кто этого не просил,
-    /// нельзя.
+    /// Запирать ли выход в интернет без активного VPN (D-073, D-207). Выключено по умолчанию:
+    /// постоянная блокировка переживает отключение ядра, выход и перезагрузку.
     #[serde(default)]
     pub kill_switch: bool,
-    /// Что стояло в брандмауэре до нас. Служебная память, как и `proxy_backup`: её наличие
-    /// и означает «запрет наш», в том числе после падения.
+    /// Разрешать ли локальную сеть при включённом Kill Switch (D-207). Включено по умолчанию.
+    #[serde(default = "enabled")]
+    pub kill_switch_allow_lan: bool,
+    /// Разрешать ли прямой TCP (кроме порта 53) к подтверждённым IP нод при активном QD (D-207).
+    #[serde(default = "enabled")]
+    pub kill_switch_allow_qd_nodes: bool,
+    /// Подтвердил ли пользователь переход к постоянной блокировке Kill Switch (D-207).
+    #[serde(default)]
+    pub kill_switch_persistent_ack: bool,
+    /// Что стояло в брандмауэре до нас. Служебная память — НЕ признак активной защиты (D-207).
     #[serde(default)]
     pub kill_switch_backup: Option<crate::system::killswitch::Backup>,
     #[serde(default)]
@@ -283,6 +290,9 @@ impl Default for Settings {
             system_proxy: false,
             proxy_backup: None,
             kill_switch: false,
+            kill_switch_allow_lan: true,
+            kill_switch_allow_qd_nodes: true,
+            kill_switch_persistent_ack: false,
             kill_switch_backup: None,
             auto_connect: false,
             launch: Launch::default(),
@@ -408,6 +418,9 @@ mod tests {
             system_proxy: true,
             proxy_backup: None,
             kill_switch: false,
+            kill_switch_allow_lan: true,
+            kill_switch_allow_qd_nodes: false,
+            kill_switch_persistent_ack: true,
             kill_switch_backup: None,
             auto_connect: true,
             launch: Launch::Tray,
@@ -452,6 +465,9 @@ mod tests {
             !settings.setup,
             "мастер не пройден; откроется он, только если нет источников (D-162)"
         );
+        assert!(settings.kill_switch_allow_lan);
+        assert!(settings.kill_switch_allow_qd_nodes);
+        assert!(!settings.kill_switch_persistent_ack);
     }
 
     /// Файл прошлой сборки помнит режим и пресет DNS. Они уехали в конфиг ядра (D-052),

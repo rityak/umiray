@@ -65,6 +65,7 @@ type Props = {
   onResolvePending?: (action: "keep" | "replace" | "retry") => Promise<void>;
   onSubtabChange?: (subtab: SubTab) => void;
   onStop?: () => void;
+  onDisableKillSwitch?: () => void;
   onElevate: () => void;
   savedGroups?: string;
   groupEditor: boolean;
@@ -124,6 +125,7 @@ export default function Connection({
   onResolvePending,
   onSubtabChange,
   onStop,
+  onDisableKillSwitch,
   onElevate,
   savedGroups,
   groupEditor,
@@ -503,12 +505,17 @@ export default function Connection({
 
   const heroDescription = (() => {
     const killSwitchHeldNote =
-      status.active === null && status.killSwitch ? (
+      status.active === null &&
+      (status.killSwitch ||
+        status.protection.state === "blocked" ||
+        status.protection.state === "applying") ? (
         <span className="inline-flex flex-wrap items-center gap-2">
-          <span className="text-(--rk-warning)">{t("Kill Switch is blocking internet")}</span>
-          <Button size="xs" variant="soft" disabled={appBusy} onClick={onStop ?? onPower}>
-            {t("Unlock")}
-          </Button>
+          <span className="text-(--rk-danger)">{t("Kill Switch is blocking internet")}</span>
+          {onDisableKillSwitch && (
+            <Button size="xs" variant="soft" disabled={appBusy} onClick={onDisableKillSwitch}>
+              {t("Turn off Kill Switch")}
+            </Button>
+          )}
         </span>
       ) : null;
     if (qdMode) {

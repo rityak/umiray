@@ -1,28 +1,96 @@
-//! Kill switch как обвязка клиента (D-073, D-155): запереть выход мимо туннеля, запомнив,
-//! что стояло в брандмауэре до нас, и вернуть как было.
+//! Независимый контроллер постоянного Kill Switch (D-073, D-155, D-207).
 //!
-//! Правила брандмауэра пишет `system/killswitch.rs`; здесь — когда запирать и память
-//! о прежнем. Память лежит в настройках: её наличие и означает «запрет наш», в том числе
-//! после падения клиента.
+//! В новой модели (D-207) включённый Kill Switch блокирует выход в интернет постоянно —
+//! без ядра, при ручном отключении VPN, при аварии, смене ядер, полном выходе из приложения
+//! и после перезагрузки (на Linux через `systemd` + `nftables`). Единственное штатное
+//! действие, возвращающее свободный интернет, — явное выключение Kill Switch.
+//!
+//! Состояние защиты (`ProtectionStatus`) живёт в единственном владельце и никогда не
+//! выводится из наличия `kill_switch_backup` в базе: подтверждением служит живая проверка
+//! правил ОС (`Firewall::verify`).
 
+use std::sync::Mutex;
+
+use serde::Serialize;
 use tauri::AppHandle;
 
 use crate::app::engine::Engine;
-use crate::app::settings::Patch;
+use crate::app::mode::Choice;
+use crate::app::notice::{Notice, FIREWALL};
 use crate::app::state::AppState;
 use crate::app::status::Status;
 use crate::core::EngineId;
-use crate::error::Result;
+use crate::error::{AppError, Result};
 use crate::paths::Paths;
-use crate::system::killswitch::{Allowed, Backup, Firewall, CORE_MARK, QD_DEVICE, QD_MARK};
+use crate::system::features::{Feature, Features};
+use crate::system::killswitch::{
+    Backup, Firewall, Policy, PolicyKind, ProtectionState, CORE_MARK, QD_MARK,
+};
 
 const GUIDE: &str = include_str!("../../../KILLSWITCH.txt");
 
-pub struct KillSwitch;
+/// Снимок фактического состояния защиты для окна, шапки и трея (D-207).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProtectionStatus {
+    pub enabled: bool,
+    pub state: ProtectionState,
+    pub engine: Option<EngineId>,
+    pub verified: bool,
+    pub reboot_persistent: bool,
+    pub needs_persistent_ack: bool,
+    pub generation: u64,
+    pub reason: Option<String>,
+    pub allow_lan: bool,
+    pub allow_qd_nodes: bool,
+}
+
+impl Default for ProtectionStatus {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            state: ProtectionState::Disabled,
+            engine: None,
+            verified: false,
+            reboot_persistent: false,
+            needs_persistent_ack: false,
+            generation: 0,
+            reason: None,
+            allow_lan: true,
+            allow_qd_nodes: true,
+        }
+    }
+}
+
+impl ProtectionStatus {
+    /// Действительно ли прямо сейчас подтверждена блокирующая или защитная политика ОС.
+    pub fn is_enforcing(&self) -> bool {
+        self.verified
+            && matches!(
+                self.state,
+                ProtectionState::Blocked
+                    | ProtectionState::Connecting
+                    | ProtectionState::Protected
+                    | ProtectionState::Switching
+                    | ProtectionState::Recovering
+            )
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+struct Inner {
+    status: ProtectionStatus,
+    expected: Option<Policy>,
+}
+
+/// Единый владелец жизненного цикла Kill Switch.
+#[derive(Default)]
+pub struct KillSwitch {
+    inner: Mutex<Inner>,
+}
 
 impl KillSwitch {
-    /// Положить аварийную инструкцию `KILLSWITCH.txt` в корень каталога клиента
-    /// (`%LOCALAPPDATA%\umiray`, `~/.local/share/umiray`, `~/Library/Application Support/umiray`).
+    /// Положить аварийную инструкцию `KILLSWITCH.txt` в корень каталога клиента.
     /// Пишется только если файла нет или его текст обновился.
     pub fn write_guide() -> std::io::Result<()> {
         Paths::ensure_root()?;
@@ -32,105 +100,431 @@ impl KillSwitch {
         }
         std::fs::write(path, GUIDE)
     }
-    /// Привести запрет к ядру, которое сейчас держит трафик (D-073). Зовётся, когда ядро
-    /// поднялось, и тумблером.
-    ///
-    /// Только в TUN: в local и system ядро — обычный прокси, мимо которого приложение вправе
-    /// ходить. Поэтому запрет, оставшийся от TUN после смены режима, снимается: перезапуск
-    /// его не трогает, и без этого в Proxy всё мимо прокси стояло без сети (B-042). Выпускаем
-    /// бинарь того ядра, что держит адаптер, и через тот адаптер, что оно подняло; сменился
-    /// адаптер — меняем разрешения, не открывая машину.
-    ///
-    /// Молчаливый отказ намеренный: не встало правило — VPN всё равно работает, просто без
-    /// подстраховки, и ронять из-за этого подключение хуже. Что защиты нет, видно в статусе.
-    pub fn follow(&self, state: &AppState, engine: &dyn Engine) -> Result<()> {
-        let tun = engine.kill_switch_allowed();
+
+    /// Актуальное состояние защиты для `Status`, шапки и трея.
+    pub fn status(&self, state: &AppState) -> ProtectionStatus {
         let settings = state.settings.get();
-        let held = settings.kill_switch_backup;
-        match step(tun.as_ref(), settings.kill_switch, held.as_ref()) {
-            Step::Keep => Ok(()),
-            Step::Release => self.release(state),
-            Step::Engage(allowed) => {
-                let backup = Backup {
-                    profiles: Firewall::profiles()?,
-                    allowed: Some(allowed.clone()),
-                };
-                // Сначала сохраняем исходное состояние, затем меняем машину: падение между
-                // ними оставит данные, по которым следующий запуск всё вернёт.
-                remember(state, Some(backup.clone()))?;
-                if let Err(why) = Firewall::apply(&allowed) {
-                    let _ = Firewall::release(&backup);
-                    let _ = remember(state, None);
-                    return Err(why);
-                }
-                Ok(())
-            }
-            Step::Renew(allowed) => {
-                // Снимок прежний: в нём то, что стояло до нас, а не наш же запрет (D-134).
-                Firewall::renew(&allowed)?;
-                remember(
-                    state,
-                    held.map(|backup| Backup {
-                        allowed: Some(allowed),
-                        ..backup
-                    }),
-                )
-            }
+        let mut status = self.inner.lock().unwrap().status.clone();
+        status.enabled = settings.kill_switch;
+        status.allow_lan = settings.kill_switch_allow_lan;
+        status.allow_qd_nodes = settings.kill_switch_allow_qd_nodes;
+        status.needs_persistent_ack = settings.kill_switch && !settings.kill_switch_persistent_ack;
+        if !Features::has(Feature::KillSwitch) {
+            status.state = ProtectionState::Unsupported;
+            status.verified = false;
+            status.reboot_persistent = false;
         }
+        status
     }
 
-    /// Поставить или атомарно переключить переходный замок kill switch до остановки прежнего
-    /// ядра: открыт только выход целевого ядра (и локальные сети), всё остальное заперто.
-    pub fn hold_transition(
-        &self,
-        state: &AppState,
-        target: EngineId,
-        mihomo_device: Option<&str>,
-    ) -> Result<()> {
+    /// Должен ли выход из приложения предупреждать о сохраняющейся блокировке интернета.
+    pub fn blocks_after_exit(&self, state: &AppState) -> bool {
         let settings = state.settings.get();
-        if !settings.kill_switch {
+        settings.kill_switch
+            && settings.kill_switch_persistent_ack
+            && Features::has(Feature::KillSwitch)
+    }
+
+    /// Проверить совместимость цели (`engine` и текущего режима) с постоянным Kill Switch.
+    pub fn check_compatibility(state: &AppState, engine: EngineId) -> Result<()> {
+        if !Features::has(Feature::KillSwitch) {
+            return Err(AppError::invalid(
+                "Kill Switch не поддерживается на этой платформе",
+            ));
+        }
+        match engine {
+            EngineId::Mihomo => {
+                if Choice::get(state) != Choice::Tun {
+                    return Err(AppError::invalid(
+                        "Kill Switch требует режим TUN. Переключитесь в TUN или выключите Kill Switch.",
+                    ));
+                }
+            }
+            EngineId::Qd => {
+                #[cfg(not(target_os = "linux"))]
+                return Err(AppError::invalid(
+                    "Постоянный Kill Switch для QD на этой платформе пока недоступен до реализации WFP.",
+                ));
+                #[cfg(target_os = "linux")]
+                if !Features::has(Feature::QdKillSwitch) {
+                    return Err(AppError::invalid(
+                        "Постоянный Kill Switch для QD недоступен на этой системе.",
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Подготовка перед запуском ядра (`Phase::Start`, `When::Before`):
+    /// ставит минимальную политику `Connecting` и проверяет её в ОС до спавна процесса.
+    pub fn prepare_connect(&self, state: &AppState, engine: EngineId) -> Result<()> {
+        let settings = state.settings.get();
+        if !settings.kill_switch || !settings.kill_switch_persistent_ack {
             return Ok(());
         }
-        let allowed = match target {
-            EngineId::Mihomo => Allowed {
-                core: state.mihomo.binary().display().to_string(),
-                device: mihomo_device.unwrap_or_default().to_string(),
-                mark: CORE_MARK,
-            },
-            EngineId::Qd => Allowed {
-                core: state.qd.binary().display().to_string(),
-                device: QD_DEVICE.unwrap_or_default().to_string(),
-                mark: QD_MARK,
-            },
+        Self::check_compatibility(state, engine)?;
+        let policy = Policy {
+            kind: state.engine(engine).kill_switch_connect_policy_kind(),
+            allow_lan: settings.kill_switch_allow_lan,
+            allow_qd_nodes: settings.kill_switch_allow_qd_nodes,
         };
-        if let Some(held) = settings.kill_switch_backup {
-            Firewall::renew(&allowed)?;
-            return remember(
-                state,
-                Some(Backup {
-                    allowed: Some(allowed),
-                    ..held
-                }),
-            );
-        }
-        let backup = Backup {
-            profiles: Firewall::profiles()?,
-            allowed: Some(allowed.clone()),
-        };
-        remember(state, Some(backup.clone()))?;
-        if let Err(why) = Firewall::apply(&allowed) {
-            let _ = Firewall::release(&backup);
-            let _ = remember(state, None);
+        let generation =
+            self.begin_transition(ProtectionState::Connecting, Some(engine), &settings);
+        if let Err(why) = self.apply_and_verify(
+            state,
+            &policy,
+            ProtectionState::Connecting,
+            Some(engine),
+            generation,
+        ) {
+            // При неудаче не позволяем ядру стартовать; стараемся оставить систему в Blocked.
+            let _ = self.enter_blocked_inner(state, Some(why.to_string()));
             return Err(why);
         }
         Ok(())
     }
 
-    /// Снять запрет и вернуть умолчание брандмауэра. Как и у прокси, зовётся при остановке,
-    /// при выходе и **при старте** — последнее возвращает машине сеть после падения клиента.
-    pub fn release(&self, state: &AppState) -> Result<()> {
-        // Снимка нет — запрет не наш (или его нет вовсе), и трогать чужую настройку
-        // брандмауэра мы не вправе.
+    /// Переход к рабочей политике активного ядра (`Phase::Start`, `When::Before` после запуска).
+    /// Ошибка применения или проверки отменяет старт — без ложного статуса защиты.
+    pub fn protect_active(
+        &self,
+        state: &AppState,
+        engine_id: EngineId,
+        engine: &dyn Engine,
+    ) -> Result<()> {
+        let settings = state.settings.get();
+        if !settings.kill_switch || !settings.kill_switch_persistent_ack {
+            return Ok(());
+        }
+        let Some(kind) = engine.kill_switch_policy_kind() else {
+            let reason = "Выбранный режим перехвата несовместим с постоянным Kill Switch";
+            let _ = self.enter_blocked_inner(state, Some(reason.into()));
+            return Err(AppError::invalid(reason));
+        };
+        let policy = Policy {
+            kind,
+            allow_lan: settings.kill_switch_allow_lan,
+            allow_qd_nodes: settings.kill_switch_allow_qd_nodes,
+        };
+        let generation =
+            self.begin_transition(ProtectionState::Applying, Some(engine_id), &settings);
+        if let Err(why) = self.apply_and_verify(
+            state,
+            &policy,
+            ProtectionState::Protected,
+            Some(engine_id),
+            generation,
+        ) {
+            let _ = self.enter_blocked_inner(state, Some(why.to_string()));
+            return Err(why);
+        }
+        Ok(())
+    }
+
+    /// Переходный замок перед перезапуском или переключением ядер (до остановки старого).
+    pub fn hold_transition(&self, state: &AppState, target: EngineId) -> Result<()> {
+        let settings = state.settings.get();
+        if !settings.kill_switch || !settings.kill_switch_persistent_ack {
+            return Ok(());
+        }
+        Self::check_compatibility(state, target)?;
+        let (core, mark) = match target {
+            EngineId::Mihomo => (state.mihomo.binary().display().to_string(), CORE_MARK),
+            EngineId::Qd => (state.qd.binary().display().to_string(), QD_MARK),
+        };
+        let policy = Policy {
+            kind: PolicyKind::Transition { core, mark },
+            allow_lan: settings.kill_switch_allow_lan,
+            allow_qd_nodes: settings.kill_switch_allow_qd_nodes,
+        };
+        let generation = self.begin_transition(ProtectionState::Switching, Some(target), &settings);
+        self.apply_and_verify(
+            state,
+            &policy,
+            ProtectionState::Switching,
+            Some(target),
+            generation,
+        )
+    }
+
+    /// Переход в базовую блокировку `Blocked` (отключение VPN, авария, выход с защитой).
+    pub fn enter_blocked(&self, state: &AppState) -> Result<()> {
+        let settings = state.settings.get();
+        if !settings.kill_switch || !settings.kill_switch_persistent_ack {
+            return Ok(());
+        }
+        self.enter_blocked_inner(state, None)
+    }
+
+    fn enter_blocked_inner(&self, state: &AppState, reason: Option<String>) -> Result<()> {
+        let settings = state.settings.get();
+        let policy = Policy::blocked(
+            settings.kill_switch_allow_lan,
+            settings.kill_switch_allow_qd_nodes,
+        );
+        if reason.is_none() {
+            let inner = self.inner.lock().unwrap();
+            if inner.status.state == ProtectionState::Blocked
+                && inner.status.verified
+                && inner.expected.as_ref() == Some(&policy)
+            {
+                return Ok(());
+            }
+        }
+        let generation = self.begin_transition(ProtectionState::Applying, None, &settings);
+        let res = self.apply_and_verify(state, &policy, ProtectionState::Blocked, None, generation);
+        if res.is_ok() {
+            if let Some(reason) = reason {
+                let mut inner = self.inner.lock().unwrap();
+                if inner.status.generation == generation {
+                    inner.status.reason = Some(reason);
+                }
+            }
+        }
+        res
+    }
+
+    /// Потеря туннеля или восстановление ядра: немедленно отзываем временные разрешения
+    /// активной сессии (включая IP нод QD) и ставим базовую блокировку `Recovering`.
+    pub fn enter_recovering(&self, state: &AppState, engine: EngineId, reason: &str) {
+        let settings = state.settings.get();
+        if !settings.kill_switch || !settings.kill_switch_persistent_ack {
+            return;
+        }
+        let policy = Policy::blocked(
+            settings.kill_switch_allow_lan,
+            settings.kill_switch_allow_qd_nodes,
+        );
+        let generation =
+            self.begin_transition(ProtectionState::Recovering, Some(engine), &settings);
+        match self.apply_and_verify(
+            state,
+            &policy,
+            ProtectionState::Recovering,
+            Some(engine),
+            generation,
+        ) {
+            Ok(()) => {
+                let mut inner = self.inner.lock().unwrap();
+                if inner.status.generation == generation {
+                    inner.status.reason = Some(reason.to_string());
+                }
+            }
+            Err(why) => {
+                state.note(
+                    "error",
+                    &format!("не удалось удержать блокировку при сбое: {why}"),
+                );
+            }
+        }
+    }
+
+    /// Сверка при старте приложения (async, после показа окна):
+    /// - если Kill Switch выключен — снимает только оставшийся снимок (не трогает чужой firewall);
+    /// - если включён, но ещё не подтверждён переход к постоянному режиму (`needs_persistent_ack`) —
+    ///   не снимает молча возможную защиту и не ставит автозагрузку блокировки до решения пользователя;
+    /// - если включён и подтверждён — проверяет ОС и при необходимости ставит `Blocked`.
+    pub async fn reconcile_on_boot(&self, app: &AppHandle, state: &AppState) -> Result<()> {
+        let _transition = state.connection.lock().await;
+        let settings = state.settings.get();
+        if !Features::has(Feature::KillSwitch) {
+            self.set_state(
+                ProtectionState::Unsupported,
+                None,
+                false,
+                false,
+                Some("Kill Switch не поддерживается на этой системе".into()),
+                &settings,
+            );
+            state.connection.shown(app, state);
+            return Ok(());
+        }
+        if !settings.kill_switch {
+            let res = self.release_stale(state);
+            self.set_state(
+                ProtectionState::Disabled,
+                None,
+                false,
+                false,
+                None,
+                &settings,
+            );
+            state.notices.set(FIREWALL, None);
+            state.connection.shown(app, state);
+            return res;
+        }
+        if !settings.kill_switch_persistent_ack {
+            // Миграция с прежней версии: не включаем постоянную блокировку после выхода/перезагрузки
+            // молча и не снимаем уже стоящие правила без явного выбора пользователя.
+            let (verified, reboot_persistent, reason) =
+                if settings.kill_switch_backup.is_some() && Firewall::can_verify_without_prompt() {
+                    let blocked = Policy::blocked(
+                        settings.kill_switch_allow_lan,
+                        settings.kill_switch_allow_qd_nodes,
+                    );
+                    match Firewall::verify(&blocked) {
+                        Ok(out) => (
+                            out.verified,
+                            out.reboot_persistent,
+                            Some("Подтвердите переход к постоянному Kill Switch".into()),
+                        ),
+                        Err(why) => (false, false, Some(why.to_string())),
+                    }
+                } else {
+                    (
+                        false,
+                        false,
+                        Some("Подтвердите переход к постоянному Kill Switch".into()),
+                    )
+                };
+            self.set_state(
+                ProtectionState::Degraded,
+                None,
+                verified,
+                reboot_persistent,
+                reason,
+                &settings,
+            );
+            state.connection.shown(app, state);
+            return Ok(());
+        }
+
+        let blocked = Policy::blocked(
+            settings.kill_switch_allow_lan,
+            settings.kill_switch_allow_qd_nodes,
+        );
+        // Если проверка без запроса пароля подтверждает точную базовую политику — лишний
+        // вызов apply и окно polkit не нужны.
+        if Firewall::can_verify_without_prompt() {
+            if let Ok(outcome) = Firewall::verify(&blocked) {
+                if outcome.verified {
+                    let generation = self.next_generation();
+                    {
+                        let mut inner = self.inner.lock().unwrap();
+                        inner.expected = Some(blocked);
+                        inner.status = ProtectionStatus {
+                            enabled: true,
+                            state: ProtectionState::Blocked,
+                            engine: None,
+                            verified: true,
+                            reboot_persistent: outcome.reboot_persistent,
+                            needs_persistent_ack: false,
+                            generation,
+                            reason: None,
+                            allow_lan: settings.kill_switch_allow_lan,
+                            allow_qd_nodes: settings.kill_switch_allow_qd_nodes,
+                        };
+                    }
+                    state.notices.set(FIREWALL, None);
+                    crate::app::leftovers::Leftovers::mark(state);
+                    state.connection.shown(app, state);
+                    return Ok(());
+                }
+            }
+        }
+        let res = self.enter_blocked_inner(state, None);
+        state.connection.shown(app, state);
+        res
+    }
+
+    /// Периодическая живая проверка правил ОС (без диалога пароля).
+    pub async fn periodic_verify(&self, state: &AppState) -> Result<()> {
+        let settings = state.settings.get();
+        if !settings.kill_switch || !settings.kill_switch_persistent_ack {
+            state.notices.set(FIREWALL, None);
+            return Ok(());
+        }
+        if !Firewall::can_verify_without_prompt() {
+            return Ok(());
+        }
+        let _transition = state.connection.lock().await;
+        self.verify_locked(state, true)
+    }
+
+    /// Явная проверка по кнопке «Проверить снова».
+    pub async fn verify_now(&self, app: &AppHandle, state: &AppState) -> Result<Status> {
+        let _transition = state.connection.lock().await;
+        let settings = state.settings.get();
+        if settings.kill_switch && settings.kill_switch_persistent_ack {
+            Firewall::invalidate_verify_cache();
+            self.verify_locked(state, true)?;
+        }
+        Ok(state.connection.shown(app, state))
+    }
+
+    fn verify_locked(&self, state: &AppState, try_repair: bool) -> Result<()> {
+        let settings = state.settings.get();
+        let (expected, target_state, engine, generation) = {
+            let inner = self.inner.lock().unwrap();
+            let policy = inner.expected.clone().unwrap_or_else(|| {
+                Policy::blocked(
+                    settings.kill_switch_allow_lan,
+                    settings.kill_switch_allow_qd_nodes,
+                )
+            });
+            let next_state = match inner.status.state {
+                ProtectionState::Protected => ProtectionState::Protected,
+                ProtectionState::Connecting => ProtectionState::Connecting,
+                ProtectionState::Switching => ProtectionState::Switching,
+                ProtectionState::Recovering => ProtectionState::Recovering,
+                _ => ProtectionState::Blocked,
+            };
+            (
+                policy,
+                next_state,
+                inner.status.engine,
+                inner.status.generation,
+            )
+        };
+
+        let outcome = Firewall::verify(&expected)?;
+        if outcome.verified {
+            let mut inner = self.inner.lock().unwrap();
+            if inner.status.generation == generation {
+                inner.status.state = target_state;
+                inner.status.verified = true;
+                inner.status.reboot_persistent = outcome.reboot_persistent;
+                inner.status.reason = None;
+            }
+            state.notices.set(FIREWALL, None);
+            return Ok(());
+        }
+
+        let detail = outcome
+            .detail
+            .clone()
+            .unwrap_or_else(|| "Правила Kill Switch не соответствуют ожидаемой политике".into());
+        if try_repair {
+            state.note(
+                "warning",
+                &format!("нарушение Kill Switch: {detail} — попытка восстановления"),
+            );
+            if self
+                .apply_and_verify(state, &expected, target_state, engine, generation)
+                .is_ok()
+            {
+                return Ok(());
+            }
+        }
+        let mut inner = self.inner.lock().unwrap();
+        if inner.status.generation == generation {
+            inner.status.state = ProtectionState::Degraded;
+            inner.status.verified = false;
+            inner.status.reboot_persistent = false;
+            inner.status.reason = Some(detail.clone());
+        }
+        state.notices.set(
+            FIREWALL,
+            Some(Notice::plain(format!(
+                "Нарушена защита Kill Switch: {detail}"
+            ))),
+        );
+        Ok(())
+    }
+
+    /// Снять только оставшийся снимок (когда пользовательский тумблер выключен).
+    pub fn release_stale(&self, state: &AppState) -> Result<()> {
         let Some(backup) = state.settings.get().kill_switch_backup else {
             return Ok(());
         };
@@ -138,51 +532,283 @@ impl KillSwitch {
         remember(state, None)
     }
 
-    /// Тумблер (D-073): меняет и настройку, и брандмауэр — сработать обязан сейчас, а не при
-    /// следующем подключении. Под замком перехода: иначе параллельный запуск успел бы
-    /// поставить свой запрет поверх.
-    ///
-    /// Выключение снимает запрет, не спрашивая, работает ли ядро: если правило осталось
-    /// от прошлой жизни клиента, тумблер — самый естественный способ его убрать.
+    /// Явное выключение Kill Switch и полное снятие собственной блокировки.
+    /// Возвращает ошибку, если ОС не подтвердила снятие.
+    pub fn release_and_disable(&self, state: &AppState) -> Result<()> {
+        let backup = state.settings.get().kill_switch_backup.unwrap_or_default();
+        if let Err(why) = Firewall::release(&backup) {
+            let settings = state.settings.get();
+            self.set_state(
+                ProtectionState::Degraded,
+                None,
+                false,
+                false,
+                Some(format!("Не удалось снять блокировку: {why}")),
+                &settings,
+            );
+            state.notices.set(
+                FIREWALL,
+                Some(Notice::plain(format!(
+                    "Не удалось снять Kill Switch: {why}. Повторите попытку или выполните umiray --killswitch-off."
+                ))),
+            );
+            return Err(why);
+        }
+        state.settings.update(|settings| {
+            settings.kill_switch = false;
+            settings.kill_switch_backup = None;
+        })?;
+        crate::app::leftovers::Leftovers::mark(state);
+        {
+            let mut inner = self.inner.lock().unwrap();
+            inner.expected = None;
+            inner.status.enabled = false;
+            inner.status.state = ProtectionState::Disabled;
+            inner.status.engine = None;
+            inner.status.verified = false;
+            inner.status.reboot_persistent = false;
+            inner.status.needs_persistent_ack = false;
+            inner.status.reason = None;
+            inner.status.generation += 1;
+        }
+        state.notices.set(FIREWALL, None);
+        Ok(())
+    }
+
+    /// Тумблер Kill Switch (D-073, D-207):
+    /// - включение всегда требует подтверждённой постоянной модели (`persistent_ack = true`),
+    ///   проверяет совместимость режима/ядра и немедленно применяет+проверяет политику в ОС;
+    /// - выключение снимает блокировку, удаляет автозагрузку на Linux и проверяет результат.
     pub async fn set(&self, app: &AppHandle, state: &AppState, on: bool) -> Result<Status> {
         let _transition = state.connection.lock().await;
-        state.settings.patch(Patch {
-            kill_switch: Some(on),
-            ..Default::default()
+        if !on {
+            self.release_and_disable(state)?;
+            return Ok(state.connection.shown(app, state));
+        }
+
+        let target_engine = state
+            .running()
+            .map(|(id, _)| id)
+            .unwrap_or_else(|| state.settings.get().engine);
+        Self::check_compatibility(state, target_engine)?;
+
+        let (kind, target_state, active_engine) = match state.running() {
+            Some((id, _)) => match state.engine(id).kill_switch_policy_kind() {
+                Some(kind) => (kind, ProtectionState::Protected, Some(id)),
+                None => {
+                    return Err(AppError::invalid(
+                        "Текущий режим перехвата несовместим с постоянным Kill Switch",
+                    ));
+                }
+            },
+            None => (PolicyKind::Blocked, ProtectionState::Blocked, None),
+        };
+
+        let settings = state.settings.get();
+        let policy = Policy {
+            kind,
+            allow_lan: settings.kill_switch_allow_lan,
+            allow_qd_nodes: settings.kill_switch_allow_qd_nodes,
+        };
+        let generation = self.begin_transition(ProtectionState::Applying, active_engine, &settings);
+
+        // Записываем снимок до изменения правил ОС (если он ещё не сохранён).
+        let backup = settings.kill_switch_backup.clone().unwrap_or(Backup {
+            profiles: Firewall::profiles()?,
+            allowed: None,
+            policy: Some(policy.clone()),
+        });
+        remember(state, Some(backup.clone()))?;
+
+        if let Err(why) =
+            self.apply_and_verify(state, &policy, target_state, active_engine, generation)
+        {
+            // Если Kill Switch был выключен до этого нажатия — честно откатываем.
+            if !settings.kill_switch {
+                let _ = Firewall::release(&backup);
+                let _ = remember(state, None);
+                self.set_state(
+                    ProtectionState::Disabled,
+                    None,
+                    false,
+                    false,
+                    Some(why.to_string()),
+                    &settings,
+                );
+            }
+            return Err(why);
+        }
+
+        state.settings.update(|s| {
+            s.kill_switch = true;
+            s.kill_switch_persistent_ack = true;
         })?;
-        match state.running() {
-            Some((id, _)) if on => self.follow(state, state.engine(id))?,
-            _ => self.release(state)?,
+        crate::app::leftovers::Leftovers::mark(state);
+        Ok(state.connection.shown(app, state))
+    }
+
+    /// Обновить опции разрешений (`LAN` и `QD node access`) и немедленно переприменить политику.
+    pub async fn set_options(
+        &self,
+        app: &AppHandle,
+        state: &AppState,
+        allow_lan: bool,
+        allow_qd_nodes: bool,
+    ) -> Result<Status> {
+        let _transition = state.connection.lock().await;
+        let prev = state.settings.get();
+        state.settings.update(|s| {
+            s.kill_switch_allow_lan = allow_lan;
+            s.kill_switch_allow_qd_nodes = allow_qd_nodes;
+        })?;
+
+        if !prev.kill_switch || !prev.kill_switch_persistent_ack {
+            return Ok(state.connection.shown(app, state));
+        }
+
+        let (kind, target_state, engine_id) = match state.running() {
+            Some((id, _)) => match state.engine(id).kill_switch_policy_kind() {
+                Some(kind) => (kind, ProtectionState::Protected, Some(id)),
+                None => (PolicyKind::Blocked, ProtectionState::Blocked, None),
+            },
+            None => (PolicyKind::Blocked, ProtectionState::Blocked, None),
+        };
+        let policy = Policy {
+            kind,
+            allow_lan,
+            allow_qd_nodes,
+        };
+        let settings = state.settings.get();
+        let generation = self.begin_transition(ProtectionState::Applying, engine_id, &settings);
+        if let Err(why) = self.apply_and_verify(state, &policy, target_state, engine_id, generation)
+        {
+            // Откатываем настройку, чтобы UI не врал о новых разрешениях.
+            let _ = state.settings.update(|s| {
+                s.kill_switch_allow_lan = prev.kill_switch_allow_lan;
+                s.kill_switch_allow_qd_nodes = prev.kill_switch_allow_qd_nodes;
+            });
+            return Err(why);
         }
         Ok(state.connection.shown(app, state))
     }
-}
 
-/// Что сделать с запретом.
-#[derive(Debug, PartialEq)]
-enum Step {
-    Keep,
-    Engage(Allowed),
-    /// Запрет наш, но выпускает не то ядро или не тот адаптер.
-    Renew(Allowed),
-    Release,
-}
+    fn next_generation(&self) -> u64 {
+        let mut inner = self.inner.lock().unwrap();
+        inner.status.generation += 1;
+        inner.status.generation
+    }
 
-/// `tun` — кого выпускать, если трафик держит адаптер; `wanted` — тумблер; `held` — снимок,
-/// то есть наш запрет уже стоит.
-fn step(tun: Option<&Allowed>, wanted: bool, held: Option<&Backup>) -> Step {
-    match (tun, held) {
-        (Some(allowed), None) if wanted => Step::Engage(allowed.clone()),
-        (Some(allowed), Some(backup)) if wanted => match backup.allowed.as_ref() {
-            Some(was) if was == allowed => Step::Keep,
-            _ => Step::Renew(allowed.clone()),
-        },
-        (_, Some(_)) => Step::Release,
-        (_, None) => Step::Keep,
+    fn begin_transition(
+        &self,
+        state_kind: ProtectionState,
+        engine: Option<EngineId>,
+        settings: &crate::app::settings::Settings,
+    ) -> u64 {
+        let mut inner = self.inner.lock().unwrap();
+        inner.status.generation += 1;
+        let generation = inner.status.generation;
+        inner.status.enabled = settings.kill_switch;
+        inner.status.state = state_kind;
+        inner.status.engine = engine;
+        inner.status.allow_lan = settings.kill_switch_allow_lan;
+        inner.status.allow_qd_nodes = settings.kill_switch_allow_qd_nodes;
+        inner.status.reason = None;
+        generation
+    }
+
+    fn set_state(
+        &self,
+        state_kind: ProtectionState,
+        engine: Option<EngineId>,
+        verified: bool,
+        reboot_persistent: bool,
+        reason: Option<String>,
+        settings: &crate::app::settings::Settings,
+    ) {
+        let mut inner = self.inner.lock().unwrap();
+        inner.status.generation += 1;
+        inner.status.enabled = settings.kill_switch;
+        inner.status.state = state_kind;
+        inner.status.engine = engine;
+        inner.status.verified = verified;
+        inner.status.reboot_persistent = reboot_persistent;
+        inner.status.needs_persistent_ack =
+            settings.kill_switch && !settings.kill_switch_persistent_ack;
+        inner.status.reason = reason;
+        inner.status.allow_lan = settings.kill_switch_allow_lan;
+        inner.status.allow_qd_nodes = settings.kill_switch_allow_qd_nodes;
+    }
+
+    fn apply_and_verify(
+        &self,
+        state: &AppState,
+        policy: &Policy,
+        ok_state: ProtectionState,
+        engine: Option<EngineId>,
+        generation: u64,
+    ) -> Result<()> {
+        let settings = state.settings.get();
+        let mut backup = settings.kill_switch_backup.unwrap_or(Backup {
+            profiles: Firewall::profiles()?,
+            allowed: None,
+            policy: None,
+        });
+        backup.policy = Some(policy.clone());
+        // Сохраняем снимок до изменения ОС: так восстановление знает, что политика наша.
+        remember(state, Some(backup))?;
+
+        if let Err(why) = Firewall::apply(policy) {
+            self.mark_degraded(state, generation, &why.to_string());
+            return Err(why);
+        }
+        let outcome = match Firewall::verify(policy) {
+            Ok(outcome) => outcome,
+            Err(why) => {
+                self.mark_degraded(state, generation, &why.to_string());
+                return Err(why);
+            }
+        };
+        if !outcome.verified {
+            let detail = outcome
+                .detail
+                .unwrap_or_else(|| "ОС не подтвердила правила Kill Switch".into());
+            self.mark_degraded(state, generation, &detail);
+            return Err(AppError::io(detail));
+        }
+
+        let mut inner = self.inner.lock().unwrap();
+        if inner.status.generation != generation {
+            return Ok(());
+        }
+        inner.expected = Some(policy.clone());
+        inner.status.state = ok_state;
+        inner.status.engine = engine;
+        inner.status.verified = true;
+        inner.status.reboot_persistent = outcome.reboot_persistent;
+        inner.status.needs_persistent_ack = false;
+        inner.status.reason = None;
+        state.notices.set(FIREWALL, None);
+        Ok(())
+    }
+
+    fn mark_degraded(&self, state: &AppState, generation: u64, detail: &str) {
+        let mut inner = self.inner.lock().unwrap();
+        if inner.status.generation == generation {
+            inner.status.state = ProtectionState::Degraded;
+            inner.status.verified = false;
+            inner.status.reboot_persistent = false;
+            inner.status.reason = Some(detail.to_string());
+        }
+        state.notices.set(
+            FIREWALL,
+            Some(Notice::plain(format!(
+                "Не удалось подтвердить Kill Switch: {detail}"
+            ))),
+        );
     }
 }
 
-/// То же для брандмауэра, что и у прокси: наличие снимка и означает «запрет наш» (D-073).
+/// Записать снимок исходного состояния брандмауэра (не является признаком активной защиты).
 fn remember(state: &AppState, backup: Option<Backup>) -> Result<()> {
     state
         .settings
@@ -195,80 +821,91 @@ fn remember(state: &AppState, backup: Option<Backup>) -> Result<()> {
 mod tests {
     use super::*;
 
-    fn allowed(device: &str) -> Allowed {
-        Allowed {
-            core: r"C:\umiray\mihomo.exe".into(),
-            device: device.into(),
-            mark: None,
-        }
-    }
-
-    fn allowed_with_mark(core: &str, device: &str, mark: Option<u32>) -> Allowed {
-        Allowed {
-            core: core.into(),
-            device: device.into(),
-            mark,
-        }
-    }
-
-    fn held(device: Option<&str>) -> Backup {
-        Backup {
-            profiles: Vec::new(),
-            allowed: device.map(allowed),
-        }
+    #[test]
+    fn enforcing_requires_live_verification_not_backup() {
+        let mut status = ProtectionStatus::default();
+        assert!(!status.is_enforcing());
+        status.enabled = true;
+        status.state = ProtectionState::Blocked;
+        assert!(
+            !status.is_enforcing(),
+            "без verified защита не считается активной"
+        );
+        status.verified = true;
+        assert!(status.is_enforcing());
+        status.state = ProtectionState::Degraded;
+        assert!(!status.is_enforcing());
     }
 
     #[test]
-    fn the_lock_follows_the_capture() {
-        let tun = allowed("Meta");
-        assert_eq!(step(Some(&tun), true, None), Step::Engage(tun.clone()));
-        assert_eq!(
-            step(Some(&tun), true, Some(&held(Some("Meta")))),
-            Step::Keep,
-            "переподключение: правила уже те, снимок не переснимаем (D-134)"
-        );
-        assert_eq!(
-            step(Some(&tun), false, None),
-            Step::Keep,
-            "тумблер выключен"
-        );
-        assert_eq!(
-            step(None, true, None),
-            Step::Keep,
-            "в Proxy запирать нечего"
-        );
-    }
-
-    /// B-042: TUN сменили на Proxy при включённом запрете — перезапуск ядра его не трогал,
-    /// и всё мимо прокси оставалось без сети.
-    #[test]
-    fn a_lock_left_from_tun_is_lifted_in_proxy() {
-        assert_eq!(step(None, true, Some(&held(Some("Meta")))), Step::Release);
-    }
-
-    /// B-042: адаптер переименовали в «Настройках» — разрешение выпускало прежний, и при
-    /// живом туннеле машина стояла без сети.
-    #[test]
-    fn a_new_adapter_renews_the_allowances() {
-        let tun = allowed("umiray");
-        assert_eq!(
-            step(Some(&tun), true, Some(&held(Some("Meta")))),
-            Step::Renew(tun.clone())
-        );
-        assert_eq!(
-            step(Some(&tun), true, Some(&held(None))),
-            Step::Renew(tun.clone()),
-            "снимок прошлой сборки не знает, кого выпускал, — обновить"
-        );
-        let qd = allowed_with_mark("/usr/bin/qd-client", "qd0", Some(0x5d71));
-        let mihomo_backup = Backup {
-            profiles: Vec::new(),
-            allowed: Some(allowed_with_mark("/usr/bin/miray", "Meta", Some(6666))),
+    fn generation_monotonicity_rejects_stale_updates() {
+        let _sandbox = crate::paths::Sandbox::new("ks-generation");
+        let ks = KillSwitch::default();
+        let settings = crate::app::settings::Settings {
+            kill_switch: true,
+            kill_switch_persistent_ack: true,
+            ..Default::default()
         };
+        let gen1 = ks.begin_transition(ProtectionState::Connecting, Some(EngineId::Qd), &settings);
+        let gen2 = ks.begin_transition(
+            ProtectionState::Switching,
+            Some(EngineId::Mihomo),
+            &settings,
+        );
+        assert!(gen2 > gen1);
+        ks.inner.lock().unwrap().status.verified = true;
+        // Устаревшее поколение не перетирает состояние нового.
+        ks.mark_degraded(&AppState::new(), gen1, "stale");
+        let inner = ks.inner.lock().unwrap();
+        assert_eq!(inner.status.generation, gen2);
+        assert_eq!(inner.status.state, ProtectionState::Switching);
+        assert!(inner.status.verified);
+    }
+
+    #[test]
+    fn legacy_enabled_without_ack_sets_needs_persistent_ack() {
+        let _sandbox = crate::paths::Sandbox::new("ks-legacy-ack");
+        let state = AppState::new();
+        state
+            .settings
+            .update(|s| {
+                s.kill_switch = true;
+                s.kill_switch_persistent_ack = false;
+            })
+            .unwrap();
+        let status = state.kill_switch.status(&state);
+        assert!(status.enabled);
+        assert!(status.needs_persistent_ack);
+        assert!(!state.kill_switch.blocks_after_exit(&state));
+        assert!(!status.is_enforcing());
+    }
+
+    #[test]
+    fn enter_blocked_is_idempotent_when_already_verified() {
+        let _sandbox = crate::paths::Sandbox::new("ks-blocked-idemp");
+        let state = AppState::new();
+        state
+            .settings
+            .update(|s| {
+                s.kill_switch = true;
+                s.kill_switch_persistent_ack = true;
+                s.kill_switch_allow_lan = true;
+                s.kill_switch_allow_qd_nodes = true;
+            })
+            .unwrap();
+        let policy = Policy::blocked(true, true);
+        {
+            let mut inner = state.kill_switch.inner.lock().unwrap();
+            inner.expected = Some(policy);
+            inner.status.state = ProtectionState::Blocked;
+            inner.status.verified = true;
+            inner.status.generation = 7;
+        }
+        state.kill_switch.enter_blocked(&state).unwrap();
+        let inner = state.kill_switch.inner.lock().unwrap();
         assert_eq!(
-            step(Some(&qd), true, Some(&mihomo_backup)),
-            Step::Renew(qd.clone()),
-            "смена метки ядра (6666 → 0x5d71) обновляет правила без снятия запрета"
+            inner.status.generation, 7,
+            "повторный enter_blocked не меняет поколение"
         );
     }
 

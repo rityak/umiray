@@ -22,6 +22,11 @@ export const systemAlwaysAdminSet = (on: boolean) =>
 /// Отдельная команда, а не поле в `settingsUpdate`: тумблер меняет состояние машины
 /// и обязан сработать сейчас, а не при следующем подключении (D-073).
 export const systemKillSwitchSet = (on: boolean) => call(Status, "system_kill_switch_set", { on });
+export const systemKillSwitchOptionsSet = (allowLan: boolean, allowQdNodes: boolean) =>
+  call(Status, "system_kill_switch_options_set", { allowLan, allowQdNodes });
+export const systemKillSwitchVerify = () => call(Status, "system_kill_switch_verify");
+export const systemQuit = (disableKillSwitch: boolean) =>
+  call(done, "system_quit", { disableKillSwitch });
 /// Идентификатор устройства — справочно, в настройках. Отдельным запросом, а не полем
 /// статуса: он не меняется никогда, а статус опрашивается каждую секунду.
 export const systemDevice = () => call(z.string(), "system_device");

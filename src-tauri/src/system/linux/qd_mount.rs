@@ -82,3 +82,27 @@ pub(super) fn isolate() -> Result<(), String> {
     }
     mount(None, c"/", libc::MS_PRIVATE | libc::MS_REC)
 }
+
+// bindPane в qd v0.4.5 пишет токен API даже с -embedded. Не публикуем его
+// в /run рядом с нативным окном и не оставляем там адрес мёртвого API.
+pub(super) fn private_pane() -> Result<(), String> {
+    std::fs::create_dir_all("/run/qd-client").map_err(|e| e.to_string())?;
+    // SAFETY: статические строки, уже внутри приватного mount namespace.
+    let rc = unsafe {
+        libc::mount(
+            c"tmpfs".as_ptr(),
+            c"/run/qd-client".as_ptr(),
+            c"tmpfs".as_ptr(),
+            libc::MS_NODEV | libc::MS_NOSUID | libc::MS_NOEXEC,
+            c"size=64k,mode=0700".as_ptr().cast(),
+        )
+    };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(format!(
+            "Изоляция API qd: {}",
+            std::io::Error::last_os_error()
+        ))
+    }
+}

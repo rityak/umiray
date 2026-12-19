@@ -7,6 +7,7 @@
 use serde::Serialize;
 
 use crate::app::engine::{Capture, EngineState};
+use crate::app::killswitch::ProtectionStatus;
 use crate::app::mode;
 use crate::app::mode::Choice;
 use crate::app::proxy::SystemProxy;
@@ -17,6 +18,7 @@ use crate::core::mihomo::build::Build;
 use crate::core::EngineId;
 use crate::system::autostart::Autostart;
 use crate::system::elevation::Elevation;
+use crate::system::killswitch::ProtectionState;
 use crate::system::process::ExternalQd;
 use crate::system::sysproxy::ProxySetting;
 
@@ -76,10 +78,12 @@ pub struct Status {
     /// исчезнувший брандмауэр. Пусто — жаловаться не на что. Как и `restart_reason`,
     /// это состояние, а не событие: висит, пока есть повод, и пропадает само.
     trouble: Option<Trouble>,
-    /// Стоит ли **сейчас** запрет выхода мимо туннеля (D-073). Именно стоит, а не выбран:
-    /// тумблер живёт в настройках, а здесь факт, и разойтись им можно — включённый тумблер
-    /// в режиме local не запирает ничего.
+    /// Подтверждён ли прямо сейчас запрет выхода мимо туннеля (совместимое поле, D-073/D-207).
     kill_switch: bool,
+    /// Подробное состояние постоянного Kill Switch, подтверждённое проверкой ОС (D-207).
+    protection: ProtectionStatus,
+    /// Приостановлена ли нативная служба QD текущей сессией umiray.
+    native_qd_paused: bool,
     /// Обнаруженный запущенный сторонний (нативный) клиент qd (Linux/Windows).
     external_qd: Option<ExternalQd>,
     /// Значок трея — считается вместе со статусом, из тех же фактов, и окну не уезжает.
@@ -105,6 +109,7 @@ impl Status {
                 .as_deref()
                 .is_some_and(|address| registry.server == address);
         let desired_mode = Choice::get(state);
+        let protection = state.kill_switch.status(state);
         Status {
             // Владельца кнопки остановки сохраняем и при потере API. Доступность
             // туннеля окно проверяет отдельным qd_status (D-206).
@@ -135,10 +140,9 @@ impl Status {
             foreign_proxy: (registry.enabled && !system_proxy && !registry.server.is_empty())
                 .then_some(registry.server),
             autostart: Autostart::enabled(),
-            // Факт, а не намерение: тумблер живёт в настройках, а здесь — стоит ли запрет
-            // на самом деле. Разойтись им можно (тумблер включён, но режим не TUN), и окно
-            // обязано показывать работающее — то же правило, что у прокси (D-047, D-073).
-            kill_switch: state.settings.get().kill_switch_backup.is_some(),
+            kill_switch: protection.is_enforcing(),
+            protection,
+            native_qd_paused: state.native_qd.paused(),
             external_qd: Elevation::detect_external_qd(
                 &crate::core::qd::Qd::binary(),
                 state.qd.pid(),
@@ -148,6 +152,10 @@ impl Status {
 
     pub fn look(&self) -> tray::Look {
         self.look
+    }
+
+    pub fn protection_state(&self) -> ProtectionState {
+        self.protection.state
     }
 
     /// Причина, по которой окну стоит предложить перезапуск. Только для живых проверок:

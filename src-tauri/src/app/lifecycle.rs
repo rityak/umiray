@@ -85,6 +85,13 @@ const HOOKS: &[Hook<EngineId>] = &[
     Hook {
         phase: Phase::Start,
         when: When::Before,
+        id: "kill-switch-prepare",
+        label: "подготовка Kill Switch",
+        run: prepare_lock,
+    },
+    Hook {
+        phase: Phase::Start,
+        when: When::Before,
         id: "engine",
         label: "запуск ядра",
         run: start_engine,
@@ -98,10 +105,17 @@ const HOOKS: &[Hook<EngineId>] = &[
     },
     Hook {
         phase: Phase::Start,
+        when: When::Before,
+        id: "kill-switch",
+        label: "подтверждение Kill Switch",
+        run: start_lock,
+    },
+    Hook {
+        phase: Phase::Restart,
         when: When::After,
         id: "kill-switch",
-        label: "запрет выхода мимо туннеля",
-        run: start_lock,
+        label: "переходный замок Kill Switch",
+        run: restart_lock,
     },
     Hook {
         phase: Phase::Restart,
@@ -114,7 +128,7 @@ const HOOKS: &[Hook<EngineId>] = &[
         phase: Phase::Stop,
         when: When::After,
         id: "kill-switch",
-        label: "снятие запрета",
+        label: "удержание блокировки Kill Switch",
         run: stop_lock,
     },
     Hook {
@@ -228,13 +242,36 @@ fn start_proxy<'a>(state: &'a AppState, engine: &'a mut EngineId) -> Job<'a> {
     })
 }
 
+fn prepare_lock<'a>(state: &'a AppState, engine: &'a mut EngineId) -> Job<'a> {
+    let engine = *engine;
+    Box::pin(async move { state.kill_switch.prepare_connect(state, engine) })
+}
+
 fn start_lock<'a>(state: &'a AppState, engine: &'a mut EngineId) -> Job<'a> {
     let engine = *engine;
-    Box::pin(async move { state.kill_switch.follow(state, state.engine(engine)) })
+    Box::pin(async move {
+        state
+            .kill_switch
+            .protect_active(state, engine, state.engine(engine))
+    })
+}
+
+fn restart_lock<'a>(state: &'a AppState, engine: &'a mut EngineId) -> Job<'a> {
+    let engine = *engine;
+    Box::pin(async move { state.kill_switch.hold_transition(state, engine) })
 }
 
 fn stop_lock<'a>(state: &'a AppState, _engine: &'a mut EngineId) -> Job<'a> {
-    Box::pin(async move { state.kill_switch.release(state) })
+    Box::pin(async move {
+        let settings = state.settings.get();
+        if settings.kill_switch && settings.kill_switch_persistent_ack {
+            state.kill_switch.enter_blocked(state)
+        } else if !settings.kill_switch {
+            state.kill_switch.release_stale(state)
+        } else {
+            Ok(())
+        }
+    })
 }
 
 fn stop_proxy<'a>(state: &'a AppState, _engine: &'a mut EngineId) -> Job<'a> {
@@ -289,10 +326,19 @@ pub(crate) mod tests {
             phase_of(HOOKS, Phase::Start)
                 .map(|hook| hook.id)
                 .collect::<Vec<_>>(),
-            ["engine", "system-proxy", "kill-switch"]
+            [
+                "kill-switch-prepare",
+                "engine",
+                "system-proxy",
+                "kill-switch"
+            ]
         );
         assert!(phase_of(HOOKS, Phase::Start)
+            .any(|hook| hook.id == "kill-switch-prepare" && hook.when == When::Before));
+        assert!(phase_of(HOOKS, Phase::Start)
             .any(|hook| hook.id == "engine" && hook.when == When::Before));
+        assert!(phase_of(HOOKS, Phase::Start)
+            .any(|hook| hook.id == "kill-switch" && hook.when == When::Before));
     }
 
     #[test]
@@ -313,12 +359,12 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_restart_stops_only_the_engine() {
+    fn a_restart_keeps_transition_lock_and_stops_only_the_engine() {
         assert_eq!(
             phase_of(HOOKS, Phase::Restart)
                 .map(|hook| hook.id)
                 .collect::<Vec<_>>(),
-            ["engine"]
+            ["kill-switch", "engine"]
         );
     }
 

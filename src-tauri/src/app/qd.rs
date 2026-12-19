@@ -73,15 +73,28 @@ impl Engine for Qd {
         Qd::binary()
     }
 
-    fn kill_switch_allowed(&self) -> Option<crate::system::killswitch::Allowed> {
+    fn kill_switch_policy_kind(&self) -> Option<crate::system::killswitch::PolicyKind> {
         if !self.state().on {
             return None;
         }
-        crate::system::killswitch::QD_DEVICE.map(|device| crate::system::killswitch::Allowed {
-            core: Qd::binary().display().to_string(),
-            device: device.to_string(),
-            mark: crate::system::killswitch::QD_MARK,
+        crate::system::killswitch::QD_DEVICE.map(|device| {
+            crate::system::killswitch::PolicyKind::Qd {
+                core: Qd::binary().display().to_string(),
+                device: device.to_string(),
+                mark: crate::system::killswitch::QD_MARK,
+            }
         })
+    }
+
+    fn kill_switch_connect_policy_kind(&self) -> crate::system::killswitch::PolicyKind {
+        if crate::system::killswitch::QD_DEVICE.is_some() {
+            crate::system::killswitch::PolicyKind::Connecting {
+                core: Qd::binary().display().to_string(),
+                mark: crate::system::killswitch::QD_MARK,
+            }
+        } else {
+            crate::system::killswitch::PolicyKind::Blocked
+        }
     }
 
     fn installing_blocked(&self) -> bool {
@@ -94,9 +107,12 @@ impl Engine for Qd {
     }
 }
 
-/// Для поднятия туннеля нужен процесс qd с правами (на Linux — через брокер/polkit).
+/// Для поднятия туннеля нужен захваченный нативный QD и процесс с правами (на Linux — через брокер/polkit).
 fn process<'a>(state: &'a AppState, _: &'a mut ()) -> Job<'a> {
-    Box::pin(async move { state.qd.ensure_privileged().await })
+    Box::pin(async move {
+        state.native_qd.ensure_owned_for_connect(state).await?;
+        state.qd.ensure_privileged().await
+    })
 }
 
 fn connect<'a>(state: &'a AppState, _: &'a mut ()) -> Job<'a> {
@@ -226,25 +242,30 @@ impl QdPanel {
     pub async fn status(&self, state: &AppState) -> QdStatus {
         let present = state.qd.present();
         let elevated = Elevation::is_elevated();
-        let (reply, problem, conflict) =
-            if present && (elevated || Elevation::can_run_qd_unprivileged()) {
-                if !Elevation::can_run_qd_unprivileged()
-                    && !state.qd.running()
-                    && Elevation::detect_external_qd(&Qd::binary(), state.qd.pid()).is_some()
-                {
-                    (None, Some(Elevation::qd_already_running_hint()), true)
-                } else {
-                    match state.qd.poll_state().await {
-                        Ok(value) => (Some(value), None, false),
-                        Err(why) => {
-                            let is_conflict = Qd::is_external_conflict(&why);
-                            (None, Some(why.to_string()), is_conflict)
-                        }
+        let external = Elevation::detect_external_qd(&Qd::binary(), state.qd.pid());
+        if external.is_none() {
+            state.native_qd.clear_conflict();
+        }
+        let (reply, problem, conflict) = if let Some(msg) = state.native_qd.conflict() {
+            (None, Some(msg), true)
+        } else if present && (elevated || Elevation::can_run_qd_unprivileged()) {
+            if !Elevation::can_run_qd_unprivileged()
+                && !state.qd.running()
+                && Elevation::detect_external_qd(&Qd::binary(), state.qd.pid()).is_some()
+            {
+                (None, Some(Elevation::qd_already_running_hint()), true)
+            } else {
+                match state.qd.poll_state().await {
+                    Ok(value) => (Some(value), None, false),
+                    Err(why) => {
+                        let is_conflict = Qd::is_external_conflict(&why);
+                        (None, Some(why.to_string()), is_conflict)
                     }
                 }
-            } else {
-                (None, None, false)
-            };
+            }
+        } else {
+            (None, None, false)
+        };
         QdStatus {
             present,
             elevated,
@@ -325,23 +346,9 @@ impl QdPanel {
         state.qd.resolve_pending(action).await
     }
 
-    /// Закрыть сторонний (нативный) клиент qd по просьбе пользователя.
+    /// Закрыть сторонний (нативный) клиент qd и зафиксировать владение до полного выхода.
     pub async fn stop_external(&self, state: &AppState) -> Result<bool> {
-        let binary = Qd::binary();
-        let pid = state.qd.pid();
-        let stopped =
-            tauri::async_runtime::spawn_blocking(move || Elevation::stop_external_qd(&binary, pid))
-                .await
-                .map_err(|e| {
-                    AppError::io(format!("Не удалось завершить сторонний клиент qd: {e}"))
-                })??;
-        if stopped {
-            state
-                .qd
-                .log()
-                .note("info", "остановлен сторонний клиент qd");
-        }
-        Ok(stopped)
+        state.native_qd.acquire_now(state).await
     }
 }
 

@@ -5,7 +5,7 @@
 //! «Есть права» поэтому значит «есть чем их получить»: pkexec на месте или клиент сам root.
 
 use std::ffi::OsStr;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
@@ -99,7 +99,7 @@ impl Elevation {
                 .is_ok_and(|status| status.success())
         });
         if service_active {
-            "На компьютере уже запущена служба qd-client.service — остановите её (sudo systemctl disable --now qd-client), чтобы подключаться через umiray.".into()
+            "Служба qd-client.service занята. Повторите подключение, чтобы umiray временно остановил её.".into()
         } else {
             "На компьютере уже запущен другой клиент qd — закройте его перед подключением.".into()
         }
@@ -151,50 +151,32 @@ impl Elevation {
         Some(crate::system::process::ExternalQd { service })
     }
 
-    /// Закрыть сторонний (нативный) клиент qd на Linux: процессы текущего пользователя
-    /// гасим напрямую без polkit, а `qd-client.service` и root-процессы — через помощник.
-    pub fn stop_external_qd(_own_binary: &Path, own_pid: Option<u32>) -> Result<bool> {
-        let found = find_external_qd_linux(own_pid);
-        if found.is_empty() {
-            return Ok(false);
+    /// Принять владение нативным QD на весь срок жизни umiray (D-207).
+    /// На чистой машине без нативной службы и без файла владения не будит polkit.
+    pub fn acquire_native_qd(session_id: &str, _own_binary: &Path) -> Result<(bool, bool)> {
+        let external = Self::detect_external_qd(&PathBuf::new(), None);
+        let orphaned_owner = crate::system::helper::native_qd_owner_exists();
+        if external.is_none() && !orphaned_owner {
+            return Ok((false, false));
         }
-        // SAFETY: чтение реального uid клиента.
-        let my_uid = unsafe { libc::getuid() };
-        let mut need_helper = false;
-        let mut user_pids = Vec::new();
-        for item in &found {
-            if item.service || item.uid != my_uid {
-                need_helper = true;
-            } else {
-                user_pids.push(item.pid);
-            }
-        }
-        if !user_pids.is_empty() {
-            for &pid in &user_pids {
-                // SAFETY: посылаем SIGTERM процессу текущего пользователя.
-                unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
-            }
-            let deadline = std::time::Instant::now() + Duration::from_secs(2);
-            while std::time::Instant::now() < deadline {
-                if user_pids
-                    .iter()
-                    .all(|&pid| !Path::new("/proc").join(pid.to_string()).exists())
-                {
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(50));
-            }
-            for &pid in &user_pids {
-                if Path::new("/proc").join(pid.to_string()).exists() {
-                    // SAFETY: добиваем не завершившийся процесс текущего пользователя.
-                    unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
-                }
-            }
-        }
-        if need_helper || !find_external_qd_linux(own_pid).is_empty() {
-            Helper::run(&["qd-stop-external"])?;
-        }
-        Ok(true)
+        let pid = std::process::id();
+        let ticks = crate::system::helper::read_proc_start_ticks(pid).unwrap_or(0);
+        let out = Helper::run_output(&[
+            "qd-native",
+            "acquire",
+            &pid.to_string(),
+            &ticks.to_string(),
+            session_id,
+        ])?;
+        let service_paused = out
+            .lines()
+            .any(|line| line.trim() == "service_was_active=1");
+        Ok((true, service_paused))
+    }
+
+    /// Вернуть ранее приостановленный нативный QD при полном выходе из umiray (D-207).
+    pub fn release_native_qd(session_id: &str) -> Result<()> {
+        Helper::run(&["qd-native", "release", session_id])
     }
 
     pub fn record_privileged(_pid: u32) {}
@@ -285,8 +267,6 @@ fn isolated_qd_runtime_dir() -> Option<PathBuf> {
 }
 
 struct LinuxExternalQd {
-    pid: u32,
-    uid: u32,
     service: bool,
 }
 
@@ -314,13 +294,10 @@ fn find_external_qd_linux(own_pid: Option<u32>) -> Vec<LinuxExternalQd> {
         if !crate::system::process::ProcessTable::is_external_qd_cmdline(&cmdline) {
             continue;
         }
-        let uid = std::fs::metadata(&proc_dir)
-            .map(|meta| meta.uid())
-            .unwrap_or(0);
         let service = std::fs::read_to_string(proc_dir.join("cgroup"))
             .map(|cg| cg.contains("qd-client.service"))
             .unwrap_or(false);
-        found.push(LinuxExternalQd { pid, uid, service });
+        found.push(LinuxExternalQd { service });
     }
     found
 }

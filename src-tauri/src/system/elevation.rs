@@ -154,38 +154,41 @@ impl Elevation {
         detected.then_some(crate::system::process::ExternalQd { service: false })
     }
 
-    pub fn stop_external_qd(own_binary: &std::path::Path, own_pid: Option<u32>) -> Result<bool> {
-        if Self::detect_external_qd(own_binary, own_pid).is_none() {
-            return Ok(false);
+    /// Принять владение нативным QD на Windows (D-207): завершить сторонний процесс и
+    /// дождаться освобождения всех известных глобальных объектов синхронизации QD.
+    pub fn acquire_native_qd(
+        _session_id: &str,
+        own_binary: &std::path::Path,
+    ) -> Result<(bool, bool)> {
+        if Self::detect_external_qd(own_binary, None).is_none() && !qd_any_kernel_object_exists() {
+            return Ok((false, false));
         }
-        if own_pid.is_none() && signal_qd_quit() {
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(4);
-            while std::time::Instant::now() < deadline {
-                if Self::detect_external_qd(own_binary, own_pid).is_none() {
-                    return Ok(true);
-                }
-                std::thread::sleep(std::time::Duration::from_millis(100));
+        let _ = Self::takeover_external_qd(own_binary);
+        if qd_mutex_exists() || qd_named_object_exists(r"Global\qdClientCarrying") {
+            if !Self::is_elevated() {
+                return Err(AppError::NeedsElevation {
+                    message: "Сторонний клиент qd запущен от администратора — перезапустите umiray от администратора, чтобы закрыть его.".into(),
+                });
             }
+            return Err(AppError::io(
+                "Не удалось дождаться освобождения объектов нативного QD",
+            ));
         }
-        for pass in 0..2 {
-            if pass > 0 {
-                std::thread::sleep(std::time::Duration::from_millis(250));
-            }
-            crate::system::process::ProcessTable::terminate_external_qd_only(own_binary, own_pid);
-        }
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        Ok((true, false))
+    }
+
+    /// Проверить, что после выхода из umiray объекты синхронизации QD свободны (D-207).
+    pub fn release_native_qd(_session_id: &str) -> Result<()> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
         while std::time::Instant::now() < deadline {
-            if Self::detect_external_qd(own_binary, own_pid).is_none() {
-                return Ok(true);
+            if !qd_mutex_exists() && !qd_named_object_exists(r"Global\qdClientCarrying") {
+                return Ok(());
             }
             std::thread::sleep(std::time::Duration::from_millis(100));
         }
-        if !Self::is_elevated() {
-            return Err(AppError::NeedsElevation {
-                message: "Сторонний клиент qd запущен от администратора — перезапустите umiray от администратора, чтобы закрыть его.".into(),
-            });
-        }
-        Err(AppError::io("Не удалось закрыть сторонний клиент qd."))
+        Err(AppError::io(
+            "Объекты синхронизации встроенного QD всё ещё заняты после выхода",
+        ))
     }
 
     pub fn record_privileged(_pid: u32) {}
@@ -232,6 +235,25 @@ fn wide(text: &str) -> Vec<u16> {
         .encode_wide()
         .chain(std::iter::once(0))
         .collect()
+}
+
+fn qd_named_object_exists(object_name: &str) -> bool {
+    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_FILE_NOT_FOUND};
+    use windows_sys::Win32::System::Threading::{OpenEventW, SYNCHRONIZATION_SYNCHRONIZE};
+
+    let name = wide(object_name);
+    let handle = unsafe { OpenEventW(SYNCHRONIZATION_SYNCHRONIZE, 0, name.as_ptr()) };
+    if !handle.is_null() {
+        unsafe { CloseHandle(handle) };
+        return true;
+    }
+    unsafe { GetLastError() != ERROR_FILE_NOT_FOUND }
+}
+
+fn qd_any_kernel_object_exists() -> bool {
+    qd_mutex_exists()
+        || qd_named_object_exists(r"Global\qdClientAlive")
+        || qd_named_object_exists(r"Global\qdClientCarrying")
 }
 
 fn qd_mutex_exists() -> bool {

@@ -1,17 +1,19 @@
-"""Linux smoke test. Run python tools/qd-isolated.py /path/to/qd-client after a debug build.
+"""Linux smoke & lifecycle test. Run python3 tools/qd-isolated.py /path/to/qd-client after a debug build.
 
 Requires bubblewrap, user namespaces and the pinned Linux amd64 executable.
-The test owns a throwaway root, network namespace, passwd entry and state.
-No pkexec, desktop, tunnel or external service is involved.
+Tests app-lifetime native QD ownership, embedded QD isolation, broker EOF crash
+reclaim, stale-session reclaim guard, inactive service preservation, and 50
+consecutive acquire/release cycles without touching live host services.
 """
 import json
 import os
-from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
 import urllib.error
 import urllib.request
+from pathlib import Path
 from xml.etree import ElementTree
 
 
@@ -23,8 +25,31 @@ def isolate(qd):
         assert node.findtext("./defaults/allow_active") == "auth_admin"
         assert node.findtext("./annotate[@key='org.freedesktop.policykit.exec.argv1']") == flag
     with tempfile.TemporaryDirectory() as temp:
+        qd = shutil.copy(qd, Path(temp) / "qd-dev")  # owned by the uid mapped to root
         passwd = Path(temp) / "passwd"
         passwd.write_text("root:x:0:0:root:/root:/bin/sh\n")
+        systemctl = Path(temp) / "systemctl"
+        systemctl.write_text("""#!/bin/sh
+state_file=/run/svc-state
+[ -f "$state_file" ] || echo active > "$state_file"
+echo "$1" >> /run/actions
+case "$1" in
+  show)
+    cur=$(cat "$state_file")
+    echo "ActiveState=$cur"
+    echo "UnitFileState=enabled"
+    ;;
+  stop)
+    echo inactive > "$state_file"
+    rm -rf /run/qd-client
+    ;;
+  start)
+    echo active > "$state_file"
+    echo native > /run/restarted
+    ;;
+esac
+""")
+        systemctl.chmod(0o755)
         subprocess.run([
             "bwrap", "--unshare-all", "--die-with-parent", "--clearenv",
             "--uid", "0", "--gid", "0", "--cap-add", "CAP_SYS_ADMIN",
@@ -33,10 +58,17 @@ def isolate(qd):
             "--symlink", "usr/lib", "/lib64", "--symlink", "usr/bin", "/bin",
             "--proc", "/proc", "--dev", "/dev", "--dir", "/run", "--dir", "/root",
             "--dir", "/var/lib", "--tmpfs", "/tmp", "--ro-bind", passwd, "/etc/passwd",
+            "--dir", "/run/systemd/system", "--ro-bind", systemctl, "/usr/bin/systemctl",
             "--ro-bind", qd, "/qd-dev", "--ro-bind", root / "target/debug/umiray-dev", "/umiray",
             "--ro-bind", Path(__file__).resolve(), "/check.py", "--chdir", "/tmp",
             "/usr/bin/python3", "-c", "import runpy; runpy.run_path('/check.py')['exercise']()",
-        ], check=True, timeout=60)
+        ], check=True, timeout=120)
+
+
+def proc_start_ticks(pid):
+    raw = Path(f"/proc/{pid}/stat").read_text()
+    after_comm = raw.rsplit(") ", 1)[1]
+    return after_comm.split()[19]
 
 
 def request(hello, path, body=None, success=True):
@@ -55,6 +87,13 @@ def request(hello, path, body=None, success=True):
     return result.get("obj")
 
 
+def broker_call(broker_pid, sock_name, args):
+    cmd = ["/umiray", "--helper-proxy", sock_name, "/tmp/exit", str(broker_pid), *args]
+    res = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15)
+    assert res.returncode == 0, f"broker_call {args} failed: {res.stderr}"
+    return res.stdout
+
+
 def exercise():
     db = Path("/root/umiray-dev/qd/client.db")
     db.parent.mkdir(parents=True)
@@ -63,15 +102,28 @@ def exercise():
     rejected = subprocess.run(["/umiray", "--helper", "qd", bad, db], capture_output=True)
     assert rejected.returncode and "контрольная сумма" in rejected.stderr.decode()
     assert not db.exists()
+
+    # 1. App-lifetime ownership via broker: service stays paused across embedded QD start/stop/restart.
     broker = subprocess.Popen(["/umiray", "--helper", "broker", "umiray-test"],
                               stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
     assert broker.stdout.readline().strip() == "UMIRAY_BROKER_READY"
+
+    my_pid = str(os.getpid())
+    my_ticks = proc_start_ticks(os.getpid())
+    acq = broker_call(broker.pid, "umiray-test", ["qd-native", "acquire", my_pid, my_ticks, "sess-life"])
+    assert "service_was_active=1" in acq
+    assert Path("/run/svc-state").read_text().strip() == "inactive"
+    owner_file = Path("/run/umiray-dev/native-qd-owner.json")
+    assert owner_file.is_file()
+
     for first in (True, False):
         cmd = ["/umiray", "--helper-proxy", "umiray-test", "/tmp/exit", str(broker.pid),
                "qd", "/qd-dev", db]
         child = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
         hello = next(json.loads(line)["qdEmbedded"] for line in child.stdout
                      if line.startswith('{"qdEmbedded"'))
+        pane = Path("/run/qd-client/ui.json")
+        assert not pane.exists(), "embedded QD exposed its API to the native window"
         assert "error" not in hello, hello.get("error")
         assert not request(hello, "state")["connected"]
         if first:
@@ -92,12 +144,78 @@ def exercise():
             assert request(hello, "routing")["domains"][0]["domain"] == "test.invalid"
             assert not request(hello, "reset", {"subscription": True})["imported"]
             assert not request(hello, "routing")["rules"]
-            child.terminate()  # proxy must wait for the broker's reply
+            child.terminate()
         child.stdin.close()
         assert child.wait(timeout=8) == 0
+        # Crucial T-210 invariant: service stays paused until full exit release!
+        assert Path("/run/svc-state").read_text().strip() == "inactive"
+        assert not Path("/run/restarted").exists()
+        assert not pane.exists()
+
+    # Stale session reclaim must be a no-op.
+    stale = subprocess.run(["/umiray", "--helper", "qd-native", "reclaim", "sess-stale", "0"],
+                           capture_output=True, text=True)
+    assert stale.returncode == 0
+    assert owner_file.is_file()
+    assert Path("/run/svc-state").read_text().strip() == "inactive"
+
+    # Explicit release on full exit restores service once.
+    broker_call(broker.pid, "umiray-test", ["qd-native", "release", "sess-life"])
+    assert Path("/run/restarted").read_text().strip() == "native"
+    assert Path("/run/svc-state").read_text().strip() == "active"
+    assert not owner_file.exists()
+
     broker.stdin.close()
     assert broker.wait(timeout=6) == 0
-    print("OK: policy, checksum rejection, broker, QD settings, routes, import, restart, reset")
+
+    # 2. Simulated GUI crash (broker EOF) automatically reclaims and restores service.
+    Path("/run/restarted").unlink()
+    crash_broker = subprocess.Popen(["/umiray", "--helper", "broker", "umiray-crash"],
+                                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+    assert crash_broker.stdout.readline().strip() == "UMIRAY_BROKER_READY"
+    # Spawn a short-lived dummy owner process that exits before broker EOF.
+    dummy = subprocess.Popen(["/usr/bin/sleep", "30"])
+    dummy_ticks = proc_start_ticks(dummy.pid)
+    acq2 = broker_call(crash_broker.pid, "umiray-crash",
+                       ["qd-native", "acquire", str(dummy.pid), dummy_ticks, "sess-crash"])
+    assert "service_was_active=1" in acq2
+    assert Path("/run/svc-state").read_text().strip() == "inactive"
+    dummy.kill()
+    dummy.wait(timeout=5)
+    crash_broker.stdin.close()
+    assert crash_broker.wait(timeout=8) == 0
+    assert Path("/run/svc-state").read_text().strip() == "active"
+    assert Path("/run/restarted").read_text().strip() == "native"
+    assert not owner_file.exists()
+
+    # 3. Initially inactive service is never started on release.
+    Path("/run/restarted").unlink()
+    Path("/run/svc-state").write_text("inactive\n")
+    Path("/run/actions").write_text("")
+    subprocess.run(["/umiray", "--helper", "qd-native", "acquire", my_pid, my_ticks, "sess-off"],
+                   check=True, capture_output=True)
+    subprocess.run(["/umiray", "--helper", "qd-native", "release", "sess-off"],
+                   check=True, capture_output=True)
+    assert Path("/run/svc-state").read_text().strip() == "inactive"
+    assert not Path("/run/restarted").exists()
+    assert "start" not in Path("/run/actions").read_text().splitlines()
+
+    # 4. 50 consecutive acquire/release cycles with initially active service.
+    Path("/run/svc-state").write_text("active\n")
+    Path("/run/actions").write_text("")
+    for i in range(50):
+        sid = f"cycle-{i}"
+        subprocess.run(["/umiray", "--helper", "qd-native", "acquire", my_pid, my_ticks, sid],
+                       check=True, capture_output=True)
+        subprocess.run(["/umiray", "--helper", "qd-native", "release", sid],
+                       check=True, capture_output=True)
+    assert not owner_file.exists()
+    assert Path("/run/svc-state").read_text().strip() == "active"
+    actions = Path("/run/actions").read_text().splitlines()
+    assert actions.count("stop") == 50
+    assert actions.count("start") == 50
+
+    print("OK: policy, checksum, app-lifetime ownership, broker EOF reclaim, stale guard, inactive preserve, 50 cycles")
 
 
 if __name__ == "__main__":

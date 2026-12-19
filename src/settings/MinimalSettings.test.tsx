@@ -20,6 +20,9 @@ const SETTINGS: api.Settings = {
   autoConnect: false,
   launch: "smart",
   killSwitch: true,
+  killSwitchAllowLan: true,
+  killSwitchAllowQdNodes: true,
+  killSwitchPersistentAck: true,
   adminOffer: true,
   private: false,
   setup: true,
@@ -50,6 +53,19 @@ const STATUS: api.Status = {
   foreignProxy: null,
   autostart: false,
   killSwitch: false,
+  protection: {
+    enabled: false,
+    state: "disabled",
+    engine: null,
+    verified: false,
+    rebootPersistent: false,
+    needsPersistentAck: false,
+    generation: 0,
+    reason: null,
+    allowLan: true,
+    allowQdNodes: true,
+  },
+  nativeQdPaused: false,
   started: null,
 };
 
@@ -105,6 +121,8 @@ test("MinimalSettings shows honest Kill Switch state for QD, blocks active QD up
               onAutostart={() => {}}
               onAlwaysAdmin={onAlwaysAdmin}
               onKillSwitch={() => {}}
+              onKillSwitchOptions={() => {}}
+              onVerifyKillSwitch={() => {}}
               onQd={() => {}}
               onQdUpdate={async () => true}
               onLanguageChange={() => {}}
@@ -135,8 +153,10 @@ test("MinimalSettings shows honest Kill Switch state for QD, blocks active QD up
   expect(updateButton?.disabled).toBe(true);
 });
 
-test("MinimalSettings shows continuous Kill Switch support for QD when qdKillSwitch feature is present", () => {
+test("MinimalSettings shows continuous Kill Switch support, LAN/QD options, and migration callout", () => {
   setFeatures(["qd", "mirayCore", "killSwitch", "qdKillSwitch"]);
+  const onKillSwitchOptions = vi.fn();
+  const onVerifyKillSwitch = vi.fn();
 
   act(() => {
     root.render(
@@ -145,7 +165,18 @@ test("MinimalSettings shows continuous Kill Switch support for QD when qdKillSwi
           <AppearanceProvider>
             <MinimalSettings
               settings={SETTINGS}
-              status={{ ...STATUS, killSwitch: true }}
+              status={{
+                ...STATUS,
+                killSwitch: true,
+                protection: {
+                  ...STATUS.protection,
+                  enabled: true,
+                  state: "protected",
+                  engine: "qd",
+                  verified: true,
+                  rebootPersistent: true,
+                },
+              }}
               environment={{ os: "linux", niri: false, gpuFallback: false }}
               busy={false}
               onOpenUpdate={() => {}}
@@ -153,6 +184,8 @@ test("MinimalSettings shows continuous Kill Switch support for QD when qdKillSwi
               onAutostart={() => {}}
               onAlwaysAdmin={() => {}}
               onKillSwitch={() => {}}
+              onKillSwitchOptions={onKillSwitchOptions}
+              onVerifyKillSwitch={onVerifyKillSwitch}
               onQd={() => {}}
               onQdUpdate={async () => true}
               onLanguageChange={() => {}}
@@ -165,8 +198,54 @@ test("MinimalSettings shows continuous Kill Switch support for QD when qdKillSwi
     );
   });
 
-  expect(host.textContent).toContain("Active: all traffic outside the tunnel is blocked");
+  expect(host.textContent).toContain("Protection active");
+  expect(host.textContent).toContain("QD node access");
+  expect(host.textContent).toContain("all TCP ports except 53");
   expect(host.textContent).not.toContain("WinDivert");
+
+  const qdNodesToggle = host.querySelector<HTMLButtonElement>(
+    'button[role="switch"][aria-label="QD node access"]',
+  );
+  act(() => qdNodesToggle?.click());
+  expect(onKillSwitchOptions).toHaveBeenCalledWith(true, false);
+
+  act(() => {
+    root.render(
+      <RootikProvider>
+        <ConfirmHost confirmLabel="Confirm" cancelLabel="Cancel">
+          <AppearanceProvider>
+            <MinimalSettings
+              settings={{ ...SETTINGS, killSwitchPersistentAck: false }}
+              status={{
+                ...STATUS,
+                protection: {
+                  ...STATUS.protection,
+                  enabled: true,
+                  state: "degraded",
+                  needsPersistentAck: true,
+                },
+              }}
+              environment={{ os: "linux", niri: false, gpuFallback: false }}
+              busy={false}
+              onOpenUpdate={() => {}}
+              onChange={() => {}}
+              onAutostart={() => {}}
+              onAlwaysAdmin={() => {}}
+              onKillSwitch={() => {}}
+              onKillSwitchOptions={onKillSwitchOptions}
+              onVerifyKillSwitch={onVerifyKillSwitch}
+              onQd={() => {}}
+              onQdUpdate={async () => true}
+              onLanguageChange={() => {}}
+              onSetup={() => {}}
+              onOpenAdvanced={() => {}}
+            />
+          </AppearanceProvider>
+        </ConfirmHost>
+      </RootikProvider>,
+    );
+  });
+  expect(host.textContent).toContain("Confirm permanent Kill Switch");
 });
 
 test.each([true, false])(
@@ -190,6 +269,8 @@ test.each([true, false])(
                 onAutostart={() => {}}
                 onAlwaysAdmin={onAlwaysAdmin}
                 onKillSwitch={() => {}}
+                onKillSwitchOptions={() => {}}
+                onVerifyKillSwitch={() => {}}
                 onQd={() => {}}
                 onQdUpdate={async () => true}
                 onLanguageChange={() => {}}
@@ -234,6 +315,8 @@ test("ClientForm reset hint and confirmation mention that the qd database is kep
             onAutostart={() => {}}
             onAlwaysAdmin={() => {}}
             onKillSwitch={() => {}}
+            onKillSwitchOptions={() => {}}
+            onVerifyKillSwitch={() => {}}
             onReset={() => {}}
             onQd={() => {}}
             onRouting={() => {}}

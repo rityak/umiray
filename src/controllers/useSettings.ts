@@ -14,6 +14,9 @@ const LOADING: api.Settings = {
   effects: true,
   private: false,
   killSwitch: false,
+  killSwitchAllowLan: true,
+  killSwitchAllowQdNodes: true,
+  killSwitchPersistentAck: false,
   autoConnect: false,
   launch: "smart",
   // Пока настройки не приехали, предложение не показываем: иначе оно мигало бы

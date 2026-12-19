@@ -22,7 +22,8 @@ impl Leftovers {
     /// записи снимка прокси или запрета.
     pub fn mark(state: &AppState) {
         let settings = state.settings.get();
-        let held = settings.proxy_backup.is_some() || settings.kill_switch_backup.is_some();
+        let held = settings.proxy_backup.is_some()
+            || (!settings.kill_switch && settings.kill_switch_backup.is_some());
         if let Err(why) = Autostart::set_restore(held) {
             eprintln!("запись возврата сети при входе: {why}");
         }
@@ -47,8 +48,11 @@ impl Leftovers {
         if let Err(why) = state.proxy.release(&state) {
             eprintln!("возврат системного прокси: {why}");
         }
-        if let Err(why) = state.kill_switch.release(&state) {
-            eprintln!("снятие запрета: {why}");
+        // Постоянный Kill Switch (D-207) переживает выход из сеанса и перезагрузку.
+        if !state.settings.get().kill_switch {
+            if let Err(why) = state.kill_switch.release_stale(&state) {
+                eprintln!("снятие запрета: {why}");
+            }
         }
         // Снимков могло не быть вовсе (клиент успел вернуть сам) — запись тогда лишняя.
         Self::mark(&state);

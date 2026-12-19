@@ -12,7 +12,7 @@
 pub mod autostart;
 #[cfg(target_os = "linux")]
 #[path = "system/linux/broker.rs"]
-mod broker;
+pub(crate) mod broker;
 pub mod browser;
 pub mod console;
 #[cfg_attr(target_os = "linux", path = "system/linux/elevation.rs")]
@@ -21,7 +21,7 @@ pub mod elevation;
 pub mod features;
 #[cfg(target_os = "linux")]
 #[path = "system/linux/helper.rs"]
-mod helper;
+pub(crate) mod helper;
 #[cfg_attr(target_os = "linux", path = "system/linux/install.rs")]
 #[cfg_attr(target_os = "macos", path = "system/macos/install.rs")]
 pub mod install;

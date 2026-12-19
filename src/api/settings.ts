@@ -52,6 +52,12 @@ export const Settings = z.object({
   /// в отличие от системного прокси, у которого окну нужен только факт: тумблер может
   /// стоять и не быть в силе, и об этом надо сказать словами, а не снимать галку.
   killSwitch: z.boolean(),
+  /// Разрешать ли локальную сеть при включённом Kill Switch (D-207).
+  killSwitchAllowLan: z.boolean().default(true),
+  /// Разрешать ли TCP кроме порта 53 к подтверждённым IP нод при активном QD (D-207).
+  killSwitchAllowQdNodes: z.boolean().default(true),
+  /// Подтвердил ли пользователь постоянную блокировку Kill Switch (D-207).
+  killSwitchPersistentAck: z.boolean().default(false),
   /// Подключаться сразу при запуске клиента (D-088). Что поднимать, помнить не нужно:
   /// направление и режим перехвата переживают перезапуск сами.
   autoConnect: z.boolean(),
