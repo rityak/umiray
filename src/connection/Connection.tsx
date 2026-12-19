@@ -504,19 +504,15 @@ export default function Connection({
     : heroHeadline(status, powering, stopping);
 
   const heroDescription = (() => {
-    const killSwitchHeldNote =
+    const killSwitchAction =
+      onDisableKillSwitch &&
       status.active === null &&
       (status.killSwitch ||
         status.protection.state === "blocked" ||
         status.protection.state === "applying") ? (
-        <span className="inline-flex flex-wrap items-center gap-2">
-          <span className="text-(--rk-danger)">{t("Kill Switch is blocking internet")}</span>
-          {onDisableKillSwitch && (
-            <Button size="xs" variant="soft" disabled={appBusy} onClick={onDisableKillSwitch}>
-              {t("Turn off Kill Switch")}
-            </Button>
-          )}
-        </span>
+        <Button size="xs" variant="soft" disabled={appBusy} onClick={onDisableKillSwitch}>
+          {t("Turn off Kill Switch")}
+        </Button>
       ) : null;
     if (qdMode) {
       if (qdCheckingState) {
@@ -687,7 +683,7 @@ export default function Connection({
         standingNote ||
         nodesErrorNote ||
         rightsNote ||
-        killSwitchHeldNote
+        killSwitchAction
       ) {
         return (
           <span className="inline-flex min-w-0 flex-wrap items-center gap-x-2.5 gap-y-1">
@@ -697,7 +693,7 @@ export default function Connection({
             {standingNote}
             {nodesErrorNote}
             {rightsNote}
-            {killSwitchHeldNote}
+            {killSwitchAction}
           </span>
         );
       }
@@ -721,41 +717,43 @@ export default function Connection({
         </span>
       );
     }
-    if (killSwitchHeldNote) {
-      return killSwitchHeldNote;
-    }
-    if (!status.corePresent) {
-      return <span>{t("core missing — download it in Settings")}</span>;
-    }
-    if (isLiveRoute) {
-      const hasChain = path.length > 1;
-      return (
-        <span className="inline-flex min-w-0 items-center gap-1.5">
-          {hasChain && (
-            <>
-              <span className="shrink-0 font-medium text-(--rk-fg-secondary)">
-                {groupName(path[0])}
-              </span>
-              <span className="text-(--rk-fg-muted)">→</span>
-            </>
-          )}
-          {exitNode && <Flag country={exitNode.country} />}
-          <span className="truncate font-medium text-(--rk-fg-primary)">
-            {exitNode ? plainName(exitNode.name) : groupName(path[0])}
-            {more > 0 ? ` +${more}` : ""}
+    const baseDescription = !status.corePresent ? (
+      <span>{t("core missing — download it in Settings")}</span>
+    ) : isLiveRoute ? (
+      (() => {
+        const hasChain = path.length > 1;
+        return (
+          <span className="inline-flex min-w-0 items-center gap-1.5">
+            {hasChain && (
+              <>
+                <span className="shrink-0 font-medium text-(--rk-fg-secondary)">
+                  {groupName(path[0])}
+                </span>
+                <span className="text-(--rk-fg-muted)">→</span>
+              </>
+            )}
+            {exitNode && <Flag country={exitNode.country} />}
+            <span className="truncate font-medium text-(--rk-fg-primary)">
+              {exitNode ? plainName(exitNode.name) : groupName(path[0])}
+              {more > 0 ? ` +${more}` : ""}
+            </span>
+            {exitNode?.kind && (
+              <span className="shrink-0 text-(--rk-fg-muted)">· {exitNode.kind}</span>
+            )}
+            {exitNode && exitNode.delay !== null && (
+              <Badge
+                variant="plain"
+                size="sm"
+                tone={delayTone(exitNode)}
+                className="um-num shrink-0"
+              >
+                {api.delayLabel(exitNode)}
+              </Badge>
+            )}
           </span>
-          {exitNode?.kind && (
-            <span className="shrink-0 text-(--rk-fg-muted)">· {exitNode.kind}</span>
-          )}
-          {exitNode && exitNode.delay !== null && (
-            <Badge variant="plain" size="sm" tone={delayTone(exitNode)} className="um-num shrink-0">
-              {api.delayLabel(exitNode)}
-            </Badge>
-          )}
-        </span>
-      );
-    }
-    return (
+        );
+      })()
+    ) : (
       <span className="truncate">
         {direction === "direct"
           ? t("Direct, without proxy")
@@ -764,6 +762,15 @@ export default function Connection({
             : t(WAITING.manual)}
       </span>
     );
+    if (killSwitchAction) {
+      return (
+        <span className="inline-flex min-w-0 flex-wrap items-center gap-x-2.5 gap-y-1">
+          {baseDescription}
+          {killSwitchAction}
+        </span>
+      );
+    }
+    return baseDescription;
   })();
 
   if (groupEditor) {

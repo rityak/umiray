@@ -398,7 +398,7 @@ test("Connection shows Turn off Kill Switch action when Kill Switch holds intern
     );
   });
 
-  expect(host.textContent).toContain("Kill Switch is blocking internet");
+  expect(host.textContent).not.toContain("Kill Switch is blocking internet");
   const unlock = [...host.querySelectorAll("button")].find(
     (b) => b.textContent?.trim() === "Turn off Kill Switch",
   );
