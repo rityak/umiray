@@ -3,6 +3,7 @@
 //! Не владеет профилем, БД и Kill Switch напрямую: на ПК взаимодействует с `umiray-service`
 //! через локальный IPC (`ServiceClient`), на Android — с фоновым Kotlin `VpnService`.
 
+use umiray_core::compiler::EngineCompatibilityReport;
 use umiray_core::domain::{EngineKind, Revision};
 use umiray_core::settings::{AdvancedEngineSettings, QdSettings, SettingsBundle, VpnSettings};
 use umiray_service::ipc::{ServiceClient, ServiceEndpoint, ServiceOp, ServiceResponseEnvelope};
@@ -147,6 +148,18 @@ fn update_advanced_settings(
     }
 }
 
+#[tauri::command]
+fn analyze_engine_switch(target_engine: EngineKind) -> Result<EngineCompatibilityReport, String> {
+    match gui_client().send(ServiceOp::AnalyzeEngineSwitch { target_engine }, None) {
+        Ok(ServiceResponseEnvelope::EngineCompatibility { report }) => Ok(report),
+        Ok(ServiceResponseEnvelope::Error { code, message, .. }) => {
+            Err(format!("{code}: {message}"))
+        }
+        Ok(other) => Err(format!("неожиданный ответ службы: {other:?}")),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -159,6 +172,7 @@ pub fn run() {
             update_vpn_settings,
             update_qd_settings,
             update_advanced_settings,
+            analyze_engine_switch,
         ])
         .run(tauri::generate_context!())
         .expect("ошибка запуска оболочки umiray-gui");

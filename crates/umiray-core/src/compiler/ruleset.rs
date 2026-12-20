@@ -2,6 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::path::Path;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -106,6 +107,23 @@ impl RuleSetCatalog {
 
     pub fn get(&self, id: &str) -> Option<&RuleSetSpec> {
         self.entries.get(id)
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &RuleSetSpec> {
+        self.entries.values()
+    }
+
+    /// Возвращает копию каталога, в которой пути `.mrs` и `.srs` привязаны к заданному каталогу на диске.
+    pub fn with_base_dir(&self, dir: &Path) -> Self {
+        let mut entries = BTreeMap::new();
+        for (k, spec) in &self.entries {
+            let tag = Self::safe_tag(&spec.id);
+            let mut next = spec.clone();
+            next.mihomo_path = dir.join(format!("{tag}.mrs")).display().to_string();
+            next.singbox_path = dir.join(format!("{tag}.srs")).display().to_string();
+            entries.insert(k.clone(), next);
+        }
+        Self { entries }
     }
 
     /// Преобразует идентификатор (`geosite:ru`) в безопасный тег (`rs_geosite_ru`).

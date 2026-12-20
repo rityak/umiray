@@ -322,6 +322,24 @@ fn parse_single_uri(uri: &str) -> Result<ParsedNode, String> {
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| format!("{protocol}-{server}:{port}"));
 
+    let mut extra = BTreeMap::new();
+    if let Some(path) = query.get("path").filter(|s| !s.is_empty()) {
+        extra.insert("ws_path".to_string(), path.clone());
+    }
+    if let Some(host) = query.get("host").filter(|s| !s.is_empty()) {
+        extra.insert("ws_host".to_string(), host.clone());
+    }
+    if let Some(svc) = query.get("servicename").filter(|s| !s.is_empty()) {
+        extra.insert("grpc_service_name".to_string(), svc.clone());
+    }
+    if let Some(cc) = query
+        .get("congestion_control")
+        .or_else(|| query.get("congestion-controller"))
+        .filter(|s| !s.is_empty())
+    {
+        extra.insert("congestion_control".to_string(), cc.clone());
+    }
+
     let cfg = ProtocolConfig {
         protocol: protocol.to_string(),
         transport,
@@ -333,6 +351,7 @@ fn parse_single_uri(uri: &str) -> Result<ParsedNode, String> {
         flow,
         mux_enabled: false,
         mtu,
+        extra,
         secrets,
     };
     let fingerprint = compute_node_fingerprint(&cfg);
@@ -406,6 +425,26 @@ fn parse_vmess_uri(encoded: &str) -> Result<ParsedNode, String> {
         })
         .unwrap_or_default();
 
+    let mut extra = BTreeMap::new();
+    if let Some(path) = val
+        .get("path")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+    {
+        if transport.as_deref() == Some("grpc") {
+            extra.insert("grpc_service_name".to_string(), path.to_string());
+        } else {
+            extra.insert("ws_path".to_string(), path.to_string());
+        }
+    }
+    if let Some(host) = val
+        .get("host")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+    {
+        extra.insert("ws_host".to_string(), host.to_string());
+    }
+
     let cfg = ProtocolConfig {
         protocol: "vmess".to_string(),
         transport,
@@ -417,6 +456,7 @@ fn parse_vmess_uri(encoded: &str) -> Result<ParsedNode, String> {
         flow: None,
         mux_enabled: false,
         mtu: None,
+        extra,
         secrets,
     };
     let fingerprint = compute_node_fingerprint(&cfg);
@@ -483,6 +523,7 @@ fn parse_ss_uri(rest: &str) -> Result<ParsedNode, String> {
         flow: None,
         mux_enabled: false,
         mtu: None,
+        extra: BTreeMap::new(),
         secrets,
     };
     let fingerprint = compute_node_fingerprint(&cfg);
@@ -640,6 +681,55 @@ fn parse_clash_proxy_item(val: &serde_yaml::Value) -> Result<ParsedNode, String>
         .and_then(|v| v.as_u64())
         .and_then(|m| u16::try_from(m).ok());
 
+    let mut extra = BTreeMap::new();
+    if let Some(ip) = get_str("ip").filter(|s| !s.is_empty()) {
+        let addr = if ip.contains('/') {
+            ip
+        } else {
+            format!("{ip}/32")
+        };
+        extra.insert("address".to_string(), addr);
+    }
+    if let Some(cc) = get_str("congestion-controller").filter(|s| !s.is_empty()) {
+        extra.insert("congestion_control".to_string(), cc);
+    }
+    if let Some(ws_opts) = map
+        .get(serde_yaml::Value::String("ws-opts".to_string()))
+        .and_then(|v| v.as_mapping())
+    {
+        if let Some(path) = ws_opts
+            .get(serde_yaml::Value::String("path".to_string()))
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+        {
+            extra.insert("ws_path".to_string(), path.to_string());
+        }
+        if let Some(host) = ws_opts
+            .get(serde_yaml::Value::String("headers".to_string()))
+            .and_then(|v| v.as_mapping())
+            .and_then(|h| {
+                h.get(serde_yaml::Value::String("Host".to_string()))
+                    .or_else(|| h.get(serde_yaml::Value::String("host".to_string())))
+            })
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+        {
+            extra.insert("ws_host".to_string(), host.to_string());
+        }
+    }
+    if let Some(grpc_opts) = map
+        .get(serde_yaml::Value::String("grpc-opts".to_string()))
+        .and_then(|v| v.as_mapping())
+    {
+        if let Some(svc) = grpc_opts
+            .get(serde_yaml::Value::String("grpc-service-name".to_string()))
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+        {
+            extra.insert("grpc_service_name".to_string(), svc.to_string());
+        }
+    }
+
     let cfg = ProtocolConfig {
         protocol: protocol.to_string(),
         transport,
@@ -651,6 +741,7 @@ fn parse_clash_proxy_item(val: &serde_yaml::Value) -> Result<ParsedNode, String>
         flow,
         mux_enabled: false,
         mtu,
+        extra,
         secrets,
     };
     let fingerprint = compute_node_fingerprint(&cfg);
@@ -678,9 +769,18 @@ fn parse_singbox_json(raw: &str) -> Result<ParseOutcome, ParseError> {
     let outbounds = obj
         .get("outbounds")
         .and_then(|v| v.as_array())
-        .ok_or(ParseError::NoSupportedNodes)?;
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let endpoints = obj
+        .get("endpoints")
+        .and_then(|v| v.as_array())
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
 
-    if outbounds.len() > MAX_NODES_PER_SOURCE {
+    if outbounds.is_empty() && endpoints.is_empty() {
+        return Err(ParseError::NoSupportedNodes);
+    }
+    if outbounds.len() + endpoints.len() > MAX_NODES_PER_SOURCE {
         return Err(ParseError::TooManyNodes {
             limit: MAX_NODES_PER_SOURCE,
         });
@@ -705,6 +805,17 @@ fn parse_singbox_json(raw: &str) -> Result<ParseOutcome, ParseError> {
             Ok(node) => nodes.push(node),
             Err(reason) => warnings.push(ParseWarning {
                 index: idx + 1,
+                reason,
+            }),
+        }
+    }
+
+    // sing-box 1.14+: WireGuard и часть туннелей задаются в верхнеуровневом массиве `endpoints`.
+    for (idx, item) in endpoints.iter().enumerate() {
+        match parse_singbox_endpoint(item) {
+            Ok(node) => nodes.push(node),
+            Err(reason) => warnings.push(ParseWarning {
+                index: outbounds.len() + idx + 1,
                 reason,
             }),
         }
@@ -750,7 +861,12 @@ fn parse_singbox_outbound(item: &serde_json::Value) -> Result<ParsedNode, String
     let mut secrets = BTreeMap::new();
     for key in ["uuid", "password", "method", "private_key", "peer_public_key"] {
         if let Some(v) = item.get(key).and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
-            secrets.insert(key.to_string(), v.to_string());
+            let norm_key = if key == "peer_public_key" {
+                "public_key"
+            } else {
+                key
+            };
+            secrets.insert(norm_key.to_string(), v.to_string());
         }
     }
 
@@ -808,6 +924,44 @@ fn parse_singbox_outbound(item: &serde_json::Value) -> Result<ParsedNode, String
         .map(ToString::to_string)
         .unwrap_or_else(|| format!("{protocol}-{server}:{port}"));
 
+    let mut extra = BTreeMap::new();
+    if let Some(tr) = item.get("transport") {
+        if let Some(path) = tr.get("path").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+            extra.insert("ws_path".to_string(), path.to_string());
+        }
+        if let Some(host) = tr
+            .get("headers")
+            .and_then(|h| h.get("Host").or_else(|| h.get("host")))
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+        {
+            extra.insert("ws_host".to_string(), host.to_string());
+        }
+        if let Some(svc) = tr
+            .get("service_name")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+        {
+            extra.insert("grpc_service_name".to_string(), svc.to_string());
+        }
+    }
+    if let Some(cc) = item
+        .get("congestion_control")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+    {
+        extra.insert("congestion_control".to_string(), cc.to_string());
+    }
+    if let Some(addr) = item
+        .get("local_address")
+        .and_then(|v| v.as_array())
+        .and_then(|a| a.first())
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+    {
+        extra.insert("address".to_string(), addr.to_string());
+    }
+
     let cfg = ProtocolConfig {
         protocol,
         transport,
@@ -819,6 +973,101 @@ fn parse_singbox_outbound(item: &serde_json::Value) -> Result<ParsedNode, String
         flow,
         mux_enabled,
         mtu,
+        extra,
+        secrets,
+    };
+    let fingerprint = compute_node_fingerprint(&cfg);
+    Ok(ParsedNode {
+        display_name,
+        fingerprint,
+        protocol: cfg,
+    })
+}
+
+fn parse_singbox_endpoint(item: &serde_json::Value) -> Result<ParsedNode, String> {
+    let raw_type = item
+        .get("type")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| "отсутствует поле type в endpoint".to_string())?
+        .to_ascii_lowercase();
+    if raw_type != "wireguard" {
+        return Err(format!("неподдерживаемый тип endpoint «{raw_type}»"));
+    }
+
+    let peer = item
+        .get("peers")
+        .and_then(|v| v.as_array())
+        .and_then(|arr| arr.first())
+        .ok_or_else(|| "в wireguard endpoint отсутствует массив peers".to_string())?;
+    let server = peer
+        .get("address")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "в wireguard endpoint отсутствует peers[0].address".to_string())?
+        .to_string();
+    let port = peer
+        .get("port")
+        .and_then(|v| v.as_u64())
+        .and_then(|p| u16::try_from(p).ok())
+        .ok_or_else(|| "в wireguard endpoint отсутствует или некорректен peers[0].port".to_string())?;
+
+    let mut secrets = BTreeMap::new();
+    if let Some(pk) = item
+        .get("private_key")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+    {
+        secrets.insert("private_key".to_string(), pk.to_string());
+    }
+    if let Some(pbk) = peer
+        .get("public_key")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+    {
+        secrets.insert("public_key".to_string(), pbk.to_string());
+    }
+    if let Some(psk) = peer
+        .get("pre_shared_key")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+    {
+        secrets.insert("pre_shared_key".to_string(), psk.to_string());
+    }
+
+    let mut extra = BTreeMap::new();
+    if let Some(addr) = item
+        .get("address")
+        .and_then(|v| v.as_array())
+        .and_then(|arr| arr.first())
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+    {
+        extra.insert("address".to_string(), addr.to_string());
+    }
+
+    let mtu = item
+        .get("mtu")
+        .and_then(|v| v.as_u64())
+        .and_then(|m| u16::try_from(m).ok());
+    let display_name = item
+        .get("tag")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .map(ToString::to_string)
+        .unwrap_or_else(|| format!("wireguard-{server}:{port}"));
+
+    let cfg = ProtocolConfig {
+        protocol: "wireguard".to_string(),
+        transport: Some("udp".to_string()),
+        server,
+        port,
+        sni: None,
+        utls_fingerprint: None,
+        alpn: Vec::new(),
+        flow: None,
+        mux_enabled: false,
+        mtu,
+        extra,
         secrets,
     };
     let fingerprint = compute_node_fingerprint(&cfg);
@@ -939,6 +1188,7 @@ pub fn reconcile_source_nodes(
                     favorite: prev.favorite,
                     protocol: incoming.protocol.clone(),
                     override_cfg: prev.override_cfg.clone(),
+                    dialer_node_id: prev.dialer_node_id.clone(),
                 });
             }
             Some(candidates) if candidates.len() > 1 => {
@@ -962,6 +1212,7 @@ pub fn reconcile_source_nodes(
                     favorite: false,
                     protocol: incoming.protocol.clone(),
                     override_cfg: None,
+                    dialer_node_id: None,
                 });
             }
         }
@@ -1082,6 +1333,7 @@ proxies:
                 mtu: Some(1380),
                 ..NodeOverride::default()
             }),
+            dialer_node_id: None,
         }];
 
         // 1. Провайдер переименовал узел — ID, favorite и override должны сохраниться
@@ -1126,5 +1378,82 @@ proxies:
             parse_untrusted_payload(&huge),
             Err(ParseError::PayloadTooLarge { .. })
         ));
+    }
+
+    #[test]
+    fn parser_preserves_transport_extra_and_singbox_114_wireguard_endpoints() {
+        let clash_yaml = r#"
+proxies:
+  - name: "WS-VMess"
+    type: vmess
+    server: 198.51.100.30
+    port: 443
+    uuid: 22222222-3333-4444-5555-666666666666
+    network: ws
+    servername: ws.example.com
+    ws-opts:
+      path: /tunnel
+      headers:
+        Host: ws.example.com
+  - name: "WG-Clash"
+    type: wireguard
+    server: 198.51.100.31
+    port: 51820
+    ip: 10.66.0.2
+    private-key: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+    public-key: BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=
+    mtu: 1400
+"#;
+        let out = parse_untrusted_payload(clash_yaml).expect("parse clash yaml");
+        assert_eq!(out.nodes.len(), 2);
+        assert_eq!(
+            out.nodes[0].protocol.extra.get("ws_path").map(String::as_str),
+            Some("/tunnel")
+        );
+        assert_eq!(
+            out.nodes[0].protocol.extra.get("ws_host").map(String::as_str),
+            Some("ws.example.com")
+        );
+        assert_eq!(
+            out.nodes[1].protocol.extra.get("address").map(String::as_str),
+            Some("10.66.0.2/32")
+        );
+
+        let sb_114 = r#"{
+            "endpoints": [
+                {
+                    "type": "wireguard",
+                    "tag": "WG-SB114",
+                    "address": ["10.77.0.2/32"],
+                    "private_key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+                    "mtu": 1420,
+                    "peers": [
+                        {
+                            "address": "198.51.100.32",
+                            "port": 51820,
+                            "public_key": "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=",
+                            "allowed_ips": ["0.0.0.0/0"]
+                        }
+                    ]
+                }
+            ]
+        }"#;
+        let sb_out = parse_untrusted_payload(sb_114).expect("parse sing-box 1.14 endpoints");
+        assert_eq!(sb_out.format, DetectedFormat::SingBoxJson);
+        assert_eq!(sb_out.nodes.len(), 1);
+        assert_eq!(sb_out.nodes[0].display_name, "WG-SB114");
+        assert_eq!(sb_out.nodes[0].protocol.protocol, "wireguard");
+        assert_eq!(
+            sb_out.nodes[0].protocol.extra.get("address").map(String::as_str),
+            Some("10.77.0.2/32")
+        );
+        assert_eq!(
+            sb_out.nodes[0]
+                .protocol
+                .secrets
+                .get("public_key")
+                .map(String::as_str),
+            Some("BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=")
+        );
     }
 }

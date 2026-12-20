@@ -74,10 +74,11 @@ pub fn compile_singbox(
         });
     }
 
-    // 1. Outbounds узлов с проверкой совместимости транспортов стокового sing-box
+    // 1. Outbounds и Endpoints (`wireguard` в sing-box 1.14+ живёт в `endpoints`, не в `outbounds`!)
     // В sing-box 1.14+ блокировка выполняется через route action: "reject" (legacy block outbound удалён)
     let mut node_tag_by_id: BTreeMap<String, String> = BTreeMap::new();
     let mut incompatible_nodes: BTreeMap<String, String> = BTreeMap::new();
+    let mut endpoints: Vec<Value> = Vec::new();
     let mut outbounds: Vec<Value> = vec![json!({"type": "direct", "tag": "direct"})];
 
     for node in &doc.nodes {
@@ -86,11 +87,29 @@ pub fn compile_singbox(
             unsupported_reason_for_singbox(&effective.protocol, effective.transport.as_deref())
         {
             incompatible_nodes.insert(node.id.clone(), reason);
-            continue;
+        } else {
+            node_tag_by_id.insert(node.id.clone(), singbox_node_tag(node));
         }
-        let tag = singbox_node_tag(node);
-        node_tag_by_id.insert(node.id.clone(), tag.clone());
-        outbounds.push(build_singbox_outbound(&tag, &effective));
+    }
+    // Если узел зависит от несовместимого detour-узла — он тоже несовместим
+    propagate_incompatible_detours(&doc.nodes, &mut node_tag_by_id, &mut incompatible_nodes);
+
+    for node in &doc.nodes {
+        let Some(tag) = node_tag_by_id.get(&node.id) else {
+            continue;
+        };
+        let effective = node.effective_protocol();
+        let detour_tag = node
+            .dialer_node_id
+            .as_deref()
+            .and_then(|did| node_tag_by_id.get(did))
+            .map(String::as_str);
+
+        if effective.protocol == "wireguard" {
+            endpoints.push(build_singbox_wireguard_endpoint(tag, &effective, detour_tag));
+        } else {
+            outbounds.push(build_singbox_outbound(tag, &effective, detour_tag));
+        }
     }
 
     // 2. Группы (с явной деградацией fallback / load-balance -> urltest по D-016)
@@ -356,6 +375,9 @@ pub fn compile_singbox(
     root.insert("log".to_string(), log_obj);
     root.insert("dns".to_string(), dns_obj);
     root.insert("inbounds".to_string(), Value::Array(inbounds));
+    if !endpoints.is_empty() {
+        root.insert("endpoints".to_string(), Value::Array(endpoints));
+    }
     root.insert("outbounds".to_string(), Value::Array(outbounds));
     root.insert("route".to_string(), Value::Object(route_obj));
 
@@ -388,27 +410,112 @@ enum SingBoxRouteTarget {
     Outbound(String),
 }
 
-fn unsupported_reason_for_singbox(protocol: &str, transport: Option<&str>) -> Option<String> {
+pub(crate) fn unsupported_reason_for_singbox(
+    protocol: &str,
+    transport: Option<&str>,
+) -> Option<String> {
     if matches!(transport, Some("xhttp")) {
         return Some("xhttp не поддерживается стоковым sing-box".to_string());
     }
-    if matches!(protocol, "amneziawg" | "qd") {
+    if matches!(protocol, "amneziawg" | "qd" | "snell" | "mieru" | "ssr") {
         return Some(format!("{protocol} не поддерживается стоковым sing-box"));
     }
     None
+}
+
+fn propagate_incompatible_detours(
+    nodes: &[Node],
+    compatible: &mut BTreeMap<String, String>,
+    incompatible: &mut BTreeMap<String, String>,
+) {
+    loop {
+        let mut changed = false;
+        for node in nodes {
+            if incompatible.contains_key(&node.id) {
+                continue;
+            }
+            if let Some(did) = &node.dialer_node_id {
+                if let Some(reason) = incompatible.get(did).cloned() {
+                    compatible.remove(&node.id);
+                    incompatible.insert(
+                        node.id.clone(),
+                        format!("цепочка detour через несовместимый узел «{did}» ({reason})"),
+                    );
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
 }
 
 fn singbox_node_tag(node: &Node) -> String {
     format!("node_{}", node.id)
 }
 
-fn build_singbox_outbound(tag: &str, cfg: &crate::domain::ProtocolConfig) -> Value {
+/// Строит WireGuard endpoint в современном формате sing-box 1.14+ (`endpoints`, не `outbounds`).
+fn build_singbox_wireguard_endpoint(
+    tag: &str,
+    cfg: &crate::domain::ProtocolConfig,
+    detour: Option<&str>,
+) -> Value {
+    let raw_addr = cfg
+        .extra
+        .get("address")
+        .or_else(|| cfg.extra.get("ip"))
+        .cloned()
+        .unwrap_or_else(|| "172.16.0.2/32".to_string());
+    let addr_cidr = if raw_addr.contains('/') {
+        raw_addr
+    } else {
+        format!("{raw_addr}/32")
+    };
+
+    let mut peer = Map::new();
+    peer.insert("address".to_string(), json!(cfg.server));
+    peer.insert("port".to_string(), json!(cfg.port));
+    if let Some(pubk) = cfg
+        .secrets
+        .get("peer_public_key")
+        .or_else(|| cfg.secrets.get("public_key"))
+    {
+        peer.insert("public_key".to_string(), json!(pubk));
+    }
+    peer.insert("allowed_ips".to_string(), json!(["0.0.0.0/0", "::/0"]));
+
+    let mut ep = Map::new();
+    ep.insert("type".to_string(), json!("wireguard"));
+    ep.insert("tag".to_string(), json!(tag));
+    ep.insert("address".to_string(), json!([addr_cidr]));
+    if let Some(pk) = cfg.secrets.get("private_key") {
+        ep.insert("private_key".to_string(), json!(pk));
+    }
+    ep.insert("peers".to_string(), json!([Value::Object(peer)]));
+    if let Some(mtu) = cfg.mtu {
+        ep.insert("mtu".to_string(), json!(mtu));
+    }
+    if let Some(d) = detour {
+        ep.insert("detour".to_string(), json!(d));
+    }
+    Value::Object(ep)
+}
+
+fn build_singbox_outbound(
+    tag: &str,
+    cfg: &crate::domain::ProtocolConfig,
+    detour: Option<&str>,
+) -> Value {
     let mut o = Map::new();
     o.insert("type".to_string(), json!(cfg.protocol));
     o.insert("tag".to_string(), json!(tag));
     o.insert("server".to_string(), json!(cfg.server));
     o.insert("server_port".to_string(), json!(cfg.port));
 
+    if let Some(d) = detour {
+        o.insert("detour".to_string(), json!(d));
+    }
     if let Some(uuid) = cfg.secrets.get("uuid") {
         o.insert("uuid".to_string(), json!(uuid));
     }
@@ -424,6 +531,11 @@ fn build_singbox_outbound(tag: &str, cfg: &crate::domain::ProtocolConfig) -> Val
     if let Some(flow) = &cfg.flow {
         o.insert("flow".to_string(), json!(flow));
     }
+    if cfg.protocol == "tuic" {
+        if let Some(cc) = cfg.extra.get("congestion_control") {
+            o.insert("congestion_control".to_string(), json!(cc));
+        }
+    }
     if let Some(mtu) = cfg.mtu {
         o.insert("mtu".to_string(), json!(mtu));
     }
@@ -432,7 +544,18 @@ fn build_singbox_outbound(tag: &str, cfg: &crate::domain::ProtocolConfig) -> Val
     }
     if let Some(tr) = &cfg.transport {
         if matches!(tr.as_str(), "ws" | "grpc" | "httpupgrade" | "http") {
-            o.insert("transport".to_string(), json!({"type": tr}));
+            let mut tr_obj = Map::new();
+            tr_obj.insert("type".to_string(), json!(tr));
+            if tr == "ws" {
+                if let Some(path) = cfg.extra.get("ws_path") {
+                    tr_obj.insert("path".to_string(), json!(path));
+                }
+            } else if tr == "grpc" {
+                if let Some(svc) = cfg.extra.get("grpc_service_name") {
+                    tr_obj.insert("service_name".to_string(), json!(svc));
+                }
+            }
+            o.insert("transport".to_string(), Value::Object(tr_obj));
         }
     }
 

@@ -181,6 +181,47 @@ fn main() -> ExitCode {
                 }
             }
         }
+        CliCommand::EnginesAnalyze {
+            engine,
+            json,
+            socket,
+        } => {
+            let endpoint = socket
+                .as_deref()
+                .map(ServiceEndpoint::unix)
+                .unwrap_or_else(ServiceEndpoint::default_platform);
+            let client = ServiceClient::new(endpoint, ClientActor::Cli);
+            match client.send(
+                ServiceOp::AnalyzeEngineSwitch {
+                    target_engine: engine,
+                },
+                None,
+            ) {
+                Ok(ServiceResponseEnvelope::EngineCompatibility { report, .. }) if !json => {
+                    println!(
+                        "Ядро: {:?} · можно активировать: {} · совместимых узлов: {} · несовместимых: {} · деградированных групп: {} · пропущенных правил: {}",
+                        report.target_engine,
+                        report.can_activate,
+                        report.compatible_node_ids.len(),
+                        report.incompatible_nodes.len(),
+                        report.degraded_groups.len(),
+                        report.skipped_engine_scoped_rule_ids.len()
+                    );
+                    for err in &report.blocking_errors {
+                        println!("  [БЛОКЕР] {err}");
+                    }
+                    ExitCode::SUCCESS
+                }
+                Ok(resp) => {
+                    println!("{}", serde_json::to_string_pretty(&resp).unwrap_or_default());
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("ошибка анализа совместимости ядра {engine:?}: {e}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
         CliCommand::SettingsGet { json, socket } => {
             let endpoint = socket
                 .as_deref()
@@ -256,7 +297,7 @@ fn main() -> ExitCode {
         }
         CliCommand::Help => {
             println!(
-                "Использование: umiray [status [--json] [--socket PATH] | nodes [--json] | preview [--engine mihomo|sing-box] | diagnostics [--domain D] [--limit N] | helper-status [--json] | mcp [--mcp-guard PATH] [--stdio] | --killswitch-off [--helper-socket PATH]]"
+                "Использование: umiray [status [--json] [--socket PATH] | nodes [--json] | preview [--engine mihomo|sing-box] | engines [list|install <engine>|analyze <engine>] | settings [--json] | diagnostics [--domain D] [--limit N] | helper-status [--json] | mcp [--mcp-guard PATH] [--stdio] | --killswitch-off [--helper-socket PATH]]"
             );
             ExitCode::SUCCESS
         }

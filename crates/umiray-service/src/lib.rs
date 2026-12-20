@@ -5,6 +5,8 @@
 
 pub mod ipc;
 pub mod lock;
+pub mod qd;
+pub mod rulesets;
 pub mod supervisor;
 
 use crate::ipc::{
@@ -16,7 +18,9 @@ use std::collections::{BTreeMap, VecDeque};
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 use thiserror::Error;
-use umiray_core::compiler::{compile_profile, CompileOptions, CompiledConfig};
+use umiray_core::compiler::{
+    analyze_engine_compatibility, compile_profile, CompileOptions, CompiledConfig,
+};
 use umiray_core::diagnostics::{
     DiagnosticEvent, EventJournal, LogLevel, TunnelProbeResult,
 };
@@ -386,6 +390,11 @@ impl ServiceRuntime {
                 verify_tunnel,
             ),
             ServiceOp::PreviewConfig { engine } => self.handle_preview_config(engine),
+            ServiceOp::AnalyzeEngineSwitch { target_engine } => {
+                ServiceResponseEnvelope::EngineCompatibility {
+                    report: analyze_engine_compatibility(&self.doc, target_engine),
+                }
+            }
             ServiceOp::QueryDiagnostics { query } => ServiceResponseEnvelope::DiagnosticsPage {
                 page: self.journal.query(&query),
             },

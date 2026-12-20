@@ -43,6 +43,7 @@ vless://broken\n";
             } else {
                 None
             },
+            dialer_node_id: None,
         })
         .collect();
 

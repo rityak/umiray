@@ -163,6 +163,164 @@ pub fn compile_profile(
     }
 }
 
+/// Информация о несовместимом узле при предпросмотре переключения движка.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IncompatibleNodeInfo {
+    pub node_id: String,
+    pub display_name: String,
+    pub reason: String,
+}
+
+/// Информация о явной деградации стратегии группы (`fallback`/`load-balance` → `urltest` в `sing-box`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DegradedGroupInfo {
+    pub group_id: String,
+    pub group_name: String,
+    pub original: GroupStrategy,
+    pub effective: GroupStrategy,
+}
+
+/// Отчёт о совместимости профиля с выбранным ядром ДО переключения (D-016, `ux/README.md`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EngineCompatibilityReport {
+    pub target_engine: EngineKind,
+    pub can_activate: bool,
+    pub compatible_node_ids: Vec<String>,
+    pub incompatible_nodes: Vec<IncompatibleNodeInfo>,
+    pub degraded_groups: Vec<DegradedGroupInfo>,
+    pub empty_group_ids: Vec<String>,
+    pub skipped_engine_scoped_rule_ids: Vec<String>,
+    pub blocking_errors: Vec<String>,
+}
+
+/// Анализирует совместимость профиля с целевым ядром без переключения активного подключения.
+pub fn analyze_engine_compatibility(
+    doc: &ProfileDocument,
+    target_engine: EngineKind,
+) -> EngineCompatibilityReport {
+    if matches!(target_engine, EngineKind::Qd) {
+        return EngineCompatibilityReport {
+            target_engine,
+            can_activate: true,
+            compatible_node_ids: Vec::new(),
+            incompatible_nodes: Vec::new(),
+            degraded_groups: Vec::new(),
+            empty_group_ids: Vec::new(),
+            skipped_engine_scoped_rule_ids: Vec::new(),
+            blocking_errors: Vec::new(),
+        };
+    }
+
+    let mut compatible_node_ids = Vec::new();
+    let mut incompatible_nodes = Vec::new();
+    let mut incompat_map = std::collections::BTreeMap::new();
+
+    for node in &doc.nodes {
+        let eff = node.effective_protocol();
+        let reason = match target_engine {
+            EngineKind::Mihomo | EngineKind::Miray => {
+                mihomo::unsupported_reason_for_mihomo(target_engine, &eff.protocol, eff.transport.as_deref())
+            }
+            EngineKind::SingBox => {
+                singbox::unsupported_reason_for_singbox(&eff.protocol, eff.transport.as_deref())
+            }
+            EngineKind::Qd => None,
+        };
+        if let Some(r) = reason {
+            incompat_map.insert(node.id.clone(), r);
+        }
+    }
+
+    // Распространяем несовместимость по цепочкам dialer_node_id
+    loop {
+        let mut changed = false;
+        for node in &doc.nodes {
+            if incompat_map.contains_key(&node.id) {
+                continue;
+            }
+            if let Some(did) = &node.dialer_node_id {
+                if let Some(r) = incompat_map.get(did).cloned() {
+                    incompat_map.insert(
+                        node.id.clone(),
+                        format!("цепочка через несовместимый узел «{did}» ({r})"),
+                    );
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    for node in &doc.nodes {
+        if let Some(reason) = incompat_map.get(&node.id) {
+            incompatible_nodes.push(IncompatibleNodeInfo {
+                node_id: node.id.clone(),
+                display_name: node.effective_display_name().to_string(),
+                reason: reason.clone(),
+            });
+        } else {
+            compatible_node_ids.push(node.id.clone());
+        }
+    }
+
+    let mut degraded_groups = Vec::new();
+    let mut empty_group_ids = Vec::new();
+    for group in &doc.groups {
+        let (eff_strat, warn) = resolve_group_strategy(target_engine, &group.name, group.strategy);
+        if warn.is_some() {
+            degraded_groups.push(DegradedGroupInfo {
+                group_id: group.id.clone(),
+                group_name: group.name.clone(),
+                original: group.strategy,
+                effective: eff_strat,
+            });
+        }
+        let members = collect_group_members(doc, group);
+        let has_compat_node = members
+            .node_ids
+            .iter()
+            .any(|nid| !incompat_map.contains_key(nid));
+        if !has_compat_node && members.nested_group_ids.is_empty() {
+            empty_group_ids.push(group.id.clone());
+        }
+    }
+
+    let mut skipped_engine_scoped_rule_ids = Vec::new();
+    if let Some(rp) = doc.active_route_profile() {
+        for rule in &rp.rules {
+            if let Some(only) = &rule.only_engines {
+                if !only.contains(&target_engine) {
+                    skipped_engine_scoped_rule_ids.push(rule.id.clone());
+                }
+            }
+        }
+    }
+
+    let blocking_errors = match compile_profile(
+        doc,
+        &CompileOptions {
+            engine_override: Some(target_engine),
+            ..CompileOptions::default()
+        },
+    ) {
+        Ok(_) => Vec::new(),
+        Err(e) => vec![e.to_string()],
+    };
+
+    EngineCompatibilityReport {
+        target_engine,
+        can_activate: blocking_errors.is_empty(),
+        compatible_node_ids,
+        incompatible_nodes,
+        degraded_groups,
+        empty_group_ids,
+        skipped_engine_scoped_rule_ids,
+        blocking_errors,
+    }
+}
+
 pub(crate) struct ResolvedGroupMembers {
     pub node_ids: Vec<String>,
     pub nested_group_ids: Vec<String>,
@@ -253,9 +411,11 @@ mod tests {
                 flow: Some("xtls-rprx-vision".to_string()),
                 mux_enabled: false,
                 mtu: None,
+                extra: BTreeMap::new(),
                 secrets: s1,
             },
             override_cfg: None,
+            dialer_node_id: None,
         });
 
         let mut s2 = BTreeMap::new();
@@ -277,9 +437,11 @@ mod tests {
                 flow: None,
                 mux_enabled: false,
                 mtu: None,
+                extra: BTreeMap::new(),
                 secrets: s2,
             },
             override_cfg: None,
+            dialer_node_id: None,
         });
 
         doc.groups.push(Group {
@@ -523,5 +685,49 @@ mod tests {
         assert_eq!(sb_src["version"], 2);
         let mh_yaml = RuleSetCatalog::export_mihomo_yaml_payload(ru);
         assert!(mh_yaml.contains("'+.ru'"));
+
+        let resolved = cat.with_base_dir(std::path::Path::new("/var/cache/umiray/rulesets"));
+        let ru_res = resolved.get("geosite:ru").expect("resolved geosite:ru");
+        assert_eq!(ru_res.mihomo_path, "/var/cache/umiray/rulesets/rs_geosite_ru.mrs");
+        assert_eq!(ru_res.singbox_path, "/var/cache/umiray/rulesets/rs_geosite_ru.srs");
+    }
+
+    #[test]
+    fn analyze_engine_compatibility_reports_blocking_empty_group_skipped_rules_and_qd() {
+        let mut doc = sample_multi_engine_profile();
+        // Добавим правило, привязанное только к Mihomo
+        doc.route_profiles[0].rules.push(Rule {
+            id: "r-mihomo-only".to_string(),
+            matcher: RuleMatcher::DomainSuffix {
+                value: "mihomo.invalid".to_string(),
+            },
+            action: RuleAction::Direct,
+            only_engines: Some(vec![EngineKind::Mihomo]),
+        });
+
+        let sb_ok = analyze_engine_compatibility(&doc, EngineKind::SingBox);
+        assert!(sb_ok.can_activate);
+        assert_eq!(
+            sb_ok.skipped_engine_scoped_rule_ids,
+            vec!["r-mihomo-only".to_string()]
+        );
+        assert_eq!(sb_ok.degraded_groups.len(), 1);
+        assert!(sb_ok
+            .incompatible_nodes
+            .iter()
+            .any(|n| n.node_id == "xhttp-1"));
+
+        // Если оставить в группе только XHTTP-узел, активация sing-box должна быть заблокирована
+        doc.groups[0].node_ids = vec!["xhttp-1".to_string()];
+        let sb_blocked = analyze_engine_compatibility(&doc, EngineKind::SingBox);
+        assert!(!sb_blocked.can_activate);
+        assert_eq!(sb_blocked.empty_group_ids, vec!["grp-ai".to_string()]);
+        assert!(!sb_blocked.blocking_errors.is_empty());
+
+        // Для автономного QD отчёт честный и не смешивает узлы Mihomo/sing-box
+        let qd_report = analyze_engine_compatibility(&doc, EngineKind::Qd);
+        assert!(qd_report.can_activate);
+        assert!(qd_report.compatible_node_ids.is_empty());
+        assert!(qd_report.incompatible_nodes.is_empty());
     }
 }

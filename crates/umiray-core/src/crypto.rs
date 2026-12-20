@@ -486,9 +486,11 @@ mod tests {
                 flow: Some("xtls-rprx-vision".to_string()),
                 mux_enabled: false,
                 mtu: Some(1400),
+                extra: BTreeMap::new(),
                 secrets,
             },
             override_cfg: None,
+            dialer_node_id: None,
         });
         doc
     }

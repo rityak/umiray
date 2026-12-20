@@ -96,6 +96,9 @@ pub struct ProtocolConfig {
     pub flow: Option<String>,
     pub mux_enabled: bool,
     pub mtu: Option<u16>,
+    /// Несекретные протокол-специфичные поля (`address` для WG, `ws_path`, `grpc_service_name`, `congestion_control`).
+    #[serde(default)]
+    pub extra: BTreeMap<String, String>,
     /// Чувствительные поля (UUID, password, privateKey, shortId, token) — никогда не выдаются в MCP.
     pub secrets: BTreeMap<String, String>,
 }
@@ -144,6 +147,9 @@ pub struct Node {
     pub protocol: ProtocolConfig,
     #[serde(default)]
     pub override_cfg: Option<NodeOverride>,
+    /// Цепочка прокси (`dialer-proxy` в Mihomo ↔ `detour` в sing-box): ID узла-прокладки.
+    #[serde(default)]
+    pub dialer_node_id: Option<String>,
 }
 
 impl Node {
@@ -470,6 +476,8 @@ pub enum ValidationError {
     MissingActiveConnection { connection_id: String },
     #[error("обнаружен цикл вложенных групп: {cycle}")]
     GroupCycle { cycle: String },
+    #[error("обнаружен цикл цепочки прокси (dialer-proxy/detour): {cycle}")]
+    DialerCycle { cycle: String },
     #[error("профиль подключения «{connection_id}» нарушает запрещённое нативное поле «{key}»")]
     ProtectedEngineSetting { connection_id: String, key: String },
     #[error("некорректные настройки ({scope}): {reason}")]
@@ -509,7 +517,16 @@ pub fn validate_profile(doc: &ProfileDocument) -> Result<(), Vec<ValidationError
                 source_id: node.source_id.clone(),
             });
         }
+        if let Some(dialer_id) = &node.dialer_node_id {
+            if !node_ids.contains(dialer_id.as_str()) {
+                errors.push(ValidationError::MissingNode {
+                    owner: format!("node:{}:dialer", node.id),
+                    node_id: dialer_id.clone(),
+                });
+            }
+        }
     }
+    detect_dialer_cycles(&doc.nodes, &mut errors);
 
     for group in &doc.groups {
         for nid in &group.node_ids {
@@ -620,6 +637,15 @@ pub fn validate_profile(doc: &ProfileDocument) -> Result<(), Vec<ValidationError
 /// Возвращает все входящие ссылки на узел (для проверки перед удалением).
 pub fn incoming_references_for_node(doc: &ProfileDocument, node_id: &str) -> Vec<IncomingReference> {
     let mut refs = Vec::new();
+    for other in &doc.nodes {
+        if other.dialer_node_id.as_deref() == Some(node_id) {
+            refs.push(IncomingReference {
+                owner_kind: "node".to_string(),
+                owner_id: other.id.clone(),
+                detail: format!("узел «{}» использует узел как dialer-proxy/detour", other.display_name),
+            });
+        }
+    }
     for g in &doc.groups {
         if g.node_ids.iter().any(|id| id == node_id) {
             refs.push(IncomingReference {
@@ -799,6 +825,39 @@ fn dfs_group<'a>(
     state.insert(node, 2);
 }
 
+fn detect_dialer_cycles(nodes: &[Node], errors: &mut Vec<ValidationError>) {
+    let next_map: BTreeMap<&str, &str> = nodes
+        .iter()
+        .filter_map(|n| n.dialer_node_id.as_deref().map(|d| (n.id.as_str(), d)))
+        .collect();
+    let mut visited_global: BTreeSet<&str> = BTreeSet::new();
+    for node in nodes {
+        if visited_global.contains(node.id.as_str()) {
+            continue;
+        }
+        let mut path: Vec<&str> = Vec::new();
+        let mut cur = node.id.as_str();
+        loop {
+            if let Some(pos) = path.iter().position(|&x| x == cur) {
+                let mut cycle: Vec<&str> = path[pos..].to_vec();
+                cycle.push(cur);
+                errors.push(ValidationError::DialerCycle {
+                    cycle: cycle.join(" -> "),
+                });
+                break;
+            }
+            if !visited_global.insert(cur) {
+                break;
+            }
+            path.push(cur);
+            match next_map.get(cur) {
+                Some(&next) => cur = next,
+                None => break,
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -906,9 +965,11 @@ mod tests {
                 flow: None,
                 mux_enabled: false,
                 mtu: None,
+                extra: BTreeMap::new(),
                 secrets: BTreeMap::new(),
             },
             override_cfg: None,
+            dialer_node_id: None,
         });
         doc.groups.push(Group {
             id: "grp-1".to_string(),
@@ -925,5 +986,74 @@ mod tests {
         assert!(validate_profile(&doc).is_ok());
         let refs = incoming_references_for_node(&doc, "node-1");
         assert_eq!(refs.len(), 2);
+    }
+
+    #[test]
+    fn validate_profile_detects_dialer_cycles_missing_dialer_and_incoming_chain_ref() {
+        let mut doc = ProfileDocument::default();
+        doc.sources.push(Source {
+            id: "src-1".to_string(),
+            name: "Test".to_string(),
+            kind: SourceKind::LocalManual,
+            url: None,
+            etag: None,
+            updated_at: None,
+            enabled: true,
+        });
+        let proto = || ProtocolConfig {
+            protocol: "vless".to_string(),
+            transport: Some("tcp".to_string()),
+            server: "edge.invalid".to_string(),
+            port: 443,
+            sni: None,
+            utls_fingerprint: None,
+            alpn: Vec::new(),
+            flow: None,
+            mux_enabled: false,
+            mtu: None,
+            extra: BTreeMap::new(),
+            secrets: BTreeMap::new(),
+        };
+        doc.nodes.push(Node {
+            id: "hop-a".to_string(),
+            source_id: "src-1".to_string(),
+            external_key: None,
+            display_name: "Hop-A".to_string(),
+            favorite: false,
+            protocol: proto(),
+            override_cfg: None,
+            dialer_node_id: Some("hop-b".to_string()),
+        });
+        doc.nodes.push(Node {
+            id: "hop-b".to_string(),
+            source_id: "src-1".to_string(),
+            external_key: None,
+            display_name: "Hop-B".to_string(),
+            favorite: false,
+            protocol: proto(),
+            override_cfg: None,
+            dialer_node_id: Some("hop-a".to_string()),
+        });
+        doc.nodes.push(Node {
+            id: "hop-c".to_string(),
+            source_id: "src-1".to_string(),
+            external_key: None,
+            display_name: "Hop-C".to_string(),
+            favorite: false,
+            protocol: proto(),
+            override_cfg: None,
+            dialer_node_id: Some("ghost-hop".to_string()),
+        });
+
+        let errs = validate_profile(&doc).expect_err("must catch dialer cycle and missing dialer");
+        assert!(errs
+            .iter()
+            .any(|e| matches!(e, ValidationError::DialerCycle { .. })));
+        assert!(errs
+            .iter()
+            .any(|e| matches!(e, ValidationError::MissingNode { node_id, .. } if node_id == "ghost-hop")));
+
+        let refs = incoming_references_for_node(&doc, "hop-a");
+        assert!(refs.iter().any(|r| r.owner_kind == "node" && r.owner_id == "hop-b"));
     }
 }

@@ -134,6 +134,17 @@ fn mcp_tool_definitions() -> Value {
             }
         },
         {
+            "name": "umiray_engine_analyze",
+            "description": "Проверить совместимость профиля с целевым ядром ДО переключения (несовместимые узлы, цепочки, деградации групп, блокирующие ошибки).",
+            "inputSchema": {
+                "type": "object",
+                "required": ["target_engine"],
+                "properties": {
+                    "target_engine": {"type": "string", "enum": ["mihomo", "miray", "sing-box", "qd"]}
+                }
+            }
+        },
+        {
             "name": "umiray_diagnostics_query",
             "description": "Ограниченная фильтрованная выборка диагностического журнала (domain, node_id, levels, limit, cursor).",
             "inputSchema": {"type": "object", "properties": {}}
@@ -201,6 +212,15 @@ fn dispatch_tool_call(id: Value, name: &str, args: &Value, client: &ServiceClien
                 .get("engine")
                 .and_then(|v| serde_json::from_value::<EngineKind>(v.clone()).ok());
             ServiceOp::PreviewConfig { engine }
+        }
+        "umiray_engine_analyze" => {
+            let Some(target_engine) = args
+                .get("target_engine")
+                .and_then(|v| serde_json::from_value::<EngineKind>(v.clone()).ok())
+            else {
+                return jsonrpc_error(id, -32602, "отсутствует или некорректен target_engine");
+            };
+            ServiceOp::AnalyzeEngineSwitch { target_engine }
         }
         "umiray_diagnostics_query" => {
             let query = serde_json::from_value::<JournalQuery>(args.clone()).unwrap_or_default();

@@ -65,7 +65,7 @@ pub fn compile_mihomo(
         });
     }
 
-    // 1. Фильтрация и сборка прокси-узлов
+    // 1. Фильтрация и сборка прокси-узлов (включая проверку цепочки dialer-proxy)
     let mut node_name_by_id: BTreeMap<String, String> = BTreeMap::new();
     let mut proxies: Vec<Value> = Vec::new();
     let mut incompatible_nodes: BTreeMap<String, String> = BTreeMap::new();
@@ -76,11 +76,24 @@ pub fn compile_mihomo(
             unsupported_reason_for_mihomo(engine, &effective.protocol, effective.transport.as_deref())
         {
             incompatible_nodes.insert(node.id.clone(), reason);
-            continue;
+        } else {
+            node_name_by_id.insert(node.id.clone(), unique_proxy_tag(node));
         }
-        let tag = unique_proxy_tag(node);
-        node_name_by_id.insert(node.id.clone(), tag.clone());
-        proxies.push(build_mihomo_proxy(&tag, &effective));
+    }
+    // Если узел зависит от несовместимого dialer_node_id — он также несовместим
+    propagate_incompatible_dialers(&doc.nodes, &mut node_name_by_id, &mut incompatible_nodes);
+
+    for node in &doc.nodes {
+        let Some(tag) = node_name_by_id.get(&node.id) else {
+            continue;
+        };
+        let effective = node.effective_protocol();
+        let dialer_tag = node
+            .dialer_node_id
+            .as_deref()
+            .and_then(|did| node_name_by_id.get(did))
+            .map(String::as_str);
+        proxies.push(build_mihomo_proxy(tag, &effective, dialer_tag));
     }
 
     // 2. Сборка групп
@@ -344,7 +357,7 @@ pub fn compile_mihomo(
     })
 }
 
-fn unsupported_reason_for_mihomo(
+pub(crate) fn unsupported_reason_for_mihomo(
     engine: EngineKind,
     protocol: &str,
     transport: Option<&str>,
@@ -358,11 +371,43 @@ fn unsupported_reason_for_mihomo(
     None
 }
 
+fn propagate_incompatible_dialers(
+    nodes: &[Node],
+    compatible: &mut BTreeMap<String, String>,
+    incompatible: &mut BTreeMap<String, String>,
+) {
+    loop {
+        let mut changed = false;
+        for node in nodes {
+            if incompatible.contains_key(&node.id) {
+                continue;
+            }
+            if let Some(did) = &node.dialer_node_id {
+                if let Some(reason) = incompatible.get(did).cloned() {
+                    compatible.remove(&node.id);
+                    incompatible.insert(
+                        node.id.clone(),
+                        format!("цепочка через несовместимый узел «{did}» ({reason})"),
+                    );
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+}
+
 fn unique_proxy_tag(node: &Node) -> String {
     format!("{} [{}]", node.effective_display_name(), node.id)
 }
 
-fn build_mihomo_proxy(tag: &str, cfg: &crate::domain::ProtocolConfig) -> Value {
+fn build_mihomo_proxy(
+    tag: &str,
+    cfg: &crate::domain::ProtocolConfig,
+    dialer_proxy: Option<&str>,
+) -> Value {
     let mut m = Map::new();
     m.insert("name".to_string(), json!(tag));
     let mihomo_type = match cfg.protocol.as_str() {
@@ -372,6 +417,39 @@ fn build_mihomo_proxy(tag: &str, cfg: &crate::domain::ProtocolConfig) -> Value {
     m.insert("type".to_string(), json!(mihomo_type));
     m.insert("server".to_string(), json!(cfg.server));
     m.insert("port".to_string(), json!(cfg.port));
+
+    if let Some(dp) = dialer_proxy {
+        m.insert("dialer-proxy".to_string(), json!(dp));
+    }
+
+    if cfg.protocol == "vmess" {
+        m.insert("alterId".to_string(), json!(0));
+        m.insert("cipher".to_string(), json!("auto"));
+    }
+
+    if cfg.protocol == "wireguard" {
+        let ip = cfg
+            .extra
+            .get("address")
+            .or_else(|| cfg.extra.get("ip"))
+            .map(|s| s.split('/').next().unwrap_or(s).to_string())
+            .unwrap_or_else(|| "172.16.0.2".to_string());
+        m.insert("ip".to_string(), json!(ip));
+        if let Some(pk) = cfg.secrets.get("private_key") {
+            m.insert("private-key".to_string(), json!(pk));
+        }
+        if let Some(pubk) = cfg
+            .secrets
+            .get("peer_public_key")
+            .or_else(|| cfg.secrets.get("public_key"))
+        {
+            m.insert("public-key".to_string(), json!(pubk));
+        }
+        if let Some(mtu) = cfg.mtu {
+            m.insert("mtu".to_string(), json!(mtu));
+        }
+        return Value::Object(m);
+    }
 
     if let Some(uuid) = cfg.secrets.get("uuid") {
         m.insert("uuid".to_string(), json!(uuid));
@@ -386,7 +464,18 @@ fn build_mihomo_proxy(tag: &str, cfg: &crate::domain::ProtocolConfig) -> Value {
         m.insert("private-key".to_string(), json!(pk));
     }
     if let Some(net) = &cfg.transport {
-        m.insert("network".to_string(), json!(net));
+        if !matches!(cfg.protocol.as_str(), "hysteria2" | "tuic") {
+            m.insert("network".to_string(), json!(net));
+        }
+        if net == "ws" {
+            if let Some(path) = cfg.extra.get("ws_path") {
+                m.insert("ws-opts".to_string(), json!({"path": path}));
+            }
+        } else if net == "grpc" {
+            if let Some(svc) = cfg.extra.get("grpc_service_name") {
+                m.insert("grpc-opts".to_string(), json!({"grpc-service-name": svc}));
+            }
+        }
     }
     if cfg.sni.is_some()
         || cfg.utls_fingerprint.is_some()
@@ -398,10 +487,15 @@ fn build_mihomo_proxy(tag: &str, cfg: &crate::domain::ProtocolConfig) -> Value {
         }
     }
     if let Some(sni) = &cfg.sni {
-        if cfg.protocol == "trojan" {
+        if matches!(cfg.protocol.as_str(), "trojan" | "hysteria2" | "tuic") {
             m.insert("sni".to_string(), json!(sni));
         } else {
             m.insert("servername".to_string(), json!(sni));
+        }
+    }
+    if cfg.protocol == "tuic" {
+        if let Some(cc) = cfg.extra.get("congestion_control") {
+            m.insert("congestion-controller".to_string(), json!(cc));
         }
     }
     if let Some(fp) = &cfg.utls_fingerprint {

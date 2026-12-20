@@ -72,6 +72,7 @@ mod tests {
             flow: Some("xtls-rprx-vision".to_string()),
             mux_enabled: true,
             mtu: Some(1400),
+            extra: BTreeMap::new(),
             secrets,
         };
 

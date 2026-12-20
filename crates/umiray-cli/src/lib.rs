@@ -46,6 +46,11 @@ pub enum CliCommand {
         cores_dir: Option<PathBuf>,
         json: bool,
     },
+    EnginesAnalyze {
+        engine: EngineKind,
+        json: bool,
+        socket: Option<PathBuf>,
+    },
     SettingsGet {
         json: bool,
         socket: Option<PathBuf>,
@@ -135,6 +140,23 @@ where
                         engine,
                         cores_dir: extract_flag_path(&items, "--cores-dir"),
                         json,
+                    },
+                    None => CliCommand::Help,
+                }
+            }
+            Some("analyze") => {
+                let engine = items.get(2).and_then(|e| match e.as_str() {
+                    "mihomo" => Some(EngineKind::Mihomo),
+                    "miray" => Some(EngineKind::Miray),
+                    "sing-box" | "singbox" => Some(EngineKind::SingBox),
+                    "qd" => Some(EngineKind::Qd),
+                    _ => None,
+                });
+                match engine {
+                    Some(engine) => CliCommand::EnginesAnalyze {
+                        engine,
+                        json,
+                        socket,
                     },
                     None => CliCommand::Help,
                 }
@@ -233,6 +255,14 @@ mod tests {
                 socket: None,
                 mcp_guard: Some(PathBuf::from("/tmp/guard.json")),
                 stdio: false,
+            }
+        );
+        assert_eq!(
+            parse_args(["engines", "analyze", "sing-box", "--json", "--socket", "/tmp/s.sock"]),
+            CliCommand::EnginesAnalyze {
+                engine: EngineKind::SingBox,
+                json: true,
+                socket: Some(PathBuf::from("/tmp/s.sock")),
             }
         );
     }

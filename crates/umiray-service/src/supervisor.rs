@@ -118,6 +118,9 @@ impl Drop for RuntimeConfigGuard {
 #[derive(Debug)]
 pub struct CoreSupervisor {
     runtime_dir: PathBuf,
+    /// Дополнительные разрешённые каталоги (`SAFE_PATHS` для Mihomo/Miray),
+    /// например каталог скомпилированных бинарных rule-set `.mrs`.
+    safe_paths: Vec<PathBuf>,
     state: CoreSessionState,
     active_config: Option<RuntimeConfigGuard>,
     restart_attempts: u32,
@@ -127,9 +130,38 @@ impl CoreSupervisor {
     pub fn new(runtime_dir: impl Into<PathBuf>) -> Self {
         Self {
             runtime_dir: runtime_dir.into(),
+            safe_paths: Vec::new(),
             state: CoreSessionState::Stopped,
             active_config: None,
             restart_attempts: 0,
+        }
+    }
+
+    pub fn with_safe_paths(mut self, paths: Vec<PathBuf>) -> Self {
+        self.safe_paths = paths;
+        self
+    }
+
+    pub fn add_safe_path(&mut self, path: impl Into<PathBuf>) {
+        let p = path.into();
+        if !self.safe_paths.contains(&p) {
+            self.safe_paths.push(p);
+        }
+    }
+
+    fn apply_mihomo_safe_paths(&self, cmd: &mut Command) {
+        if self.safe_paths.is_empty() {
+            return;
+        }
+        let mut all = Vec::with_capacity(self.safe_paths.len() + 1);
+        all.push(self.runtime_dir.clone());
+        for p in &self.safe_paths {
+            if !all.contains(p) {
+                all.push(p.clone());
+            }
+        }
+        if let Ok(joined) = std::env::join_paths(all) {
+            cmd.env("SAFE_PATHS", joined);
         }
     }
 
@@ -202,13 +234,16 @@ impl CoreSupervisor {
             compiled,
         )?;
         let output = match compiled.plan.engine {
-            EngineKind::Mihomo | EngineKind::Miray => Command::new(binary_path)
-                .arg("-t")
-                .arg("-d")
-                .arg(&self.runtime_dir)
-                .arg("-f")
-                .arg(cfg_guard.path())
-                .output()?,
+            EngineKind::Mihomo | EngineKind::Miray => {
+                let mut cmd = Command::new(binary_path);
+                cmd.arg("-t")
+                    .arg("-d")
+                    .arg(&self.runtime_dir)
+                    .arg("-f")
+                    .arg(cfg_guard.path());
+                self.apply_mihomo_safe_paths(&mut cmd);
+                cmd.output()?
+            }
             EngineKind::SingBox => Command::new(binary_path)
                 .arg("check")
                 .arg("-c")
@@ -257,6 +292,7 @@ impl CoreSupervisor {
                     .arg(&self.runtime_dir)
                     .arg("-f")
                     .arg(cfg_guard.path());
+                self.apply_mihomo_safe_paths(&mut cmd);
             }
             EngineKind::SingBox => {
                 cmd.arg("run").arg("-c").arg(cfg_guard.path());

@@ -59,6 +59,10 @@ struct StoredTechnicalProtocol {
     flow: Option<String>,
     mux_enabled: bool,
     mtu: Option<u16>,
+    #[serde(default)]
+    extra: BTreeMap<String, String>,
+    #[serde(default)]
+    dialer_node_id: Option<String>,
 }
 
 /// Зашифрованный секретный блоб узла (хост + все `ProtocolConfig.secrets`).
@@ -429,9 +433,11 @@ impl ProfileStore {
                         flow: tech.flow,
                         mux_enabled: tech.mux_enabled,
                         mtu: tech.mtu,
+                        extra: tech.extra,
                         secrets: secret_payload.secrets,
                     },
                     override_cfg,
+                    dialer_node_id: tech.dialer_node_id,
                 });
             }
         }
@@ -692,6 +698,8 @@ impl ProfileStore {
                 flow: node.protocol.flow.clone(),
                 mux_enabled: node.protocol.mux_enabled,
                 mtu: node.protocol.mtu,
+                extra: node.protocol.extra.clone(),
+                dialer_node_id: node.dialer_node_id.clone(),
             };
             let secret_payload = StoredSecretPayload {
                 server: node.protocol.server.clone(),
@@ -858,6 +866,7 @@ mod tests {
             favorite: true,
             protocol: parsed.nodes[0].protocol.clone(),
             override_cfg: None,
+            dialer_node_id: None,
         });
 
         let rev2 = store

@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 use thiserror::Error;
-use umiray_core::compiler::CompileWarning;
+use umiray_core::compiler::{CompileWarning, EngineCompatibilityReport};
 use umiray_core::crypto::RedactedProfileExport;
 use umiray_core::diagnostics::{JournalPage, JournalQuery, TunnelProbeResult};
 use umiray_core::domain::{EngineKind, NodeOverride, ProtectionPolicy, Revision};
@@ -144,6 +144,9 @@ pub enum ServiceOp {
     PreviewConfig {
         engine: Option<EngineKind>,
     },
+    AnalyzeEngineSwitch {
+        target_engine: EngineKind,
+    },
     QueryDiagnostics {
         query: JournalQuery,
     },
@@ -208,6 +211,9 @@ pub enum ServiceResponseEnvelope {
         redacted_preview: String,
         disable_engine_firewall: bool,
         warnings: Vec<CompileWarning>,
+    },
+    EngineCompatibility {
+        report: EngineCompatibilityReport,
     },
     DiagnosticsPage {
         page: JournalPage,
