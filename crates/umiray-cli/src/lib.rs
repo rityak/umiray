@@ -1,13 +1,35 @@
-//! CLI, адаптер `umiray mcp` (stdio) и автономный `umiray --killswitch-off` (D-003, D-014, D-016).
+//! CLI, адаптер `umiray mcp` (stdio) и автономный `umiray --killswitch-off` (D-003, D-014, D-016, T-006).
 
 use serde::{Deserialize, Serialize};
-use umiray_service::ServiceSnapshot;
+use std::path::{Path, PathBuf};
+use umiray_helper::ipc::{HelperClient, HelperEndpoint};
+use umiray_helper::{HelperRequest, HelperResponse};
+use umiray_service::ipc::{
+    is_mcp_enabled_in_guard, ServiceClient, ServiceEndpoint, ServiceOp, ServiceResponseEnvelope,
+};
+use umiray_service::{ClientActor, ServiceSnapshot};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CliCommand {
-    Status { json: bool },
-    KillSwitchOff,
-    Mcp,
+    Status {
+        json: bool,
+        socket: Option<PathBuf>,
+    },
+    Nodes {
+        json: bool,
+        socket: Option<PathBuf>,
+    },
+    HelperStatus {
+        json: bool,
+        socket: Option<PathBuf>,
+    },
+    KillSwitchOff {
+        helper_socket: Option<PathBuf>,
+    },
+    Mcp {
+        socket: Option<PathBuf>,
+        mcp_guard: Option<PathBuf>,
+    },
     Help,
 }
 
@@ -15,6 +37,13 @@ pub enum CliCommand {
 pub struct McpRefusal {
     pub error: String,
     pub reason: String,
+}
+
+fn extract_flag_path(items: &[String], flag: &str) -> Option<PathBuf> {
+    items
+        .windows(2)
+        .find(|w| w[0] == flag)
+        .map(|w| PathBuf::from(&w[1]))
 }
 
 /// Разбирает аргументы CLI без обращения к пользовательской БД (критично для `--killswitch-off`).
@@ -25,13 +54,20 @@ where
 {
     let items: Vec<String> = args.into_iter().map(|s| s.as_ref().to_string()).collect();
     if items.iter().any(|arg| arg == "--killswitch-off") {
-        return CliCommand::KillSwitchOff;
+        return CliCommand::KillSwitchOff {
+            helper_socket: extract_flag_path(&items, "--helper-socket"),
+        };
     }
+
+    let json = items.iter().any(|arg| arg == "--json");
+    let socket = extract_flag_path(&items, "--socket");
+    let mcp_guard = extract_flag_path(&items, "--mcp-guard");
+
     match items.first().map(String::as_str) {
-        Some("status") => CliCommand::Status {
-            json: items.iter().any(|arg| arg == "--json"),
-        },
-        Some("mcp") => CliCommand::Mcp,
+        Some("status") => CliCommand::Status { json, socket },
+        Some("nodes") => CliCommand::Nodes { json, socket },
+        Some("helper-status") => CliCommand::HelperStatus { json, socket },
+        Some("mcp") => CliCommand::Mcp { socket, mcp_guard },
         _ => CliCommand::Help,
     }
 }
@@ -47,30 +83,116 @@ pub fn guard_mcp_launch(snapshot: &ServiceSnapshot) -> Result<(), McpRefusal> {
     Ok(())
 }
 
+/// Проверяет локальный guard-файл MCP до подключения к службе (не открывает SQLite и не поднимает процесс).
+pub fn guard_mcp_file(path: &Path) -> Result<(), McpRefusal> {
+    if !is_mcp_enabled_in_guard(path) {
+        return Err(McpRefusal {
+            error: "mcp_disabled".to_string(),
+            reason: "Локальный MCP выключен в настройках Umiray; служба не запускалась.".to_string(),
+        });
+    }
+    Ok(())
+}
+
+/// Выполняет автономное аварийное снятие Kill Switch напрямую через `umiray-helper` (без БД и службы).
+pub fn execute_emergency_killswitch_off(
+    helper_socket: Option<&Path>,
+) -> Result<HelperResponse, String> {
+    let endpoint = helper_socket
+        .map(HelperEndpoint::unix)
+        .unwrap_or_else(HelperEndpoint::default_platform);
+    let client = HelperClient::new(endpoint);
+    client
+        .send(&HelperRequest::EmergencyKillSwitchOff)
+        .map_err(|e| e.to_string())
+}
+
+/// Запрашивает снимок состояния у запущенной службы по локальному IPC.
+pub fn fetch_service_snapshot(socket: Option<&Path>) -> Result<ServiceSnapshot, String> {
+    let endpoint = socket
+        .map(ServiceEndpoint::unix)
+        .unwrap_or_else(ServiceEndpoint::default_platform);
+    let client = ServiceClient::new(endpoint, ClientActor::Cli);
+    match client.send(ServiceOp::GetSnapshot, None) {
+        Ok(ServiceResponseEnvelope::Snapshot { snapshot, .. }) => Ok(snapshot),
+        Ok(ServiceResponseEnvelope::Error { code, message, .. }) => {
+            Err(format!("{code}: {message}"))
+        }
+        Ok(other) => Err(format!("неожиданный ответ службы: {other:?}")),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn parses_emergency_killswitch_flag_with_highest_priority() {
-        assert_eq!(parse_args(["--killswitch-off"]), CliCommand::KillSwitchOff);
         assert_eq!(
-            parse_args(["status", "--killswitch-off"]),
-            CliCommand::KillSwitchOff
+            parse_args(["--killswitch-off"]),
+            CliCommand::KillSwitchOff {
+                helper_socket: None
+            }
         );
         assert_eq!(
-            parse_args(["status", "--json"]),
-            CliCommand::Status { json: true }
+            parse_args(["status", "--killswitch-off", "--helper-socket", "/tmp/h.sock"]),
+            CliCommand::KillSwitchOff {
+                helper_socket: Some(PathBuf::from("/tmp/h.sock"))
+            }
         );
-        assert_eq!(parse_args(["mcp"]), CliCommand::Mcp);
+        assert_eq!(
+            parse_args(["status", "--json", "--socket", "/tmp/s.sock"]),
+            CliCommand::Status {
+                json: true,
+                socket: Some(PathBuf::from("/tmp/s.sock"))
+            }
+        );
+        assert_eq!(
+            parse_args(["mcp", "--mcp-guard", "/tmp/guard.json"]),
+            CliCommand::Mcp {
+                socket: None,
+                mcp_guard: Some(PathBuf::from("/tmp/guard.json"))
+            }
+        );
     }
 
     #[test]
-    fn mcp_guard_refuses_when_disabled_in_snapshot() {
+    fn mcp_guard_refuses_when_disabled_in_snapshot_or_guard_file() {
         let mut snapshot = ServiceSnapshot::default();
         assert!(guard_mcp_launch(&snapshot).is_err());
 
         snapshot.mcp_enabled = true;
         assert!(guard_mcp_launch(&snapshot).is_ok());
+
+        let missing = std::env::temp_dir().join("umiray-nonexistent-guard-12345.json");
+        assert!(guard_mcp_file(&missing).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn killswitch_off_talks_directly_to_helper_without_service_or_db() {
+        use std::sync::{Arc, Mutex};
+        use umiray_core::domain::ProtectionPolicy;
+        use umiray_helper::ipc::spawn_helper_server;
+        use umiray_helper::HelperRuntime;
+
+        let sock = std::env::temp_dir().join(format!(
+            "umiray-cli-ks-{}.sock",
+            std::process::id()
+        ));
+        let mut rt = HelperRuntime::default();
+        rt.protection = ProtectionPolicy {
+            kill_switch_enabled: true,
+            ..ProtectionPolicy::default()
+        };
+        let shared = Arc::new(Mutex::new(rt));
+        let server = spawn_helper_server(&sock, Arc::clone(&shared)).expect("spawn helper");
+
+        let resp = execute_emergency_killswitch_off(Some(&sock)).expect("emergency off");
+        assert_eq!(resp, HelperResponse::EmergencyReleased);
+        assert!(!shared.lock().unwrap().protection.kill_switch_enabled);
+
+        server.shutdown();
     }
 }

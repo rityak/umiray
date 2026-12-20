@@ -1,12 +1,16 @@
 //! Предметное ядро Umiray 2.0 (без зависимости от Tauri, собирается на ПК и Android).
 //!
-//! Содержит доменную модель, политику защиты, абстракцию `DnsAuthority` (с заготовкой
-//! под будущий Smart DNS), пополевое маскирование секретов для MCP и контракты
-//! компиляторов конфигураций ядер.
+//! Содержит доменную модель, локальное SQLite-хранилище с AEAD-упаковкой секретов,
+//! парсер подписок и сверку узлов, экспорт `.umiray-backup`, абстракцию `DnsAuthority`
+//! (с заготовкой под будущий Smart DNS), пополевое маскирование секретов для MCP и
+//! контракты компиляторов конфигураций ядер.
 
 pub mod compiler;
+pub mod crypto;
 pub mod domain;
+pub mod parser;
 pub mod redaction;
+pub mod storage;
 pub mod verify;
 
 pub const CORE_VERSION: &str = env!("CARGO_PKG_VERSION");

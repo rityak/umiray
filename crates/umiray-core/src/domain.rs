@@ -1,10 +1,14 @@
 //! Базовые доменные сущности Umiray 2.0 (`docs/architecture/domain.md`, D-013…D-016).
 
+use crate::compiler::{validate_native_override_keys, CompileError};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use thiserror::Error;
 
 /// Устойчивый идентификатор ревизии состояния профиля.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Default)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Default,
+)]
 pub struct Revision(pub u64);
 
 impl Revision {
@@ -52,6 +56,19 @@ pub struct Source {
     pub id: String,
     pub name: String,
     pub kind: SourceKind,
+    /// Исходный URL подписки (хранится в зашифрованном виде на ПК, никогда не попадает в открытый экспорт).
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub etag: Option<String>,
+    #[serde(default)]
+    pub updated_at: Option<u64>,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -79,14 +96,100 @@ pub struct ProtocolConfig {
     pub secrets: BTreeMap<String, String>,
 }
 
+/// Локальные правки узла, переживающие обновление подписки (T-005).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct NodeOverride {
+    #[serde(default)]
+    pub display_name: Option<String>,
+    #[serde(default)]
+    pub sni: Option<String>,
+    #[serde(default)]
+    pub utls_fingerprint: Option<String>,
+    #[serde(default)]
+    pub alpn: Option<Vec<String>>,
+    #[serde(default)]
+    pub flow: Option<String>,
+    #[serde(default)]
+    pub mux_enabled: Option<bool>,
+    #[serde(default)]
+    pub mtu: Option<u16>,
+}
+
+impl NodeOverride {
+    pub fn is_empty(&self) -> bool {
+        self.display_name.is_none()
+            && self.sni.is_none()
+            && self.utls_fingerprint.is_none()
+            && self.alpn.is_none()
+            && self.flow.is_none()
+            && self.mux_enabled.is_none()
+            && self.mtu.is_none()
+    }
+}
+
 /// Логический узел VPN в каталоге.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Node {
     pub id: String,
     pub source_id: String,
+    /// Стабильный криптографический отпечаток узла (не зависит от переименования `display_name`).
+    #[serde(default)]
+    pub external_key: Option<String>,
     pub display_name: String,
     pub favorite: bool,
     pub protocol: ProtocolConfig,
+    #[serde(default)]
+    pub override_cfg: Option<NodeOverride>,
+}
+
+impl Node {
+    /// Итоговое отображаемое имя узла с учётом локальной правки.
+    pub fn effective_display_name(&self) -> &str {
+        self.override_cfg
+            .as_ref()
+            .and_then(|o| o.display_name.as_deref())
+            .unwrap_or(&self.display_name)
+    }
+
+    /// Итоговые параметры протокола с наложенными локальными правками.
+    pub fn effective_protocol(&self) -> ProtocolConfig {
+        let mut cfg = self.protocol.clone();
+        if let Some(ov) = &self.override_cfg {
+            if let Some(sni) = &ov.sni {
+                cfg.sni = Some(sni.clone());
+            }
+            if let Some(fp) = &ov.utls_fingerprint {
+                cfg.utls_fingerprint = Some(fp.clone());
+            }
+            if let Some(alpn) = &ov.alpn {
+                cfg.alpn = alpn.clone();
+            }
+            if let Some(flow) = &ov.flow {
+                cfg.flow = Some(flow.clone());
+            }
+            if let Some(mux) = ov.mux_enabled {
+                cfg.mux_enabled = mux;
+            }
+            if let Some(mtu) = ov.mtu {
+                cfg.mtu = Some(mtu);
+            }
+        }
+        cfg
+    }
+}
+
+/// Группа выбора/балансировки узлов с поддержкой динамических источников и вложенности.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Group {
+    pub id: String,
+    pub name: String,
+    pub strategy: GroupStrategy,
+    #[serde(default)]
+    pub node_ids: Vec<String>,
+    #[serde(default)]
+    pub source_ids: Vec<String>,
+    #[serde(default)]
+    pub nested_group_ids: Vec<String>,
 }
 
 /// Действие правила маршрутизации.
@@ -185,6 +288,59 @@ impl DnsAuthority {
     }
 }
 
+/// Профиль маршрутизации, владеющий порядком правил и связанной политикой DNS.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RouteProfile {
+    pub id: String,
+    pub name: String,
+    pub default_action: RuleAction,
+    #[serde(default)]
+    pub rules: Vec<Rule>,
+    #[serde(default)]
+    pub dns_policy: DnsPolicy,
+    #[serde(default)]
+    pub dns_authority: DnsAuthority,
+}
+
+impl Default for RouteProfile {
+    fn default() -> Self {
+        Self {
+            id: "route-default".to_string(),
+            name: "Базовый профиль".to_string(),
+            default_action: RuleAction::Direct,
+            rules: Vec::new(),
+            dns_policy: DnsPolicy::default(),
+            dns_authority: DnsAuthority::EngineManaged,
+        }
+    }
+}
+
+/// Профиль подключения: связывает выбранный движок, профиль маршрутов и активную цель.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConnectionProfile {
+    pub id: String,
+    pub name: String,
+    pub engine: EngineKind,
+    pub route_profile_id: String,
+    #[serde(default)]
+    pub active_target: Option<RuleAction>,
+    #[serde(default)]
+    pub engine_settings: BTreeMap<String, serde_json::Value>,
+}
+
+impl Default for ConnectionProfile {
+    fn default() -> Self {
+        Self {
+            id: "conn-default".to_string(),
+            name: "Основное подключение".to_string(),
+            engine: EngineKind::Mihomo,
+            route_profile_id: "route-default".to_string(),
+            active_target: None,
+            engine_settings: BTreeMap::new(),
+        }
+    }
+}
+
 /// Режим взаимодействия Kill Switch со встроенным `strict-route`/`auto_redirect` ядра (D-014).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "kebab-case")]
@@ -225,6 +381,384 @@ impl ProtectionPolicy {
     pub fn should_disable_engine_firewall(&self) -> bool {
         self.kill_switch_enabled && matches!(self.mode, KillSwitchMode::SingleOwner)
     }
+}
+
+/// Целостный снимок пользовательского профиля Umiray (без базы `client.db` автономного QD).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProfileDocument {
+    pub revision: Revision,
+    pub sources: Vec<Source>,
+    pub nodes: Vec<Node>,
+    pub groups: Vec<Group>,
+    pub route_profiles: Vec<RouteProfile>,
+    pub connection_profiles: Vec<ConnectionProfile>,
+    pub active_connection_id: String,
+    pub protection: ProtectionPolicy,
+    pub mcp_enabled: bool,
+}
+
+impl Default for ProfileDocument {
+    fn default() -> Self {
+        let default_route = RouteProfile::default();
+        let default_conn = ConnectionProfile::default();
+        Self {
+            revision: Revision(1),
+            sources: Vec::new(),
+            nodes: Vec::new(),
+            groups: Vec::new(),
+            route_profiles: vec![default_route],
+            active_connection_id: default_conn.id.clone(),
+            connection_profiles: vec![default_conn],
+            protection: ProtectionPolicy::default(),
+            mcp_enabled: false,
+        }
+    }
+}
+
+impl ProfileDocument {
+    pub fn active_connection(&self) -> Option<&ConnectionProfile> {
+        self.connection_profiles
+            .iter()
+            .find(|c| c.id == self.active_connection_id)
+    }
+
+    pub fn active_connection_mut(&mut self) -> Option<&mut ConnectionProfile> {
+        let id = self.active_connection_id.clone();
+        self.connection_profiles.iter_mut().find(|c| c.id == id)
+    }
+
+    pub fn active_route_profile(&self) -> Option<&RouteProfile> {
+        let route_id = &self.active_connection()?.route_profile_id;
+        self.route_profiles.iter().find(|r| &r.id == route_id)
+    }
+}
+
+/// Ошибки целостности связей и ограничений доменной модели.
+#[derive(Debug, Error, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ValidationError {
+    #[error("дублирующийся идентификатор сущности {entity}: «{id}»")]
+    DuplicateId { entity: String, id: String },
+    #[error("узел «{node_id}» ссылается на несуществующий источник «{source_id}»")]
+    MissingSource { node_id: String, source_id: String },
+    #[error("объект «{owner}» ссылается на несуществующий узел «{node_id}»")]
+    MissingNode { owner: String, node_id: String },
+    #[error("объект «{owner}» ссылается на несуществующую группу «{group_id}»")]
+    MissingGroup { owner: String, group_id: String },
+    #[error("профиль подключения «{connection_id}» ссылается на несуществующий профиль маршрутов «{route_profile_id}»")]
+    MissingRouteProfile {
+        connection_id: String,
+        route_profile_id: String,
+    },
+    #[error("активный профиль подключения «{connection_id}» не найден")]
+    MissingActiveConnection { connection_id: String },
+    #[error("обнаружен цикл вложенных групп: {cycle}")]
+    GroupCycle { cycle: String },
+    #[error("профиль подключения «{connection_id}» нарушает запрещённое нативное поле «{key}»")]
+    ProtectedEngineSetting { connection_id: String, key: String },
+}
+
+/// Описание входящей ссылки на сущность (для проверки перед удалением).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IncomingReference {
+    pub owner_kind: String,
+    pub owner_id: String,
+    pub detail: String,
+}
+
+/// Проверяет ссылочную целостность, уникальность ID, циклы групп и защищённые нативные ключи.
+pub fn validate_profile(doc: &ProfileDocument) -> Result<(), Vec<ValidationError>> {
+    let mut errors = Vec::new();
+
+    let source_ids = collect_unique_ids("source", doc.sources.iter().map(|s| s.id.as_str()), &mut errors);
+    let node_ids = collect_unique_ids("node", doc.nodes.iter().map(|n| n.id.as_str()), &mut errors);
+    let group_ids = collect_unique_ids("group", doc.groups.iter().map(|g| g.id.as_str()), &mut errors);
+    let route_ids = collect_unique_ids(
+        "route_profile",
+        doc.route_profiles.iter().map(|r| r.id.as_str()),
+        &mut errors,
+    );
+    let conn_ids = collect_unique_ids(
+        "connection_profile",
+        doc.connection_profiles.iter().map(|c| c.id.as_str()),
+        &mut errors,
+    );
+
+    for node in &doc.nodes {
+        if !source_ids.contains(node.source_id.as_str()) {
+            errors.push(ValidationError::MissingSource {
+                node_id: node.id.clone(),
+                source_id: node.source_id.clone(),
+            });
+        }
+    }
+
+    for group in &doc.groups {
+        for nid in &group.node_ids {
+            if !node_ids.contains(nid.as_str()) {
+                errors.push(ValidationError::MissingNode {
+                    owner: format!("group:{}", group.id),
+                    node_id: nid.clone(),
+                });
+            }
+        }
+        for sid in &group.source_ids {
+            if !source_ids.contains(sid.as_str()) {
+                errors.push(ValidationError::MissingSource {
+                    node_id: format!("group:{}", group.id),
+                    source_id: sid.clone(),
+                });
+            }
+        }
+        for nested in &group.nested_group_ids {
+            if !group_ids.contains(nested.as_str()) {
+                errors.push(ValidationError::MissingGroup {
+                    owner: format!("group:{}", group.id),
+                    group_id: nested.clone(),
+                });
+            }
+        }
+    }
+
+    detect_group_cycles(&doc.groups, &mut errors);
+
+    for rp in &doc.route_profiles {
+        check_rule_action(
+            &format!("route_profile:{}:default", rp.id),
+            &rp.default_action,
+            &node_ids,
+            &group_ids,
+            &mut errors,
+        );
+        for rule in &rp.rules {
+            check_rule_action(
+                &format!("rule:{}", rule.id),
+                &rule.action,
+                &node_ids,
+                &group_ids,
+                &mut errors,
+            );
+        }
+    }
+
+    for conn in &doc.connection_profiles {
+        if !route_ids.contains(conn.route_profile_id.as_str()) {
+            errors.push(ValidationError::MissingRouteProfile {
+                connection_id: conn.id.clone(),
+                route_profile_id: conn.route_profile_id.clone(),
+            });
+        }
+        if let Some(target) = &conn.active_target {
+            check_rule_action(
+                &format!("connection:{}", conn.id),
+                target,
+                &node_ids,
+                &group_ids,
+                &mut errors,
+            );
+        }
+        if let Err(CompileError::ProtectedNativeKey { key }) =
+            validate_native_override_keys(conn.engine_settings.keys().map(String::as_str))
+        {
+            errors.push(ValidationError::ProtectedEngineSetting {
+                connection_id: conn.id.clone(),
+                key,
+            });
+        }
+    }
+
+    if !conn_ids.contains(doc.active_connection_id.as_str()) {
+        errors.push(ValidationError::MissingActiveConnection {
+            connection_id: doc.active_connection_id.clone(),
+        });
+    }
+
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors)
+    }
+}
+
+/// Возвращает все входящие ссылки на узел (для проверки перед удалением).
+pub fn incoming_references_for_node(doc: &ProfileDocument, node_id: &str) -> Vec<IncomingReference> {
+    let mut refs = Vec::new();
+    for g in &doc.groups {
+        if g.node_ids.iter().any(|id| id == node_id) {
+            refs.push(IncomingReference {
+                owner_kind: "group".to_string(),
+                owner_id: g.id.clone(),
+                detail: format!("группа «{}» включает узел", g.name),
+            });
+        }
+    }
+    for rp in &doc.route_profiles {
+        if matches!(&rp.default_action, RuleAction::Node { node_id: id } if id == node_id) {
+            refs.push(IncomingReference {
+                owner_kind: "route_profile".to_string(),
+                owner_id: rp.id.clone(),
+                detail: format!("действие по умолчанию профиля «{}»", rp.name),
+            });
+        }
+        for r in &rp.rules {
+            if matches!(&r.action, RuleAction::Node { node_id: id } if id == node_id) {
+                refs.push(IncomingReference {
+                    owner_kind: "rule".to_string(),
+                    owner_id: r.id.clone(),
+                    detail: format!("правило «{}» в профиле «{}»", r.id, rp.name),
+                });
+            }
+        }
+    }
+    for conn in &doc.connection_profiles {
+        if matches!(&conn.active_target, Some(RuleAction::Node { node_id: id }) if id == node_id) {
+            refs.push(IncomingReference {
+                owner_kind: "connection_profile".to_string(),
+                owner_id: conn.id.clone(),
+                detail: format!("активная цель подключения «{}»", conn.name),
+            });
+        }
+    }
+    refs
+}
+
+/// Возвращает все входящие ссылки на группу (для проверки перед удалением).
+pub fn incoming_references_for_group(
+    doc: &ProfileDocument,
+    group_id: &str,
+) -> Vec<IncomingReference> {
+    let mut refs = Vec::new();
+    for g in &doc.groups {
+        if g.nested_group_ids.iter().any(|id| id == group_id) {
+            refs.push(IncomingReference {
+                owner_kind: "group".to_string(),
+                owner_id: g.id.clone(),
+                detail: format!("вложенная ссылка из группы «{}»", g.name),
+            });
+        }
+    }
+    for rp in &doc.route_profiles {
+        if matches!(&rp.default_action, RuleAction::Group { group_id: id } if id == group_id) {
+            refs.push(IncomingReference {
+                owner_kind: "route_profile".to_string(),
+                owner_id: rp.id.clone(),
+                detail: format!("действие по умолчанию профиля «{}»", rp.name),
+            });
+        }
+        for r in &rp.rules {
+            if matches!(&r.action, RuleAction::Group { group_id: id } if id == group_id) {
+                refs.push(IncomingReference {
+                    owner_kind: "rule".to_string(),
+                    owner_id: r.id.clone(),
+                    detail: format!("правило «{}» в профиле «{}»", r.id, rp.name),
+                });
+            }
+        }
+    }
+    for conn in &doc.connection_profiles {
+        if matches!(&conn.active_target, Some(RuleAction::Group { group_id: id }) if id == group_id) {
+            refs.push(IncomingReference {
+                owner_kind: "connection_profile".to_string(),
+                owner_id: conn.id.clone(),
+                detail: format!("активная цель подключения «{}»", conn.name),
+            });
+        }
+    }
+    refs
+}
+
+fn collect_unique_ids<'a>(
+    entity: &str,
+    ids: impl Iterator<Item = &'a str>,
+    errors: &mut Vec<ValidationError>,
+) -> BTreeSet<&'a str> {
+    let mut set = BTreeSet::new();
+    for id in ids {
+        if !set.insert(id) {
+            errors.push(ValidationError::DuplicateId {
+                entity: entity.to_string(),
+                id: id.to_string(),
+            });
+        }
+    }
+    set
+}
+
+fn check_rule_action(
+    owner: &str,
+    action: &RuleAction,
+    node_ids: &BTreeSet<&str>,
+    group_ids: &BTreeSet<&str>,
+    errors: &mut Vec<ValidationError>,
+) {
+    match action {
+        RuleAction::Node { node_id } => {
+            if !node_ids.contains(node_id.as_str()) {
+                errors.push(ValidationError::MissingNode {
+                    owner: owner.to_string(),
+                    node_id: node_id.clone(),
+                });
+            }
+        }
+        RuleAction::Group { group_id } => {
+            if !group_ids.contains(group_id.as_str()) {
+                errors.push(ValidationError::MissingGroup {
+                    owner: owner.to_string(),
+                    group_id: group_id.clone(),
+                });
+            }
+        }
+        RuleAction::Direct | RuleAction::Block => {}
+    }
+}
+
+fn detect_group_cycles(groups: &[Group], errors: &mut Vec<ValidationError>) {
+    let adj: BTreeMap<&str, &[String]> = groups
+        .iter()
+        .map(|g| (g.id.as_str(), g.nested_group_ids.as_slice()))
+        .collect();
+    let mut state: BTreeMap<&str, u8> = BTreeMap::new(); // 0=unvisited, 1=visiting, 2=done
+    let mut stack: Vec<&str> = Vec::new();
+
+    for group in groups {
+        if state.get(group.id.as_str()).copied().unwrap_or(0) == 0 {
+            dfs_group(group.id.as_str(), &adj, &mut state, &mut stack, errors);
+        }
+    }
+}
+
+fn dfs_group<'a>(
+    node: &'a str,
+    adj: &BTreeMap<&'a str, &'a [String]>,
+    state: &mut BTreeMap<&'a str, u8>,
+    stack: &mut Vec<&'a str>,
+    errors: &mut Vec<ValidationError>,
+) {
+    state.insert(node, 1);
+    stack.push(node);
+
+    if let Some(neighbors) = adj.get(node) {
+        for next in *neighbors {
+            let next_str = next.as_str();
+            if !adj.contains_key(next_str) {
+                continue;
+            }
+            match state.get(next_str).copied().unwrap_or(0) {
+                0 => dfs_group(next_str, adj, state, stack, errors),
+                1 => {
+                    let pos = stack.iter().position(|&x| x == next_str).unwrap_or(0);
+                    let mut cycle_nodes: Vec<&str> = stack[pos..].to_vec();
+                    cycle_nodes.push(next_str);
+                    errors.push(ValidationError::GroupCycle {
+                        cycle: cycle_nodes.join(" -> "),
+                    });
+                }
+                _ => {}
+            }
+        }
+    }
+
+    stack.pop();
+    state.insert(node, 2);
 }
 
 #[cfg(test)]
@@ -274,5 +808,84 @@ mod tests {
                 bypass_domains: vec!["vpn.invalid".to_string()],
             }
         );
+    }
+
+    #[test]
+    fn validate_profile_detects_nested_group_cycles_and_dangling_refs() {
+        let mut doc = ProfileDocument::default();
+        doc.groups.push(Group {
+            id: "g-a".to_string(),
+            name: "A".to_string(),
+            strategy: GroupStrategy::Select,
+            node_ids: vec!["missing-node".to_string()],
+            source_ids: Vec::new(),
+            nested_group_ids: vec!["g-b".to_string()],
+        });
+        doc.groups.push(Group {
+            id: "g-b".to_string(),
+            name: "B".to_string(),
+            strategy: GroupStrategy::UrlTest,
+            node_ids: Vec::new(),
+            source_ids: Vec::new(),
+            nested_group_ids: vec!["g-a".to_string()],
+        });
+
+        let errs = validate_profile(&doc).expect_err("must detect cycle and missing node");
+        assert!(errs
+            .iter()
+            .any(|e| matches!(e, ValidationError::GroupCycle { .. })));
+        assert!(errs
+            .iter()
+            .any(|e| matches!(e, ValidationError::MissingNode { node_id, .. } if node_id == "missing-node")));
+    }
+
+    #[test]
+    fn incoming_references_report_groups_rules_and_active_connection() {
+        let mut doc = ProfileDocument::default();
+        doc.sources.push(Source {
+            id: "src-1".to_string(),
+            name: "Test".to_string(),
+            kind: SourceKind::LocalManual,
+            url: None,
+            etag: None,
+            updated_at: None,
+            enabled: true,
+        });
+        doc.nodes.push(Node {
+            id: "node-1".to_string(),
+            source_id: "src-1".to_string(),
+            external_key: Some("fp-1".to_string()),
+            display_name: "DE-1".to_string(),
+            favorite: true,
+            protocol: ProtocolConfig {
+                protocol: "vless".to_string(),
+                transport: Some("tcp".to_string()),
+                server: "edge.invalid".to_string(),
+                port: 443,
+                sni: None,
+                utls_fingerprint: None,
+                alpn: Vec::new(),
+                flow: None,
+                mux_enabled: false,
+                mtu: None,
+                secrets: BTreeMap::new(),
+            },
+            override_cfg: None,
+        });
+        doc.groups.push(Group {
+            id: "grp-1".to_string(),
+            name: "Main".to_string(),
+            strategy: GroupStrategy::Select,
+            node_ids: vec!["node-1".to_string()],
+            source_ids: Vec::new(),
+            nested_group_ids: Vec::new(),
+        });
+        doc.connection_profiles[0].active_target = Some(RuleAction::Node {
+            node_id: "node-1".to_string(),
+        });
+
+        assert!(validate_profile(&doc).is_ok());
+        let refs = incoming_references_for_node(&doc, "node-1");
+        assert_eq!(refs.len(), 2);
     }
 }
