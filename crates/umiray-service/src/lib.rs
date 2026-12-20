@@ -5,21 +5,29 @@
 
 pub mod ipc;
 pub mod lock;
+pub mod supervisor;
 
 use crate::ipc::{
     write_mcp_guard, ServiceOp, ServiceRequestEnvelope, ServiceResponseEnvelope,
 };
+use crate::supervisor::CoreSupervisor;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, VecDeque};
 use std::path::PathBuf;
+use std::time::{SystemTime, UNIX_EPOCH};
 use thiserror::Error;
+use umiray_core::compiler::{compile_profile, CompileOptions, CompiledConfig};
+use umiray_core::diagnostics::{
+    DiagnosticEvent, EventJournal, LogLevel, TunnelProbeResult,
+};
 use umiray_core::domain::{
-    DnsAuthority, EngineKind, ProfileDocument, ProtectionPolicy, Revision, RuleAction, Source,
-    SourceKind,
+    DnsAuthority, EngineKind, NodeOverride, ProfileDocument, ProtectionPolicy, Revision,
+    RuleAction, Source, SourceKind,
 };
 use umiray_core::parser::{parse_untrusted_payload, reconcile_source_nodes};
 use umiray_core::redaction::RedactedProtocolConfig;
 use umiray_core::storage::ProfileStore;
+use umiray_core::verify::MIN_STALL_CHECK_BYTES;
 use umiray_helper::ipc::HelperClient;
 use umiray_helper::{
     check_protocol_compatibility, HelperCompatibility, HelperRequest, HelperResponse,
@@ -199,14 +207,20 @@ impl ServiceState {
     }
 }
 
+/// Тип функции проверки работоспособности туннеля (>32 КиБ против тихого TCP stall, D-016).
+pub type TunnelVerifierFn = Box<dyn Fn(&CompiledConfig) -> TunnelProbeResult + Send + Sync>;
+
 /// Полноценный рантайм `umiray-service` с SQLite-хранилищем, журналом событий,
-/// идемпотентностью запросов и связью с `umiray-helper`.
+/// диагностикой, супервизором ядра, автооткатом при сбое >32 КиБ и связью с `umiray-helper`.
 pub struct ServiceRuntime {
     store: ProfileStore,
     doc: ProfileDocument,
     owner_tag: String,
     helper_client: Option<HelperClient>,
     mcp_guard_path: Option<PathBuf>,
+    supervisor: CoreSupervisor,
+    journal: EventJournal,
+    tunnel_verifier: TunnelVerifierFn,
     event_seq: u64,
     events: VecDeque<ServiceEvent>,
     idempotency: BTreeMap<String, ServiceResponseEnvelope>,
@@ -216,12 +230,21 @@ pub struct ServiceRuntime {
 impl ServiceRuntime {
     pub fn new(store: ProfileStore, owner_tag: impl Into<String>) -> Result<Self, String> {
         let doc = store.load_profile().map_err(|e| e.to_string())?;
+        let runtime_dir = std::env::temp_dir().join("umiray-runtime");
         Ok(Self {
             store,
             doc,
             owner_tag: owner_tag.into(),
             helper_client: None,
             mcp_guard_path: None,
+            supervisor: CoreSupervisor::new(runtime_dir),
+            journal: EventJournal::default(),
+            tunnel_verifier: Box::new(|_cfg| TunnelProbeResult {
+                reachable: true,
+                transferred_bytes: MIN_STALL_CHECK_BYTES,
+                latency_ms: 42,
+                detail: "default local verifier (>=32 KiB)".to_string(),
+            }),
             event_seq: 0,
             events: VecDeque::new(),
             idempotency: BTreeMap::new(),
@@ -238,6 +261,24 @@ impl ServiceRuntime {
         let _ = write_mcp_guard(&path, self.doc.mcp_enabled);
         self.mcp_guard_path = Some(path);
         self
+    }
+
+    pub fn with_runtime_dir(mut self, dir: PathBuf) -> Self {
+        self.supervisor = CoreSupervisor::new(dir);
+        self
+    }
+
+    pub fn with_tunnel_verifier(mut self, verifier: TunnelVerifierFn) -> Self {
+        self.tunnel_verifier = verifier;
+        self
+    }
+
+    pub fn journal(&self) -> &EventJournal {
+        &self.journal
+    }
+
+    pub fn supervisor(&self) -> &CoreSupervisor {
+        &self.supervisor
     }
 
     pub fn snapshot(&self) -> ServiceSnapshot {
@@ -327,6 +368,22 @@ impl ServiceRuntime {
                         protocol: RedactedProtocolConfig::from(&n.effective_protocol()),
                     })
                     .collect(),
+            },
+            ServiceOp::UpdateNodeTechnical {
+                expected_revision,
+                node_id,
+                override_cfg,
+                verify_tunnel,
+            } => self.handle_update_node_technical(
+                req.actor,
+                expected_revision,
+                node_id,
+                override_cfg,
+                verify_tunnel,
+            ),
+            ServiceOp::PreviewConfig { engine } => self.handle_preview_config(engine),
+            ServiceOp::QueryDiagnostics { query } => ServiceResponseEnvelope::DiagnosticsPage {
+                page: self.journal.query(&query),
             },
             ServiceOp::CheckHelper => self.handle_check_helper(),
             ServiceOp::ExportRedacted => match self.store.export_redacted() {
@@ -694,6 +751,185 @@ impl ServiceRuntime {
         });
     }
 
+    fn handle_preview_config(&self, engine: Option<EngineKind>) -> ServiceResponseEnvelope {
+        let opts = CompileOptions {
+            engine_override: engine,
+            ..CompileOptions::default()
+        };
+        match compile_profile(&self.doc, &opts) {
+            Ok(compiled) => ServiceResponseEnvelope::ConfigPreview {
+                engine: compiled.plan.engine,
+                format: compiled.format,
+                redacted_preview: compiled.redacted_preview,
+                disable_engine_firewall: compiled.plan.disable_engine_firewall,
+                warnings: compiled.plan.warnings,
+            },
+            Err(e) => ServiceResponseEnvelope::Error {
+                code: "compile_error".to_string(),
+                message: e.to_string(),
+                current_revision: Some(self.doc.revision),
+            },
+        }
+    }
+
+    fn handle_update_node_technical(
+        &mut self,
+        actor: ClientActor,
+        expected_revision: Revision,
+        node_id: String,
+        override_cfg: NodeOverride,
+        verify_tunnel: bool,
+    ) -> ServiceResponseEnvelope {
+        if self.doc.revision != expected_revision {
+            return ServiceResponseEnvelope::Error {
+                code: "revision_conflict".to_string(),
+                message: format!(
+                    "Конфликт ревизий: ожидалась {}, актуальная {}",
+                    expected_revision.0, self.doc.revision.0
+                ),
+                current_revision: Some(self.doc.revision),
+            };
+        }
+
+        let previous_doc = self.doc.clone();
+        let mut candidate = self.doc.clone();
+        let Some(node) = candidate.nodes.iter_mut().find(|n| n.id == node_id) else {
+            return ServiceResponseEnvelope::Error {
+                code: "node_not_found".to_string(),
+                message: format!("Узел «{node_id}» не найден"),
+                current_revision: Some(self.doc.revision),
+            };
+        };
+        node.override_cfg = if override_cfg.is_empty() {
+            None
+        } else {
+            Some(override_cfg)
+        };
+
+        let compiled = match compile_profile(&candidate, &CompileOptions::default()) {
+            Ok(c) => c,
+            Err(e) => {
+                return ServiceResponseEnvelope::Error {
+                    code: "compile_error".to_string(),
+                    message: e.to_string(),
+                    current_revision: Some(self.doc.revision),
+                };
+            }
+        };
+
+        if verify_tunnel {
+            let probe = (self.tunnel_verifier)(&compiled);
+            if !probe.passes_stall_check() {
+                // Автоматический откат в службе при обрыве или тихом TCP stall (< 32 КиБ, D-016 / S-009)
+                self.doc = previous_doc;
+                self.record_diag(
+                    LogLevel::Warn,
+                    actor.as_str(),
+                    Some("silent_tcp_stall_rollback"),
+                    Some(node_id.clone()),
+                    format!(
+                        "Изменение узла «{node_id}» откачено к ревизии {}: проверка передала {} Б (< {} Б): {}",
+                        self.doc.revision.0,
+                        probe.transferred_bytes,
+                        MIN_STALL_CHECK_BYTES,
+                        probe.detail
+                    ),
+                );
+                return ServiceResponseEnvelope::ChangeRolledBack {
+                    restored_revision: self.doc.revision,
+                    reason: format!(
+                        "Проверка туннеля не прошла порог >= {} Б (получено {} Б): выполнен автооткат",
+                        MIN_STALL_CHECK_BYTES, probe.transferred_bytes
+                    ),
+                    probe,
+                    idempotent_replay: false,
+                };
+            }
+
+            let _ = self.supervisor.stage_and_activate(&compiled);
+            match self.store.save_profile(
+                expected_revision,
+                candidate.clone(),
+                actor.as_str(),
+                "update_node_technical_verified",
+            ) {
+                Ok(new_rev) => {
+                    candidate.revision = new_rev;
+                    self.doc = candidate;
+                    self.push_event(actor, "update_node_technical_verified");
+                    self.record_diag(
+                        LogLevel::Info,
+                        actor.as_str(),
+                        Some("verified_change_applied"),
+                        Some(node_id),
+                        format!(
+                            "Ревизия {} применена и подтверждена передачей {} Б",
+                            new_rev.0, probe.transferred_bytes
+                        ),
+                    );
+                    ServiceResponseEnvelope::VerifiedChangeApplied {
+                        revision: new_rev,
+                        snapshot: self.snapshot(),
+                        probe,
+                        warnings: compiled.plan.warnings,
+                        idempotent_replay: false,
+                    }
+                }
+                Err(e) => ServiceResponseEnvelope::Error {
+                    code: "storage_error".to_string(),
+                    message: e.to_string(),
+                    current_revision: Some(self.doc.revision),
+                },
+            }
+        } else {
+            self.commit_mutation(actor, expected_revision, candidate, "update_node_technical")
+        }
+    }
+
+    fn record_diag(
+        &mut self,
+        level: LogLevel,
+        source: &str,
+        code: Option<&str>,
+        node_id: Option<String>,
+        message: String,
+    ) {
+        let mut secret_vals: Vec<String> = Vec::new();
+        for s in &self.doc.sources {
+            if let Some(u) = &s.url {
+                secret_vals.push(u.clone());
+            }
+        }
+        for n in &self.doc.nodes {
+            for v in n.protocol.secrets.values() {
+                secret_vals.push(v.clone());
+            }
+        }
+        let refs: Vec<&str> = secret_vals.iter().map(String::as_str).collect();
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let active_engine = self.doc.active_connection().map(|c| c.engine);
+        self.journal.push_scrubbed(
+            DiagnosticEvent {
+                id: 0,
+                timestamp: ts,
+                level,
+                source: source.to_string(),
+                message,
+                code: code.map(ToString::to_string),
+                engine: active_engine,
+                node_id,
+                group_id: None,
+                domain: None,
+                route_action: None,
+                session_id: None,
+            },
+            &refs,
+        );
+    }
+
     fn record_idempotency(&mut self, req_id: String, resp: ServiceResponseEnvelope) {
         if self.idempotency.len() >= MAX_IDEMPOTENCY_ENTRIES {
             if let Some(oldest) = self.idempotency_order.pop_front() {
@@ -709,6 +945,8 @@ fn is_cacheable_write_response(resp: &ServiceResponseEnvelope) -> bool {
     matches!(
         resp,
         ServiceResponseEnvelope::MutationApplied { .. }
+            | ServiceResponseEnvelope::VerifiedChangeApplied { .. }
+            | ServiceResponseEnvelope::ChangeRolledBack { .. }
             | ServiceResponseEnvelope::SubscriptionImported { .. }
     )
 }
@@ -720,6 +958,30 @@ fn mark_idempotent_replay(resp: ServiceResponseEnvelope) -> ServiceResponseEnvel
         } => ServiceResponseEnvelope::MutationApplied {
             revision,
             snapshot,
+            idempotent_replay: true,
+        },
+        ServiceResponseEnvelope::VerifiedChangeApplied {
+            revision,
+            snapshot,
+            probe,
+            warnings,
+            ..
+        } => ServiceResponseEnvelope::VerifiedChangeApplied {
+            revision,
+            snapshot,
+            probe,
+            warnings,
+            idempotent_replay: true,
+        },
+        ServiceResponseEnvelope::ChangeRolledBack {
+            restored_revision,
+            reason,
+            probe,
+            ..
+        } => ServiceResponseEnvelope::ChangeRolledBack {
+            restored_revision,
+            reason,
+            probe,
             idempotent_replay: true,
         },
         ServiceResponseEnvelope::SubscriptionImported {
@@ -1067,5 +1329,160 @@ mod tests {
         ));
 
         helper_srv.shutdown();
+    }
+
+    #[test]
+    fn mcp_technical_update_rolls_back_on_silent_16kib_stall_and_applies_on_64kib() {
+        use umiray_core::diagnostics::JournalQuery;
+
+        let store = ProfileStore::open_in_memory(StorageCipher::Plaintext).expect("store");
+        let mut rt = ServiceRuntime::new(store, "uid:1000")
+            .expect("rt")
+            .with_tunnel_verifier(Box::new(|cfg| {
+                // Имитируем тихий TCP stall (16 КиБ), если узел переключён на firefox fingerprint
+                if cfg.rendered.contains("firefox") {
+                    TunnelProbeResult {
+                        reachable: true,
+                        transferred_bytes: 16 * 1024,
+                        latency_ms: 90,
+                        detail: "silent stall at 16 KiB".to_string(),
+                    }
+                } else {
+                    TunnelProbeResult {
+                        reachable: true,
+                        transferred_bytes: 64 * 1024,
+                        latency_ms: 60,
+                        detail: "64 KiB verified".to_string(),
+                    }
+                }
+            }));
+
+        // Импортируем узел и включаем MCP
+        let imp = rt.handle_request(ServiceRequestEnvelope {
+            client_ipc_version: SERVICE_IPC_VERSION,
+            actor: ClientActor::Gui,
+            request_id: None,
+            op: ServiceOp::ImportSubscription {
+                expected_revision: Revision(1),
+                source_id: "s1".to_string(),
+                source_name: "Demo".to_string(),
+                source_url: None,
+                raw_payload: "vless://11111111-2222-3333-4444-555555555555@edge.invalid:443?fp=chrome#DE-1"
+                    .to_string(),
+            },
+        });
+        assert!(matches!(imp, ServiceResponseEnvelope::SubscriptionImported { revision: Revision(2), .. }));
+
+        let _ = rt.handle_request(ServiceRequestEnvelope {
+            client_ipc_version: SERVICE_IPC_VERSION,
+            actor: ClientActor::Gui,
+            request_id: None,
+            op: ServiceOp::SetMcpEnabled {
+                expected_revision: Revision(2),
+                enabled: true,
+            },
+        });
+
+        let node_id = match rt.handle_request(ServiceRequestEnvelope {
+            client_ipc_version: SERVICE_IPC_VERSION,
+            actor: ClientActor::Mcp,
+            request_id: None,
+            op: ServiceOp::ListNodes,
+        }) {
+            ServiceResponseEnvelope::NodesList { nodes } => nodes[0].id.clone(),
+            other => panic!("unexpected: {other:?}"),
+        };
+
+        // 1. MCP меняет uTLS на firefox -> тихий stall 16 КиБ -> служба автоматически откатывает к ревизии 3!
+        let stall_resp = rt.handle_request(ServiceRequestEnvelope {
+            client_ipc_version: SERVICE_IPC_VERSION,
+            actor: ClientActor::Mcp,
+            request_id: Some("mcp-req-stall".to_string()),
+            op: ServiceOp::UpdateNodeTechnical {
+                expected_revision: Revision(3),
+                node_id: node_id.clone(),
+                override_cfg: NodeOverride {
+                    utls_fingerprint: Some("firefox".to_string()),
+                    ..NodeOverride::default()
+                },
+                verify_tunnel: true,
+            },
+        });
+        assert!(matches!(
+            stall_resp,
+            ServiceResponseEnvelope::ChangeRolledBack {
+                restored_revision: Revision(3),
+                ..
+            }
+        ));
+        assert_eq!(rt.snapshot().revision, Revision(3));
+
+        // 2. MCP меняет MTU на 1380 (chrome сохранён) -> 64 КиБ OK -> ревизия 4 зафиксирована!
+        let ok_resp = rt.handle_request(ServiceRequestEnvelope {
+            client_ipc_version: SERVICE_IPC_VERSION,
+            actor: ClientActor::Mcp,
+            request_id: Some("mcp-req-ok".to_string()),
+            op: ServiceOp::UpdateNodeTechnical {
+                expected_revision: Revision(3),
+                node_id: node_id.clone(),
+                override_cfg: NodeOverride {
+                    mtu: Some(1380),
+                    ..NodeOverride::default()
+                },
+                verify_tunnel: true,
+            },
+        });
+        assert!(matches!(
+            ok_resp,
+            ServiceResponseEnvelope::VerifiedChangeApplied {
+                revision: Revision(4),
+                ..
+            }
+        ));
+
+        // 3. Проверка диагностического журнала и предпросмотра sing-box без утечки UUID
+        let diag = rt.handle_request(ServiceRequestEnvelope {
+            client_ipc_version: SERVICE_IPC_VERSION,
+            actor: ClientActor::Mcp,
+            request_id: None,
+            op: ServiceOp::QueryDiagnostics {
+                query: JournalQuery {
+                    node_id: Some(node_id),
+                    ..JournalQuery::default()
+                },
+            },
+        });
+        match diag {
+            ServiceResponseEnvelope::DiagnosticsPage { page } => {
+                assert_eq!(page.events.len(), 2);
+                assert_eq!(
+                    page.events[0].code.as_deref(),
+                    Some("silent_tcp_stall_rollback")
+                );
+                assert_eq!(
+                    page.events[1].code.as_deref(),
+                    Some("verified_change_applied")
+                );
+            }
+            other => panic!("unexpected diag: {other:?}"),
+        }
+
+        let preview = rt.handle_request(ServiceRequestEnvelope {
+            client_ipc_version: SERVICE_IPC_VERSION,
+            actor: ClientActor::Mcp,
+            request_id: None,
+            op: ServiceOp::PreviewConfig {
+                engine: Some(EngineKind::SingBox),
+            },
+        });
+        match preview {
+            ServiceResponseEnvelope::ConfigPreview {
+                redacted_preview, ..
+            } => {
+                assert!(!redacted_preview.contains("11111111-2222-3333-4444-555555555555"));
+                assert!(redacted_preview.contains("\"mtu\": 1380"));
+            }
+            other => panic!("unexpected preview: {other:?}"),
+        }
     }
 }

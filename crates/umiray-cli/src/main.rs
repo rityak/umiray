@@ -1,10 +1,13 @@
+use std::io;
 use std::process::ExitCode;
+use umiray_cli::mcp::serve_mcp_stdio;
 use umiray_cli::{
     execute_emergency_killswitch_off, fetch_service_snapshot, guard_mcp_file, guard_mcp_launch,
     parse_args, CliCommand,
 };
+use umiray_core::diagnostics::JournalQuery;
 use umiray_helper::HelperRequest;
-use umiray_service::ipc::{ServiceClient, ServiceEndpoint, ServiceOp};
+use umiray_service::ipc::{ServiceClient, ServiceEndpoint, ServiceOp, ServiceResponseEnvelope};
 use umiray_service::{ClientActor, ServiceSnapshot};
 
 fn main() -> ExitCode {
@@ -79,6 +82,64 @@ fn main() -> ExitCode {
                 }
             }
         }
+        CliCommand::Preview {
+            engine,
+            json,
+            socket,
+        } => {
+            let endpoint = socket
+                .as_deref()
+                .map(ServiceEndpoint::unix)
+                .unwrap_or_else(ServiceEndpoint::default_platform);
+            let client = ServiceClient::new(endpoint, ClientActor::Cli);
+            match client.send(ServiceOp::PreviewConfig { engine }, None) {
+                Ok(ServiceResponseEnvelope::ConfigPreview {
+                    redacted_preview, ..
+                }) if !json => {
+                    println!("{redacted_preview}");
+                    ExitCode::SUCCESS
+                }
+                Ok(resp) => {
+                    println!("{}", serde_json::to_string_pretty(&resp).unwrap_or_default());
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("ошибка предпросмотра конфигурации: {e}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        CliCommand::Diagnostics {
+            domain,
+            limit,
+            json,
+            socket,
+        } => {
+            let endpoint = socket
+                .as_deref()
+                .map(ServiceEndpoint::unix)
+                .unwrap_or_else(ServiceEndpoint::default_platform);
+            let client = ServiceClient::new(endpoint, ClientActor::Cli);
+            let query = JournalQuery {
+                domain,
+                limit,
+                ..JournalQuery::default()
+            };
+            match client.send(ServiceOp::QueryDiagnostics { query }, None) {
+                Ok(resp) => {
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&resp).unwrap_or_default());
+                    } else {
+                        println!("{resp:?}");
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("ошибка запроса диагностики: {e}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
         CliCommand::KillSwitchOff { helper_socket } => {
             if helper_socket.is_some() {
                 match execute_emergency_killswitch_off(helper_socket.as_deref()) {
@@ -97,7 +158,11 @@ fn main() -> ExitCode {
                 ExitCode::SUCCESS
             }
         }
-        CliCommand::Mcp { socket, mcp_guard } => {
+        CliCommand::Mcp {
+            socket,
+            mcp_guard,
+            stdio,
+        } => {
             if let Some(guard_path) = mcp_guard.as_deref() {
                 if let Err(refusal) = guard_mcp_file(guard_path) {
                     eprintln!("{}", serde_json::to_string(&refusal).unwrap_or_default());
@@ -111,11 +176,25 @@ fn main() -> ExitCode {
                     return ExitCode::from(2);
                 }
             }
+
+            if stdio {
+                let endpoint = socket
+                    .as_deref()
+                    .map(ServiceEndpoint::unix)
+                    .unwrap_or_else(ServiceEndpoint::default_platform);
+                let client = ServiceClient::new(endpoint, ClientActor::Mcp);
+                let stdin = io::stdin();
+                let stdout = io::stdout();
+                if let Err(e) = serve_mcp_stdio(stdin.lock(), stdout.lock(), &client) {
+                    eprintln!("ошибка MCP stdio: {e}");
+                    return ExitCode::FAILURE;
+                }
+            }
             ExitCode::SUCCESS
         }
         CliCommand::Help => {
             println!(
-                "Использование: umiray [status [--json] [--socket PATH] | nodes [--json] | helper-status [--json] | mcp [--mcp-guard PATH] | --killswitch-off [--helper-socket PATH]]"
+                "Использование: umiray [status [--json] [--socket PATH] | nodes [--json] | preview [--engine mihomo|sing-box] | diagnostics [--domain D] [--limit N] | helper-status [--json] | mcp [--mcp-guard PATH] [--stdio] | --killswitch-off [--helper-socket PATH]]"
             );
             ExitCode::SUCCESS
         }

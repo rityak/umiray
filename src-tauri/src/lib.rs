@@ -1,19 +1,83 @@
-//! Тонкая оболочка Tauri 2 (`umiray-gui`, D-003, D-016).
+//! Тонкая оболочка Tauri 2 (`umiray-gui`, D-003, D-016, T-009).
 //!
-//! Не владеет профилем, БД и Kill Switch напрямую: на ПК взаимодействует с `umiray-service`,
-//! на Android — с фоновым Kotlin `VpnService` через мобильный плагин.
+//! Не владеет профилем, БД и Kill Switch напрямую: на ПК взаимодействует с `umiray-service`
+//! через локальный IPC (`ServiceClient`), на Android — с фоновым Kotlin `VpnService`.
 
-use umiray_service::ServiceSnapshot;
+use umiray_core::domain::{EngineKind, Revision};
+use umiray_service::ipc::{ServiceClient, ServiceEndpoint, ServiceOp, ServiceResponseEnvelope};
+use umiray_service::{ClientActor, ServiceSnapshot};
+
+fn gui_client() -> ServiceClient {
+    ServiceClient::new(ServiceEndpoint::default_platform(), ClientActor::Gui)
+}
 
 #[tauri::command]
 fn initial_snapshot() -> ServiceSnapshot {
-    ServiceSnapshot::default()
+    match gui_client().send(ServiceOp::GetSnapshot, None) {
+        Ok(ServiceResponseEnvelope::Snapshot { snapshot, .. }) => snapshot,
+        _ => ServiceSnapshot::default(),
+    }
+}
+
+#[tauri::command]
+fn switch_engine(expected_revision: u64, engine: EngineKind) -> Result<ServiceSnapshot, String> {
+    match gui_client().send(
+        ServiceOp::SwitchEngine {
+            expected_revision: Revision(expected_revision),
+            engine,
+        },
+        None,
+    ) {
+        Ok(ServiceResponseEnvelope::MutationApplied { snapshot, .. }) => Ok(snapshot),
+        Ok(ServiceResponseEnvelope::Error { code, message, .. }) => {
+            Err(format!("{code}: {message}"))
+        }
+        Ok(other) => Err(format!("неожиданный ответ службы: {other:?}")),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+#[tauri::command]
+fn set_mcp_enabled(expected_revision: u64, enabled: bool) -> Result<ServiceSnapshot, String> {
+    match gui_client().send(
+        ServiceOp::SetMcpEnabled {
+            expected_revision: Revision(expected_revision),
+            enabled,
+        },
+        None,
+    ) {
+        Ok(ServiceResponseEnvelope::MutationApplied { snapshot, .. }) => Ok(snapshot),
+        Ok(ServiceResponseEnvelope::Error { code, message, .. }) => {
+            Err(format!("{code}: {message}"))
+        }
+        Ok(other) => Err(format!("неожиданный ответ службы: {other:?}")),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+#[tauri::command]
+fn preview_config(engine: Option<EngineKind>) -> Result<String, String> {
+    match gui_client().send(ServiceOp::PreviewConfig { engine }, None) {
+        Ok(ServiceResponseEnvelope::ConfigPreview {
+            redacted_preview, ..
+        }) => Ok(redacted_preview),
+        Ok(ServiceResponseEnvelope::Error { code, message, .. }) => {
+            Err(format!("{code}: {message}"))
+        }
+        Ok(other) => Err(format!("неожиданный ответ службы: {other:?}")),
+        Err(e) => Err(e.to_string()),
+    }
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
-        .invoke_handler(tauri::generate_handler![initial_snapshot])
+        .invoke_handler(tauri::generate_handler![
+            initial_snapshot,
+            switch_engine,
+            set_mcp_enabled,
+            preview_config,
+        ])
         .run(tauri::generate_context!())
         .expect("ошибка запуска оболочки umiray-gui");
 }

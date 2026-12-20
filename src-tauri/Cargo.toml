@@ -18,4 +18,5 @@ tauri-build.workspace = true
 [dependencies]
 serde_json.workspace = true
 tauri.workspace = true
+umiray-core.workspace = true
 umiray-service.workspace = true

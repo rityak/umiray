@@ -13,8 +13,10 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 use thiserror::Error;
+use umiray_core::compiler::CompileWarning;
 use umiray_core::crypto::RedactedProfileExport;
-use umiray_core::domain::{EngineKind, ProtectionPolicy, Revision};
+use umiray_core::diagnostics::{JournalPage, JournalQuery, TunnelProbeResult};
+use umiray_core::domain::{EngineKind, NodeOverride, ProtectionPolicy, Revision};
 use umiray_core::parser::ReconcileConflict;
 use umiray_helper::{HelperCompatibility, PlatformBackend};
 
@@ -132,6 +134,18 @@ pub enum ServiceOp {
         raw_payload: String,
     },
     ListNodes,
+    UpdateNodeTechnical {
+        expected_revision: Revision,
+        node_id: String,
+        override_cfg: NodeOverride,
+        verify_tunnel: bool,
+    },
+    PreviewConfig {
+        engine: Option<EngineKind>,
+    },
+    QueryDiagnostics {
+        query: JournalQuery,
+    },
     CheckHelper,
     ExportRedacted,
 }
@@ -158,6 +172,29 @@ pub enum ServiceResponseEnvelope {
         revision: Revision,
         snapshot: ServiceSnapshot,
         idempotent_replay: bool,
+    },
+    VerifiedChangeApplied {
+        revision: Revision,
+        snapshot: ServiceSnapshot,
+        probe: TunnelProbeResult,
+        warnings: Vec<CompileWarning>,
+        idempotent_replay: bool,
+    },
+    ChangeRolledBack {
+        restored_revision: Revision,
+        reason: String,
+        probe: TunnelProbeResult,
+        idempotent_replay: bool,
+    },
+    ConfigPreview {
+        engine: EngineKind,
+        format: String,
+        redacted_preview: String,
+        disable_engine_firewall: bool,
+        warnings: Vec<CompileWarning>,
+    },
+    DiagnosticsPage {
+        page: JournalPage,
     },
     SubscriptionImported {
         revision: Revision,

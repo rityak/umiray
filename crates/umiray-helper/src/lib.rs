@@ -3,8 +3,13 @@
 //! Устанавливается разово (Windows Service / Linux polkit-helper / macOS LaunchDaemon)
 //! и общается с `umiray-service` по версионированному локальному IPC без повторных запросов пароля.
 
+pub mod firewall;
 pub mod ipc;
 
+use crate::firewall::{
+    build_windows_wfp_plan, render_linux_nftables, render_macos_pf_anchor, FirewallContext,
+    KillSwitchState, WindowsWfpPlan,
+};
 use serde::{Deserialize, Serialize};
 use umiray_core::domain::{EngineKind, KillSwitchMode, ProtectionPolicy};
 
@@ -117,6 +122,18 @@ pub enum HelperRequest {
     StopTun {
         owner_tag: String,
     },
+    PreviewFirewall {
+        policy: ProtectionPolicy,
+        context: FirewallContext,
+    },
+}
+
+/// Предпросмотр сгенерированных правил Kill Switch для текущей или всех ПК-ОС.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FirewallPreview {
+    pub linux_nftables: String,
+    pub macos_pf: String,
+    pub windows_wfp: WindowsWfpPlan,
 }
 
 /// Ответы помощника с фактическим подтверждённым состоянием.
@@ -132,12 +149,14 @@ pub enum HelperResponse {
         helper_protocol: u32,
         backend: Option<PlatformBackend>,
         kill_switch_active: bool,
+        kill_switch_state: KillSwitchState,
         mode: KillSwitchMode,
         tun_running: bool,
         tun_owner: Option<String>,
     },
     ProtectionApplied {
         kill_switch_active: bool,
+        kill_switch_state: KillSwitchState,
         mode: KillSwitchMode,
     },
     EmergencyReleased,
@@ -145,6 +164,9 @@ pub enum HelperResponse {
         running: bool,
         engine: Option<EngineKind>,
         owner_tag: Option<String>,
+    },
+    FirewallPreview {
+        preview: FirewallPreview,
     },
     Error {
         code: String,
@@ -161,6 +183,7 @@ pub struct HelperRuntime {
     pub protocol_version: u32,
     pub backend: Option<PlatformBackend>,
     pub protection: ProtectionPolicy,
+    pub kill_switch_state: KillSwitchState,
     pub protection_owner: Option<String>,
     pub tun_engine: Option<EngineKind>,
     pub tun_owner: Option<String>,
@@ -172,6 +195,7 @@ impl Default for HelperRuntime {
             protocol_version: HELPER_PROTOCOL_VERSION,
             backend: PlatformBackend::current(),
             protection: ProtectionPolicy::default(),
+            kill_switch_state: KillSwitchState::Disabled,
             protection_owner: None,
             tun_engine: None,
             tun_owner: None,
@@ -194,6 +218,7 @@ impl HelperRuntime {
                 helper_protocol: self.protocol_version,
                 backend: self.backend,
                 kill_switch_active: self.protection.kill_switch_enabled,
+                kill_switch_state: self.kill_switch_state.clone(),
                 mode: self.protection.mode,
                 tun_running: self.tun_engine.is_some(),
                 tun_owner: self.tun_owner.clone(),
@@ -215,14 +240,23 @@ impl HelperRuntime {
                 } else {
                     None
                 };
+                self.kill_switch_state = if !policy.kill_switch_enabled {
+                    KillSwitchState::Disabled
+                } else if self.tun_engine.is_some() {
+                    KillSwitchState::Protected
+                } else {
+                    KillSwitchState::Blocked
+                };
                 HelperResponse::ProtectionApplied {
                     kill_switch_active: self.protection.kill_switch_enabled,
+                    kill_switch_state: self.kill_switch_state.clone(),
                     mode: self.protection.mode,
                 }
             }
             HelperRequest::EmergencyKillSwitchOff => {
                 self.protection.kill_switch_enabled = false;
                 self.protection_owner = None;
+                self.kill_switch_state = KillSwitchState::Disabled;
                 HelperResponse::EmergencyReleased
             }
             HelperRequest::StartTun {
@@ -248,6 +282,9 @@ impl HelperRuntime {
                 }
                 self.tun_engine = Some(engine);
                 self.tun_owner = Some(owner_tag.clone());
+                if self.protection.kill_switch_enabled {
+                    self.kill_switch_state = KillSwitchState::Protected;
+                }
                 HelperResponse::TunState {
                     running: true,
                     engine: Some(engine),
@@ -267,12 +304,23 @@ impl HelperRuntime {
                 }
                 self.tun_engine = None;
                 self.tun_owner = None;
+                if self.protection.kill_switch_enabled {
+                    // При остановке или падении туннеля Kill Switch возвращается в Blocked (не открывая сеть)
+                    self.kill_switch_state = KillSwitchState::Blocked;
+                }
                 HelperResponse::TunState {
                     running: false,
                     engine: None,
                     owner_tag: None,
                 }
             }
+            HelperRequest::PreviewFirewall { policy, context } => HelperResponse::FirewallPreview {
+                preview: FirewallPreview {
+                    linux_nftables: render_linux_nftables(&policy, &context),
+                    macos_pf: render_macos_pf_anchor(&policy, &context),
+                    windows_wfp: build_windows_wfp_plan(&policy, &context),
+                },
+            },
         }
     }
 }

@@ -3579,6 +3579,7 @@ dependencies = [
  "serde_json",
  "tauri",
  "tauri-build",
+ "umiray-core",
  "umiray-service",
 ]
 

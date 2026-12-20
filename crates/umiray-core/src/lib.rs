@@ -7,6 +7,7 @@
 
 pub mod compiler;
 pub mod crypto;
+pub mod diagnostics;
 pub mod domain;
 pub mod parser;
 pub mod redaction;

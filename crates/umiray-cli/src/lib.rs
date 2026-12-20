@@ -1,7 +1,10 @@
-//! CLI, адаптер `umiray mcp` (stdio) и автономный `umiray --killswitch-off` (D-003, D-014, D-016, T-006).
+//! CLI, адаптер `umiray mcp` (stdio) и автономный `umiray --killswitch-off` (D-003, D-014, D-016, T-006, T-010).
+
+pub mod mcp;
 
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+use umiray_core::domain::EngineKind;
 use umiray_helper::ipc::{HelperClient, HelperEndpoint};
 use umiray_helper::{HelperRequest, HelperResponse};
 use umiray_service::ipc::{
@@ -23,12 +26,24 @@ pub enum CliCommand {
         json: bool,
         socket: Option<PathBuf>,
     },
+    Preview {
+        engine: Option<EngineKind>,
+        json: bool,
+        socket: Option<PathBuf>,
+    },
+    Diagnostics {
+        domain: Option<String>,
+        limit: Option<usize>,
+        json: bool,
+        socket: Option<PathBuf>,
+    },
     KillSwitchOff {
         helper_socket: Option<PathBuf>,
     },
     Mcp {
         socket: Option<PathBuf>,
         mcp_guard: Option<PathBuf>,
+        stdio: bool,
     },
     Help,
 }
@@ -39,11 +54,15 @@ pub struct McpRefusal {
     pub reason: String,
 }
 
-fn extract_flag_path(items: &[String], flag: &str) -> Option<PathBuf> {
+fn extract_flag_str(items: &[String], flag: &str) -> Option<String> {
     items
         .windows(2)
         .find(|w| w[0] == flag)
-        .map(|w| PathBuf::from(&w[1]))
+        .map(|w| w[1].clone())
+}
+
+fn extract_flag_path(items: &[String], flag: &str) -> Option<PathBuf> {
+    extract_flag_str(items, flag).map(PathBuf::from)
 }
 
 /// Разбирает аргументы CLI без обращения к пользовательской БД (критично для `--killswitch-off`).
@@ -67,7 +86,31 @@ where
         Some("status") => CliCommand::Status { json, socket },
         Some("nodes") => CliCommand::Nodes { json, socket },
         Some("helper-status") => CliCommand::HelperStatus { json, socket },
-        Some("mcp") => CliCommand::Mcp { socket, mcp_guard },
+        Some("preview") => {
+            let engine = extract_flag_str(&items, "--engine").and_then(|e| match e.as_str() {
+                "mihomo" => Some(EngineKind::Mihomo),
+                "miray" => Some(EngineKind::Miray),
+                "sing-box" | "singbox" => Some(EngineKind::SingBox),
+                "qd" => Some(EngineKind::Qd),
+                _ => None,
+            });
+            CliCommand::Preview {
+                engine,
+                json,
+                socket,
+            }
+        }
+        Some("diagnostics") => CliCommand::Diagnostics {
+            domain: extract_flag_str(&items, "--domain"),
+            limit: extract_flag_str(&items, "--limit").and_then(|v| v.parse().ok()),
+            json,
+            socket,
+        },
+        Some("mcp") => CliCommand::Mcp {
+            socket,
+            mcp_guard,
+            stdio: items.iter().any(|arg| arg == "--stdio"),
+        },
         _ => CliCommand::Help,
     }
 }
@@ -152,7 +195,8 @@ mod tests {
             parse_args(["mcp", "--mcp-guard", "/tmp/guard.json"]),
             CliCommand::Mcp {
                 socket: None,
-                mcp_guard: Some(PathBuf::from("/tmp/guard.json"))
+                mcp_guard: Some(PathBuf::from("/tmp/guard.json")),
+                stdio: false,
             }
         );
     }

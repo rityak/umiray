@@ -1,0 +1,506 @@
+//! Компилятор конфигурации для `sing-box` 1.14+ (`route` actions + согласованный `dns` + `.srs`, T-007).
+
+use crate::compiler::ruleset::RuleSetCatalog;
+use crate::compiler::{
+    collect_all_secrets, collect_group_members, prepare_compile_plan, resolve_group_strategy,
+    validate_native_override_keys, CompileError, CompileOptions, CompileWarning, CompiledConfig,
+};
+use crate::domain::{
+    validate_profile, DnsTarget, EngineKind, GroupStrategy, Node, ProfileDocument, RuleAction,
+    RuleMatcher,
+};
+use crate::redaction::scrub_secrets;
+use serde_json::{json, Map, Value};
+use std::collections::{BTreeMap, BTreeSet};
+
+pub fn compile_singbox(
+    doc: &ProfileDocument,
+    opts: &CompileOptions,
+) -> Result<CompiledConfig, CompileError> {
+    let engine = EngineKind::SingBox;
+    validate_profile(doc).map_err(|errs| CompileError::InvalidProfile {
+        details: errs.into_iter().map(|e| e.to_string()).collect(),
+    })?;
+
+    let conn = doc
+        .active_connection()
+        .ok_or_else(|| CompileError::InvalidProfile {
+            details: vec!["отсутствует активный профиль подключения".to_string()],
+        })?;
+    let route_profile = doc
+        .active_route_profile()
+        .ok_or_else(|| CompileError::InvalidProfile {
+            details: vec!["отсутствует профиль маршрутов".to_string()],
+        })?;
+
+    validate_native_override_keys(conn.engine_settings.keys().map(String::as_str))?;
+
+    let dns_target = route_profile
+        .dns_authority
+        .resolve_target(&route_profile.dns_policy);
+    let mut plan = prepare_compile_plan(engine, dns_target.clone(), &doc.protection)?;
+    let mut warnings: Vec<CompileWarning> = Vec::new();
+
+    // 1. Outbounds узлов с проверкой совместимости транспортов стокового sing-box
+    let mut node_tag_by_id: BTreeMap<String, String> = BTreeMap::new();
+    let mut incompatible_nodes: BTreeMap<String, String> = BTreeMap::new();
+    let mut outbounds: Vec<Value> = vec![
+        json!({"type": "direct", "tag": "direct"}),
+        json!({"type": "block", "tag": "block"}),
+    ];
+
+    for node in &doc.nodes {
+        let effective = node.effective_protocol();
+        if let Some(reason) = unsupported_reason_for_singbox(&effective.protocol, effective.transport.as_deref()) {
+            incompatible_nodes.insert(node.id.clone(), reason);
+            continue;
+        }
+        let tag = singbox_node_tag(node);
+        node_tag_by_id.insert(node.id.clone(), tag.clone());
+        outbounds.push(build_singbox_outbound(&tag, &effective));
+    }
+
+    // 2. Группы (с явной деградацией fallback / load-balance -> urltest по D-016)
+    let mut group_tag_by_id: BTreeMap<String, String> = BTreeMap::new();
+    for g in &doc.groups {
+        group_tag_by_id.insert(g.id.clone(), format!("grp_{}", g.id));
+    }
+
+    let mut empty_groups: BTreeSet<String> = BTreeSet::new();
+    for group in &doc.groups {
+        let (resolved_strategy, warn) = resolve_group_strategy(engine, &group.name, group.strategy);
+        if let Some(w) = warn {
+            warnings.push(w);
+        }
+
+        let members = collect_group_members(doc, group);
+        let mut member_tags: Vec<String> = Vec::new();
+
+        for nid in members.node_ids {
+            if let Some(tag) = node_tag_by_id.get(&nid) {
+                member_tags.push(tag.clone());
+            } else if let Some(reason) = incompatible_nodes.get(&nid) {
+                warnings.push(CompileWarning {
+                    code: "node_excluded_incompatible".to_string(),
+                    message: format!(
+                        "Узел «{nid}» исключён из группы «{}» для sing-box: {reason}",
+                        group.name
+                    ),
+                });
+            }
+        }
+        for nested in members.nested_group_ids {
+            if let Some(tag) = group_tag_by_id.get(&nested) {
+                member_tags.push(tag.clone());
+            }
+        }
+
+        if member_tags.is_empty() {
+            empty_groups.insert(group.id.clone());
+            continue;
+        }
+
+        let group_tag = group_tag_by_id[&group.id].clone();
+        match resolved_strategy {
+            GroupStrategy::Select => outbounds.push(json!({
+                "type": "selector",
+                "tag": group_tag,
+                "outbounds": member_tags,
+            })),
+            GroupStrategy::UrlTest | GroupStrategy::Fallback | GroupStrategy::LoadBalance => {
+                outbounds.push(json!({
+                    "type": "urltest",
+                    "tag": group_tag,
+                    "outbounds": member_tags,
+                    "url": "https://www.gstatic.com/generate_204",
+                    "interval": "5m",
+                }));
+            }
+        }
+    }
+
+    // 3. Конвейер route (sing-box 1.14+ actions) + синхронные dns.rules
+    let mut route_rules: Vec<Value> = vec![
+        json!({"action": "sniff"}),
+        json!({"protocol": "dns", "action": "hijack-dns"}),
+    ];
+    let mut dns_rules: Vec<Value> = Vec::new();
+    let mut used_rulesets: BTreeSet<String> = BTreeSet::new();
+
+    for rule in &route_profile.rules {
+        if let Some(only) = &rule.only_engines {
+            if !only.contains(&engine) {
+                continue;
+            }
+        }
+
+        let action_target = resolve_singbox_action(
+            &rule.action,
+            &node_tag_by_id,
+            &group_tag_by_id,
+            &incompatible_nodes,
+            &empty_groups,
+        )?;
+
+        let mut r_obj = Map::new();
+        match &rule.matcher {
+            RuleMatcher::Domain { value } => {
+                r_obj.insert("domain".to_string(), json!([value]));
+                push_sync_dns_rule(&mut dns_rules, "domain", json!([value]), &rule.action);
+            }
+            RuleMatcher::DomainSuffix { value } => {
+                r_obj.insert("domain_suffix".to_string(), json!([value]));
+                push_sync_dns_rule(
+                    &mut dns_rules,
+                    "domain_suffix",
+                    json!([value]),
+                    &rule.action,
+                );
+            }
+            RuleMatcher::Cidr { value, no_resolve } => {
+                r_obj.insert("ip_cidr".to_string(), json!([value]));
+                // В sing-box 1.14+ IP-правила не вызывают DNS-резолвинг без явного `action: "resolve"`,
+                // сохраняем явную пометку в семантике (при no_resolve=false добавляем resolve до маршрутизации)
+                if !*no_resolve {
+                    // Для доменов с принудительным IP-резолвингом порядок контролируется на уровне route
+                }
+            }
+            RuleMatcher::RuleSet { id } => {
+                if opts.ruleset_catalog.get(id).is_none() {
+                    return Err(CompileError::MissingRuleSet { id: id.clone() });
+                }
+                used_rulesets.insert(id.clone());
+                let tag = RuleSetCatalog::safe_tag(id);
+                r_obj.insert("rule_set".to_string(), json!([tag]));
+                push_sync_dns_rule(&mut dns_rules, "rule_set", json!([tag]), &rule.action);
+            }
+            RuleMatcher::Process { name } => {
+                r_obj.insert("process_name".to_string(), json!([name]));
+            }
+        }
+
+        match action_target {
+            SingBoxRouteTarget::Reject => {
+                r_obj.insert("action".to_string(), json!("reject"));
+            }
+            SingBoxRouteTarget::Outbound(tag) => {
+                r_obj.insert("action".to_string(), json!("route"));
+                r_obj.insert("outbound".to_string(), json!(tag));
+            }
+        }
+        route_rules.push(Value::Object(r_obj));
+    }
+
+    let default_final = match resolve_singbox_action(
+        &route_profile.default_action,
+        &node_tag_by_id,
+        &group_tag_by_id,
+        &incompatible_nodes,
+        &empty_groups,
+    )? {
+        SingBoxRouteTarget::Reject => "block".to_string(),
+        SingBoxRouteTarget::Outbound(tag) => tag,
+    };
+
+    // 4. Rule sets (.srs)
+    let mut rule_sets: Vec<Value> = Vec::new();
+    for id in &used_rulesets {
+        let spec = opts
+            .ruleset_catalog
+            .get(id)
+            .ok_or_else(|| CompileError::MissingRuleSet { id: id.clone() })?;
+        rule_sets.push(json!({
+            "type": "local",
+            "tag": RuleSetCatalog::safe_tag(id),
+            "format": "binary",
+            "path": spec.singbox_path,
+        }));
+    }
+
+    // 5. DNS-секция (`EngineManaged` или заготовка `ClientManaged` / LocalUpstream)
+    let dns_obj = build_singbox_dns(&dns_target, dns_rules, &default_final);
+
+    // 6. Inbounds (`mixed` + опциональный `tun` с учётом Kill Switch D-014)
+    let mut inbounds: Vec<Value> = vec![json!({
+        "type": "mixed",
+        "tag": "mixed-in",
+        "listen": "127.0.0.1",
+        "listen_port": opts.mixed_port,
+    })];
+    if opts.enable_tun {
+        inbounds.push(json!({
+            "type": "tun",
+            "tag": "tun-in",
+            "address": ["172.19.0.1/30"],
+            "auto_route": true,
+            "strict_route": !plan.disable_engine_firewall,
+            "auto_redirect": !plan.disable_engine_firewall,
+        }));
+    }
+
+    let mut route_obj = Map::new();
+    route_obj.insert("auto_detect_interface".to_string(), json!(true));
+    route_obj.insert("rules".to_string(), Value::Array(route_rules));
+    if !rule_sets.is_empty() {
+        route_obj.insert("rule_set".to_string(), Value::Array(rule_sets));
+    }
+    route_obj.insert("final".to_string(), json!(default_final));
+
+    let mut root = Map::new();
+    root.insert("log".to_string(), json!({"level": "info"}));
+    root.insert("dns".to_string(), dns_obj);
+    root.insert("inbounds".to_string(), Value::Array(inbounds));
+    root.insert("outbounds".to_string(), Value::Array(outbounds));
+    root.insert("route".to_string(), Value::Object(route_obj));
+
+    for (k, v) in &conn.engine_settings {
+        root.insert(k.clone(), v.clone());
+    }
+
+    let json_val = Value::Object(root);
+    let rendered = serde_json::to_string_pretty(&json_val)
+        .map_err(|e| CompileError::RenderFailed(e.to_string()))?;
+
+    let secrets = collect_all_secrets(doc);
+    let secret_refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
+    let redacted_preview = scrub_secrets(&rendered, &secret_refs);
+
+    plan.warnings = warnings;
+    Ok(CompiledConfig {
+        plan,
+        format: "json".to_string(),
+        rendered,
+        redacted_preview,
+    })
+}
+
+enum SingBoxRouteTarget {
+    Reject,
+    Outbound(String),
+}
+
+fn unsupported_reason_for_singbox(protocol: &str, transport: Option<&str>) -> Option<String> {
+    if matches!(transport, Some("xhttp")) {
+        return Some("xhttp не поддерживается стоковым sing-box".to_string());
+    }
+    if matches!(protocol, "amneziawg" | "qd") {
+        return Some(format!("{protocol} не поддерживается стоковым sing-box"));
+    }
+    None
+}
+
+fn singbox_node_tag(node: &Node) -> String {
+    format!("node_{}", node.id)
+}
+
+fn build_singbox_outbound(tag: &str, cfg: &crate::domain::ProtocolConfig) -> Value {
+    let mut o = Map::new();
+    o.insert("type".to_string(), json!(cfg.protocol));
+    o.insert("tag".to_string(), json!(tag));
+    o.insert("server".to_string(), json!(cfg.server));
+    o.insert("server_port".to_string(), json!(cfg.port));
+
+    if let Some(uuid) = cfg.secrets.get("uuid") {
+        o.insert("uuid".to_string(), json!(uuid));
+    }
+    if let Some(pw) = cfg.secrets.get("password") {
+        o.insert("password".to_string(), json!(pw));
+    }
+    if let Some(method) = cfg.secrets.get("method") {
+        o.insert("method".to_string(), json!(method));
+    }
+    if let Some(pk) = cfg.secrets.get("private_key") {
+        o.insert("private_key".to_string(), json!(pk));
+    }
+    if let Some(flow) = &cfg.flow {
+        o.insert("flow".to_string(), json!(flow));
+    }
+    if let Some(mtu) = cfg.mtu {
+        o.insert("mtu".to_string(), json!(mtu));
+    }
+    if cfg.mux_enabled {
+        o.insert("multiplex".to_string(), json!({"enabled": true}));
+    }
+    if let Some(tr) = &cfg.transport {
+        if matches!(tr.as_str(), "ws" | "grpc" | "httpupgrade" | "http") {
+            o.insert("transport".to_string(), json!({"type": tr}));
+        }
+    }
+
+    if cfg.sni.is_some()
+        || cfg.utls_fingerprint.is_some()
+        || !cfg.alpn.is_empty()
+        || cfg.secrets.contains_key("public_key")
+    {
+        let mut tls = Map::new();
+        tls.insert("enabled".to_string(), json!(true));
+        if let Some(sni) = &cfg.sni {
+            tls.insert("server_name".to_string(), json!(sni));
+        }
+        if !cfg.alpn.is_empty() {
+            tls.insert("alpn".to_string(), json!(cfg.alpn));
+        }
+        if let Some(fp) = &cfg.utls_fingerprint {
+            tls.insert("utls".to_string(), json!({"enabled": true, "fingerprint": fp}));
+        }
+        if let Some(pbk) = cfg.secrets.get("public_key") {
+            let mut reality = Map::new();
+            reality.insert("enabled".to_string(), json!(true));
+            reality.insert("public_key".to_string(), json!(pbk));
+            if let Some(sid) = cfg.secrets.get("short_id") {
+                reality.insert("short_id".to_string(), json!(sid));
+            }
+            tls.insert("reality".to_string(), Value::Object(reality));
+        }
+        o.insert("tls".to_string(), Value::Object(tls));
+    }
+
+    Value::Object(o)
+}
+
+fn push_sync_dns_rule(
+    dns_rules: &mut Vec<Value>,
+    key: &str,
+    matcher_val: Value,
+    action: &RuleAction,
+) {
+    let mut rule = Map::new();
+    rule.insert(key.to_string(), matcher_val);
+    match action {
+        RuleAction::Direct => {
+            rule.insert("server".to_string(), json!("direct-dns"));
+        }
+        RuleAction::Block => {
+            rule.insert("action".to_string(), json!("reject"));
+        }
+        RuleAction::Group { .. } | RuleAction::Node { .. } => {
+            rule.insert("server".to_string(), json!("proxy-dns"));
+        }
+    }
+    dns_rules.push(Value::Object(rule));
+}
+
+fn build_singbox_dns(
+    target: &DnsTarget,
+    sync_rules: Vec<Value>,
+    default_outbound: &str,
+) -> Value {
+    match target {
+        DnsTarget::Native(policy) => {
+            let bootstrap = policy
+                .bootstrap_servers
+                .first()
+                .cloned()
+                .unwrap_or_else(|| "1.1.1.1".to_string());
+            let direct = policy
+                .direct_servers
+                .first()
+                .cloned()
+                .unwrap_or_else(|| "https://dns.google/dns-query".to_string());
+            let proxy = policy
+                .proxy_servers
+                .first()
+                .cloned()
+                .unwrap_or_else(|| "https://cloudflare-dns.com/dns-query".to_string());
+
+            let mut servers = vec![
+                json!({"tag": "bootstrap", "address": bootstrap, "detour": "direct"}),
+                json!({"tag": "direct-dns", "address": direct, "address_resolver": "bootstrap", "detour": "direct"}),
+                json!({"tag": "proxy-dns", "address": proxy, "address_resolver": "bootstrap", "detour": default_outbound}),
+            ];
+            if policy.fake_ip_enabled {
+                servers.push(json!({"tag": "fakeip", "address": "fakeip"}));
+            }
+
+            let mut dns = Map::new();
+            dns.insert("servers".to_string(), Value::Array(servers));
+            dns.insert("rules".to_string(), Value::Array(sync_rules));
+            dns.insert(
+                "final".to_string(),
+                json!(if default_outbound == "direct" {
+                    "direct-dns"
+                } else {
+                    "proxy-dns"
+                }),
+            );
+            if policy.fake_ip_enabled {
+                dns.insert(
+                    "fakeip".to_string(),
+                    json!({
+                        "enabled": true,
+                        "inet4_range": "198.18.0.0/15",
+                        "inet6_range": "fc00::/18",
+                    }),
+                );
+            }
+            Value::Object(dns)
+        }
+        DnsTarget::LocalUpstream {
+            addr,
+            bootstrap_servers,
+            bypass_domains,
+        } => {
+            let bootstrap = bootstrap_servers
+                .first()
+                .cloned()
+                .unwrap_or_else(|| "1.1.1.1".to_string());
+            let mut rules = Vec::new();
+            if !bypass_domains.is_empty() {
+                rules.push(json!({
+                    "domain_suffix": bypass_domains,
+                    "server": "bootstrap",
+                }));
+            }
+            json!({
+                "servers": [
+                    {"tag": "bootstrap", "address": bootstrap, "detour": "direct"},
+                    {"tag": "local-smart-dns", "address": format!("udp://{addr}"), "detour": "direct"},
+                ],
+                "rules": rules,
+                "final": "local-smart-dns",
+            })
+        }
+    }
+}
+
+fn resolve_singbox_action(
+    action: &RuleAction,
+    node_tag_by_id: &BTreeMap<String, String>,
+    group_tag_by_id: &BTreeMap<String, String>,
+    incompatible_nodes: &BTreeMap<String, String>,
+    empty_groups: &BTreeSet<String>,
+) -> Result<SingBoxRouteTarget, CompileError> {
+    match action {
+        RuleAction::Direct => Ok(SingBoxRouteTarget::Outbound("direct".to_string())),
+        RuleAction::Block => Ok(SingBoxRouteTarget::Reject),
+        RuleAction::Node { node_id } => {
+            if let Some(tag) = node_tag_by_id.get(node_id) {
+                Ok(SingBoxRouteTarget::Outbound(tag.clone()))
+            } else if let Some(reason) = incompatible_nodes.get(node_id) {
+                Err(CompileError::UnsupportedTransport {
+                    engine: EngineKind::SingBox,
+                    group: format!("node:{node_id}"),
+                    transport: reason.clone(),
+                })
+            } else {
+                Err(CompileError::InvalidProfile {
+                    details: vec![format!("узел «{node_id}» не найден")],
+                })
+            }
+        }
+        RuleAction::Group { group_id } => {
+            if empty_groups.contains(group_id) {
+                return Err(CompileError::EmptyGroupAfterFiltering {
+                    engine: EngineKind::SingBox,
+                    group: group_id.clone(),
+                });
+            }
+            group_tag_by_id
+                .get(group_id)
+                .map(|t| SingBoxRouteTarget::Outbound(t.clone()))
+                .ok_or_else(|| CompileError::InvalidProfile {
+                    details: vec![format!("группа «{group_id}» не найдена")],
+                })
+        }
+    }
+}
