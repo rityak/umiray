@@ -3,7 +3,7 @@
 The version comes from `package.json`, is mirrored in `Cargo.toml`, and appears in
 the subscription User-Agent as `umiray/<version>`.
 
-## 1.15.0
+## 1.15.1
 
 ### New
 
@@ -17,11 +17,11 @@ the subscription User-Agent as `umiray/<version>`.
 - Bound startup autoconnect retries with exponential backoff (up to 120 seconds, then waiting for network changes), skip retries on authentication/subscription/integrity errors, cancel cleanly on manual disconnect or engine switch, verify `qd0` readiness without falling back from QD to Miray, and skip restarting `qd-client.service` during OS shutdown.
 
 Install from this release's assets:
-- Windows x64: `umiray_1.15.0_x64-setup.exe`
-- Debian, Ubuntu: `umiray_1.15.0_amd64.deb` (`sudo apt install ./umiray_1.15.0_amd64.deb`)
-- Fedora: `umiray-1.15.0-1.x86_64.rpm` (`sudo dnf install ./umiray-1.15.0-1.x86_64.rpm`)
-- Arch: `umiray-bin-1.15.0-1-x86_64.pkg.tar.zst` (`sudo pacman -U ./umiray-bin-1.15.0-1-x86_64.pkg.tar.zst`)
-- macOS (Apple Silicon): `umiray_1.15.0_aarch64.dmg`
+- Windows x64: `umiray_1.15.1_x64-setup.exe`
+- Debian, Ubuntu: `umiray_1.15.1_amd64.deb` (`sudo apt install ./umiray_1.15.1_amd64.deb`)
+- Fedora: `umiray-1.15.1-1.x86_64.rpm` (`sudo dnf install ./umiray-1.15.1-1.x86_64.rpm`)
+- Arch: `umiray-bin-1.15.1-1-x86_64.pkg.tar.zst` (`sudo pacman -U ./umiray-bin-1.15.1-1-x86_64.pkg.tar.zst`)
+- macOS (Apple Silicon): `umiray_1.15.1_aarch64.dmg`
 
 Existing installations update from within the client.
 

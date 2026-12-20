@@ -1640,6 +1640,7 @@ async fn live_kill_switch_locks_the_way_out_and_gives_it_back() {
         },
         allow_lan: true,
         allow_qd_nodes: true,
+        service_cgroup: None,
     };
     let через_туннель = {
         let profiles_before = killswitch::Firewall::profiles().unwrap();
