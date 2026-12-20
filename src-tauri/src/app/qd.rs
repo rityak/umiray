@@ -107,16 +107,29 @@ impl Engine for Qd {
     }
 }
 
-/// Для поднятия туннеля нужен захваченный нативный QD и процесс с правами (на Linux — через брокер/polkit).
+/// Для поднятия туннеля нужен захваченный нативный QD, предварительное разрешение доменов
+/// входных узлов через служебный DNS (T-216) и процесс с правами (на Linux — через брокер/polkit).
 fn process<'a>(state: &'a AppState, _: &'a mut ()) -> Job<'a> {
     Box::pin(async move {
         state.native_qd.ensure_owned_for_connect(state).await?;
+        let settings = state.settings.get();
+        let ks_active = settings.kill_switch && settings.kill_switch_persistent_ack;
+        if ks_active || cfg!(target_os = "linux") {
+            if let Err(why) = state.qd.sync_private_hosts(true).await {
+                if ks_active {
+                    return Err(why);
+                }
+            }
+        }
         state.qd.ensure_privileged().await
     })
 }
 
 fn connect<'a>(state: &'a AppState, _: &'a mut ()) -> Job<'a> {
-    Box::pin(state.qd.connect())
+    Box::pin(async move {
+        let _ = state.qd.sync_private_hosts(false).await;
+        state.qd.connect().await
+    })
 }
 
 /// Что есть только у qd и нужно его разделам (D-155): его состояние, прокси к API

@@ -16,6 +16,7 @@ export const Feature = z.enum([
   "systemProxy",
   "killSwitch",
   "qdKillSwitch",
+  "killSwitchServiceTraffic",
   "icmpPing",
   "mtuProbe",
   "autostart",
@@ -29,7 +30,9 @@ export const Features = z.array(Feature);
 /// Before the answer (and if the backend never answers) everything is shown: a missing
 /// feature still refuses with its reason, an absent button cannot even do that.
 let supported: ReadonlySet<Feature> = new Set(
-  Feature.options.filter((f) => f !== "permanentPolkit" && f !== "qdKillSwitch"),
+  Feature.options.filter(
+    (f) => f !== "permanentPolkit" && f !== "qdKillSwitch" && f !== "killSwitchServiceTraffic",
+  ),
 );
 
 export function has(feature: Feature): boolean {
@@ -54,6 +57,7 @@ const HIDES: Record<Feature, string[]> = {
   systemProxy: [],
   killSwitch: ["guard-firewall"],
   qdKillSwitch: [],
+  killSwitchServiceTraffic: [],
   icmpPing: [],
   mtuProbe: [],
   autostart: ["autostart"],

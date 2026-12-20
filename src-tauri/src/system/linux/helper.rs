@@ -9,6 +9,9 @@
 
 #[path = "killswitch.rs"]
 mod linux_killswitch;
+pub(crate) fn strip_service_cgroup_on_exit(lan: &str, qd_nodes: &str) {
+    let _ = linux_killswitch::apply_args("blocked", "-", "0", lan, qd_nodes, "-");
+}
 #[path = "polkit.rs"]
 mod polkit;
 use polkit::*;
@@ -232,6 +235,11 @@ impl Helper {
             Some(flag) if flag == broker::PROXY_FLAG => {
                 Some(broker::run_proxy(args.get(2..).unwrap_or_default()))
             }
+            Some(flag) if flag == crate::system::service_net::worker::RUN_FLAG => {
+                Some(crate::system::service_net::worker::run_unprivileged_worker(
+                    args.get(2..).unwrap_or_default(),
+                ))
+            }
             Some(ADMIN_FLAG | FLAG) if !is_root() => {
                 Some(finish_serve(Err("Нужны права администратора".into())))
             }
@@ -254,15 +262,41 @@ impl Helper {
                     [command, binary, state_path] if command == "qd" => run_qd(binary, state_path),
                     [command, binary] if command == "qd-sweep" => sweep_qd(binary),
                     [command] if command == "qd-stop-external" => stop_external_qd_only(),
+                    [command, entries] if command == "qd-hosts" => {
+                        caller().and_then(|c| qd_mount::write_qd_hosts(c.uid, entries))
+                    }
+                    [command, socket_name, owner_pid, owner_ticks]
+                        if command == "service-worker" =>
+                    {
+                        caller().and_then(|c| {
+                            crate::system::service_net::worker::helper_spawn_worker(
+                                socket_name,
+                                owner_pid,
+                                owner_ticks,
+                                c.uid,
+                                c.gid,
+                            )
+                        })
+                    }
                     [command, action, kind, device, mark, lan, qd_nodes]
                         if command == "killswitch" && action == "apply" =>
                     {
-                        linux_killswitch::apply_args(kind, device, mark, lan, qd_nodes)
+                        linux_killswitch::apply_args(kind, device, mark, lan, qd_nodes, "-")
+                    }
+                    [command, action, kind, device, mark, lan, qd_nodes, service_cg]
+                        if command == "killswitch" && action == "apply" =>
+                    {
+                        linux_killswitch::apply_args(kind, device, mark, lan, qd_nodes, service_cg)
                     }
                     [command, action, kind, device, mark, lan, qd_nodes]
                         if command == "killswitch" && action == "verify" =>
                     {
-                        linux_killswitch::verify_args(kind, device, mark, lan, qd_nodes)
+                        linux_killswitch::verify_args(kind, device, mark, lan, qd_nodes, "-")
+                    }
+                    [command, action, kind, device, mark, lan, qd_nodes, service_cg]
+                        if command == "killswitch" && action == "verify" =>
+                    {
+                        linux_killswitch::verify_args(kind, device, mark, lan, qd_nodes, service_cg)
                     }
                     [command, action] if command == "killswitch" && action == "release" => {
                         linux_killswitch::release()

@@ -206,17 +206,18 @@ fn save(cache: &Cache) -> Result<()> {
 async fn ask(address: &str) -> Option<Option<String>> {
     // Адрес не разрешился — это сбой сети, а не знание: в кэш он не ложится.
     let ip = resolve(address).await?;
-    // Мимо системного прокси: страна нужна серверу, а не нашему туннелю (GOTCHAS).
-    let response = crate::http::Http::direct()
-        .ok()?
-        .get(format!("{SERVICE}{ip}/country"))
-        .send()
-        .await
-        .ok()?;
-    if !response.status().is_success() {
+    let response = crate::system::service_net::ServiceNetwork::get(
+        &format!("{SERVICE}{ip}/country"),
+        &[],
+        1024,
+        Some(std::time::Duration::from_secs(10)),
+    )
+    .await
+    .ok()?;
+    if !(200..300).contains(&response.status) {
         return None;
     }
-    Some(country(&response.text().await.ok()?))
+    Some(country(&String::from_utf8_lossy(&response.body)))
 }
 
 /// Ответ ipinfo — голый код страны строкой. Проверяем форму: любой другой текст
@@ -246,22 +247,36 @@ async fn resolve(address: &str) -> Option<String> {
     if host.parse::<std::net::IpAddr>().is_ok() {
         return Some(host.to_string());
     }
+    if crate::system::service_net::ServiceNetwork::route()
+        == crate::system::service_net::ServiceRoute::DirectIsolated
+    {
+        return crate::system::service_net::ServiceNetwork::resolve_dns(host, false)
+            .await
+            .ok()
+            .and_then(|ans| ans.ips.into_iter().find(|ip| !fake(ip)))
+            .map(|ip| ip.to_string());
+    }
     if let Ok(found) = tokio::net::lookup_host(address).await {
         if let Some(ip) = found.map(|socket| socket.ip()).find(|ip| !fake(ip)) {
             return Some(ip.to_string());
         }
     }
-    let client = crate::http::Http::direct().ok()?;
     for resolver in RESOLVERS {
-        let Ok(response) = client
-            .get(format!("{resolver}{host}"))
-            .header("accept", "application/dns-json")
-            .send()
-            .await
+        let Ok(response) = crate::system::service_net::ServiceNetwork::get(
+            &format!("{resolver}{host}"),
+            &[("accept".into(), "application/dns-json".into())],
+            64 * 1024,
+            Some(std::time::Duration::from_secs(6)),
+        )
+        .await
         else {
             continue;
         };
-        if let Some(ip) = response.text().await.ok().and_then(|text| answer(&text)) {
+        if !(200..300).contains(&response.status) {
+            continue;
+        }
+        let text = String::from_utf8_lossy(&response.body);
+        if let Some(ip) = answer(&text) {
             return Some(ip);
         }
     }

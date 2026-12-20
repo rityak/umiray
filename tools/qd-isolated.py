@@ -34,6 +34,16 @@ state_file=/run/svc-state
 [ -f "$state_file" ] || echo active > "$state_file"
 echo "$1" >> /run/actions
 case "$1" in
+  is-system-running)
+    if [ -f /run/sys-stopping ]; then
+      echo stopping
+    else
+      echo running
+    fi
+    ;;
+  list-jobs)
+    echo "No jobs running."
+    ;;
   show)
     cur=$(cat "$state_file")
     echo "ActiveState=$cur"
@@ -215,7 +225,31 @@ def exercise():
     assert actions.count("stop") == 50
     assert actions.count("start") == 50
 
-    print("OK: policy, checksum, app-lifetime ownership, broker EOF reclaim, stale guard, inactive preserve, 50 cycles")
+    # 5. T-218: OS shutdown skips restarting qd-client.service and cleans owner record.
+    Path("/run/svc-state").write_text("active\n")
+    Path("/run/actions").write_text("")
+    subprocess.run(["/umiray", "--helper", "qd-native", "acquire", my_pid, my_ticks, "sess-shut"],
+                   check=True, capture_output=True)
+    assert Path("/run/svc-state").read_text().strip() == "inactive"
+    Path("/run/sys-stopping").write_text("1\n")
+    subprocess.run(["/umiray", "--helper", "qd-native", "release", "sess-shut"],
+                   check=True, capture_output=True)
+    Path("/run/sys-stopping").unlink()
+    assert not owner_file.exists()
+    assert Path("/run/svc-state").read_text().strip() == "inactive"
+    assert "start" not in Path("/run/actions").read_text().splitlines()
+
+    # 6. T-216: qd-hosts helper validates entries and writes private hosts file without touching /etc/hosts.
+    subprocess.run(["/umiray", "--helper", "qd-hosts", "203.0.113.55=a.inb.example,2001:db8::55=a.inb.example"],
+                   check=True, capture_output=True)
+    hosts_text = Path("/run/umiray-dev/qd-hosts-0").read_text()
+    assert "203.0.113.55 a.inb.example\n" in hosts_text
+    assert "2001:db8::55 a.inb.example\n" in hosts_text
+    bad_hosts = subprocess.run(["/umiray", "--helper", "qd-hosts", "not-ip=a.example"],
+                               capture_output=True)
+    assert bad_hosts.returncode != 0
+
+    print("OK: policy, checksum, app-lifetime ownership, broker EOF reclaim, stale guard, inactive preserve, 50 cycles, os-shutdown skip, qd-hosts")
 
 
 if __name__ == "__main__":

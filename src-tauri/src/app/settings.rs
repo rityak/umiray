@@ -168,6 +168,11 @@ pub struct Settings {
     /// Разрешать ли прямой TCP (кроме порта 53) к подтверждённым IP нод при активном QD (D-207).
     #[serde(default = "enabled")]
     pub kill_switch_allow_qd_nodes: bool,
+    /// Разрешать ли служебные соединения umiray (DNS, подписки, ядра, списки, обновления)
+    /// через изолированную cgroup v2 при включённом Kill Switch без туннеля (Linux, T-217).
+    /// По умолчанию выключено на существующих установках до явного выбора пользователя.
+    #[serde(default)]
+    pub kill_switch_allow_service_traffic: bool,
     /// Подтвердил ли пользователь переход к постоянной блокировке Kill Switch (D-207).
     #[serde(default)]
     pub kill_switch_persistent_ack: bool,
@@ -292,6 +297,7 @@ impl Default for Settings {
             kill_switch: false,
             kill_switch_allow_lan: true,
             kill_switch_allow_qd_nodes: true,
+            kill_switch_allow_service_traffic: false,
             kill_switch_persistent_ack: false,
             kill_switch_backup: None,
             auto_connect: false,
@@ -420,6 +426,7 @@ mod tests {
             kill_switch: false,
             kill_switch_allow_lan: true,
             kill_switch_allow_qd_nodes: false,
+            kill_switch_allow_service_traffic: true,
             kill_switch_persistent_ack: true,
             kill_switch_backup: None,
             auto_connect: true,

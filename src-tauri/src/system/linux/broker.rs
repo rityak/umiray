@@ -79,8 +79,10 @@ fn allowed_broker_args(args: &[String]) -> bool {
         Some("qd") => args.len() == 3,
         Some("qd-sweep") => args.len() == 2,
         Some("qd-stop-external") => args.len() == 1,
+        Some("qd-hosts") => args.len() == 2,
+        Some("service-worker") => args.len() == 4,
         Some("killswitch") => {
-            matches!(args.get(1).map(String::as_str), Some("apply" | "verify") if args.len() == 7)
+            matches!(args.get(1).map(String::as_str), Some("apply" | "verify") if matches!(args.len(), 7 | 8))
                 || matches!(args.get(1).map(String::as_str), Some("release") if args.len() == 2)
         }
         Some("qd-native") => {
@@ -453,6 +455,7 @@ pub fn run_broker(socket_str: &str, uid: u32) -> std::result::Result<(), String>
 
     let stop = Arc::new(AtomicBool::new(false));
     let active_native_qd: Arc<Mutex<Option<(String, u32)>>> = Arc::new(Mutex::new(None));
+    let active_service_ks: Arc<Mutex<Option<(String, String)>>> = Arc::new(Mutex::new(None));
     let mut handlers: Vec<std::thread::JoinHandle<()>> = Vec::new();
     install_broker_signal_handlers(Arc::clone(&stop));
 
@@ -496,8 +499,9 @@ pub fn run_broker(socket_str: &str, uid: u32) -> std::result::Result<(), String>
                 }
                 let stop_ref = Arc::clone(&stop);
                 let native_ref = Arc::clone(&active_native_qd);
+                let svc_ks_ref = Arc::clone(&active_service_ks);
                 handlers.push(std::thread::spawn(move || {
-                    handle_client(stream, uid, stop_ref, native_ref);
+                    handle_client(stream, uid, stop_ref, native_ref, svc_ks_ref);
                 }));
             }
             Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
@@ -519,6 +523,11 @@ pub fn run_broker(socket_str: &str, uid: u32) -> std::result::Result<(), String>
     while handlers.iter().any(|h| !h.is_finished()) && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(25));
     }
+    // Если GUI умер (EOF/SIGKILL), пока в nftables действовало временное исключение
+    // служебной cgroup v2, снимаем его, оставляя постоянную политику `Blocked` (T-215).
+    if let Some((lan, qd_nodes)) = active_service_ks.lock().unwrap().take() {
+        crate::system::helper::strip_service_cgroup_on_exit(&lan, &qd_nodes);
+    }
     // Если GUI умер (EOF/SIGKILL), не успев выполнить штатный qd-native release,
     // брокер восстанавливает нативный QD после завершения всех встроенных ядер (D-207).
     if let Some((session_id, owner_uid)) = active_native_qd.lock().unwrap().take() {
@@ -532,6 +541,7 @@ fn handle_client(
     uid: u32,
     stop: Arc<AtomicBool>,
     active_native_qd: Arc<Mutex<Option<(String, u32)>>>,
+    active_service_ks: Arc<Mutex<Option<(String, String)>>>,
 ) {
     let Ok((req, fds)) = recv_request(&stream) else {
         return;
@@ -630,6 +640,21 @@ fn handle_client(
                 if slot.as_ref().is_some_and(|(id, _)| id == session_id) {
                     *slot = None;
                 }
+            }
+            [cmd, action, _, _, _, lan, qd_nodes, service_cg]
+                if cmd == "killswitch" && action == "apply" =>
+            {
+                let mut slot = active_service_ks.lock().unwrap();
+                if service_cg != "-" && !service_cg.is_empty() {
+                    *slot = Some((lan.clone(), qd_nodes.clone()));
+                } else {
+                    *slot = None;
+                }
+            }
+            [cmd, action, ..]
+                if cmd == "killswitch" && matches!(action.as_str(), "apply" | "release") =>
+            {
+                *active_service_ks.lock().unwrap() = None;
             }
             _ => {}
         }

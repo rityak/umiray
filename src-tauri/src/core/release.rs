@@ -4,7 +4,7 @@
 use sha2::{Digest, Sha256};
 
 use crate::error::{AppError, Result};
-use crate::http::Http;
+use crate::system::service_net::ServiceNetwork;
 
 const QD_TAG: &str = "v0.4.5-alpha";
 const QD_SUMS: &str = include_str!("qd-checksums.txt");
@@ -22,7 +22,7 @@ impl Release {
         let want = checksum(QD_SUMS, asset)
             .ok_or_else(|| AppError::invalid(format!("Нет контрольной суммы для {asset}")))?;
         let url = format!("{repo}/releases/download/{QD_TAG}/{asset}");
-        let body = Http::fetch(&Http::client()?, &url, limit).await?;
+        let body = ServiceNetwork::fetch(&url, limit).await?;
         if sha256(&body) != want {
             return Err(AppError::invalid(format!(
                 "Контрольная сумма {what} не совпала — файл не записан"

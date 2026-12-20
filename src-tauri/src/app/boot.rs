@@ -185,18 +185,51 @@ const STEPS: &[Step] = &[
     },
 ];
 
+/// Решение о начальной видимости окна до асинхронной проверки трея (T-213).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InitialWindow {
+    Show,
+    HiddenAwaitTray,
+}
+
+fn decide_initial_window(launch: settings::Launch, by_system: bool) -> InitialWindow {
+    match launch {
+        settings::Launch::Window => InitialWindow::Show,
+        settings::Launch::Tray => InitialWindow::HiddenAwaitTray,
+        // Ярлык — окном, вход в систему — в трей (D-129, T-213).
+        settings::Launch::Smart => {
+            if by_system {
+                InitialWindow::HiddenAwaitTray
+            } else {
+                InitialWindow::Show
+            }
+        }
+    }
+}
+
 /// Окно показываем сами и первым делом: в конфиге оно объявлено скрытым, чтобы «тихий
-/// запуск» не мигал им по дороге в трей (D-088). Раньше всего остального: шаг, упавший
-/// до этого, оставил бы пользователя вообще без окна.
+/// запуск» не мигал им по дороге в трей (D-088). При тихом запуске не блокируемся на
+/// синхронной проверке трея: значок создаётся дальше, а готовность трея проверяется
+/// асинхронно по D-Bus (T-213).
 fn window(app: &AppHandle) -> Done {
-    let current = app.state::<AppState>().settings.get();
-    let shown = !crate::system::taskbar::Taskbar::has_tray()
-        || match current.launch {
-            settings::Launch::Window => true,
-            settings::Launch::Tray => false,
-            // Ярлык — окном, вход в систему — в трей (D-129).
-            settings::Launch::Smart => !crate::system::autostart::Autostart::by_system(),
-        };
+    let state = app.state::<AppState>();
+    let current = state.settings.get();
+    let by_system = crate::system::autostart::Autostart::by_system();
+    let decision = decide_initial_window(current.launch, by_system);
+    let shown = decision == InitialWindow::Show;
+    let reason = if by_system { "autostart" } else { "manual" };
+    let compositor = crate::system::taskbar::Taskbar::compositor();
+    let decision_str = if shown { "show" } else { "hidden-await-tray" };
+    let summary = format!(
+        "boot · start · причина={reason} композитор={compositor} режим={:?} окно={decision_str} ядро={:?} автоподключение={} killswitch={}",
+        current.launch,
+        current.engine,
+        current.auto_connect,
+        current.kill_switch,
+    );
+    eprintln!("{summary}");
+    state.note("info", &summary);
+
     let Some(window) = app.get_webview_window("main") else {
         return Err("окна main нет в конфиге приложения".into());
     };
@@ -204,13 +237,12 @@ fn window(app: &AppHandle) -> Done {
     // показа окна (`system::webview`).
     crate::system::webview::Webview::set_visible(&window, shown);
     if !shown {
+        Tray::mark_silent_launch();
         return Ok(());
     }
     crate::system::webview::Webview::arm_gpu_probe(current.gpu_mode);
     window.show().map_err(|why| why.to_string())?;
-    if current.window_floating {
-        crate::system::niri::on_show();
-    }
+    crate::system::placement::on_show(current.window_floating);
     Ok(())
 }
 
@@ -269,10 +301,27 @@ fn session(app: &AppHandle) -> Done {
 }
 
 /// Что делает пункт питания, трей не знает: действие приходит отсюда, из места сборки
-/// приложения.
+/// приложения. Если при тихом запуске значок не построился — показываем окно сразу;
+/// если построился — запускаем асинхронное ожидание готовности хоста трея (T-213).
 fn icon(app: &AppHandle) -> Done {
-    Tray::build(app, Connection::toggle, Connection::disable_kill_switch)
-        .map_err(|why| why.to_string())
+    match Tray::build(app, Connection::toggle, Connection::disable_kill_switch) {
+        Ok(()) => {
+            if Tray::has_pending_silent_wait() {
+                Tray::start_readiness_watch(app.clone());
+            }
+            Ok(())
+        }
+        Err(why) => {
+            if Tray::cancel_pending_show() {
+                let note =
+                    format!("boot · tray · ошибка создания значка ({why}) — показываем окно сразу");
+                eprintln!("{note}");
+                app.state::<AppState>().note("warning", &note);
+                Tray::show(app);
+            }
+            Err(why.to_string())
+        }
+    }
 }
 
 /// Запись в `Run` из прошлой сборки получает флаг, по которому `smart` узнаёт вход
@@ -281,23 +330,38 @@ fn autostart_flag(_app: &AppHandle) -> Done {
     crate::system::autostart::Autostart::refresh().map_err(|why| why.to_string())
 }
 
-/// После показа окна по порядку выполняем: сверку Kill Switch, захват нативного QD
-/// на время работы umiray и (если включено) автоподключение.
+/// После показа окна по порядку выполняем: сверку Kill Switch, подготовку служебной сети,
+/// захват нативного QD на время работы umiray и (если включено) автоподключение с повторами.
+/// Постановка фоновой задачи и фактическое подтверждение подключения разделены в журнале (T-212, T-218).
 fn autoconnect(app: &AppHandle) -> Done {
+    let engine = app.state::<AppState>().settings.get().engine;
+    let scheduled = format!("boot · autoconnect · фоновая задача поставлена (ядро={engine:?})");
+    eprintln!("{scheduled}");
+    app.state::<AppState>().note("info", &scheduled);
+
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
         let state = app.state::<AppState>();
         if let Err(why) = state.kill_switch.reconcile_on_boot(&app, &state).await {
-            state.note(
-                "error",
-                &format!("сверка Kill Switch при старте не удалась: {why}"),
+            let line = format!("boot · kill-switch · сверка не удалась: {why}");
+            eprintln!("{line}");
+            state.note("error", &line);
+        } else {
+            let ks = state.kill_switch.status(&state);
+            let route = crate::system::service_net::ServiceNetwork::route();
+            let line = format!(
+                "boot · kill-switch · состояние={:?} verified={} сервис={}",
+                ks.state,
+                ks.verified,
+                route.as_str()
             );
+            eprintln!("{line}");
+            state.note("info", &line);
         }
         if let Err(why) = state.native_qd.acquire_on_boot(&state).await {
-            state.note(
-                "warning",
-                &format!("захват нативного QD при старте не удался: {why}"),
-            );
+            let line = format!("boot · native-qd · захват не удался: {why}");
+            eprintln!("{line}");
+            state.note("warning", &line);
         }
         state.connection.shown(&app, &state);
         if !state.settings.get().auto_connect {
@@ -309,9 +373,7 @@ fn autoconnect(app: &AppHandle) -> Done {
         if state.connection.is_shutting_down() {
             return;
         }
-        if let Err(why) = state.connection.start(&app, &state).await {
-            state.note("error", &format!("автоподключение не удалось: {why}"));
-        }
+        state.connection.run_autoconnect(&app, &state).await;
     });
     Ok(())
 }
@@ -372,6 +434,34 @@ mod tests {
         assert!(at("system-proxy") < at("autoconnect"));
         assert!(at("kill-switch") < at("autoconnect"));
     }
+    #[test]
+    fn initial_window_matrix_matches_t213_spec() {
+        assert_eq!(
+            decide_initial_window(settings::Launch::Smart, true),
+            InitialWindow::HiddenAwaitTray
+        );
+        assert_eq!(
+            decide_initial_window(settings::Launch::Smart, false),
+            InitialWindow::Show
+        );
+        assert_eq!(
+            decide_initial_window(settings::Launch::Tray, true),
+            InitialWindow::HiddenAwaitTray
+        );
+        assert_eq!(
+            decide_initial_window(settings::Launch::Tray, false),
+            InitialWindow::HiddenAwaitTray
+        );
+        assert_eq!(
+            decide_initial_window(settings::Launch::Window, true),
+            InitialWindow::Show
+        );
+        assert_eq!(
+            decide_initial_window(settings::Launch::Window, false),
+            InitialWindow::Show
+        );
+    }
+
     #[test]
     fn debug_has_its_own_instance_and_cannot_install_stable_updates() {
         let context = Boot::context();

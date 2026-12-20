@@ -57,6 +57,7 @@ impl GpuMode {
 pub struct Environment {
     pub os: &'static str,
     pub niri: bool,
+    pub window_placement: bool,
     pub gpu_fallback: bool,
 }
 
@@ -149,7 +150,8 @@ impl Webview {
 
         Environment {
             os,
-            niri: crate::system::niri::available(),
+            niri: crate::system::placement::is_niri(),
+            window_placement: crate::system::placement::available(),
             gpu_fallback: Self::gpu_fallback_triggered(),
         }
     }

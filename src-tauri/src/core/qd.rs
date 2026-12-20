@@ -159,6 +159,8 @@ pub struct Qd {
     pending_conflict: Mutex<Option<PendingConflict>>,
     /// Пауза между автоматическими повторами отложенного импорта при временной ошибке.
     pending_retry_after: Mutex<Option<Instant>>,
+    /// Срок актуальности последнего обновления приватного `/etc/hosts` для QD (T-216).
+    hosts_sync: Mutex<Option<(Instant, Vec<String>)>>,
     log: LogRing,
     wanted: AtomicBool,
     ever_started: AtomicBool,
@@ -181,6 +183,7 @@ impl Qd {
             last_verified: Mutex::new(None),
             pending_conflict: Mutex::new(None),
             pending_retry_after: Mutex::new(None),
+            hosts_sync: Mutex::new(None),
             log: LogRing::default(),
             wanted: AtomicBool::new(false),
             ever_started: AtomicBool::new(false),
@@ -259,6 +262,76 @@ impl Qd {
         &self.log
     }
 
+    /// Действующие доменные имена входных узлов и подписки из `client.db` + отложенной ссылки.
+    pub fn entry_domains(&self) -> Vec<String> {
+        let mut domains = storage::read_entry_domains(&Paths::qd_dir().join("client.db"));
+        if let Some(pending) = self.pending() {
+            for host in storage::extract_domains_from_uri(&pending) {
+                let clean = host.trim().to_ascii_lowercase();
+                if !clean.is_empty()
+                    && clean != "localhost"
+                    && clean.parse::<std::net::IpAddr>().is_err()
+                    && !domains.contains(&clean)
+                {
+                    domains.push(clean);
+                }
+            }
+        }
+        domains.sort();
+        domains.dedup();
+        domains
+    }
+
+    /// Есть ли сохранённая база подписки QD или отложенная ссылка (для T-218).
+    pub fn has_saved_config(&self) -> bool {
+        if self.pending().is_some() {
+            return true;
+        }
+        !storage::read_entry_domains(&Paths::qd_dir().join("client.db")).is_empty()
+            || self.label().is_some()
+            || Paths::qd_dir().join("client.db").is_file()
+    }
+
+    /// Разрешить домены входных узлов QD через `ServiceNetwork` и обновить приватный
+    /// `/etc/hosts` встроенного QD (T-216). Без адресов и доменов в журнале.
+    pub async fn sync_private_hosts(&self, force: bool) -> Result<()> {
+        let domains = self.entry_domains();
+        if domains.is_empty() {
+            return Ok(());
+        }
+        if !force {
+            let cached = self.hosts_sync.lock().unwrap();
+            if let Some((expires_at, prev_domains)) = cached.as_ref() {
+                if *expires_at > Instant::now() && *prev_domains == domains {
+                    return Ok(());
+                }
+            }
+        }
+        let began = Instant::now();
+        match crate::system::service_net::ServiceNetwork::prepare_qd_hosts(&domains).await {
+            Ok((resolved_domains, total_ips, ttl_secs)) => {
+                let valid_for = Duration::from_secs(u64::from(ttl_secs.clamp(30, 3600)));
+                *self.hosts_sync.lock().unwrap() = Some((Instant::now() + valid_for, domains));
+                let line = format!(
+                    "qd-dns · {} мс · ок (доменов: {resolved_domains}, адресов: {total_ips}, ttl: {ttl_secs} с)",
+                    began.elapsed().as_millis()
+                );
+                eprintln!("{line}");
+                self.log.note("info", &line);
+                Ok(())
+            }
+            Err(why) => {
+                let line = format!(
+                    "qd-dns · {} мс · отказ — {why}",
+                    began.elapsed().as_millis()
+                );
+                eprintln!("{line}");
+                self.log.note("warning", &line);
+                Err(why)
+            }
+        }
+    }
+
     /// Гарантировать, что процесс qd запущен с правами, нужными для поднятия туннеля.
     pub async fn ensure_privileged(&self) -> Result<()> {
         if let Some(conflict) = self.pending_conflict() {
@@ -304,6 +377,14 @@ impl Qd {
             if !up {
                 return Err(AppError::CoreFailed {
                     message: "qd не подтвердил поднятие туннеля".into(),
+                    log: self.log.tail(20),
+                });
+            }
+            #[cfg(target_os = "linux")]
+            if !wait_for_qd0_up(Duration::from_secs(3)).await {
+                self.heard_generation(gen, false);
+                return Err(AppError::CoreFailed {
+                    message: "qd сообщил о подключении, но интерфейс qd0 не поднялся".into(),
                     log: self.log.tail(20),
                 });
             }
@@ -1849,6 +1930,28 @@ async fn wait_exit_status(child: &mut Child, limit: Duration) -> Option<std::pro
             return None;
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+#[cfg(target_os = "linux")]
+async fn wait_for_qd0_up(timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Ok(raw) = std::fs::read_to_string("/sys/class/net/qd0/flags") {
+            let trimmed = raw.trim();
+            let parsed = trimmed
+                .strip_prefix("0x")
+                .or_else(|| trimmed.strip_prefix("0X"))
+                .and_then(|hex| u32::from_str_radix(hex, 16).ok())
+                .or_else(|| trimmed.parse::<u32>().ok());
+            if parsed.is_some_and(|flags| (flags & 0x1) != 0) {
+                return true;
+            }
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
     }
 }
 

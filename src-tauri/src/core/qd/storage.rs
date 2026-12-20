@@ -400,6 +400,114 @@ impl Drop for StageDir {
     }
 }
 
+/// Извлекает действующие доменные имена входных узлов и подписки из базы `client.db`
+/// (без секретов, ключей и параметров запросов) для предварительного разрешения через
+/// служебный DNS (T-216).
+pub(super) fn read_entry_domains(db_path: &Path) -> Vec<String> {
+    use rusqlite::OpenFlags;
+    use std::collections::BTreeSet;
+
+    let mut domains = BTreeSet::new();
+    let Ok(conn) = Connection::open_with_flags(
+        db_path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    ) else {
+        return Vec::new();
+    };
+    let _ = conn.busy_timeout(Duration::from_millis(500));
+
+    if let Ok(mut stmt) = conn.prepare("SELECT DISTINCT address FROM nodes WHERE address != ''") {
+        if let Ok(rows) = stmt.query_map([], |row| row.get::<_, String>(0)) {
+            for addr in rows.flatten() {
+                push_if_domain(&mut domains, &addr);
+            }
+        }
+    }
+    if let Ok(mut stmt) = conn.prepare("SELECT uri FROM subscription WHERE uri != ''") {
+        if let Ok(rows) = stmt.query_map([], |row| row.get::<_, String>(0)) {
+            for uri in rows.flatten() {
+                for host in extract_domains_from_uri(&uri) {
+                    push_if_domain(&mut domains, &host);
+                }
+            }
+        }
+    }
+    if let Ok(mut stmt) = conn.prepare("SELECT link FROM relays WHERE enabled = 1 AND link != ''") {
+        if let Ok(rows) = stmt.query_map([], |row| row.get::<_, String>(0)) {
+            for link in rows.flatten() {
+                for host in extract_domains_from_uri(&link) {
+                    push_if_domain(&mut domains, &host);
+                }
+            }
+        }
+    }
+    domains.into_iter().collect()
+}
+
+pub(super) fn extract_domains_from_uri(uri: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let trimmed = uri.trim();
+    if trimmed.is_empty() {
+        return out;
+    }
+    if let Ok(parsed) = reqwest::Url::parse(trimmed) {
+        if let Some(host) = parsed.host_str() {
+            out.push(host.to_string());
+        }
+        for (k, v) in parsed.query_pairs() {
+            if k == "alt" {
+                for item in v.split(',') {
+                    if let Some(host) = host_from_hostport(item) {
+                        out.push(host);
+                    }
+                }
+            }
+        }
+    } else if let Some(host) = host_from_hostport(trimmed) {
+        out.push(host);
+    }
+    out
+}
+
+fn host_from_hostport(raw: &str) -> Option<String> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if let Some(rest) = s.strip_prefix('[') {
+        let (inside, _) = rest.split_once(']')?;
+        return Some(inside.to_string());
+    }
+    match s.rsplit_once(':') {
+        Some((host, port)) if !host.contains(':') && port.chars().all(|c| c.is_ascii_digit()) => {
+            Some(host.to_string())
+        }
+        _ => Some(s.to_string()),
+    }
+}
+
+fn push_if_domain(set: &mut std::collections::BTreeSet<String>, raw: &str) {
+    let clean = raw
+        .trim()
+        .trim_end_matches('.')
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_ascii_lowercase();
+    if clean.is_empty()
+        || clean == "localhost"
+        || clean.parse::<std::net::IpAddr>().is_ok()
+        || !clean.contains('.')
+    {
+        return;
+    }
+    if clean
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+    {
+        set.insert(clean);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -659,6 +767,35 @@ mod tests {
 
         fs::write(&missing, b"not a sqlite file").unwrap();
         assert!(snapshot_db(&missing).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reads_unique_entry_domains_from_nodes_subscription_and_relays() {
+        let dir = temp_dir("entry-domains");
+        let db_path = dir.join("client.db");
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE subscription (id INTEGER PRIMARY KEY, uri TEXT NOT NULL);
+             INSERT INTO subscription(id, uri) VALUES (1, 'qd://a.inb.example:443?k=secret&alt=b.inb.example:443,203.0.113.1:443#label');
+             CREATE TABLE nodes (id INTEGER PRIMARY KEY, address TEXT NOT NULL);
+             INSERT INTO nodes(id, address) VALUES (1, 'a.inb.example'), (2, 'c.inb.example'), (3, '198.51.100.5');
+             CREATE TABLE relays (id INTEGER PRIMARY KEY, link TEXT NOT NULL, enabled INTEGER NOT NULL);
+             INSERT INTO relays(id, link, enabled) VALUES (1, 'qd://relay.inb.example:8443?k=x', 1), (2, 'qd://disabled.example:443?k=x', 0);",
+        )
+        .unwrap();
+        drop(conn);
+
+        let found = read_entry_domains(&db_path);
+        assert_eq!(
+            found,
+            vec![
+                "a.inb.example",
+                "b.inb.example",
+                "c.inb.example",
+                "relay.inb.example",
+            ]
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

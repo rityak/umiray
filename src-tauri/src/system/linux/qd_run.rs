@@ -83,6 +83,7 @@ pub(super) fn run_qd(binary: &str, state_path: &str) -> std::result::Result<(), 
     let _ = stop_qd_service()?;
     stop_qd_processes(Some(uid))?;
     qd_mount::private_pane()?;
+    qd_mount::private_resolver(uid)?;
 
     let mut child = cmd.spawn().map_err(|e| format!("qd не запустился: {e}"))?;
     let child_pid = child.id();

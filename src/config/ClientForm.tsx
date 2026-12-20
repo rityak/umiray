@@ -54,7 +54,11 @@ export type ClientProps = {
   onAutostart: (on: boolean) => void;
   onAlwaysAdmin: (on: boolean) => void;
   onKillSwitch: (on: boolean) => void;
-  onKillSwitchOptions: (allowLan: boolean, allowQdNodes: boolean) => void;
+  onKillSwitchOptions: (
+    allowLan: boolean,
+    allowQdNodes: boolean,
+    allowServiceTraffic: boolean,
+  ) => void;
   onVerifyKillSwitch: () => void;
   onReset: () => void;
   /// Тумблер «qd»: включить — скачать, выключить — удалить бинарь (D-161).
@@ -527,7 +531,12 @@ export default function ClientForm({
               control: check(
                 t("Local network access"),
                 settings.killSwitchAllowLan,
-                (allowLan) => onKillSwitchOptions(allowLan, settings.killSwitchAllowQdNodes),
+                (allowLan) =>
+                  onKillSwitchOptions(
+                    allowLan,
+                    settings.killSwitchAllowQdNodes,
+                    settings.killSwitchAllowServiceTraffic,
+                  ),
                 busy,
               ),
             },
@@ -544,7 +553,34 @@ export default function ClientForm({
                       t("QD node access"),
                       settings.killSwitchAllowQdNodes,
                       (allowQdNodes) =>
-                        onKillSwitchOptions(settings.killSwitchAllowLan, allowQdNodes),
+                        onKillSwitchOptions(
+                          settings.killSwitchAllowLan,
+                          allowQdNodes,
+                          settings.killSwitchAllowServiceTraffic,
+                        ),
+                      busy,
+                    ),
+                  },
+                ]
+              : []),
+            ...(has("killSwitchServiceTraffic")
+              ? [
+                  {
+                    id: "kill-switch-service-traffic",
+                    label: t("Allow umiray service connections"),
+                    inline: true,
+                    hint: t(
+                      "Allows umiray to resolve node domains and download subscriptions, cores, lists, and updates when VPN is disconnected. Servers see your external IP address. While VPN is active, service downloads go through VPN.",
+                    ),
+                    control: check(
+                      t("Allow umiray service connections"),
+                      settings.killSwitchAllowServiceTraffic,
+                      (allowServiceTraffic) =>
+                        onKillSwitchOptions(
+                          settings.killSwitchAllowLan,
+                          settings.killSwitchAllowQdNodes,
+                          allowServiceTraffic,
+                        ),
                       busy,
                     ),
                   },

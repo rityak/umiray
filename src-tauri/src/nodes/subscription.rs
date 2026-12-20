@@ -24,25 +24,23 @@ pub struct Subscription;
 
 impl Subscription {
     pub async fn fetch(url: &str) -> Result<Fetched> {
-        let response = crate::http::Http::client()?
-            .get(url)
-            .header("X-Hwid", Device::hwid()?)
-            .header("X-Device-Os", Device::os())
-            .header("X-Ver-Os", Device::os_version())
-            .header("X-Device-Model", "PC")
-            .send()
-            .await
-            // Без адреса: в нём токен подписки, а отказ висит строкой в окне (D-038).
-            .map_err(|e| {
-                AppError::network(format!("Не удалось получить подписку: {}", e.without_url()))
-            })?;
+        let headers = vec![
+            ("X-Hwid".to_string(), Device::hwid()?),
+            ("X-Device-Os".to_string(), Device::os().to_string()),
+            ("X-Ver-Os".to_string(), Device::os_version()),
+            ("X-Device-Model".to_string(), "PC".to_string()),
+        ];
+        // Максимум 32 МБ для тела подписки.
+        let response =
+            crate::system::service_net::ServiceNetwork::get(url, &headers, 32 * 1024 * 1024, None)
+                .await
+                .map_err(|e| AppError::network(format!("Не удалось получить подписку: {e}")))?;
 
         // Панель говорит о переполнении отдельным заголовком — это точный ответ на вопрос
         // «почему список пуст», в отличие от догадки по заглушкам в теле.
         if response
-            .headers()
-            .get("x-hwid-max-devices-reached")
-            .is_some_and(|value| value.as_bytes() == b"true")
+            .header("x-hwid-max-devices-reached")
+            .is_some_and(|value| value.trim().eq_ignore_ascii_case("true"))
         {
             return Err(AppError::Subscription {
                 message: "Достигнут лимит устройств в подписке".into(),
@@ -53,8 +51,7 @@ impl Subscription {
             });
         }
 
-        let status = response.status();
-        if status == reqwest::StatusCode::NOT_FOUND {
+        if response.status == 404 {
             // 404 у панели с привязкой означает именно «не понял, что за устройство».
             return Err(AppError::Subscription {
                 message: "Панель не приняла запрос: 404".into(),
@@ -65,18 +62,15 @@ impl Subscription {
                 ],
             });
         }
-        if !status.is_success() {
-            return Err(AppError::network(format!("Подписка ответила {status}")));
+        if !(200..300).contains(&response.status) {
+            return Err(AppError::network(format!(
+                "Подписка ответила HTTP {}",
+                response.status
+            )));
         }
 
-        let title = response
-            .headers()
-            .get("profile-title")
-            .and_then(|value| value.to_str().ok())
-            .and_then(decode_title);
-        let body = response.text().await.map_err(|e| {
-            AppError::network(format!("Не удалось прочитать ответ: {}", e.without_url()))
-        })?;
+        let title = response.header("profile-title").and_then(decode_title);
+        let body = String::from_utf8_lossy(&response.body).into_owned();
         Ok(Fetched { body, title })
     }
 

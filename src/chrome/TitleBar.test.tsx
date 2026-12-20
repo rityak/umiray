@@ -18,6 +18,7 @@ const BASE_PROTECTION: api.ProtectionStatus = {
   reason: null,
   allowLan: true,
   allowQdNodes: true,
+  allowServiceTraffic: false,
 };
 
 let host: HTMLDivElement;

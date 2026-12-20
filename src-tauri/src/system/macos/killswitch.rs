@@ -797,6 +797,7 @@ mod tests {
             },
             allow_lan: true,
             allow_qd_nodes: false,
+            service_cgroup: None,
         }
     }
 
@@ -1069,6 +1070,7 @@ mod tests {
             },
             allow_lan: true,
             allow_qd_nodes: false,
+            service_cgroup: None,
         };
         let blocked_rules = ruleset_with_options(None, false, true).unwrap();
         assert!(

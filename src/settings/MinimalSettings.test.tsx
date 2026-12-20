@@ -22,6 +22,7 @@ const SETTINGS: api.Settings = {
   killSwitch: true,
   killSwitchAllowLan: true,
   killSwitchAllowQdNodes: true,
+  killSwitchAllowServiceTraffic: false,
   killSwitchPersistentAck: true,
   adminOffer: true,
   private: false,
@@ -64,6 +65,7 @@ const STATUS: api.Status = {
     reason: null,
     allowLan: true,
     allowQdNodes: true,
+    allowServiceTraffic: false,
   },
   nativeQdPaused: false,
   started: null,
@@ -114,7 +116,7 @@ test("MinimalSettings shows honest Kill Switch state for QD, blocks active QD up
             <MinimalSettings
               settings={SETTINGS}
               status={STATUS}
-              environment={{ os: "linux", niri: false, gpuFallback: false }}
+              environment={{ os: "linux", niri: false, windowPlacement: false, gpuFallback: false }}
               busy={false}
               onOpenUpdate={() => {}}
               onChange={() => {}}
@@ -153,8 +155,8 @@ test("MinimalSettings shows honest Kill Switch state for QD, blocks active QD up
   expect(updateButton?.disabled).toBe(true);
 });
 
-test("MinimalSettings shows continuous Kill Switch support, LAN/QD options, and migration callout", () => {
-  setFeatures(["qd", "mirayCore", "killSwitch", "qdKillSwitch"]);
+test("MinimalSettings shows continuous Kill Switch support, LAN/QD/service options, and migration callout", () => {
+  setFeatures(["qd", "mirayCore", "killSwitch", "qdKillSwitch", "killSwitchServiceTraffic"]);
   const onKillSwitchOptions = vi.fn();
   const onVerifyKillSwitch = vi.fn();
 
@@ -177,7 +179,7 @@ test("MinimalSettings shows continuous Kill Switch support, LAN/QD options, and 
                   rebootPersistent: true,
                 },
               }}
-              environment={{ os: "linux", niri: false, gpuFallback: false }}
+              environment={{ os: "linux", niri: false, windowPlacement: false, gpuFallback: false }}
               busy={false}
               onOpenUpdate={() => {}}
               onChange={() => {}}
@@ -207,7 +209,15 @@ test("MinimalSettings shows continuous Kill Switch support, LAN/QD options, and 
     'button[role="switch"][aria-label="QD node access"]',
   );
   act(() => qdNodesToggle?.click());
-  expect(onKillSwitchOptions).toHaveBeenCalledWith(true, false);
+  expect(onKillSwitchOptions).toHaveBeenCalledWith(true, false, false);
+
+  const serviceToggle = host.querySelector<HTMLButtonElement>(
+    'button[role="switch"][aria-label="Allow umiray service connections"]',
+  );
+  expect(serviceToggle).not.toBeNull();
+  expect(host.textContent).toContain("external IP address");
+  act(() => serviceToggle?.click());
+  expect(onKillSwitchOptions).toHaveBeenCalledWith(true, true, true);
 
   act(() => {
     root.render(
@@ -225,7 +235,7 @@ test("MinimalSettings shows continuous Kill Switch support, LAN/QD options, and 
                   needsPersistentAck: true,
                 },
               }}
-              environment={{ os: "linux", niri: false, gpuFallback: false }}
+              environment={{ os: "linux", niri: false, windowPlacement: false, gpuFallback: false }}
               busy={false}
               onOpenUpdate={() => {}}
               onChange={() => {}}
@@ -262,7 +272,12 @@ test.each([true, false])(
               <MinimalSettings
                 settings={{ ...SETTINGS, engine: "mihomo" }}
                 status={{ ...STATUS, active: null, alwaysAdmin: enabled }}
-                environment={{ os: "linux", niri: false, gpuFallback: false }}
+                environment={{
+                  os: "linux",
+                  niri: false,
+                  windowPlacement: false,
+                  gpuFallback: false,
+                }}
                 busy={false}
                 onOpenUpdate={() => {}}
                 onChange={() => {}}
@@ -291,6 +306,47 @@ test.each([true, false])(
     expect(onAlwaysAdmin).toHaveBeenCalledWith(!enabled);
   },
 );
+
+test("Hyprland windowPlacement shows Floating window toggle in Window group", () => {
+  setFeatures([]);
+  const onChange = vi.fn();
+
+  act(() => {
+    root.render(
+      <RootikProvider>
+        <ConfirmHost confirmLabel="Confirm" cancelLabel="Cancel">
+          <AppearanceProvider>
+            <MinimalSettings
+              settings={{ ...SETTINGS, windowFloating: false }}
+              status={STATUS}
+              environment={{ os: "linux", niri: false, windowPlacement: true, gpuFallback: false }}
+              busy={false}
+              onOpenUpdate={() => {}}
+              onChange={onChange}
+              onAutostart={() => {}}
+              onAlwaysAdmin={() => {}}
+              onKillSwitch={() => {}}
+              onKillSwitchOptions={() => {}}
+              onVerifyKillSwitch={() => {}}
+              onQd={() => {}}
+              onQdUpdate={async () => true}
+              onLanguageChange={() => {}}
+              onSetup={() => {}}
+              onOpenAdvanced={() => {}}
+            />
+          </AppearanceProvider>
+        </ConfirmHost>
+      </RootikProvider>,
+    );
+  });
+
+  const toggle = host.querySelector<HTMLButtonElement>(
+    'button[role="switch"][aria-label="Floating window"]',
+  );
+  expect(toggle).not.toBeNull();
+  act(() => toggle?.click());
+  expect(onChange).toHaveBeenCalledWith({ windowFloating: true });
+});
 
 test("ClientForm reset hint and confirmation mention that the qd database is kept (#8)", async () => {
   await act(async () => {

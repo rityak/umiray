@@ -76,6 +76,12 @@ const TICKS: &[Tick] = &[
         run: firewall,
     },
     Tick {
+        id: "qd-hosts",
+        label: "обновление приватного DNS QD",
+        every: Duration::from_secs(30),
+        run: qd_hosts,
+    },
+    Tick {
         id: "geo",
         label: "страны узлов",
         every: Duration::from_secs(60),
@@ -165,6 +171,25 @@ fn routes(state: &AppState, _first: bool) -> Job<'_> {
 /// Живая проверка фактического состояния правил Kill Switch в ОС (B-012, D-115, D-207).
 fn firewall(state: &AppState, _first: bool) -> Job<'_> {
     Box::pin(async move { state.kill_switch.periodic_verify(state).await })
+}
+
+/// Обновлять приватный `/etc/hosts` встроенного QD при смене узлов/подписки или истечении TTL (T-216).
+fn qd_hosts(state: &AppState, _first: bool) -> Job<'_> {
+    Box::pin(async move {
+        if !state.qd.present() || !state.qd.running() {
+            return Ok(());
+        }
+        let route = crate::system::service_net::ServiceNetwork::route();
+        if matches!(
+            route,
+            crate::system::service_net::ServiceRoute::Blocked
+                | crate::system::service_net::ServiceRoute::Denied
+                | crate::system::service_net::ServiceRoute::Suspended
+        ) {
+            return Ok(());
+        }
+        state.qd.sync_private_hosts(false).await
+    })
 }
 
 fn lists(state: &AppState, _first: bool) -> Job<'_> {
