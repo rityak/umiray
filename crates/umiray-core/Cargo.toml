@@ -1,0 +1,13 @@
+[package]
+name = "umiray-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde.workspace = true
+thiserror.workspace = true
+sha2.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

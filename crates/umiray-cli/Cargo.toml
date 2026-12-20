@@ -1,0 +1,15 @@
+[package]
+name = "umiray-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "umiray"
+path = "src/main.rs"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+umiray-helper.workspace = true
+umiray-service.workspace = true

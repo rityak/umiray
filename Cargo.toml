@@ -1,0 +1,27 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/umiray-core",
+    "crates/umiray-service",
+    "crates/umiray-helper",
+    "crates/umiray-cli",
+    "crates/umiray-mobile-ffi",
+    "src-tauri",
+]
+
+[workspace.package]
+version = "2.0.0-alpha.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+sha2 = "0.10"
+tauri = { version = "2", features = ["tray-icon", "image-png"] }
+tauri-build = { version = "2", features = [] }
+
+umiray-core = { path = "crates/umiray-core" }
+umiray-service = { path = "crates/umiray-service" }
+umiray-helper = { path = "crates/umiray-helper" }
