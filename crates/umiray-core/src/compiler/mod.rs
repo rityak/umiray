@@ -448,7 +448,9 @@ mod tests {
             bypass_domains: vec!["vpn-boot.invalid".to_string()],
         };
         let sb_smart = compile_profile(&doc, &sb_opts).expect("compile smart dns singbox");
-        assert!(sb_smart.rendered.contains("udp://127.0.0.1:5353"));
+        assert!(sb_smart.rendered.contains("\"local-smart-dns\""));
+        assert!(sb_smart.rendered.contains("\"server\": \"127.0.0.1\""));
+        assert!(sb_smart.rendered.contains("\"server_port\": 5353"));
         assert!(sb_smart.rendered.contains("vpn-boot.invalid"));
 
         let mh_smart = compile_profile(&doc, &CompileOptions::default()).expect("smart mihomo");

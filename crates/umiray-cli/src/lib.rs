@@ -1,5 +1,6 @@
 //! CLI, адаптер `umiray mcp` (stdio) и автономный `umiray --killswitch-off` (D-003, D-014, D-016, T-006, T-010).
 
+pub mod engines;
 pub mod mcp;
 
 use serde::{Deserialize, Serialize};
@@ -36,6 +37,14 @@ pub enum CliCommand {
         limit: Option<usize>,
         json: bool,
         socket: Option<PathBuf>,
+    },
+    EnginesList {
+        json: bool,
+    },
+    EnginesInstall {
+        engine: EngineKind,
+        cores_dir: Option<PathBuf>,
+        json: bool,
     },
     KillSwitchOff {
         helper_socket: Option<PathBuf>,
@@ -105,6 +114,28 @@ where
             limit: extract_flag_str(&items, "--limit").and_then(|v| v.parse().ok()),
             json,
             socket,
+        },
+        Some("engines") => match items.get(1).map(String::as_str) {
+            Some("install") => {
+                let engine = items
+                    .get(2)
+                    .and_then(|e| match e.as_str() {
+                        "mihomo" => Some(EngineKind::Mihomo),
+                        "miray" => Some(EngineKind::Miray),
+                        "sing-box" | "singbox" => Some(EngineKind::SingBox),
+                        "qd" => Some(EngineKind::Qd),
+                        _ => None,
+                    });
+                match engine {
+                    Some(engine) => CliCommand::EnginesInstall {
+                        engine,
+                        cores_dir: extract_flag_path(&items, "--cores-dir"),
+                        json,
+                    },
+                    None => CliCommand::Help,
+                }
+            }
+            _ => CliCommand::EnginesList { json },
         },
         Some("mcp") => CliCommand::Mcp {
             socket,

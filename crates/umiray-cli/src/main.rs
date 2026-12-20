@@ -1,10 +1,12 @@
 use std::io;
 use std::process::ExitCode;
+use umiray_cli::engines::{ensure_core_installed, list_pinned_manifest_json};
 use umiray_cli::mcp::serve_mcp_stdio;
 use umiray_cli::{
     execute_emergency_killswitch_off, fetch_service_snapshot, guard_mcp_file, guard_mcp_launch,
     parse_args, CliCommand,
 };
+use umiray_core::deps::default_cores_cache_dir;
 use umiray_core::diagnostics::JournalQuery;
 use umiray_helper::HelperRequest;
 use umiray_service::ipc::{ServiceClient, ServiceEndpoint, ServiceOp, ServiceResponseEnvelope};
@@ -136,6 +138,45 @@ fn main() -> ExitCode {
                 }
                 Err(e) => {
                     eprintln!("ошибка запроса диагностики: {e}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        CliCommand::EnginesList { json: _ } => {
+            println!("{}", list_pinned_manifest_json());
+            ExitCode::SUCCESS
+        }
+        CliCommand::EnginesInstall {
+            engine,
+            cores_dir,
+            json,
+        } => {
+            let root = cores_dir.unwrap_or_else(default_cores_cache_dir);
+            match ensure_core_installed(engine, &root) {
+                Ok((record, version_out)) => {
+                    if json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&serde_json::json!({
+                                "installed": record,
+                                "version_output": version_out,
+                            }))
+                            .unwrap_or_default()
+                        );
+                    } else {
+                        println!(
+                            "Установлено {:?} {} -> {}\nSHA-256 бинарника: {}\n{}",
+                            record.engine,
+                            record.version,
+                            record.binary_path.display(),
+                            record.binary_sha256,
+                            version_out
+                        );
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("ошибка установки ядра {engine:?}: {e}");
                     ExitCode::FAILURE
                 }
             }

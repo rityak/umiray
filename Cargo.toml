@@ -28,6 +28,9 @@ base64 = "0.22"
 url = "2"
 uuid = { version = "1", features = ["v4"] }
 zeroize = { version = "1", features = ["derive"] }
+flate2 = "1"
+tar = "0.4"
+ureq = "2"
 tauri = { version = "2", features = ["tray-icon", "image-png"] }
 tauri-build = { version = "2", features = [] }
 

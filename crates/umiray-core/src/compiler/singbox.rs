@@ -42,12 +42,10 @@ pub fn compile_singbox(
     let mut warnings: Vec<CompileWarning> = Vec::new();
 
     // 1. Outbounds узлов с проверкой совместимости транспортов стокового sing-box
+    // В sing-box 1.14+ блокировка выполняется через route action: "reject" (legacy block outbound удалён)
     let mut node_tag_by_id: BTreeMap<String, String> = BTreeMap::new();
     let mut incompatible_nodes: BTreeMap<String, String> = BTreeMap::new();
-    let mut outbounds: Vec<Value> = vec![
-        json!({"type": "direct", "tag": "direct"}),
-        json!({"type": "block", "tag": "block"}),
-    ];
+    let mut outbounds: Vec<Value> = vec![json!({"type": "direct", "tag": "direct"})];
 
     for node in &doc.nodes {
         let effective = node.effective_protocol();
@@ -240,6 +238,7 @@ pub fn compile_singbox(
 
     let mut route_obj = Map::new();
     route_obj.insert("auto_detect_interface".to_string(), json!(true));
+    route_obj.insert("default_domain_resolver".to_string(), json!("bootstrap"));
     route_obj.insert("rules".to_string(), Value::Array(route_rules));
     if !rule_sets.is_empty() {
         route_obj.insert("rule_set".to_string(), Value::Array(rule_sets));
@@ -380,6 +379,89 @@ fn push_sync_dns_rule(
     dns_rules.push(Value::Object(rule));
 }
 
+fn parse_singbox_dns_server(
+    tag: &str,
+    spec: &str,
+    domain_resolver: Option<&str>,
+    detour: Option<&str>,
+) -> Value {
+    let trimmed = spec.trim();
+    let mut obj = Map::new();
+    obj.insert("tag".to_string(), json!(tag));
+
+    if let Ok(parsed) = url::Url::parse(trimmed) {
+        match parsed.scheme() {
+            "https" | "h3" => {
+                obj.insert(
+                    "type".to_string(),
+                    json!(if parsed.scheme() == "h3" { "h3" } else { "https" }),
+                );
+                if let Some(host) = parsed.host_str() {
+                    obj.insert("server".to_string(), json!(host));
+                }
+                if let Some(port) = parsed.port() {
+                    obj.insert("server_port".to_string(), json!(port));
+                }
+                if parsed.path() != "/" && !parsed.path().is_empty() {
+                    obj.insert("path".to_string(), json!(parsed.path()));
+                }
+            }
+            "tls" => {
+                obj.insert("type".to_string(), json!("tls"));
+                if let Some(host) = parsed.host_str() {
+                    obj.insert("server".to_string(), json!(host));
+                }
+                if let Some(port) = parsed.port() {
+                    obj.insert("server_port".to_string(), json!(port));
+                }
+            }
+            "tcp" | "udp" => {
+                obj.insert("type".to_string(), json!(parsed.scheme()));
+                if let Some(host) = parsed.host_str() {
+                    obj.insert("server".to_string(), json!(host));
+                }
+                if let Some(port) = parsed.port() {
+                    obj.insert("server_port".to_string(), json!(port));
+                }
+            }
+            _ => {
+                obj.insert("type".to_string(), json!("udp"));
+                obj.insert("server".to_string(), json!(trimmed));
+            }
+        }
+    } else if let Some((host, port_str)) = trimmed.rsplit_once(':') {
+        if let Ok(port) = port_str.parse::<u16>() {
+            obj.insert("type".to_string(), json!("udp"));
+            obj.insert("server".to_string(), json!(host.trim_matches(['[', ']'])));
+            obj.insert("server_port".to_string(), json!(port));
+        } else {
+            obj.insert("type".to_string(), json!("udp"));
+            obj.insert("server".to_string(), json!(trimmed));
+        }
+    } else {
+        obj.insert("type".to_string(), json!("udp"));
+        obj.insert("server".to_string(), json!(trimmed));
+    }
+
+    // domain_resolver нужен, если адрес DNS-сервера указан доменом (а не IP)
+    if let Some(resolver) = domain_resolver {
+        let server_is_ip = obj
+            .get("server")
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| s.parse::<std::net::IpAddr>().is_ok());
+        if !server_is_ip {
+            obj.insert("domain_resolver".to_string(), json!(resolver));
+        }
+    }
+    if let Some(d) = detour {
+        // В sing-box 1.14+ указывать detour="direct" на DNS-сервере не нужно (direct используется по умолчанию)
+        if d != "direct" {
+            obj.insert("detour".to_string(), json!(d));
+        }
+    }
+    Value::Object(obj)
+}
+
 fn build_singbox_dns(
     target: &DnsTarget,
     sync_rules: Vec<Value>,
@@ -403,13 +485,24 @@ fn build_singbox_dns(
                 .cloned()
                 .unwrap_or_else(|| "https://cloudflare-dns.com/dns-query".to_string());
 
+            let proxy_detour = if default_outbound == "block" {
+                None
+            } else {
+                Some(default_outbound)
+            };
+
             let mut servers = vec![
-                json!({"tag": "bootstrap", "address": bootstrap, "detour": "direct"}),
-                json!({"tag": "direct-dns", "address": direct, "address_resolver": "bootstrap", "detour": "direct"}),
-                json!({"tag": "proxy-dns", "address": proxy, "address_resolver": "bootstrap", "detour": default_outbound}),
+                parse_singbox_dns_server("bootstrap", &bootstrap, None, None),
+                parse_singbox_dns_server("direct-dns", &direct, Some("bootstrap"), None),
+                parse_singbox_dns_server("proxy-dns", &proxy, Some("bootstrap"), proxy_detour),
             ];
             if policy.fake_ip_enabled {
-                servers.push(json!({"tag": "fakeip", "address": "fakeip"}));
+                servers.push(json!({
+                    "type": "fakeip",
+                    "tag": "fakeip",
+                    "inet4_range": "198.18.0.0/15",
+                    "inet6_range": "fc00::/18",
+                }));
             }
 
             let mut dns = Map::new();
@@ -423,16 +516,6 @@ fn build_singbox_dns(
                     "proxy-dns"
                 }),
             );
-            if policy.fake_ip_enabled {
-                dns.insert(
-                    "fakeip".to_string(),
-                    json!({
-                        "enabled": true,
-                        "inet4_range": "198.18.0.0/15",
-                        "inet6_range": "fc00::/18",
-                    }),
-                );
-            }
             Value::Object(dns)
         }
         DnsTarget::LocalUpstream {
@@ -453,8 +536,8 @@ fn build_singbox_dns(
             }
             json!({
                 "servers": [
-                    {"tag": "bootstrap", "address": bootstrap, "detour": "direct"},
-                    {"tag": "local-smart-dns", "address": format!("udp://{addr}"), "detour": "direct"},
+                    parse_singbox_dns_server("bootstrap", &bootstrap, None, None),
+                    parse_singbox_dns_server("local-smart-dns", addr, None, None),
                 ],
                 "rules": rules,
                 "final": "local-smart-dns",

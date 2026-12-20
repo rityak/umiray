@@ -9,7 +9,10 @@
 use serde::{Deserialize, Serialize};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
+use std::net::TcpStream;
 use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
 use thiserror::Error;
 use umiray_core::compiler::CompiledConfig;
 use umiray_core::diagnostics::PingRateLimiter;
@@ -20,6 +23,15 @@ use umiray_core::verify::{sha256_hex, verify_sha256_hex};
 pub enum SupervisorError {
     #[error("контрольная сумма SHA-256 бинарника «{path}» не совпала с ожидаемой")]
     BinaryHashMismatch { path: String },
+    #[error("проверка конфигурации бинарником {engine:?} завершилась ошибкой: {stderr}")]
+    CoreValidationFailed { engine: EngineKind, stderr: String },
+    #[error("ядро {engine:?} не подняло локальный порт {port} за {timeout_ms} мс: {detail}")]
+    CoreStartupTimeout {
+        engine: EngineKind,
+        port: u16,
+        timeout_ms: u64,
+        detail: String,
+    },
     #[error("ошибка файловой системы супервизора: {0}")]
     Io(#[from] std::io::Error),
 }
@@ -173,6 +185,179 @@ impl CoreSupervisor {
         self.active_config = None;
         self.restart_attempts = 0;
         self.state = CoreSessionState::Stopped;
+    }
+
+    /// Проверяет скомпилированную конфигурацию реальным бинарником `mihomo -t` или `sing-box check`
+    /// после обязательной сверки SHA-256 бинарника (D-015, S-003).
+    pub fn validate_config_with_binary(
+        &self,
+        binary_path: &Path,
+        expected_sha256: &str,
+        compiled: &CompiledConfig,
+    ) -> Result<String, SupervisorError> {
+        Self::verify_binary_hash(binary_path, expected_sha256)?;
+        let cfg_guard = RuntimeConfigGuard::write_private(
+            &self.runtime_dir,
+            compiled.plan.engine,
+            compiled,
+        )?;
+        let output = match compiled.plan.engine {
+            EngineKind::Mihomo | EngineKind::Miray => Command::new(binary_path)
+                .arg("-t")
+                .arg("-d")
+                .arg(&self.runtime_dir)
+                .arg("-f")
+                .arg(cfg_guard.path())
+                .output()?,
+            EngineKind::SingBox => Command::new(binary_path)
+                .arg("check")
+                .arg("-c")
+                .arg(cfg_guard.path())
+                .output()?,
+            EngineKind::Qd => {
+                return Err(SupervisorError::CoreValidationFailed {
+                    engine: EngineKind::Qd,
+                    stderr: "QD проверяется собственным адаптером".to_string(),
+                });
+            }
+        };
+
+        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        if !output.status.success() {
+            return Err(SupervisorError::CoreValidationFailed {
+                engine: compiled.plan.engine,
+                stderr: format!("{stdout}\n{stderr}").trim().to_string(),
+            });
+        }
+        Ok(format!("{stdout}{stderr}").trim().to_string())
+    }
+
+    /// Запускает реальный процесс ядра (`mihomo` / `sing-box`) в loopback-режиме после сверки SHA-256,
+    /// ждёт открытия `mixed_port` и автоматически останавливает процесс + удаляет `0600`-конфиг при `Drop`.
+    pub fn spawn_core_process(
+        &mut self,
+        binary_path: &Path,
+        expected_sha256: &str,
+        compiled: &CompiledConfig,
+        mixed_port: u16,
+        startup_timeout: Duration,
+    ) -> Result<RunningCoreProcess, SupervisorError> {
+        Self::verify_binary_hash(binary_path, expected_sha256)?;
+        let cfg_guard = RuntimeConfigGuard::write_private(
+            &self.runtime_dir,
+            compiled.plan.engine,
+            compiled,
+        )?;
+
+        let mut cmd = Command::new(binary_path);
+        match compiled.plan.engine {
+            EngineKind::Mihomo | EngineKind::Miray => {
+                cmd.arg("-d")
+                    .arg(&self.runtime_dir)
+                    .arg("-f")
+                    .arg(cfg_guard.path());
+            }
+            EngineKind::SingBox => {
+                cmd.arg("run").arg("-c").arg(cfg_guard.path());
+            }
+            EngineKind::Qd => {
+                return Err(SupervisorError::CoreValidationFailed {
+                    engine: EngineKind::Qd,
+                    stderr: "QD запускается автономным адаптером".to_string(),
+                });
+            }
+        }
+        let mut child = cmd
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()?;
+
+        let deadline = Instant::now() + startup_timeout;
+        let addr = format!("127.0.0.1:{mixed_port}");
+        let mut ready = false;
+        while Instant::now() < deadline {
+            if let Some(status) = child.try_wait()? {
+                let mut err_buf = String::new();
+                if let Some(mut stderr) = child.stderr.take() {
+                    use std::io::Read;
+                    let _ = stderr.read_to_string(&mut err_buf);
+                }
+                return Err(SupervisorError::CoreStartupTimeout {
+                    engine: compiled.plan.engine,
+                    port: mixed_port,
+                    timeout_ms: startup_timeout.as_millis() as u64,
+                    detail: format!("процесс завершился досрочно ({status}): {err_buf}"),
+                });
+            }
+            if TcpStream::connect_timeout(
+                &addr.parse().expect("valid loopback addr"),
+                Duration::from_millis(100),
+            )
+            .is_ok()
+            {
+                ready = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+
+        if !ready {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(SupervisorError::CoreStartupTimeout {
+                engine: compiled.plan.engine,
+                port: mixed_port,
+                timeout_ms: startup_timeout.as_millis() as u64,
+                detail: "порт mixed_port не открылся в отведённое время".to_string(),
+            });
+        }
+
+        self.state = CoreSessionState::Running {
+            engine: compiled.plan.engine,
+            config_sha256: cfg_guard.sha256().to_string(),
+            restart_count: 0,
+        };
+
+        Ok(RunningCoreProcess {
+            engine: compiled.plan.engine,
+            child,
+            _config_guard: cfg_guard,
+        })
+    }
+}
+
+/// Живой дочерний процесс сетевого ядра с автоматической остановкой и очисткой временного конфига.
+pub struct RunningCoreProcess {
+    engine: EngineKind,
+    child: Child,
+    _config_guard: RuntimeConfigGuard,
+}
+
+impl RunningCoreProcess {
+    pub fn engine(&self) -> EngineKind {
+        self.engine
+    }
+
+    pub fn pid(&self) -> u32 {
+        self.child.id()
+    }
+
+    pub fn config_path(&self) -> &Path {
+        self._config_guard.path()
+    }
+
+    pub fn stop(mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl Drop for RunningCoreProcess {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
     }
 }
 

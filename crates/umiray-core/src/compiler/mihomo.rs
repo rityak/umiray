@@ -312,8 +312,21 @@ fn build_mihomo_proxy(tag: &str, cfg: &crate::domain::ProtocolConfig) -> Value {
     if let Some(net) = &cfg.transport {
         m.insert("network".to_string(), json!(net));
     }
+    if cfg.sni.is_some()
+        || cfg.utls_fingerprint.is_some()
+        || !cfg.alpn.is_empty()
+        || cfg.secrets.contains_key("public_key")
+    {
+        if matches!(cfg.protocol.as_str(), "vless" | "vmess") {
+            m.insert("tls".to_string(), json!(true));
+        }
+    }
     if let Some(sni) = &cfg.sni {
-        m.insert("servername".to_string(), json!(sni));
+        if cfg.protocol == "trojan" {
+            m.insert("sni".to_string(), json!(sni));
+        } else {
+            m.insert("servername".to_string(), json!(sni));
+        }
     }
     if let Some(fp) = &cfg.utls_fingerprint {
         m.insert("client-fingerprint".to_string(), json!(fp));
