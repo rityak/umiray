@@ -12,6 +12,32 @@ use std::time::{Duration, Instant};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 const CACHE_TTL: Duration = Duration::from_secs(5);
 
+/// Что делать при нажатии кнопки сворачивания «−» (T-213).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MinimizeAction {
+    /// Штатная минимизация окна там, где композитор её поддерживает.
+    Minimize,
+    /// Спрятать окно в трей (тайлинговые Wayland-композиторы при наличии трея).
+    Hide,
+    /// Оставить окно доступным (нет ни минимизации, ни трея).
+    KeepVisible,
+}
+
+/// Решение для кнопки «−» с учётом возможностей композитора и живой готовности трея.
+pub fn decide_minimize_action(
+    can_minimize: bool,
+    has_tray: bool,
+    tray_built: bool,
+) -> MinimizeAction {
+    if can_minimize {
+        MinimizeAction::Minimize
+    } else if has_tray && tray_built {
+        MinimizeAction::Hide
+    } else {
+        MinimizeAction::KeepVisible
+    }
+}
+
 pub struct Taskbar;
 
 impl Taskbar {
@@ -66,38 +92,54 @@ impl Taskbar {
         }
     }
 
-    /// Есть ли куда спрятать окно. На Windows и macOS трей есть всегда; на Linux — только
-    /// если кто-то держит `StatusNotifierWatcher`: GNOME без AppIndicator и голые
-    /// wlroots-композиторы его не держат. Короткий TTL спасает от гонок при автостарте.
-    pub fn has_tray() -> bool {
+    /// Живая проверка готовности трея по D-Bus без кэша (для ожидания на старте,
+    /// сворачивания и закрытия окна, T-213). Отрицательные ответы не кэшируются.
+    pub fn has_tray_live() -> bool {
         #[cfg(any(windows, target_os = "macos"))]
         return true;
         #[cfg(target_os = "linux")]
         {
-            static CACHED: OnceLock<Mutex<Option<(Instant, bool)>>> = OnceLock::new();
-            let lock = CACHED.get_or_init(|| Mutex::new(None));
-            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some((at, found)) = *guard {
-                if at.elapsed() < CACHE_TTL {
-                    return found;
-                }
+            probe_linux_tray_dbus()
+        }
+    }
+
+    /// Короткое имя окружения/композитора для диагностического журнала (без путей и секретов).
+    pub fn compositor() -> String {
+        #[cfg(target_os = "linux")]
+        {
+            if std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some() {
+                return "hyprland".into();
             }
-            let found = std::process::Command::new("gdbus")
-                .args([
-                    "call",
-                    "--session",
-                    "--dest",
-                    "org.freedesktop.DBus",
-                    "--object-path",
-                    "/org/freedesktop/DBus",
-                    "--method",
-                    "org.freedesktop.DBus.NameHasOwner",
-                    "org.kde.StatusNotifierWatcher",
-                ])
-                .output()
-                .is_ok_and(|out| String::from_utf8_lossy(&out.stdout).contains("true"));
-            *guard = Some((Instant::now(), found));
-            found
+            if std::env::var_os("NIRI_SOCKET").is_some() {
+                return "niri".into();
+            }
+            if std::env::var_os("SWAYSOCK").is_some() {
+                return "sway".into();
+            }
+            let desktop = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default();
+            let first = desktop
+                .split(':')
+                .map(str::trim)
+                .find(|s| !s.is_empty())
+                .unwrap_or("unknown");
+            let session = std::env::var("XDG_SESSION_TYPE").unwrap_or_default();
+            if session.is_empty() {
+                first.to_ascii_lowercase()
+            } else {
+                format!(
+                    "{}({})",
+                    first.to_ascii_lowercase(),
+                    session.to_ascii_lowercase()
+                )
+            }
+        }
+        #[cfg(windows)]
+        {
+            "windows".into()
+        }
+        #[cfg(target_os = "macos")]
+        {
+            "macos".into()
         }
     }
 
@@ -110,6 +152,12 @@ impl Taskbar {
                 || std::env::var("XDG_SESSION_TYPE")
                     .is_ok_and(|v| v.eq_ignore_ascii_case("wayland"));
             if wayland {
+                if std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some()
+                    || std::env::var_os("NIRI_SOCKET").is_some()
+                    || std::env::var_os("SWAYSOCK").is_some()
+                {
+                    return false;
+                }
                 let desktop = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default();
                 let tiling = desktop.split(':').any(|name| {
                     matches!(
@@ -196,10 +244,142 @@ fn kde_ini_value<'a>(text: &'a str, section: &str, key: &str) -> Option<&'a str>
     None
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(target_os = "linux")]
+fn probe_linux_tray_dbus() -> bool {
+    let has_owner = dbus_call(
+        "org.freedesktop.DBus",
+        "/org/freedesktop/DBus",
+        "org.freedesktop.DBus.NameHasOwner",
+        &["org.kde.StatusNotifierWatcher"],
+    );
+    let Some((ok, stdout, _)) = has_owner else {
+        return false;
+    };
+    if !ok || parse_dbus_bool_reply(&stdout) != Some(true) {
+        return false;
+    }
+
+    let Some((ok, stdout, stderr)) = dbus_call(
+        "org.kde.StatusNotifierWatcher",
+        "/StatusNotifierWatcher",
+        "org.freedesktop.DBus.Properties.Get",
+        &[
+            "org.kde.StatusNotifierWatcher",
+            "IsStatusNotifierHostRegistered",
+        ],
+    ) else {
+        return true;
+    };
+    classify_host_registered_reply(&stdout, &stderr, ok)
+}
+
+#[cfg(target_os = "linux")]
+fn dbus_call(
+    dest: &str,
+    path: &str,
+    method: &str,
+    args: &[&str],
+) -> Option<(bool, String, String)> {
+    let mut cmd = std::process::Command::new("gdbus");
+    cmd.args([
+        "call",
+        "--session",
+        "--timeout",
+        "2",
+        "--dest",
+        dest,
+        "--object-path",
+        path,
+        "--method",
+        method,
+    ])
+    .args(args);
+    if let Ok(out) = cmd.output() {
+        return Some((
+            out.status.success(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        ));
+    }
+
+    // Резерв через `busctl`, если в системе нет `gdbus`.
+    let (iface, member) = method.rsplit_once('.')?;
+    let mut busctl = std::process::Command::new("busctl");
+    busctl.args(["--user", "--timeout=2", "call", dest, path, iface, member]);
+    if !args.is_empty() {
+        busctl.arg("s".repeat(args.len())).args(args);
+    }
+    let out = busctl.output().ok()?;
+    Some((
+        out.status.success(),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    ))
+}
+
+#[cfg(target_os = "linux")]
+fn parse_dbus_bool_reply(stdout: &str) -> Option<bool> {
+    let lower = stdout.trim().to_ascii_lowercase();
+    if lower.contains("true") {
+        Some(true)
+    } else if lower.contains("false") {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// Разбор ответа `IsStatusNotifierHostRegistered`:
+/// - явный `true` -> трей готов;
+/// - явный `false` -> наблюдатель есть, но хост трея ещё не зарегистрировался;
+/// - отсутствие свойства (`UnknownProperty`/`UnknownMethod`/`InvalidArgs`) -> считаем
+///   минимальный watcher готовым;
+/// - сетевая/сервисная ошибка (`ServiceUnknown`/`NameHasNoOwner`/таймаут) -> не готов.
+#[cfg(target_os = "linux")]
+fn classify_host_registered_reply(stdout: &str, stderr: &str, ok: bool) -> bool {
+    if ok {
+        return parse_dbus_bool_reply(stdout).unwrap_or(true);
+    }
+    let err = stderr.to_ascii_lowercase();
+    err.contains("unknownproperty")
+        || err.contains("unknownmethod")
+        || err.contains("nosuchproperty")
+        || err.contains("invalidargs")
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
+    #[test]
+    fn minimize_action_respects_tiling_and_tray_availability() {
+        assert_eq!(
+            decide_minimize_action(true, false, false),
+            MinimizeAction::Minimize
+        );
+        assert_eq!(
+            decide_minimize_action(true, true, true),
+            MinimizeAction::Minimize
+        );
+        assert_eq!(
+            decide_minimize_action(false, true, true),
+            MinimizeAction::Hide
+        );
+        assert_eq!(
+            decide_minimize_action(false, true, false),
+            MinimizeAction::KeepVisible
+        );
+        assert_eq!(
+            decide_minimize_action(false, false, true),
+            MinimizeAction::KeepVisible
+        );
+        assert_eq!(
+            decide_minimize_action(false, false, false),
+            MinimizeAction::KeepVisible
+        );
+    }
+
+    #[cfg(target_os = "linux")]
     #[test]
     fn parses_kdeglobals_color_scheme_without_spawning() {
         let dark = "[General]\nColorScheme=BreezeDark\n";
@@ -212,5 +392,29 @@ mod tests {
             kde_ini_value(light, "General", "ColorScheme"),
             Some("BreezeLight")
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn dbus_reply_parser_distinguishes_ready_late_and_minimal_watchers() {
+        assert_eq!(parse_dbus_bool_reply("(true,)\n"), Some(true));
+        assert_eq!(parse_dbus_bool_reply("(<true>,)\n"), Some(true));
+        assert_eq!(parse_dbus_bool_reply("(<false>,)\n"), Some(false));
+        assert_eq!(parse_dbus_bool_reply("b true\n"), Some(true));
+        assert_eq!(parse_dbus_bool_reply("v b false\n"), Some(false));
+        assert_eq!(parse_dbus_bool_reply(""), None);
+
+        assert!(classify_host_registered_reply("(<true>,)", "", true));
+        assert!(!classify_host_registered_reply("(<false>,)", "", true));
+        assert!(classify_host_registered_reply(
+            "",
+            "Error: GDBus.Error:org.freedesktop.DBus.Error.UnknownProperty",
+            false
+        ));
+        assert!(!classify_host_registered_reply(
+            "",
+            "Error: GDBus.Error:org.freedesktop.DBus.Error.ServiceUnknown",
+            false
+        ));
     }
 }

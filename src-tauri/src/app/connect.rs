@@ -14,8 +14,8 @@
 //! Ядер несколько, трафик держит одно, и следит за этим клиент, а не ядра (D-154): перед
 //! подъёмом выбранного остальные гасятся штатно, под тем же замком перехода (D-134).
 
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use tauri::{AppHandle, Manager};
 
@@ -46,6 +46,11 @@ const HEALTHY: u32 = 60;
 /// а причина падения — именно в них.
 const FAREWELL: usize = 3;
 
+/// Расписание повторов автоподключения при временной сетевой ошибке (T-218):
+/// 1, 2, 4, 8, 15 и далее 30 секунд в пределах 2 минут.
+const AUTOCONNECT_BACKOFF_SECS: &[u64] = &[1, 2, 4, 8, 15, 30];
+const AUTOCONNECT_BUDGET: Duration = Duration::from_secs(120);
+
 /// Подключение (D-155). Владеет замком перехода: один переход за раз, и замок охватывает
 /// не только процесс, но и обвязку вокруг него — иначе параллельные запуск и остановка
 /// успевают рассинхронизировать ядро, системный прокси и брандмауэр (D-134).
@@ -53,6 +58,8 @@ const FAREWELL: usize = 3;
 pub struct Connection {
     transition: tokio::sync::Mutex<()>,
     shutting_down: AtomicBool,
+    autoconnect_gen: AtomicU64,
+    autoconnect_waiting_net: AtomicBool,
 }
 
 pub type Transition<'a> = tokio::sync::MutexGuard<'a, ()>;
@@ -72,7 +79,138 @@ impl Connection {
         self.shutting_down.load(Ordering::SeqCst)
     }
 
+    /// Отменить активный цикл повторов автоподключения и сбросить ожидание смены сети (T-218).
+    pub fn cancel_autoconnect(&self) {
+        self.autoconnect_gen.fetch_add(1, Ordering::SeqCst);
+        self.autoconnect_waiting_net.store(false, Ordering::SeqCst);
+    }
+
+    /// Забрать флаг ожидания смены сети после исчерпания 2-минутного лимита повторов (T-218).
+    pub fn take_waiting_net_autoconnect(&self) -> bool {
+        self.autoconnect_waiting_net.swap(false, Ordering::SeqCst)
+    }
+
+    /// Автоподключение с ограниченными повторами (1, 2, 4, 8, 15, 30 с в пределах 2 минут)
+    /// под общим замком переходов (T-218). Не переключает QD на Miray самостоятельно.
+    pub async fn run_autoconnect(&self, app: &AppHandle, state: &AppState) {
+        if self.is_shutting_down() || !state.settings.get().auto_connect {
+            return;
+        }
+        let gen = self.autoconnect_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        self.autoconnect_waiting_net.store(false, Ordering::SeqCst);
+        let target = state.settings.get().engine;
+        let overall_start = Instant::now();
+
+        let is_cancelled = || {
+            self.is_shutting_down()
+                || self.autoconnect_gen.load(Ordering::SeqCst) != gen
+                || state.settings.get().engine != target
+        };
+
+        // Если для mihomo нет ни одного сохранённого узла, но есть подписка — сначала
+        // получаем конфигурацию через служебную сеть (T-218 п. 2).
+        if target == EngineId::Qd && !state.qd.has_saved_config() {
+            let line = "autoconnect · пропуск — у qd нет сохранённой подписки";
+            eprintln!("{line}");
+            state.note("info", line);
+            return;
+        }
+        if target == EngineId::Mihomo {
+            let sources = crate::nodes::sources::SourceStore::list();
+            let has_nodes = sources.iter().any(|s| s.nodes > 0);
+            let has_sub = sources.iter().any(|s| s.url.is_some());
+            if !has_nodes && has_sub {
+                let began = Instant::now();
+                let failures = crate::app::refresher::Refresher::refresh_all(state, None).await;
+                let msg = if failures.is_empty() {
+                    format!(
+                        "autoconnect · первичная загрузка подписки · {} мс · ок",
+                        began.elapsed().as_millis()
+                    )
+                } else {
+                    format!(
+                        "autoconnect · первичная загрузка подписки · {} мс · ошибки: {}",
+                        began.elapsed().as_millis(),
+                        failures.len()
+                    )
+                };
+                eprintln!("{msg}");
+                state.note("info", &msg);
+            }
+        }
+
+        let mut attempt = 0usize;
+        loop {
+            if is_cancelled() {
+                eprintln!("autoconnect · отменён (ядро={target:?})");
+                return;
+            }
+            attempt += 1;
+            let began = Instant::now();
+            let outcome = {
+                let _transition = self.lock().await;
+                if is_cancelled() {
+                    eprintln!("autoconnect · отменён под замком (ядро={target:?})");
+                    return;
+                }
+                if state.engine(target).state().on {
+                    return;
+                }
+                if !state.busy().is_empty() {
+                    return;
+                }
+                self.start_locked(app, state, target).await
+            };
+
+            let took_ms = began.elapsed().as_millis();
+            match outcome {
+                Ok(status) => {
+                    let line = format!(
+                        "autoconnect · попытка {attempt} · {took_ms} мс · ок (ядро={target:?}, защита={:?}, сервис={})",
+                        status.protection_state(),
+                        crate::system::service_net::ServiceNetwork::route().as_str()
+                    );
+                    eprintln!("{line}");
+                    state.note("info", &line);
+                    return;
+                }
+                Err(why) => {
+                    let retryable = is_retryable_autoconnect_error(&why);
+                    let line = format!(
+                        "autoconnect · попытка {attempt} · {took_ms} мс · отказ (ядро={target:?}, повтор={retryable}): {why}"
+                    );
+                    eprintln!("{line}");
+                    state.note(if retryable { "warning" } else { "error" }, &line);
+                    if !retryable {
+                        return;
+                    }
+                    let Some(wait) = next_retry_delay(attempt - 1, overall_start.elapsed()) else {
+                        self.autoconnect_waiting_net.store(true, Ordering::SeqCst);
+                        let exhausted = format!(
+                            "autoconnect · исчерпан лимит 120 с после {attempt} попыток (ядро={target:?}) — ожидание смены сети или ручного подключения"
+                        );
+                        eprintln!("{exhausted}");
+                        state.note("warning", &exhausted);
+                        return;
+                    };
+                    let wake_at = Instant::now() + wait;
+                    while Instant::now() < wake_at {
+                        if is_cancelled() {
+                            eprintln!("autoconnect · ожидание повтора отменено (ядро={target:?})");
+                            return;
+                        }
+                        let step = wake_at
+                            .saturating_duration_since(Instant::now())
+                            .min(Duration::from_millis(200));
+                        tokio::time::sleep(step).await;
+                    }
+                }
+            }
+        }
+    }
+
     pub async fn start(&self, app: &AppHandle, state: &AppState) -> Result<Status> {
+        self.cancel_autoconnect();
         let _transition = self.lock().await;
         self.start_locked(app, state, state.settings.get().engine)
             .await
@@ -106,6 +244,7 @@ impl Connection {
         state: &AppState,
         target: EngineId,
     ) -> Result<Status> {
+        self.cancel_autoconnect();
         let _transition = self.lock().await;
         let busy = state.busy();
         if busy.is_empty() {
@@ -336,6 +475,7 @@ impl Connection {
     ///
     /// Остановка проходит все шаги, включая уборку после ошибки. Отказ получает окно.
     pub async fn stop(&self, app: &AppHandle, state: &AppState) -> Result<Status> {
+        self.cancel_autoconnect();
         let _transition = self.lock().await;
         self.stop_locked(app, state).await
     }
@@ -381,6 +521,7 @@ impl Connection {
         state: &AppState,
         disable_kill_switch: bool,
     ) -> Result<()> {
+        self.cancel_autoconnect();
         if self.shutting_down.swap(true, Ordering::SeqCst) {
             return Ok(());
         }
@@ -401,7 +542,9 @@ impl Connection {
         }
         let _ = state.qd.shutdown().await;
         if !disable_kill_switch {
-            let _ = state.kill_switch.enter_blocked(state);
+            let _ = state.kill_switch.enter_blocked_for_exit(state);
+        } else {
+            crate::system::service_net::ServiceNetwork::shutdown();
         }
         let _ = state.proxy.release(state);
         let _ = state.native_qd.release_on_exit(state).await;
@@ -633,6 +776,41 @@ fn preflight_switch(state: &AppState, target: EngineId) -> Result<Option<String>
     }
 }
 
+/// Расписание повторов автоподключения (1, 2, 4, 8, 15, далее 30 с в пределах 120 с, T-218).
+pub fn next_retry_delay(failure_index: usize, elapsed: Duration) -> Option<Duration> {
+    if elapsed >= AUTOCONNECT_BUDGET {
+        return None;
+    }
+    let secs = AUTOCONNECT_BACKOFF_SECS
+        .get(failure_index)
+        .copied()
+        .unwrap_or(30);
+    let remaining = AUTOCONNECT_BUDGET.saturating_sub(elapsed);
+    Some(Duration::from_secs(secs).min(remaining))
+}
+
+/// Ошибки прав, подписки, отсутствующего бинаря и целостности/валидации не повторяются (T-218).
+pub fn is_retryable_autoconnect_error(err: &AppError) -> bool {
+    if is_auth_refused(err) {
+        return false;
+    }
+    match err {
+        AppError::NeedsElevation { .. }
+        | AppError::Subscription { .. }
+        | AppError::CoreMissing { .. }
+        | AppError::Invalid(_) => false,
+        AppError::Network(_) | AppError::Io(_) => true,
+        AppError::CoreFailed { message, .. } => {
+            let lower = message.to_ascii_lowercase();
+            !(lower.contains("не приняло собранный конфиг")
+                || lower.contains("контрольная сумма")
+                || lower.contains("несовместим с постоянным kill switch")
+                || lower.contains("занято другим")
+                || lower.contains("уже занят"))
+        }
+    }
+}
+
 fn is_auth_refused(err: &AppError) -> bool {
     let text = err.to_string();
     text.contains("Запрос прав отклонён")
@@ -731,6 +909,51 @@ impl Watch {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn autoconnect_backoff_and_retry_classification_match_t218() {
+        let expected = [1, 2, 4, 8, 15, 30, 30, 30];
+        let mut elapsed = Duration::ZERO;
+        for (idx, want_secs) in expected.iter().enumerate() {
+            let delay = next_retry_delay(idx, elapsed).unwrap();
+            assert_eq!(delay, Duration::from_secs(*want_secs));
+            elapsed += delay;
+        }
+        assert_eq!(next_retry_delay(10, Duration::from_secs(120)), None);
+        assert_eq!(
+            next_retry_delay(5, Duration::from_secs(110)),
+            Some(Duration::from_secs(10))
+        );
+
+        assert!(is_retryable_autoconnect_error(&AppError::network(
+            "DNS timeout"
+        )));
+        assert!(is_retryable_autoconnect_error(&AppError::io(
+            "socket reset"
+        )));
+        assert!(is_retryable_autoconnect_error(&AppError::CoreFailed {
+            message: "qd не подтвердил поднятие туннеля".into(),
+            log: vec![],
+        }));
+
+        assert!(!is_retryable_autoconnect_error(&AppError::NeedsElevation {
+            message: "нужен pkexec".into(),
+        }));
+        assert!(!is_retryable_autoconnect_error(&AppError::Subscription {
+            message: "404".into(),
+            notices: vec![],
+        }));
+        assert!(!is_retryable_autoconnect_error(&AppError::CoreMissing {
+            path: "/tmp/qd".into(),
+        }));
+        assert!(!is_retryable_autoconnect_error(&AppError::invalid(
+            "Контрольная сумма не совпала"
+        )));
+        assert!(!is_retryable_autoconnect_error(&AppError::CoreFailed {
+            message: "Запрос прав отклонён — подключение не поднято.".into(),
+            log: vec![],
+        }));
+    }
 
     #[test]
     fn switch_error_notes_preserve_kind_details_and_detect_auth_refusal() {

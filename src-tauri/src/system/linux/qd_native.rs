@@ -405,13 +405,46 @@ fn acquire_impl(
     Ok((service_was_active, existing_unit))
 }
 
+fn is_system_stopping(systemctl: &Path) -> bool {
+    let running = Command::new(systemctl)
+        .arg("is-system-running")
+        .stdin(Stdio::null())
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        .unwrap_or_default();
+    let jobs = Command::new(systemctl)
+        .args(["list-jobs", "--no-legend", "--no-pager"])
+        .stdin(Stdio::null())
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        .unwrap_or_default();
+    is_system_stopping_output(&running, &jobs)
+}
+
+fn is_system_stopping_output(is_running_stdout: &str, jobs_stdout: &str) -> bool {
+    if is_running_stdout.trim().eq_ignore_ascii_case("stopping") {
+        return true;
+    }
+    jobs_stdout.lines().any(|line| {
+        let lower = line.to_ascii_lowercase();
+        (lower.contains("shutdown.target")
+            || lower.contains("reboot.target")
+            || lower.contains("poweroff.target")
+            || lower.contains("halt.target")
+            || lower.contains("kexec.target")
+            || lower.contains("final.target"))
+            && (lower.contains(" start ") || lower.ends_with(" start"))
+    })
+}
+
 pub(super) fn release_args(session_id: &str, caller_uid: u32) -> std::result::Result<(), String> {
     let session_id = checked_session_id(session_id)?;
     let _ = sweep_qd_for_caller(caller_uid);
     let _ = wait_resources_free(Duration::from_secs(4));
     let path = owner_path();
     let systemctl = systemd_available();
-    release_impl(&path, systemctl.as_deref(), session_id, false)
+    let stopping = systemctl.as_deref().is_some_and(is_system_stopping);
+    release_impl(&path, systemctl.as_deref(), session_id, false, stopping)
 }
 
 pub(crate) fn reclaim_args(
@@ -432,7 +465,8 @@ pub(crate) fn reclaim_args(
     let _ = sweep_qd_for_caller(owner_uid);
     let _ = wait_resources_free(Duration::from_secs(4));
     let systemctl = systemd_available();
-    release_impl(&path, systemctl.as_deref(), session_id, true)
+    let stopping = systemctl.as_deref().is_some_and(is_system_stopping);
+    release_impl(&path, systemctl.as_deref(), session_id, true, stopping)
 }
 
 fn release_impl(
@@ -440,6 +474,7 @@ fn release_impl(
     systemctl: Option<&Path>,
     session_id: &str,
     from_reclaim: bool,
+    system_stopping: bool,
 ) -> std::result::Result<(), String> {
     let Some(record) = load_record(record_path) else {
         return Ok(());
@@ -455,6 +490,12 @@ fn release_impl(
         }
     }
     if record.service_was_active {
+        if system_stopping {
+            eprintln!(
+                "qd-native: ОС завершает работу — запуск {SERVICE_NAME} пропущен, штатный автозапуск сохранится при следующей загрузке"
+            );
+            return Ok(());
+        }
         if let Some(ctl) = systemctl {
             let state = query_service(ctl)?;
             if state.is_unavailable() || state.active == "active" {
@@ -581,12 +622,12 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&log).unwrap(), "show\nstop\n");
 
         // Старая сессия не может снять владение другой сессии.
-        release_impl(&rec, Some(&ctl), "sess-old", false).unwrap();
+        release_impl(&rec, Some(&ctl), "sess-old", false, false).unwrap();
         assert!(rec.is_file());
         assert_eq!(std::fs::read_to_string(&log).unwrap(), "show\nstop\n");
 
         // Актуальный release возвращает службу ровно один раз.
-        release_impl(&rec, Some(&ctl), "sess-1", false).unwrap();
+        release_impl(&rec, Some(&ctl), "sess-1", false, false).unwrap();
         assert!(!rec.exists());
         assert_eq!(
             std::fs::read_to_string(&log).unwrap(),
@@ -594,7 +635,7 @@ mod tests {
         );
 
         // Повторный release идемпотентен.
-        release_impl(&rec, Some(&ctl), "sess-1", false).unwrap();
+        release_impl(&rec, Some(&ctl), "sess-1", false, false).unwrap();
         assert_eq!(
             std::fs::read_to_string(&log).unwrap(),
             "show\nstop\nshow\nstart\nshow\n"
@@ -622,7 +663,7 @@ mod tests {
         )
         .unwrap();
         assert!(!was_active);
-        release_impl(&rec_inactive, Some(&ctl_off), "s-off", false).unwrap();
+        release_impl(&rec_inactive, Some(&ctl_off), "s-off", false, false).unwrap();
         assert_eq!(std::fs::read_to_string(&log_off).unwrap(), "show\n");
 
         let rec_masked = dir.join("owner-masked.json");
@@ -637,7 +678,7 @@ mod tests {
             || Ok(()),
         )
         .unwrap();
-        release_impl(&rec_masked, Some(&ctl_mask), "s-mask", false).unwrap();
+        release_impl(&rec_masked, Some(&ctl_mask), "s-mask", false, false).unwrap();
         assert_eq!(
             std::fs::read_to_string(&log_mask).unwrap(),
             "show\nstop\nshow\n"
@@ -671,8 +712,41 @@ mod tests {
         let (was_active, _) =
             acquire_impl(&rec, Some(&ctl), 999998, 2, "new-sess", 1000, || Ok(())).unwrap();
         assert!(was_active, "обязательство возврата службы наследуется");
-        release_impl(&rec, Some(&ctl), "new-sess", false).unwrap();
+        release_impl(&rec, Some(&ctl), "new-sess", false, false).unwrap();
         assert!(std::fs::read_to_string(&log).unwrap().contains("start\n"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn os_shutdown_skips_restarting_native_service_and_cleans_owner_record() {
+        assert!(is_system_stopping_output("stopping\n", ""));
+        assert!(is_system_stopping_output(
+            "running\n",
+            "123 shutdown.target start waiting\n"
+        ));
+        assert!(is_system_stopping_output(
+            "degraded\n",
+            "45 reboot.target start running\n"
+        ));
+        assert!(!is_system_stopping_output(
+            "running\n",
+            "No jobs running.\n"
+        ));
+
+        let dir =
+            std::env::temp_dir().join(format!("umiray-native-qd-shutdown-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let rec = dir.join("owner.json");
+        let (ctl, log) = fake_systemctl(&dir, "ctl", "active", "enabled");
+
+        acquire_impl(&rec, Some(&ctl), 999999, 1, "shut-sess", 1000, || Ok(())).unwrap();
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), "show\nstop\n");
+
+        // При остановке ОС запись удаляется, но `systemctl start` НЕ вызывается.
+        release_impl(&rec, Some(&ctl), "shut-sess", false, true).unwrap();
+        assert!(!rec.exists());
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), "show\nstop\n");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

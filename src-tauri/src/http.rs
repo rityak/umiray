@@ -38,53 +38,6 @@ impl Http {
             .build()
             .map_err(|e| AppError::network(format!("Не удалось создать HTTP-клиент: {e}")))
     }
-
-    /// Скачать целиком, но не больше `limit` байт (D-137): оборванная или раздутая загрузка
-    /// не должна дойти до записи бинаря. Предел проверяется и по заголовку, и по ходу —
-    /// заголовку сервер вправе не прислать.
-    pub async fn fetch(client: &reqwest::Client, url: &str, limit: usize) -> Result<Vec<u8>> {
-        Http::download(client, url, limit)
-            .await
-            .map(|download| download.body)
-    }
-
-    /// То же, что `fetch`, и ещё когда сервер считает файл изменённым (`Last-Modified`):
-    /// по ней видно, что список полугодовалый, даже если скачан сегодня (D-157).
-    pub async fn download(client: &reqwest::Client, url: &str, limit: usize) -> Result<Download> {
-        let mut response = client
-            .get(url)
-            .send()
-            .await
-            .map_err(|e| AppError::network(format!("Не удалось скачать {url}: {e}")))?;
-        let status = response.status();
-        if !status.is_success() {
-            return Err(AppError::network(format!(
-                "Загрузка вернула {status}: {url}"
-            )));
-        }
-        let too_big = || AppError::network(format!("Файл неожиданно велик: {url}"));
-        let declared = response.content_length().unwrap_or_default();
-        if declared > limit as u64 {
-            return Err(too_big());
-        }
-        let modified = response
-            .headers()
-            .get(reqwest::header::LAST_MODIFIED)
-            .and_then(|value| value.to_str().ok())
-            .and_then(http_date);
-        let mut body = Vec::with_capacity(declared as usize);
-        while let Some(chunk) = response
-            .chunk()
-            .await
-            .map_err(|e| AppError::network(format!("Загрузка оборвалась: {e}")))?
-        {
-            if body.len().saturating_add(chunk.len()) > limit {
-                return Err(too_big());
-            }
-            body.extend_from_slice(&chunk);
-        }
-        Ok(Download { body, modified })
-    }
 }
 
 pub struct Download {
@@ -96,7 +49,7 @@ pub struct Download {
 /// Дата HTTP в формате, который обязан слать сервер (IMF-fixdate):
 /// `Mon, 28 Sep 2026 15:05:47 GMT`. Устаревшие формы не разбираем — за ними дата просто
 /// не показывается.
-fn http_date(text: &str) -> Option<u64> {
+pub fn parse_http_date(text: &str) -> Option<u64> {
     let mut words = text.split_whitespace().skip(1);
     let day: i64 = words.next()?.parse().ok()?;
     let month = [
@@ -131,15 +84,15 @@ mod tests {
 
     #[test]
     fn an_http_date_becomes_epoch_seconds() {
-        assert_eq!(http_date("Thu, 01 Jan 1970 00:00:00 GMT"), Some(0));
+        assert_eq!(parse_http_date("Thu, 01 Jan 1970 00:00:00 GMT"), Some(0));
         assert_eq!(
-            http_date("Mon, 28 Sep 2026 15:05:47 GMT"),
+            parse_http_date("Mon, 28 Sep 2026 15:05:47 GMT"),
             Some(1_790_607_947)
         );
         assert_eq!(
-            http_date("Tue, 29 Feb 2028 12:00:00 GMT"),
+            parse_http_date("Tue, 29 Feb 2028 12:00:00 GMT"),
             Some(1_835_438_400)
         );
-        assert_eq!(http_date("вчера"), None);
+        assert_eq!(parse_http_date("вчера"), None);
     }
 }

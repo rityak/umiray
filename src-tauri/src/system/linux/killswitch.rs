@@ -34,15 +34,28 @@ pub(super) struct LinuxSpec {
     pub(super) mark: Option<u32>,
     pub(super) allow_lan: bool,
     pub(super) allow_qd_nodes: bool,
+    pub(super) service_cgroup: Option<String>,
 }
 
 impl LinuxSpec {
+    #[cfg(test)]
     pub(super) fn parse(
         kind_raw: &str,
         device_raw: &str,
         mark_raw: &str,
         lan_raw: &str,
         qd_nodes_raw: &str,
+    ) -> std::result::Result<Self, String> {
+        Self::parse_with_service(kind_raw, device_raw, mark_raw, lan_raw, qd_nodes_raw, "-")
+    }
+
+    pub(super) fn parse_with_service(
+        kind_raw: &str,
+        device_raw: &str,
+        mark_raw: &str,
+        lan_raw: &str,
+        qd_nodes_raw: &str,
+        service_cgroup_raw: &str,
     ) -> std::result::Result<Self, String> {
         let kind = match kind_raw {
             "blocked" => LinuxPolicyKind::Blocked,
@@ -87,14 +100,48 @@ impl LinuxSpec {
                 (Some("qd0".to_string()), Some(mark))
             }
         };
+        let service_cgroup = if service_cgroup_raw == "-" || service_cgroup_raw.is_empty() {
+            None
+        } else {
+            if !matches!(kind, LinuxPolicyKind::Blocked | LinuxPolicyKind::Connecting) {
+                return Err(format!(
+                    "исключение служебной cgroup недопустимо в политике {kind_raw}"
+                ));
+            }
+            validate_cgroup_path_syntax(service_cgroup_raw)?;
+            Some(service_cgroup_raw.to_string())
+        };
         Ok(Self {
             kind,
             device,
             mark,
             allow_lan,
             allow_qd_nodes,
+            service_cgroup,
         })
     }
+}
+
+fn validate_cgroup_path_syntax(rel: &str) -> std::result::Result<(), String> {
+    if rel.is_empty() || rel.starts_with('/') || rel.ends_with('/') {
+        return Err(format!("некорректный путь cgroup v2: {rel}"));
+    }
+    let parts: Vec<&str> = rel.split('/').collect();
+    if parts.is_empty() || parts.len() > 8 {
+        return Err(format!("некорректная глубина cgroup v2: {rel}"));
+    }
+    for part in parts {
+        if part.is_empty()
+            || part == "."
+            || part == ".."
+            || !part
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'@'))
+        {
+            return Err(format!("некорректный сегмент cgroup v2: {rel}"));
+        }
+    }
+    Ok(())
 }
 
 fn parse_bool01(raw: &str, name: &str) -> std::result::Result<bool, String> {
@@ -135,6 +182,14 @@ pub(super) fn ruleset(spec: &LinuxSpec) -> String {
     } else {
         String::new()
     };
+    let service_rule = spec
+        .service_cgroup
+        .as_deref()
+        .map(|cg| {
+            let level = cg.split('/').count();
+            format!("    socket cgroupv2 level {level} \"{cg}\" accept\n")
+        })
+        .unwrap_or_default();
     format!(
         "table inet {TABLE} {{
 {sets}  chain output {{
@@ -146,7 +201,7 @@ pub(super) fn ruleset(spec: &LinuxSpec) -> String {
     tcp dport 53 drop
     udp dport {{ 53, 853 }} drop
 {peers}    tcp dport 853 drop
-{lan_rules}  }}
+{service_rule}{lan_rules}  }}
 }}
 "
     )
@@ -158,8 +213,12 @@ pub(super) fn apply_args(
     mark: &str,
     lan: &str,
     qd_nodes: &str,
+    service_cgroup: &str,
 ) -> std::result::Result<(), String> {
-    let spec = LinuxSpec::parse(kind, device, mark, lan, qd_nodes)?;
+    let spec = LinuxSpec::parse_with_service(kind, device, mark, lan, qd_nodes, service_cgroup)?;
+    if let Some(cg) = spec.service_cgroup.as_deref() {
+        crate::system::service_net::worker::verify_root_owned_cgroup(cg)?;
+    }
     nft(&format!(
         "table inet {TABLE}\ndelete table inet {TABLE}\n{}",
         ruleset(&spec)
@@ -196,8 +255,9 @@ pub(super) fn verify_args(
     mark: &str,
     lan: &str,
     qd_nodes: &str,
+    service_cgroup: &str,
 ) -> std::result::Result<(), String> {
-    let spec = LinuxSpec::parse(kind, device, mark, lan, qd_nodes)?;
+    let spec = LinuxSpec::parse_with_service(kind, device, mark, lan, qd_nodes, service_cgroup)?;
     let nft_bin = tool("nft").ok_or("nft не найден — поставьте пакет nftables")?;
     let out = Command::new(nft_bin)
         .args(["list", "table", "inet", TABLE])
@@ -341,6 +401,27 @@ pub(super) fn verify_ruleset_text(text: &str, spec: &LinuxSpec) -> std::result::
         ));
     }
 
+    let found_cgroups: Vec<(usize, String)> = lines
+        .iter()
+        .filter_map(|line| {
+            let rest = line.strip_prefix("socket cgroupv2 level ")?;
+            let (lvl_str, tail) = rest.split_once(" \"")?;
+            let level = lvl_str.parse::<usize>().ok()?;
+            let (path, end) = tail.split_once("\" ")?;
+            (end == "accept").then(|| (level, path.to_string()))
+        })
+        .collect();
+    let expected_cgroups: Vec<(usize, String)> = spec
+        .service_cgroup
+        .iter()
+        .map(|cg| (cg.split('/').count(), cg.clone()))
+        .collect();
+    if found_cgroups != expected_cgroups {
+        return Err(format!(
+            "несовпадение правил служебной cgroup v2: найдено {found_cgroups:?}, ожидалось {expected_cgroups:?}"
+        ));
+    }
+
     Ok(())
 }
 
@@ -387,6 +468,7 @@ pub(super) fn install_boot_persistence(
         mark: None,
         allow_lan,
         allow_qd_nodes: false,
+        service_cgroup: None,
     };
     let nft_body = format!(
         "table inet {TABLE}\ndelete table inet {TABLE}\n{}",
@@ -548,9 +630,31 @@ mod tests {
         assert!(nft_text.contains("policy drop;"));
         assert!(!nft_text.contains("oifname"));
         assert!(!nft_text.contains("meta mark"));
+        assert!(!nft_text.contains("cgroupv2"));
 
         remove_boot_persistence(&nft_file, &units, &wants);
         assert!(!boot_persistence_active(&nft_file, &units, &wants));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn service_cgroup_is_allowed_only_in_blocked_and_connecting_and_verified() {
+        let cg = "umiray-service.slice/umiray-svc-1.scope";
+        let blocked = LinuxSpec::parse_with_service("blocked", "-", "0", "1", "0", cg).unwrap();
+        let text = ruleset(&blocked);
+        assert!(text.contains(
+            "socket cgroupv2 level 2 \"umiray-service.slice/umiray-svc-1.scope\" accept"
+        ));
+        assert!(verify_ruleset_text(&text, &blocked).is_ok());
+
+        // Без service_cgroup проверка должна отвергать таблицу с правилом cgroupv2.
+        let blocked_plain = LinuxSpec::parse("blocked", "-", "0", "1", "0").unwrap();
+        assert!(verify_ruleset_text(&text, &blocked_plain).is_err());
+
+        // В активных политиках VPN и переходах cgroup-исключение запрещено.
+        assert!(LinuxSpec::parse_with_service("mihomo", "Meta", "6666", "1", "0", cg).is_err());
+        assert!(LinuxSpec::parse_with_service("qd", "qd0", "23921", "1", "1", cg).is_err());
+        assert!(LinuxSpec::parse_with_service("transition", "-", "6666", "1", "0", cg).is_err());
+        assert!(LinuxSpec::parse_with_service("blocked", "-", "0", "1", "0", "../bad").is_err());
     }
 }

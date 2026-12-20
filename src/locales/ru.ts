@@ -1418,6 +1418,9 @@ const ru: Record<string, Entry> = {
   "Allow LAN devices (except DNS ports 53 and 853) while Kill Switch is on.":
     "Разрешает локальную сеть (кроме DNS-портов 53 и 853), пока включён Kill Switch.",
   "QD node access": "Доступ к нодам QD",
+  "Allow umiray service connections": "Разрешать служебные соединения umiray",
+  "Allows umiray to resolve node domains and download subscriptions, cores, lists, and updates when VPN is disconnected. Servers see your external IP address. While VPN is active, service downloads go through VPN.":
+    "Позволяет umiray разрешать домены узлов и скачивать подписки, ядра, списки и обновления при отключённом VPN. Серверы видят ваш внешний IP-адрес. При работающем VPN служебные загрузки идут через VPN.",
   "While built-in QD is active, allows all TCP ports except 53 to verified QD node IPs, including other services sharing that IP.":
     "Пока активен встроенный QD, разрешает все TCP-порты, кроме 53, к подтверждённым IP нод QD, включая другие сервисы на том же IP.",
   "Continuous Kill Switch is unavailable while QD runs on Windows (WinDivert). Turn off Kill Switch to switch from {engine} to {next}?":

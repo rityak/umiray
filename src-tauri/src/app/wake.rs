@@ -31,7 +31,7 @@ impl Wake {
                 let app = app.clone();
                 tauri::async_runtime::spawn(async move {
                     tokio::time::sleep(SETTLE).await;
-                    Wake::look(&app.state::<AppState>()).await;
+                    Wake::look(&app, &app.state::<AppState>()).await;
                 });
                 // Пачку изменений считаем одним событием: без этого одно пробуждение дало бы
                 // десяток обходов всех узлов подряд.
@@ -41,9 +41,18 @@ impl Wake {
     }
 
     /// Перепроверить часы, узлы и сторожа. Часы — первыми и независимо от ядра: они уезжают
-    /// именно во сне, а не в работе.
-    pub async fn look(state: &AppState) {
+    /// именно во сне, а не в работе. Если автоподключение ждало появления сети (T-218),
+    /// запускаем новую серию попыток.
+    pub async fn look(app: &AppHandle, state: &AppState) {
         let _ = state.kill_switch.periodic_verify(state).await;
+        if state.connection.take_waiting_net_autoconnect()
+            && !state.connection.is_shutting_down()
+            && state.busy().is_empty()
+            && state.settings.get().auto_connect
+        {
+            eprintln!("wake · сеть изменилась — возобновляем автоподключение");
+            state.connection.run_autoconnect(app, state).await;
+        }
         clock(state).await;
         if !state.mihomo.status().running {
             return;

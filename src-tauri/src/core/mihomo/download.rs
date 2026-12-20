@@ -16,8 +16,8 @@ use std::process::Command;
 use super::build::Build;
 use crate::core::release;
 use crate::error::{AppError, Result};
-use crate::http::Http;
 use crate::paths::Paths;
+use crate::system::service_net::ServiceNetwork;
 
 const MIHOMO: &str = "https://github.com/MetaCubeX/mihomo";
 const MIRAY: &str = "https://github.com/rityak/miray";
@@ -58,14 +58,13 @@ impl CoreDownload {
                 "Miray не публикует сборок для этой ОС — используйте mihomo",
             ));
         }
-        let client = Http::client()?;
         let repo = repo(build);
-        let tag = latest_tag(&client, repo).await?;
+        let tag = latest_tag(repo).await?;
         let asset = asset(build, &tag);
         let link = |name: &str| format!("{repo}/releases/download/{tag}/{name}");
-        let archive = Http::fetch(&client, &link(&asset), MAX_ARCHIVE).await?;
+        let archive = ServiceNetwork::fetch(&link(&asset), MAX_ARCHIVE).await?;
         if build == Build::Miray {
-            let sums = Http::fetch(&client, &link(MIRAY_SUMS), 64 * 1024).await?;
+            let sums = ServiceNetwork::fetch(&link(MIRAY_SUMS), 64 * 1024).await?;
             verify(&archive, &String::from_utf8_lossy(&sums), &asset)?;
         }
         let binary = extract_executable(&archive)?;
@@ -146,14 +145,17 @@ fn replace_binary(path: &std::path::Path, binary: &[u8]) -> Result<()> {
 
 /// Версию берём из редиректа `/releases/latest` — GitHub API отдельно ограничивает частоту
 /// запросов и на общем адресе легко упереться в лимит.
-async fn latest_tag(client: &reqwest::Client, repo: &str) -> Result<String> {
-    let response = client
-        .get(format!("{repo}/releases/latest"))
-        .send()
-        .await
-        .map_err(|e| AppError::network(format!("Не удалось узнать версию ядра: {e}")))?;
+async fn latest_tag(repo: &str) -> Result<String> {
+    let response = ServiceNetwork::get(
+        &format!("{repo}/releases/latest"),
+        &[],
+        2 * 1024 * 1024,
+        None,
+    )
+    .await
+    .map_err(|e| AppError::network(format!("Не удалось узнать версию ядра: {e}")))?;
 
-    let final_url = response.url().as_str().trim_end_matches('/').to_string();
+    let final_url = response.final_url.trim_end_matches('/').to_string();
     let tag = final_url.rsplit('/').next().unwrap_or_default().to_string();
     if !tag.starts_with('v') || tag.len() < 2 {
         return Err(AppError::network(format!(

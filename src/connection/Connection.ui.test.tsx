@@ -42,6 +42,7 @@ const BASE_STATUS: api.Status = {
     reason: null,
     allowLan: true,
     allowQdNodes: true,
+    allowServiceTraffic: false,
   },
   nativeQdPaused: false,
   started: 1_700_000_000,

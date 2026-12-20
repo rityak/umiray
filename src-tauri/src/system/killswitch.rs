@@ -111,6 +111,10 @@ pub struct Policy {
     pub allow_lan: bool,
     #[serde(default = "default_true")]
     pub allow_qd_nodes: bool,
+    /// Временная cgroup v2 изолированного служебного воркера Linux (T-215):
+    /// допускается только в `Blocked` / `Connecting` и никогда в загрузочной политике.
+    #[serde(default)]
+    pub service_cgroup: Option<String>,
 }
 
 impl Policy {
@@ -119,6 +123,20 @@ impl Policy {
             kind: PolicyKind::Blocked,
             allow_lan,
             allow_qd_nodes,
+            service_cgroup: None,
+        }
+    }
+
+    pub fn blocked_with_service(
+        allow_lan: bool,
+        allow_qd_nodes: bool,
+        service_cgroup: Option<String>,
+    ) -> Self {
+        Self {
+            kind: PolicyKind::Blocked,
+            allow_lan,
+            allow_qd_nodes,
+            service_cgroup,
         }
     }
 
@@ -372,7 +390,7 @@ impl Firewall {
 }
 
 #[cfg(target_os = "linux")]
-fn linux_spec(policy: &Policy) -> (String, String, String, String, String) {
+fn linux_spec(policy: &Policy) -> (String, String, String, String, String, String) {
     let kind = policy.kind_name().to_string();
     let device = if policy.device().is_empty() {
         "-".to_string()
@@ -382,12 +400,18 @@ fn linux_spec(policy: &Policy) -> (String, String, String, String, String) {
     let mark = policy.mark().unwrap_or(0).to_string();
     let lan = if policy.allow_lan { "1" } else { "0" }.to_string();
     let qd_nodes = if policy.allow_qd_nodes { "1" } else { "0" }.to_string();
-    (kind, device, mark, lan, qd_nodes)
+    let service_cg = policy
+        .service_cgroup
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .unwrap_or("-")
+        .to_string();
+    (kind, device, mark, lan, qd_nodes, service_cg)
 }
 
 #[cfg(target_os = "linux")]
 fn linux_apply(policy: &Policy) -> Result<()> {
-    let (kind, device, mark, lan, qd_nodes) = linux_spec(policy);
+    let (kind, device, mark, lan, qd_nodes, service_cg) = linux_spec(policy);
     crate::system::helper::Helper::run(&[
         "killswitch",
         "apply",
@@ -396,12 +420,13 @@ fn linux_apply(policy: &Policy) -> Result<()> {
         &mark,
         &lan,
         &qd_nodes,
+        &service_cg,
     ])
 }
 
 #[cfg(target_os = "linux")]
 fn linux_verify(policy: &Policy) -> Result<VerifyOutcome> {
-    let (kind, device, mark, lan, qd_nodes) = linux_spec(policy);
+    let (kind, device, mark, lan, qd_nodes, service_cg) = linux_spec(policy);
     match crate::system::helper::Helper::run_output(&[
         "killswitch",
         "verify",
@@ -410,6 +435,7 @@ fn linux_verify(policy: &Policy) -> Result<VerifyOutcome> {
         &mark,
         &lan,
         &qd_nodes,
+        &service_cg,
     ]) {
         Ok(out) => {
             let reboot_persistent = out.lines().any(|line| line.trim() == "boot=1");
@@ -687,6 +713,7 @@ mod tests {
             },
             allow_lan: true,
             allow_qd_nodes: true,
+            service_cgroup: None,
         };
         let out = script_for_policy(&policy);
         assert!(out.contains(r"-Program 'C:\umiray\mihomo.exe'"));
@@ -706,6 +733,7 @@ mod tests {
             },
             allow_lan: true,
             allow_qd_nodes: false,
+            service_cgroup: None,
         };
         let out = script_for_policy(&policy);
         assert!(out.contains(r"-Program 'C:\umiray\qd.exe'"));
@@ -724,6 +752,7 @@ mod tests {
             },
             allow_lan: true,
             allow_qd_nodes: false,
+            service_cgroup: None,
         };
         let out = script_for_policy(&policy);
         assert!(!out.contains("'Meta'; Remove"));
@@ -740,6 +769,7 @@ mod tests {
             },
             allow_lan: true,
             allow_qd_nodes: false,
+            service_cgroup: None,
         };
         let out = renew_script_for_policy(&policy);
         let remembered = out.find("$old = @(Get-NetFirewallRule").unwrap();

@@ -34,7 +34,11 @@ type Props = {
   onAutostart: (on: boolean) => void;
   onAlwaysAdmin: (on: boolean) => void;
   onKillSwitch: (on: boolean) => void;
-  onKillSwitchOptions: (allowLan: boolean, allowQdNodes: boolean) => void;
+  onKillSwitchOptions: (
+    allowLan: boolean,
+    allowQdNodes: boolean,
+    allowServiceTraffic: boolean,
+  ) => void;
   onVerifyKillSwitch: () => void;
   onQd: (on: boolean) => void;
   onQdUpdate: () => Promise<boolean>;
@@ -71,10 +75,12 @@ export default function MinimalSettings({
   const { theme } = useRootikTheme();
   const isLinux = environment?.os === "linux";
   const niri = isLinux && environment.niri;
+  const windowPlacement = isLinux && (environment.windowPlacement || environment.niri);
   const qdActive = status.active === "qd";
   const qdSelected = status.qdPresent && settings.engine === "qd";
   const protection = status.protection;
   const qdKillSwitch = has("qdKillSwitch");
+  const serviceTrafficKillSwitch = has("killSwitchServiceTraffic");
   const protectionBadge = (() => {
     if (protection.needsPersistentAck)
       return { tone: "warning" as const, label: t("Confirmation needed") };
@@ -364,7 +370,11 @@ export default function MinimalSettings({
                     checked={settings.killSwitchAllowLan}
                     disabled={busy}
                     onCheckedChange={(allowLan) =>
-                      onKillSwitchOptions(allowLan, settings.killSwitchAllowQdNodes)
+                      onKillSwitchOptions(
+                        allowLan,
+                        settings.killSwitchAllowQdNodes,
+                        settings.killSwitchAllowServiceTraffic,
+                      )
                     }
                   />
                 }
@@ -381,7 +391,33 @@ export default function MinimalSettings({
                       checked={settings.killSwitchAllowQdNodes}
                       disabled={busy}
                       onCheckedChange={(allowQdNodes) =>
-                        onKillSwitchOptions(settings.killSwitchAllowLan, allowQdNodes)
+                        onKillSwitchOptions(
+                          settings.killSwitchAllowLan,
+                          allowQdNodes,
+                          settings.killSwitchAllowServiceTraffic,
+                        )
+                      }
+                    />
+                  }
+                />
+              )}
+              {serviceTrafficKillSwitch && (
+                <SettingsRow
+                  title={t("Allow umiray service connections")}
+                  description={t(
+                    "Allows umiray to resolve node domains and download subscriptions, cores, lists, and updates when VPN is disconnected. Servers see your external IP address. While VPN is active, service downloads go through VPN.",
+                  )}
+                  control={
+                    <Switch
+                      aria-label={t("Allow umiray service connections")}
+                      checked={settings.killSwitchAllowServiceTraffic}
+                      disabled={busy}
+                      onCheckedChange={(allowServiceTraffic) =>
+                        onKillSwitchOptions(
+                          settings.killSwitchAllowLan,
+                          settings.killSwitchAllowQdNodes,
+                          allowServiceTraffic,
+                        )
                       }
                     />
                   }
@@ -563,8 +599,8 @@ export default function MinimalSettings({
             />
           </SettingsGroup>
 
-          {niri && (
-            <SettingsGroup title="niri">
+          {windowPlacement && (
+            <SettingsGroup title={t("Window")}>
               <SettingsRow
                 title={t("Floating window")}
                 description={t("Switch between floating and tiled layouts immediately.")}

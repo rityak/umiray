@@ -52,6 +52,7 @@ export const ProtectionStatus = z.object({
   reason: z.string().nullable(),
   allowLan: z.boolean(),
   allowQdNodes: z.boolean(),
+  allowServiceTraffic: z.boolean().default(false),
 });
 export type ProtectionStatus = z.infer<typeof ProtectionStatus>;
 
@@ -66,6 +67,7 @@ const DEFAULT_PROTECTION: ProtectionStatus = {
   reason: null,
   allowLan: true,
   allowQdNodes: true,
+  allowServiceTraffic: false,
 };
 
 export const Status = z.object({

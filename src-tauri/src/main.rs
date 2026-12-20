@@ -79,6 +79,11 @@ fn main() {
                 app.exit(0);
                 return;
             }
+            // Повторный `--autostart` сохраняет текущую видимость окна (T-213).
+            if args.iter().any(|arg| arg == system::autostart::AT_LOGON) {
+                eprintln!("instance · повторный --autostart · видимость окна сохранена");
+                return;
+            }
             let token = args
                 .iter()
                 .find_map(|arg| arg.strip_prefix("--activation-token="));
@@ -97,7 +102,7 @@ fn main() {
                     api.prevent_close();
                     // Крестик прячет окно, а не выключает VPN (D-046): даже в тайлинге
                     // клиент продолжает работать в фоне, а повторный запуск вернёт окно.
-                    if system::taskbar::Taskbar::has_tray()
+                    if system::taskbar::Taskbar::has_tray_live()
                         || !system::taskbar::Taskbar::can_minimize()
                     {
                         let _ = window.hide();
@@ -215,6 +220,7 @@ fn main() {
             commands::system::system_features,
             commands::system::system_webview_ready,
             commands::system::system_environment,
+            commands::system::system_window_minimize,
             commands::system::system_open_github,
             commands::updates::updates_check,
             commands::updates::updates_install,

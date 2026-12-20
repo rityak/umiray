@@ -3,6 +3,28 @@
 The version comes from `package.json`, is mirrored in `Cargo.toml`, and appears in
 the subscription User-Agent as `umiray/<version>`.
 
+## 1.15.0
+
+### New
+
+- Add an isolated Linux `ServiceNetwork` worker (root-owned `cgroup v2` with closed `SO_PEERCRED` abstract Unix IPC and temporary `nftables` `socket cgroupv2` allowance only while Kill Switch is disconnected/connecting) plus an optional Linux Kill Switch toggle to allow Umiray service traffic (subscriptions, rule lists, core binaries, geo lookups, and app updates) while keeping user traffic and system DNS blocked and routing service downloads through the VPN once connected.
+- Add client-internal RFC 8484 Quad9 DNS-over-HTTPS over pinned IPs with TLS hostname verification and private `/etc/hosts` + `/etc/nsswitch.conf` bind-mounts inside the embedded QuickDive (QD) mount namespace so domain-based QD entry nodes connect reliably even when Kill Switch blocks system DNS.
+- Add Hyprland floating window placement support (0.57+ Lua IPC with classic `setfloating`/`settiled` fallback) alongside niri under the unified floating window setting, with centered initial sizing and restore-from-tray reapplication.
+
+### Fixes
+
+- Wait asynchronously up to 15 seconds for Linux D-Bus `StatusNotifierWatcher` readiness on `--autostart` without caching negative tray checks, cancel the wait if the window is manually opened, and route the minimize action through compositor-aware tray/window behavior.
+- Bound startup autoconnect retries with exponential backoff (up to 120 seconds, then waiting for network changes), skip retries on authentication/subscription/integrity errors, cancel cleanly on manual disconnect or engine switch, verify `qd0` readiness without falling back from QD to Miray, and skip restarting `qd-client.service` during OS shutdown.
+
+Install from this release's assets:
+- Windows x64: `umiray_1.15.0_x64-setup.exe`
+- Debian, Ubuntu: `umiray_1.15.0_amd64.deb` (`sudo apt install ./umiray_1.15.0_amd64.deb`)
+- Fedora: `umiray-1.15.0-1.x86_64.rpm` (`sudo dnf install ./umiray-1.15.0-1.x86_64.rpm`)
+- Arch: `umiray-bin-1.15.0-1-x86_64.pkg.tar.zst` (`sudo pacman -U ./umiray-bin-1.15.0-1-x86_64.pkg.tar.zst`)
+- macOS (Apple Silicon): `umiray_1.15.0_aarch64.dmg`
+
+Existing installations update from within the client.
+
 ## 1.14.1
 
 ### Fixes

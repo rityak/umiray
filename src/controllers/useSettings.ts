@@ -16,6 +16,7 @@ const LOADING: api.Settings = {
   killSwitch: false,
   killSwitchAllowLan: true,
   killSwitchAllowQdNodes: true,
+  killSwitchAllowServiceTraffic: false,
   killSwitchPersistentAck: false,
   autoConnect: false,
   launch: "smart",

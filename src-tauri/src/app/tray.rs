@@ -6,7 +6,9 @@
 //! и одним пунктом на оба направления (D-091): у спрятанного клиента это то же основное
 //! действие, что и кнопка в шапке.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use tauri::image::Image;
 use tauri::menu::{Menu, MenuItem};
@@ -20,6 +22,21 @@ const POWER: &str = "power";
 const DISABLE_KS: &str = "disable_ks";
 const SHOW: &str = "show";
 const QUIT: &str = "quit";
+
+/// Сколько ждём готовности трея при тихом запуске до принудительного показа окна (T-213).
+const TRAY_WAIT_TIMEOUT: Duration = Duration::from_secs(15);
+const TRAY_POLL_INTERVAL: Duration = Duration::from_millis(200);
+
+static TRAY_BUILT: AtomicBool = AtomicBool::new(false);
+static PENDING_SILENT_WAIT: AtomicBool = AtomicBool::new(false);
+
+/// Итог асинхронного ожидания готовности трея при тихом запуске (T-213).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrayWaitOutcome {
+    Ready,
+    Cancelled,
+    TimedOut,
+}
 
 /// Что показывает значок. Не «работает ли ядро», а режим целиком: пока окно спрятано,
 /// значок — единственный источник этой информации (D-051).
@@ -180,8 +197,85 @@ impl Tray {
         );
 
         tray.build(app)?;
+        TRAY_BUILT.store(true, Ordering::SeqCst);
         *SHOWN.lock().unwrap() = Some((Look::Off, ProtectionState::Disabled, light));
         Ok(())
+    }
+
+    /// Создан ли значок в трее.
+    pub fn is_built() -> bool {
+        TRAY_BUILT.load(Ordering::SeqCst)
+    }
+
+    /// Зафиксировать, что запуск тихий и окно остаётся скрытым в ожидании готовности трея.
+    pub fn mark_silent_launch() {
+        PENDING_SILENT_WAIT.store(true, Ordering::SeqCst);
+    }
+
+    /// Отменить отложенное решение о показе окна (например, при ручном показе или сбое трея).
+    /// Возвращает `true`, если отложенное ожидание действительно было активно.
+    pub fn cancel_pending_show() -> bool {
+        PENDING_SILENT_WAIT.swap(false, Ordering::SeqCst)
+    }
+
+    /// Идёт ли сейчас отложенное ожидание готовности трея.
+    pub fn has_pending_silent_wait() -> bool {
+        PENDING_SILENT_WAIT.load(Ordering::SeqCst)
+    }
+
+    /// Асинхронно проверить готовность трея без блокировки запуска сети (T-213).
+    /// При отсутствии трея через 15 секунд показывает окно; ручной показ отменяет ожидание.
+    pub fn start_readiness_watch(app: AppHandle) {
+        if !Self::has_pending_silent_wait() {
+            return;
+        }
+        tauri::async_runtime::spawn(async move {
+            let began = Instant::now();
+            let outcome = wait_for_tray_readiness(
+                || async {
+                    tauri::async_runtime::spawn_blocking(
+                        crate::system::taskbar::Taskbar::has_tray_live,
+                    )
+                    .await
+                    .unwrap_or(false)
+                },
+                || !Self::has_pending_silent_wait(),
+                TRAY_WAIT_TIMEOUT,
+                TRAY_POLL_INTERVAL,
+            )
+            .await;
+
+            let ms = began.elapsed().as_millis();
+            match outcome {
+                TrayWaitOutcome::Ready => {
+                    Self::cancel_pending_show();
+                    let line = format!("boot · tray-ready · {ms} мс · ок (окно остаётся в трее)");
+                    eprintln!("{line}");
+                    if let Some(state) = app.try_state::<crate::app::state::AppState>() {
+                        state.note("info", &line);
+                    }
+                }
+                TrayWaitOutcome::Cancelled => {
+                    let line = format!("boot · tray-ready · {ms} мс · отменён (окно уже показано)");
+                    eprintln!("{line}");
+                    if let Some(state) = app.try_state::<crate::app::state::AppState>() {
+                        state.note("info", &line);
+                    }
+                }
+                TrayWaitOutcome::TimedOut => {
+                    if Self::cancel_pending_show() {
+                        let line = format!(
+                            "boot · tray-ready · {ms} мс · таймаут 15 с — трей не появился, показываем окно"
+                        );
+                        eprintln!("{line}");
+                        if let Some(state) = app.try_state::<crate::app::state::AppState>() {
+                            state.note("warning", &line);
+                        }
+                        Tray::show(&app);
+                    }
+                }
+            }
+        });
     }
 
     /// Показать окно и поднять его наверх. Спрятанное окно ещё и свёрнутым может быть —
@@ -191,15 +285,20 @@ impl Tray {
     }
 
     pub fn show_with_token<R: Runtime>(app: &AppHandle<R>, token: Option<&str>) {
+        Self::cancel_pending_show();
         if let Some(window) = app.get_webview_window("main") {
             let hidden = !window.is_visible().unwrap_or(true);
+            if hidden {
+                if let Some(state) = app.try_state::<crate::app::state::AppState>() {
+                    crate::system::webview::Webview::arm_gpu_probe(state.settings.get().gpu_mode);
+                }
+            }
             crate::system::webview::Webview::present(&window, token);
-            if hidden
-                && app
+            if hidden {
+                let floating = app
                     .try_state::<crate::app::state::AppState>()
-                    .is_some_and(|s| s.settings.get().window_floating)
-            {
-                crate::system::niri::on_show();
+                    .is_some_and(|s| s.settings.get().window_floating);
+                crate::system::placement::on_show(floating);
             }
         }
     }
@@ -233,9 +332,48 @@ fn apply<R: Runtime>(app: &AppHandle<R>, look: Look, protection: ProtectionState
     *shown = Some((look, protection, light));
 }
 
+/// Опрос готовности трея с немедленной первой проверкой, шагом `interval` и пределом `timeout`.
+/// Использует `tokio::time::Instant` ради детерминированных тестов с виртуальным временем.
+pub async fn wait_for_tray_readiness<F, Fut, C>(
+    mut probe: F,
+    mut is_cancelled: C,
+    timeout: Duration,
+    interval: Duration,
+) -> TrayWaitOutcome
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = bool>,
+    C: FnMut() -> bool,
+{
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        if is_cancelled() {
+            return TrayWaitOutcome::Cancelled;
+        }
+        if probe().await {
+            return if is_cancelled() {
+                TrayWaitOutcome::Cancelled
+            } else {
+                TrayWaitOutcome::Ready
+            };
+        }
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return if is_cancelled() {
+                TrayWaitOutcome::Cancelled
+            } else {
+                TrayWaitOutcome::TimedOut
+            };
+        }
+        let remaining = deadline.saturating_duration_since(now);
+        tokio::time::sleep(interval.min(remaining)).await;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
 
     #[test]
     fn every_tray_variant_decodes() {
@@ -245,5 +383,68 @@ mod tests {
                 assert_eq!((icon.width(), icon.height()), (32, 32));
             }
         }
+    }
+
+    #[tokio::test]
+    async fn tray_wait_handles_immediate_and_delayed_1s_5s_14s_readiness() {
+        assert_eq!(TRAY_WAIT_TIMEOUT, Duration::from_secs(15));
+        let budget = Duration::from_millis(150);
+        let step = Duration::from_millis(5);
+        // 0/10/50/140 мс пропорциональны 0/1/5/14 с при лимите 15 с.
+        for delay_ms in [0u64, 10, 50, 140] {
+            let start = tokio::time::Instant::now();
+            let outcome = wait_for_tray_readiness(
+                move || async move { start.elapsed() >= Duration::from_millis(delay_ms) },
+                || false,
+                budget,
+                step,
+            )
+            .await;
+            assert_eq!(
+                outcome,
+                TrayWaitOutcome::Ready,
+                "трей, появившийся при задержке {delay_ms} мс, должен считаться готовым"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn tray_wait_times_out_when_tray_never_registers() {
+        let budget = Duration::from_millis(45);
+        let start = tokio::time::Instant::now();
+        let outcome = wait_for_tray_readiness(
+            || async { false },
+            || false,
+            budget,
+            Duration::from_millis(5),
+        )
+        .await;
+        assert_eq!(outcome, TrayWaitOutcome::TimedOut);
+        assert!(start.elapsed() >= budget);
+    }
+
+    #[tokio::test]
+    async fn manual_show_during_wait_cancels_delayed_reveal() {
+        let budget = Duration::from_millis(150);
+        let start = tokio::time::Instant::now();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let cancel_probe = Arc::clone(&cancelled);
+        let outcome = wait_for_tray_readiness(
+            move || {
+                let c = Arc::clone(&cancel_probe);
+                async move {
+                    if start.elapsed() >= Duration::from_millis(20) {
+                        c.store(true, Ordering::SeqCst);
+                    }
+                    false
+                }
+            },
+            || cancelled.load(Ordering::SeqCst),
+            budget,
+            Duration::from_millis(5),
+        )
+        .await;
+        assert_eq!(outcome, TrayWaitOutcome::Cancelled);
+        assert!(start.elapsed() < budget);
     }
 }

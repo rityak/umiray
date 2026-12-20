@@ -43,6 +43,7 @@ const status = (over: Partial<Status> = {}): Status => ({
     reason: null,
     allowLan: true,
     allowQdNodes: true,
+    allowServiceTraffic: false,
   },
   nativeQdPaused: false,
   started: null,

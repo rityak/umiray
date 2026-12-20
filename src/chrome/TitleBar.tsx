@@ -11,7 +11,7 @@ import {
   StatusDot,
   WindowControls,
 } from "rootik";
-import type { Engine, ProtectionStatus, Tone } from "../api";
+import { type Engine, type ProtectionStatus, systemWindowMinimize, type Tone } from "../api";
 import type { Headline } from "../engines";
 import { t } from "../i18n";
 import AddMenu, { type AddKind } from "../sources/AddMenu";
@@ -237,7 +237,7 @@ export default function TitleBar({
         data-tauri-drag-region
         variant={platform === "macos" ? "macos" : platform === "windows" ? "windows" : "minimal"}
         maximized={maximized}
-        onMinimize={() => appWindow?.minimize()}
+        onMinimize={() => void systemWindowMinimize().catch(() => appWindow?.minimize())}
         onMaximize={() => appWindow?.toggleMaximize()}
         onClose={() => appWindow?.close()}
         labels={{

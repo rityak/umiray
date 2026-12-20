@@ -25,6 +25,9 @@ pub enum Feature {
     /// Постоянный Kill Switch для qd (Linux: TUN `qd0` + `SO_MARK` в nftables).
     #[cfg(target_os = "linux")]
     QdKillSwitch,
+    /// Изолированный служебный доступ umiray при включённом Kill Switch без туннеля (Linux, T-217).
+    #[cfg(target_os = "linux")]
+    KillSwitchServiceTraffic,
     /// Замер задержки ICMP-эхом и запасной ICMP (D-069).
     IcmpPing,
     /// Подбор MTU мастером (S-031).
@@ -75,6 +78,7 @@ impl Features {
             }
             if tool("nft").is_some() {
                 features.push(Feature::KillSwitch);
+                features.push(Feature::KillSwitchServiceTraffic);
                 if cfg!(target_arch = "x86_64") {
                     features.push(Feature::QdKillSwitch);
                 }

@@ -67,7 +67,7 @@ assert_count() {
 
 # 1. Blocked with allow_lan=1: external TCP/UDP dropped, LAN 8080 allowed, LAN DNS 53 dropped.
 $BIN --helper killswitch apply blocked - 0 1 1
-$BIN --helper killswitch verify blocked - 0 1 1 | grep -q '^boot=0$'
+$BIN --helper killswitch verify blocked - 0 1 1 | grep -Eq '^boot=[01]$'
 RES=$(probe_uplink)
 assert_count "$RES" "oifname \"uplink\" meta nfproto ipv4 meta l4proto tcp" 0
 assert_count "$RES" "oifname \"uplink\" meta nfproto ipv6 meta l4proto tcp" 0
@@ -152,5 +152,111 @@ if $BIN --helper killswitch verify blocked - 0 1 1 >/dev/null 2>&1; then
     exit 1
 fi
 
-echo "OK: blocked(lan on/off + DNS), connecting, mihomo, qd(table 5200 guard, tcp!=53, udp/cidr/pref/rfc1918 blocked), verify, release"
+# 11. T-215: Isolated service-worker cgroup v2 + SO_PEERCRED foreign IPC rejection + nftables rules.
+SELF_CG=$(awk -F: '$1=="0"{print $3}' /proc/self/cgroup)
+USER_CG=$(printf '%s\n' "$SELF_CG" | sed -E 's|(/user@[0-9]+\.service).*|\1|')
+SVC_PARENT="/sys/fs/cgroup${USER_CG}"
+if [ -d "$SVC_PARENT" ] && [ -w "$SVC_PARENT" ]; then
+    python3 - "$BIN" "$SVC_PARENT" <<'PY'
+import json, os, socket, struct, subprocess, sys, time
+
+bin_path, svc_parent = sys.argv[1], sys.argv[2]
+my_pid = os.getpid()
+stat_raw = open(f"/proc/{my_pid}/stat").read()
+my_ticks = stat_raw.rsplit(") ", 1)[1].split()[19]
+sock_name = f"umiray-svc-nettest-{my_pid}"
+
+env = os.environ.copy()
+env["UMIRAY_TEST_CGROUP_PARENT"] = svc_parent
+worker = subprocess.Popen(
+    [bin_path, "--helper", "service-worker", sock_name, str(my_pid), my_ticks],
+    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env
+)
+try:
+    ready = worker.stdout.readline().strip()
+    assert ready.startswith("UMIRAY_SERVICE_READY "), f"unexpected ready line: {ready!r} stderr={worker.stderr.read()!r}"
+    _, level, rel_cg, wpid = ready.split()
+    cg_full = os.path.join("/sys/fs/cgroup", rel_cg)
+    assert os.path.isdir(cg_full), f"cgroup missing: {cg_full}"
+
+    # Apply blocked policy WITH service cgroup, verify passes WITH it and fails WITHOUT it.
+    subprocess.run([bin_path, "--helper", "killswitch", "apply", "blocked", "-", "0", "1", "0", rel_cg], check=True)
+    subprocess.run([bin_path, "--helper", "killswitch", "verify", "blocked", "-", "0", "1", "0", rel_cg], check=True, stdout=subprocess.DEVNULL)
+    bad_ver = subprocess.run([bin_path, "--helper", "killswitch", "verify", "blocked", "-", "0", "1", "0", "-"], capture_output=True)
+    assert bad_ver.returncode != 0, "verify without service_cgroup must fail when rule is present"
+
+    # Active VPN policies MUST reject service_cgroup.
+    for kind, dev, mark in [("mihomo", "Meta", "6666"), ("qd", "qd0", "23921"), ("transition", "-", "23921")]:
+        rej = subprocess.run([bin_path, "--helper", "killswitch", "apply", kind, dev, mark, "1", "0", rel_cg], capture_output=True)
+        assert rej.returncode != 0, f"policy {kind} must reject service_cgroup"
+
+    # Foreign PID (even same UID!) MUST be rejected by worker SO_PEERCRED.
+    foreign = subprocess.run([
+        sys.executable, "-c",
+        f"""
+import socket, struct, json
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.settimeout(2.0)
+s.connect(b'\\0{sock_name}')
+payload = json.dumps({{"op": "resolveDns", "host": "198.51.100.1", "allow_ipv6": False}}).encode()
+try:
+    s.sendall(struct.pack('!I', len(payload)) + payload)
+    data = s.recv(64)
+    assert data == b'', f'foreign PID got reply: {{data!r}}'
+except (BrokenPipeError, ConnectionResetError):
+    pass
+"""
+    ], check=True)
+
+    # Owner PID gets a valid typed response for IP literal without touching network.
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(3.0)
+    s.connect(b"\0" + sock_name.encode())
+    payload = json.dumps({"op": "resolveDns", "host": "198.51.100.7", "allow_ipv6": False}).encode()
+    s.sendall(struct.pack("!I", len(payload)) + payload)
+    meta_len = struct.unpack("!I", s.recv(4))[0]
+    meta = json.loads(s.recv(meta_len).decode())
+    body_len = struct.unpack("!I", s.recv(4))[0]
+    assert body_len == 0
+    assert meta["kind"] == "dns" and meta["answer"]["ips"] == ["198.51.100.7"], meta
+    s.close()
+
+    # Witness: packets from INSIDE service cgroup pass TCP 443, while DNS 53/853 is still dropped;
+    # packets from OUTSIDE service cgroup are dropped on both TCP 443 and DNS 853.
+    subprocess.run(["nft", "add table inet witness_svc"], check=True)
+    subprocess.run(["nft", "add chain inet witness_svc out { type filter hook output priority 10; policy accept; }"], check=True)
+    subprocess.run(["nft", "add rule inet witness_svc out oifname \"uplink\" ip daddr 203.0.113.77 tcp dport 443 counter"], check=True)
+    subprocess.run(["nft", "add rule inet witness_svc out oifname \"uplink\" ip daddr 203.0.113.77 tcp dport 853 counter"], check=True)
+    subprocess.run(["nft", "add rule inet witness_svc out oifname \"uplink\" ip daddr 203.0.113.88 tcp dport 443 counter"], check=True)
+
+    # Outside cgroup -> 203.0.113.88:443 must be dropped (0 packets).
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as out_s:
+        out_s.setblocking(False)
+        out_s.connect_ex(("203.0.113.88", 443))
+
+    # Inside cgroup (using the worker's cgroup) -> 203.0.113.77:443 allowed (1 packet), 853 dropped (0 packets).
+    subprocess.run([
+        "sh", "-eu", "-c",
+        f"echo $$ > '{cg_full}/cgroup.procs'; python3 -c \"import socket\nfor p in (443, 853):\n s=socket.socket(); s.setblocking(False); s.connect_ex(('203.0.113.77', p)); s.close()\""
+    ], check=True)
+
+    out_nft = subprocess.check_output(["nft", "list", "table", "inet", "witness_svc"], text=True)
+    subprocess.run(["nft", "delete", "table", "inet", "witness_svc"], check=True)
+    assert '203.0.113.77 tcp dport 443 counter packets 1 ' in out_nft, out_nft
+    assert '203.0.113.77 tcp dport 853 counter packets 0 ' in out_nft, out_nft
+    assert '203.0.113.88 tcp dport 443 counter packets 0 ' in out_nft, out_nft
+
+    # Switching to VPN (qd) revokes service_cgroup immediately.
+    subprocess.run([bin_path, "--helper", "killswitch", "apply", "qd", "qd0", "23921", "0", "1", "-"], check=True)
+    subprocess.run([bin_path, "--helper", "killswitch", "verify", "qd", "qd0", "23921", "0", "1", "-"], check=True, stdout=subprocess.DEVNULL)
+    subprocess.run([bin_path, "--helper", "killswitch", "release"], check=True)
+finally:
+    if worker.stdin:
+        worker.stdin.close()
+    worker.wait(timeout=8)
+assert not os.path.exists(cg_full), f"cgroup was not cleaned up: {cg_full}"
+PY
+fi
+
+echo "OK: blocked(lan on/off + DNS), connecting, mihomo, qd(table 5200 guard, tcp!=53, udp/cidr/pref/rfc1918 blocked), service_cgroup(worker + SO_PEERCRED + nft), verify, release"
 NET

@@ -36,6 +36,7 @@ const INITIAL: api.Status = {
     reason: null,
     allowLan: true,
     allowQdNodes: true,
+    allowServiceTraffic: false,
   },
   nativeQdPaused: false,
   started: null,

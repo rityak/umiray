@@ -62,12 +62,15 @@ pub async fn system_kill_switch_set(
 pub async fn system_kill_switch_options_set(
     allow_lan: bool,
     allow_qd_nodes: bool,
+    allow_service_traffic: Option<bool>,
     app: tauri::AppHandle,
     state: State<'_, AppState>,
 ) -> Result<Status> {
+    let allow_service = allow_service_traffic
+        .unwrap_or_else(|| state.settings.get().kill_switch_allow_service_traffic);
     state
         .kill_switch
-        .set_options(&app, &state, allow_lan, allow_qd_nodes)
+        .set_options(&app, &state, allow_lan, allow_qd_nodes, allow_service)
         .await
 }
 
@@ -137,4 +140,31 @@ pub fn system_webview_ready() {
 #[tauri::command]
 pub fn system_environment() -> crate::system::webview::Environment {
     crate::system::webview::Webview::environment()
+}
+
+/// Платформенное сворачивание окна «−» (T-213):
+/// - на обычных рабочих столах вызывает штатный `minimize()`;
+/// - в тайлинговых Wayland-композиторах (`Hyprland`, `niri`, `sway`, `river`) прячет окно
+///   при наличии готового трея, иначе оставляет окно доступным.
+#[tauri::command]
+pub fn system_window_minimize(window: tauri::WebviewWindow) {
+    use crate::app::tray::Tray;
+    use crate::system::taskbar::{decide_minimize_action, MinimizeAction, Taskbar};
+    use crate::system::webview::Webview;
+
+    match decide_minimize_action(
+        Taskbar::can_minimize(),
+        Taskbar::has_tray_live(),
+        Tray::is_built(),
+    ) {
+        MinimizeAction::Minimize => {
+            let _ = window.minimize();
+            Webview::set_visible(&window, false);
+        }
+        MinimizeAction::Hide => {
+            let _ = window.hide();
+            Webview::set_visible(&window, false);
+        }
+        MinimizeAction::KeepVisible => {}
+    }
 }

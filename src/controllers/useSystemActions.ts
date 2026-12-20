@@ -154,10 +154,12 @@ export function useSystemActions({
   );
 
   const killSwitchOptions = useCallback(
-    async (allowLan: boolean, allowQdNodes: boolean) => {
+    async (allowLan: boolean, allowQdNodes: boolean, allowServiceTraffic: boolean) => {
       report(null);
       try {
-        setStatus(await api.systemKillSwitchOptionsSet(allowLan, allowQdNodes));
+        setStatus(
+          await api.systemKillSwitchOptionsSet(allowLan, allowQdNodes, allowServiceTraffic),
+        );
         setSettings(await api.settingsGet());
       } catch (e) {
         report(failure(e));

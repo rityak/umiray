@@ -56,6 +56,8 @@ export const Settings = z.object({
   killSwitchAllowLan: z.boolean().default(true),
   /// Разрешать ли TCP кроме порта 53 к подтверждённым IP нод при активном QD (D-207).
   killSwitchAllowQdNodes: z.boolean().default(true),
+  /// Разрешать ли служебные соединения umiray при включённом Kill Switch без туннеля (Linux, T-217).
+  killSwitchAllowServiceTraffic: z.boolean().default(false),
   /// Подтвердил ли пользователь постоянную блокировку Kill Switch (D-207).
   killSwitchPersistentAck: z.boolean().default(false),
   /// Подключаться сразу при запуске клиента (D-088). Что поднимать, помнить не нужно:

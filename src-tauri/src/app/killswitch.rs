@@ -26,6 +26,7 @@ use crate::system::features::{Feature, Features};
 use crate::system::killswitch::{
     Backup, Firewall, Policy, PolicyKind, ProtectionState, CORE_MARK, QD_MARK,
 };
+use crate::system::service_net::{ServiceNetwork, ServiceRoute};
 
 const GUIDE: &str = include_str!("../../../KILLSWITCH.txt");
 
@@ -43,6 +44,7 @@ pub struct ProtectionStatus {
     pub reason: Option<String>,
     pub allow_lan: bool,
     pub allow_qd_nodes: bool,
+    pub allow_service_traffic: bool,
 }
 
 impl Default for ProtectionStatus {
@@ -58,6 +60,7 @@ impl Default for ProtectionStatus {
             reason: None,
             allow_lan: true,
             allow_qd_nodes: true,
+            allow_service_traffic: false,
         }
     }
 }
@@ -108,6 +111,7 @@ impl KillSwitch {
         status.enabled = settings.kill_switch;
         status.allow_lan = settings.kill_switch_allow_lan;
         status.allow_qd_nodes = settings.kill_switch_allow_qd_nodes;
+        status.allow_service_traffic = settings.kill_switch_allow_service_traffic;
         status.needs_persistent_ack = settings.kill_switch && !settings.kill_switch_persistent_ack;
         if !Features::has(Feature::KillSwitch) {
             status.state = ProtectionState::Unsupported;
@@ -161,13 +165,20 @@ impl KillSwitch {
     pub fn prepare_connect(&self, state: &AppState, engine: EngineId) -> Result<()> {
         let settings = state.settings.get();
         if !settings.kill_switch || !settings.kill_switch_persistent_ack {
+            ServiceNetwork::set_policy(ProtectionState::Disabled, false, false);
             return Ok(());
         }
         Self::check_compatibility(state, engine)?;
+        let service_cgroup = prepare_service_cgroup(
+            ProtectionState::Connecting,
+            settings.kill_switch_allow_service_traffic,
+            false,
+        );
         let policy = Policy {
             kind: state.engine(engine).kill_switch_connect_policy_kind(),
             allow_lan: settings.kill_switch_allow_lan,
             allow_qd_nodes: settings.kill_switch_allow_qd_nodes,
+            service_cgroup,
         };
         let generation =
             self.begin_transition(ProtectionState::Connecting, Some(engine), &settings);
@@ -179,7 +190,7 @@ impl KillSwitch {
             generation,
         ) {
             // При неудаче не позволяем ядру стартовать; стараемся оставить систему в Blocked.
-            let _ = self.enter_blocked_inner(state, Some(why.to_string()));
+            let _ = self.enter_blocked_inner(state, Some(why.to_string()), true);
             return Err(why);
         }
         Ok(())
@@ -195,17 +206,25 @@ impl KillSwitch {
     ) -> Result<()> {
         let settings = state.settings.get();
         if !settings.kill_switch || !settings.kill_switch_persistent_ack {
+            ServiceNetwork::set_policy(ProtectionState::Disabled, false, false);
             return Ok(());
         }
         let Some(kind) = engine.kill_switch_policy_kind() else {
             let reason = "Выбранный режим перехвата несовместим с постоянным Kill Switch";
-            let _ = self.enter_blocked_inner(state, Some(reason.into()));
+            let _ = self.enter_blocked_inner(state, Some(reason.into()), true);
             return Err(AppError::invalid(reason));
         };
+        // Переход в `Protected` закрывает прямой служебный воркер и переводит загрузки на VPN.
+        ServiceNetwork::set_policy(
+            ProtectionState::Protected,
+            settings.kill_switch_allow_service_traffic,
+            false,
+        );
         let policy = Policy {
             kind,
             allow_lan: settings.kill_switch_allow_lan,
             allow_qd_nodes: settings.kill_switch_allow_qd_nodes,
+            service_cgroup: None,
         };
         let generation =
             self.begin_transition(ProtectionState::Applying, Some(engine_id), &settings);
@@ -216,7 +235,7 @@ impl KillSwitch {
             Some(engine_id),
             generation,
         ) {
-            let _ = self.enter_blocked_inner(state, Some(why.to_string()));
+            let _ = self.enter_blocked_inner(state, Some(why.to_string()), true);
             return Err(why);
         }
         Ok(())
@@ -229,6 +248,11 @@ impl KillSwitch {
             return Ok(());
         }
         Self::check_compatibility(state, target)?;
+        ServiceNetwork::set_policy(
+            ProtectionState::Switching,
+            settings.kill_switch_allow_service_traffic,
+            false,
+        );
         let (core, mark) = match target {
             EngineId::Mihomo => (state.mihomo.binary().display().to_string(), CORE_MARK),
             EngineId::Qd => (state.qd.binary().display().to_string(), QD_MARK),
@@ -237,6 +261,7 @@ impl KillSwitch {
             kind: PolicyKind::Transition { core, mark },
             allow_lan: settings.kill_switch_allow_lan,
             allow_qd_nodes: settings.kill_switch_allow_qd_nodes,
+            service_cgroup: None,
         };
         let generation = self.begin_transition(ProtectionState::Switching, Some(target), &settings);
         self.apply_and_verify(
@@ -248,20 +273,48 @@ impl KillSwitch {
         )
     }
 
-    /// Переход в базовую блокировку `Blocked` (отключение VPN, авария, выход с защитой).
+    /// Переход в базовую блокировку `Blocked` (отключение VPN, авария).
     pub fn enter_blocked(&self, state: &AppState) -> Result<()> {
+        let settings = state.settings.get();
+        if !settings.kill_switch || !settings.kill_switch_persistent_ack {
+            ServiceNetwork::set_policy(ProtectionState::Disabled, false, false);
+            return Ok(());
+        }
+        self.enter_blocked_inner(state, None, true)
+    }
+
+    /// Переход в строгую базовую блокировку `Blocked` при выходе из приложения:
+    /// временное исключение служебного воркера снимается полностью (T-215, T-218).
+    pub fn enter_blocked_for_exit(&self, state: &AppState) -> Result<()> {
+        ServiceNetwork::shutdown();
         let settings = state.settings.get();
         if !settings.kill_switch || !settings.kill_switch_persistent_ack {
             return Ok(());
         }
-        self.enter_blocked_inner(state, None)
+        self.enter_blocked_inner(state, None, false)
     }
 
-    fn enter_blocked_inner(&self, state: &AppState, reason: Option<String>) -> Result<()> {
+    fn enter_blocked_inner(
+        &self,
+        state: &AppState,
+        reason: Option<String>,
+        allow_service: bool,
+    ) -> Result<()> {
         let settings = state.settings.get();
-        let policy = Policy::blocked(
+        let service_cgroup = if allow_service {
+            prepare_service_cgroup(
+                ProtectionState::Blocked,
+                settings.kill_switch_allow_service_traffic,
+                false,
+            )
+        } else {
+            ServiceNetwork::set_policy(ProtectionState::Blocked, false, false);
+            None
+        };
+        let policy = Policy::blocked_with_service(
             settings.kill_switch_allow_lan,
             settings.kill_switch_allow_qd_nodes,
+            service_cgroup,
         );
         if reason.is_none() {
             let inner = self.inner.lock().unwrap();
@@ -287,14 +340,22 @@ impl KillSwitch {
 
     /// Потеря туннеля или восстановление ядра: немедленно отзываем временные разрешения
     /// активной сессии (включая IP нод QD) и ставим базовую блокировку `Recovering`.
+    /// Служебный прямой доступ разрешается только после подтверждения потери туннеля (T-215).
     pub fn enter_recovering(&self, state: &AppState, engine: EngineId, reason: &str) {
         let settings = state.settings.get();
         if !settings.kill_switch || !settings.kill_switch_persistent_ack {
             return;
         }
-        let policy = Policy::blocked(
+        let tunnel_lost = !state.engine(engine).state().on;
+        let service_cgroup = prepare_service_cgroup(
+            ProtectionState::Recovering,
+            settings.kill_switch_allow_service_traffic,
+            tunnel_lost,
+        );
+        let policy = Policy::blocked_with_service(
             settings.kill_switch_allow_lan,
             settings.kill_switch_allow_qd_nodes,
+            service_cgroup,
         );
         let generation =
             self.begin_transition(ProtectionState::Recovering, Some(engine), &settings);
@@ -342,6 +403,7 @@ impl KillSwitch {
         }
         if !settings.kill_switch {
             let res = self.release_stale(state);
+            ServiceNetwork::set_policy(ProtectionState::Disabled, false, false);
             self.set_state(
                 ProtectionState::Disabled,
                 None,
@@ -355,6 +417,7 @@ impl KillSwitch {
             return res;
         }
         if !settings.kill_switch_persistent_ack {
+            ServiceNetwork::set_policy(ProtectionState::Degraded, false, false);
             // Миграция с прежней версии: не включаем постоянную блокировку после выхода/перезагрузки
             // молча и не снимаем уже стоящие правила без явного выбора пользователя.
             let (verified, reboot_persistent, reason) =
@@ -390,15 +453,16 @@ impl KillSwitch {
             return Ok(());
         }
 
-        let blocked = Policy::blocked(
-            settings.kill_switch_allow_lan,
-            settings.kill_switch_allow_qd_nodes,
-        );
-        // Если проверка без запроса пароля подтверждает точную базовую политику — лишний
-        // вызов apply и окно polkit не нужны.
-        if Firewall::can_verify_without_prompt() {
+        // Если служебные соединения запрещены, и загрузочная политика уже точно совпадает
+        // с базовой `Blocked` — лишний вызов apply не нужен.
+        if !settings.kill_switch_allow_service_traffic && Firewall::can_verify_without_prompt() {
+            let blocked = Policy::blocked(
+                settings.kill_switch_allow_lan,
+                settings.kill_switch_allow_qd_nodes,
+            );
             if let Ok(outcome) = Firewall::verify(&blocked) {
                 if outcome.verified {
+                    ServiceNetwork::set_policy(ProtectionState::Blocked, false, false);
                     let generation = self.next_generation();
                     {
                         let mut inner = self.inner.lock().unwrap();
@@ -414,6 +478,7 @@ impl KillSwitch {
                             reason: None,
                             allow_lan: settings.kill_switch_allow_lan,
                             allow_qd_nodes: settings.kill_switch_allow_qd_nodes,
+                            allow_service_traffic: false,
                         };
                     }
                     state.notices.set(FIREWALL, None);
@@ -423,7 +488,7 @@ impl KillSwitch {
                 }
             }
         }
-        let res = self.enter_blocked_inner(state, None);
+        let res = self.enter_blocked_inner(state, None, true);
         state.connection.shown(app, state);
         res
     }
@@ -455,7 +520,7 @@ impl KillSwitch {
 
     fn verify_locked(&self, state: &AppState, try_repair: bool) -> Result<()> {
         let settings = state.settings.get();
-        let (expected, target_state, engine, generation) = {
+        let (mut expected, target_state, engine, generation) = {
             let inner = self.inner.lock().unwrap();
             let policy = inner.expected.clone().unwrap_or_else(|| {
                 Policy::blocked(
@@ -477,6 +542,21 @@ impl KillSwitch {
                 inner.status.generation,
             )
         };
+
+        // Если изолированный служебный воркер завершился/упал, снимаем его cgroup из ожидаемой
+        // и фактической политики ОС, не оставляя устаревшего исключения (T-215).
+        if expected.service_cgroup.is_some()
+            && ServiceNetwork::active_direct_cgroup() != expected.service_cgroup
+        {
+            expected.service_cgroup = None;
+            if try_repair
+                && self
+                    .apply_and_verify(state, &expected, target_state, engine, generation)
+                    .is_ok()
+            {
+                return Ok(());
+            }
+        }
 
         let outcome = Firewall::verify(&expected)?;
         if outcome.verified {
@@ -535,9 +615,11 @@ impl KillSwitch {
     /// Явное выключение Kill Switch и полное снятие собственной блокировки.
     /// Возвращает ошибку, если ОС не подтвердила снятие.
     pub fn release_and_disable(&self, state: &AppState) -> Result<()> {
+        ServiceNetwork::shutdown();
         let backup = state.settings.get().kill_switch_backup.unwrap_or_default();
         if let Err(why) = Firewall::release(&backup) {
             let settings = state.settings.get();
+            ServiceNetwork::set_policy(ProtectionState::Degraded, false, false);
             self.set_state(
                 ProtectionState::Degraded,
                 None,
@@ -554,6 +636,7 @@ impl KillSwitch {
             );
             return Err(why);
         }
+        ServiceNetwork::set_policy(ProtectionState::Disabled, false, false);
         state.settings.update(|settings| {
             settings.kill_switch = false;
             settings.kill_switch_backup = None;
@@ -605,10 +688,25 @@ impl KillSwitch {
         };
 
         let settings = state.settings.get();
+        let service_cgroup = if target_state == ProtectionState::Blocked {
+            prepare_service_cgroup(
+                ProtectionState::Blocked,
+                settings.kill_switch_allow_service_traffic,
+                false,
+            )
+        } else {
+            ServiceNetwork::set_policy(
+                target_state,
+                settings.kill_switch_allow_service_traffic,
+                false,
+            );
+            None
+        };
         let policy = Policy {
             kind,
             allow_lan: settings.kill_switch_allow_lan,
             allow_qd_nodes: settings.kill_switch_allow_qd_nodes,
+            service_cgroup,
         };
         let generation = self.begin_transition(ProtectionState::Applying, active_engine, &settings);
 
@@ -647,22 +745,26 @@ impl KillSwitch {
         Ok(state.connection.shown(app, state))
     }
 
-    /// Обновить опции разрешений (`LAN` и `QD node access`) и немедленно переприменить политику.
+    /// Обновить опции разрешений (`LAN`, `QD node access` и служебные соединения umiray)
+    /// и немедленно переприменить политику с откатом при ошибке ОС (T-217).
     pub async fn set_options(
         &self,
         app: &AppHandle,
         state: &AppState,
         allow_lan: bool,
         allow_qd_nodes: bool,
+        allow_service_traffic: bool,
     ) -> Result<Status> {
         let _transition = state.connection.lock().await;
         let prev = state.settings.get();
         state.settings.update(|s| {
             s.kill_switch_allow_lan = allow_lan;
             s.kill_switch_allow_qd_nodes = allow_qd_nodes;
+            s.kill_switch_allow_service_traffic = allow_service_traffic;
         })?;
 
         if !prev.kill_switch || !prev.kill_switch_persistent_ack {
+            ServiceNetwork::set_policy(ProtectionState::Disabled, allow_service_traffic, false);
             return Ok(state.connection.shown(app, state));
         }
 
@@ -673,10 +775,17 @@ impl KillSwitch {
             },
             None => (PolicyKind::Blocked, ProtectionState::Blocked, None),
         };
+        let service_cgroup = if target_state == ProtectionState::Blocked {
+            prepare_service_cgroup(ProtectionState::Blocked, allow_service_traffic, false)
+        } else {
+            ServiceNetwork::set_policy(target_state, allow_service_traffic, false);
+            None
+        };
         let policy = Policy {
             kind,
             allow_lan,
             allow_qd_nodes,
+            service_cgroup,
         };
         let settings = state.settings.get();
         let generation = self.begin_transition(ProtectionState::Applying, engine_id, &settings);
@@ -686,7 +795,9 @@ impl KillSwitch {
             let _ = state.settings.update(|s| {
                 s.kill_switch_allow_lan = prev.kill_switch_allow_lan;
                 s.kill_switch_allow_qd_nodes = prev.kill_switch_allow_qd_nodes;
+                s.kill_switch_allow_service_traffic = prev.kill_switch_allow_service_traffic;
             });
+            ServiceNetwork::set_policy(target_state, prev.kill_switch_allow_service_traffic, false);
             return Err(why);
         }
         Ok(state.connection.shown(app, state))
@@ -712,6 +823,7 @@ impl KillSwitch {
         inner.status.engine = engine;
         inner.status.allow_lan = settings.kill_switch_allow_lan;
         inner.status.allow_qd_nodes = settings.kill_switch_allow_qd_nodes;
+        inner.status.allow_service_traffic = settings.kill_switch_allow_service_traffic;
         inner.status.reason = None;
         generation
     }
@@ -737,6 +849,7 @@ impl KillSwitch {
         inner.status.reason = reason;
         inner.status.allow_lan = settings.kill_switch_allow_lan;
         inner.status.allow_qd_nodes = settings.kill_switch_allow_qd_nodes;
+        inner.status.allow_service_traffic = settings.kill_switch_allow_service_traffic;
     }
 
     fn apply_and_verify(
@@ -792,6 +905,7 @@ impl KillSwitch {
     }
 
     fn mark_degraded(&self, state: &AppState, generation: u64, detail: &str) {
+        ServiceNetwork::set_policy(ProtectionState::Degraded, false, false);
         let mut inner = self.inner.lock().unwrap();
         if inner.status.generation == generation {
             inner.status.state = ProtectionState::Degraded;
@@ -806,6 +920,30 @@ impl KillSwitch {
             ))),
         );
     }
+}
+
+/// Подготовить маршрут `ServiceNetwork` и (на Linux в `DirectIsolated`) получить cgroup v2
+/// изолированного воркера. При любой ошибке воркера возвращаем `None` (fail-closed).
+fn prepare_service_cgroup(
+    state_kind: ProtectionState,
+    allow_service_traffic: bool,
+    tunnel_lost_confirmed: bool,
+) -> Option<String> {
+    let route =
+        ServiceNetwork::set_policy(state_kind, allow_service_traffic, tunnel_lost_confirmed);
+    if route != ServiceRoute::DirectIsolated {
+        return None;
+    }
+    #[cfg(target_os = "linux")]
+    match ServiceNetwork::ensure_direct_cgroup() {
+        Ok(cg) => cg,
+        Err(why) => {
+            eprintln!("service-net · изолированный воркер недоступен (fail-closed): {why}");
+            None
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    None
 }
 
 /// Записать снимок исходного состояния брандмауэра (не является признаком активной защиты).

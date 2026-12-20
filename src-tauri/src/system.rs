@@ -36,11 +36,12 @@ pub mod lang;
 pub mod launch;
 pub mod machine;
 pub mod net;
-pub mod niri;
 pub mod pick;
+pub mod placement;
 pub mod process;
 #[cfg(windows)]
 pub mod registry;
+pub mod service_net;
 pub mod session;
 #[cfg_attr(target_os = "linux", path = "system/linux/sysproxy.rs")]
 #[cfg_attr(target_os = "macos", path = "system/macos/sysproxy.rs")]

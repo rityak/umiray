@@ -49,6 +49,7 @@ let status: api.Status = {
     reason: null,
     allowLan: true,
     allowQdNodes: true,
+    allowServiceTraffic: false,
   },
   nativeQdPaused: false,
   started: null,
@@ -66,6 +67,7 @@ let settings: api.Settings = {
   killSwitch: false,
   killSwitchAllowLan: true,
   killSwitchAllowQdNodes: true,
+  killSwitchAllowServiceTraffic: false,
   killSwitchPersistentAck: false,
   autoConnect: false,
   launch: "smart",
@@ -521,6 +523,7 @@ const status_ = (): api.Status => {
           : null,
       allowLan: settings.killSwitchAllowLan,
       allowQdNodes: settings.killSwitchAllowQdNodes,
+      allowServiceTraffic: settings.killSwitchAllowServiceTraffic,
     },
     externalQd,
   };
@@ -1116,7 +1119,16 @@ const HANDLERS: Record<string, (args: Args) => unknown> = {
   system_language: () => (navigator.language.startsWith("ru") ? "ru" : "en"),
   system_features: () =>
     linux
-      ? ["qd", "mirayCore", "alwaysAdmin", "systemProxy", "killSwitch", "qdKillSwitch", "autostart"]
+      ? [
+          "qd",
+          "mirayCore",
+          "alwaysAdmin",
+          "systemProxy",
+          "killSwitch",
+          "qdKillSwitch",
+          "killSwitchServiceTraffic",
+          "autostart",
+        ]
       : [
           "qd",
           "mirayCore",
@@ -1154,12 +1166,16 @@ const HANDLERS: Record<string, (args: Args) => unknown> = {
     };
     return status_();
   },
-  system_kill_switch_options_set: ({ allowLan, allowQdNodes }) => {
+  system_kill_switch_options_set: ({ allowLan, allowQdNodes, allowServiceTraffic }) => {
     ksGeneration += 1;
     settings = {
       ...settings,
       killSwitchAllowLan: Boolean(allowLan),
       killSwitchAllowQdNodes: Boolean(allowQdNodes),
+      killSwitchAllowServiceTraffic:
+        allowServiceTraffic === undefined
+          ? settings.killSwitchAllowServiceTraffic
+          : Boolean(allowServiceTraffic),
     };
     return status_();
   },
@@ -1209,11 +1225,18 @@ const HANDLERS: Record<string, (args: Args) => unknown> = {
     return null;
   },
   system_webview_ready: () => null,
-  system_environment: () => ({
-    os: linux ? "linux" : "windows",
-    niri: linux && new URLSearchParams(location.search).has("niri"),
-    gpuFallback: false,
-  }),
+  system_window_minimize: () => null,
+  system_environment: () => {
+    const params = new URLSearchParams(location.search);
+    const niri = linux && params.has("niri");
+    const hyprland = linux && params.has("hyprland");
+    return {
+      os: linux ? "linux" : "windows",
+      niri,
+      windowPlacement: niri || hyprland,
+      gpuFallback: false,
+    };
+  },
   qd_call: ({ method, path, body }) =>
     qdCall(String(method), String(path), (body as Record<string, unknown>) ?? null),
   qd_rules_export: () => "C:\\Users\\demo\\rules.qdr",

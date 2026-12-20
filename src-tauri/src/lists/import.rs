@@ -5,11 +5,11 @@
 
 use crate::collections::Collections;
 use crate::error::{AppError, Result};
-use crate::http::Http;
 use crate::lists::parse::ListParser;
 use crate::lists::store::{ListStore, RuleList};
 use crate::slug::Slug;
 use crate::stamp::Stamp;
+use crate::system::service_net::ServiceNetwork;
 
 /// Предел одного адреса. Самый большой список каталога — antizapret, 56 МБ JSON (S-028).
 const LIMIT: usize = 128 * 1024 * 1024;
@@ -106,11 +106,10 @@ impl ListImporter {
     }
 
     async fn fetch(mut list: RuleList) -> Result<RuleList> {
-        let client = Http::client()?;
         let mut parser = ListParser::default();
         let mut published = None;
         for url in &list.urls {
-            let download = Http::download(&client, url, LIMIT).await?;
+            let download = ServiceNetwork::download(url, LIMIT).await?;
             parser
                 .feed(&String::from_utf8_lossy(&download.body))
                 .map_err(|why| AppError::invalid(format!("{why}: {url}")))?;
