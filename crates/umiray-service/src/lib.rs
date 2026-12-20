@@ -26,6 +26,10 @@ use umiray_core::domain::{
 };
 use umiray_core::parser::{parse_untrusted_payload, reconcile_source_nodes};
 use umiray_core::redaction::RedactedProtocolConfig;
+use umiray_core::settings::{
+    compute_effective_overrides, validate_advanced_settings, validate_qd_settings,
+    validate_vpn_settings, AdvancedEngineSettings, QdSettings, SettingsBundle, VpnSettings,
+};
 use umiray_core::storage::ProfileStore;
 use umiray_core::verify::MIN_STALL_CHECK_BYTES;
 use umiray_helper::ipc::HelperClient;
@@ -385,6 +389,26 @@ impl ServiceRuntime {
             ServiceOp::QueryDiagnostics { query } => ServiceResponseEnvelope::DiagnosticsPage {
                 page: self.journal.query(&query),
             },
+            ServiceOp::GetSettings => self.handle_get_settings(),
+            ServiceOp::UpdateVpnSettings {
+                expected_revision,
+                settings,
+                verify_tunnel,
+            } => self.handle_update_vpn_settings(req.actor, expected_revision, settings, verify_tunnel),
+            ServiceOp::UpdateQdSettings {
+                expected_revision,
+                settings,
+            } => self.handle_update_qd_settings(req.actor, expected_revision, settings),
+            ServiceOp::UpdateAdvancedSettings {
+                expected_revision,
+                settings,
+                verify_tunnel,
+            } => self.handle_update_advanced_settings(
+                req.actor,
+                expected_revision,
+                settings,
+                verify_tunnel,
+            ),
             ServiceOp::CheckHelper => self.handle_check_helper(),
             ServiceOp::ExportRedacted => match self.store.export_redacted() {
                 Ok(export) => ServiceResponseEnvelope::RedactedExport { export },
@@ -749,6 +773,230 @@ impl ServiceRuntime {
             actor,
             kind: kind.to_string(),
         });
+    }
+
+    fn handle_get_settings(&self) -> ServiceResponseEnvelope {
+        let Some(conn) = self.doc.active_connection() else {
+            return ServiceResponseEnvelope::Error {
+                code: "missing_connection".to_string(),
+                message: "Отсутствует активный профиль подключения".to_string(),
+                current_revision: Some(self.doc.revision),
+            };
+        };
+        let effective_overrides = compute_effective_overrides(
+            conn.engine,
+            &conn.vpn_settings,
+            &conn.advanced,
+            &self.doc.protection,
+        );
+        ServiceResponseEnvelope::Settings {
+            revision: self.doc.revision,
+            bundle: SettingsBundle {
+                active_engine: conn.engine,
+                vpn: conn.vpn_settings.clone(),
+                qd: self.doc.qd_settings.clone(),
+                advanced: conn.advanced.clone(),
+                effective_overrides,
+            },
+        }
+    }
+
+    fn handle_update_vpn_settings(
+        &mut self,
+        actor: ClientActor,
+        expected_revision: Revision,
+        settings: VpnSettings,
+        verify_tunnel: bool,
+    ) -> ServiceResponseEnvelope {
+        if self.doc.revision != expected_revision {
+            return ServiceResponseEnvelope::Error {
+                code: "revision_conflict".to_string(),
+                message: format!(
+                    "Конфликт ревизий: ожидалась {}, актуальная {}",
+                    expected_revision.0, self.doc.revision.0
+                ),
+                current_revision: Some(self.doc.revision),
+            };
+        }
+        if let Err(e) = validate_vpn_settings(&settings) {
+            return ServiceResponseEnvelope::Error {
+                code: "invalid_settings".to_string(),
+                message: e.to_string(),
+                current_revision: Some(self.doc.revision),
+            };
+        }
+        if matches!(actor, ClientActor::Mcp) {
+            if let Some(current) = self.doc.active_connection().map(|c| &c.vpn_settings) {
+                if settings.allow_lan != current.allow_lan
+                    || settings.mixed_port != current.mixed_port
+                {
+                    return ServiceResponseEnvelope::Error {
+                        code: "mcp_setting_forbidden".to_string(),
+                        message: "Агенту MCP запрещено изменять allow_lan и mixed_port".to_string(),
+                        current_revision: Some(self.doc.revision),
+                    };
+                }
+            }
+        }
+
+        let mut candidate = self.doc.clone();
+        if let Some(conn) = candidate.active_connection_mut() {
+            conn.vpn_settings = settings;
+        }
+        self.apply_settings_candidate(
+            actor,
+            expected_revision,
+            candidate,
+            "update_vpn_settings",
+            verify_tunnel,
+        )
+    }
+
+    fn handle_update_qd_settings(
+        &mut self,
+        actor: ClientActor,
+        expected_revision: Revision,
+        settings: QdSettings,
+    ) -> ServiceResponseEnvelope {
+        if matches!(actor, ClientActor::Mcp) {
+            return ServiceResponseEnvelope::Error {
+                code: "mcp_setting_forbidden".to_string(),
+                message: "Агенту MCP запрещено изменять настройки автономного QD".to_string(),
+                current_revision: Some(self.doc.revision),
+            };
+        }
+        if let Err(e) = validate_qd_settings(&settings) {
+            return ServiceResponseEnvelope::Error {
+                code: "invalid_settings".to_string(),
+                message: e.to_string(),
+                current_revision: Some(self.doc.revision),
+            };
+        }
+        let mut candidate = self.doc.clone();
+        candidate.qd_settings = settings;
+        self.commit_mutation(actor, expected_revision, candidate, "update_qd_settings")
+    }
+
+    fn handle_update_advanced_settings(
+        &mut self,
+        actor: ClientActor,
+        expected_revision: Revision,
+        settings: AdvancedEngineSettings,
+        verify_tunnel: bool,
+    ) -> ServiceResponseEnvelope {
+        if self.doc.revision != expected_revision {
+            return ServiceResponseEnvelope::Error {
+                code: "revision_conflict".to_string(),
+                message: format!(
+                    "Конфликт ревизий: ожидалась {}, актуальная {}",
+                    expected_revision.0, self.doc.revision.0
+                ),
+                current_revision: Some(self.doc.revision),
+            };
+        }
+        if let Err(e) = validate_advanced_settings(&settings) {
+            return ServiceResponseEnvelope::Error {
+                code: "invalid_settings".to_string(),
+                message: e.to_string(),
+                current_revision: Some(self.doc.revision),
+            };
+        }
+        if matches!(actor, ClientActor::Mcp) {
+            if let Some(current) = self.doc.active_connection().map(|c| &c.advanced) {
+                if settings.mihomo.raw_overrides != current.mihomo.raw_overrides
+                    || settings.singbox.raw_overrides != current.singbox.raw_overrides
+                {
+                    return ServiceResponseEnvelope::Error {
+                        code: "mcp_setting_forbidden".to_string(),
+                        message: "Агенту MCP запрещено изменять raw_overrides".to_string(),
+                        current_revision: Some(self.doc.revision),
+                    };
+                }
+            }
+        }
+
+        let mut candidate = self.doc.clone();
+        if let Some(conn) = candidate.active_connection_mut() {
+            conn.advanced = settings;
+        }
+        self.apply_settings_candidate(
+            actor,
+            expected_revision,
+            candidate,
+            "update_advanced_settings",
+            verify_tunnel,
+        )
+    }
+
+    fn apply_settings_candidate(
+        &mut self,
+        actor: ClientActor,
+        expected_revision: Revision,
+        mut candidate: ProfileDocument,
+        kind: &str,
+        verify_tunnel: bool,
+    ) -> ServiceResponseEnvelope {
+        if !verify_tunnel {
+            return self.commit_mutation(actor, expected_revision, candidate, kind);
+        }
+
+        let compiled = match compile_profile(&candidate, &CompileOptions::default()) {
+            Ok(c) => c,
+            Err(e) => {
+                return ServiceResponseEnvelope::Error {
+                    code: "compile_error".to_string(),
+                    message: e.to_string(),
+                    current_revision: Some(self.doc.revision),
+                };
+            }
+        };
+
+        let probe = (self.tunnel_verifier)(&compiled);
+        if !probe.passes_stall_check() {
+            self.record_diag(
+                LogLevel::Warn,
+                actor.as_str(),
+                Some("settings_change_rollback"),
+                None,
+                format!(
+                    "Изменение настроек ({kind}) откачено к ревизии {}: получено {} Б (< {} Б): {}",
+                    self.doc.revision.0, probe.transferred_bytes, MIN_STALL_CHECK_BYTES, probe.detail
+                ),
+            );
+            return ServiceResponseEnvelope::ChangeRolledBack {
+                restored_revision: self.doc.revision,
+                reason: format!(
+                    "Проверка настроек не прошла порог >= {} Б (получено {} Б): выполнен автооткат",
+                    MIN_STALL_CHECK_BYTES, probe.transferred_bytes
+                ),
+                probe,
+                idempotent_replay: false,
+            };
+        }
+
+        let _ = self.supervisor.stage_and_activate(&compiled);
+        match self
+            .store
+            .save_profile(expected_revision, candidate.clone(), actor.as_str(), kind)
+        {
+            Ok(new_rev) => {
+                candidate.revision = new_rev;
+                self.doc = candidate;
+                self.push_event(actor, kind);
+                ServiceResponseEnvelope::VerifiedChangeApplied {
+                    revision: new_rev,
+                    snapshot: self.snapshot(),
+                    probe,
+                    warnings: compiled.plan.warnings,
+                    idempotent_replay: false,
+                }
+            }
+            Err(e) => ServiceResponseEnvelope::Error {
+                code: "storage_error".to_string(),
+                message: e.to_string(),
+                current_revision: Some(self.doc.revision),
+            },
+        }
     }
 
     fn handle_preview_config(&self, engine: Option<EngineKind>) -> ServiceResponseEnvelope {
@@ -1484,5 +1732,150 @@ mod tests {
             }
             other => panic!("unexpected preview: {other:?}"),
         }
+    }
+
+    #[test]
+    fn settings_ipc_enforces_mcp_boundaries_and_preserves_other_engine_advanced_settings() {
+        use umiray_core::settings::{DnsMode, MihomoTunStack, SingBoxTlsFragmentMode};
+
+        let store = ProfileStore::open_in_memory(StorageCipher::Plaintext).expect("store");
+        let mut rt = ServiceRuntime::new(store, "uid:1000").expect("rt");
+
+        // Включаем MCP через GUI
+        let _ = rt.handle_request(ServiceRequestEnvelope {
+            client_ipc_version: SERVICE_IPC_VERSION,
+            actor: ClientActor::Gui,
+            request_id: None,
+            op: ServiceOp::SetMcpEnabled {
+                expected_revision: Revision(1),
+                enabled: true,
+            },
+        });
+
+        // 1. GUI сохраняет расширенные настройки обоих ядер (Mihomo и sing-box)
+        let mut adv = AdvancedEngineSettings::default();
+        adv.dns_mode = DnsMode::RealIp;
+        adv.mihomo.stack = MihomoTunStack::Mips;
+        adv.mihomo.prefer_h3 = true;
+        adv.singbox.tls_fragment_mode = SingBoxTlsFragmentMode::ClientHello;
+        let r = rt.handle_request(ServiceRequestEnvelope {
+            client_ipc_version: SERVICE_IPC_VERSION,
+            actor: ClientActor::Gui,
+            request_id: None,
+            op: ServiceOp::UpdateAdvancedSettings {
+                expected_revision: Revision(2),
+                settings: adv.clone(),
+                verify_tunnel: false,
+            },
+        });
+        assert!(matches!(
+            r,
+            ServiceResponseEnvelope::MutationApplied {
+                revision: Revision(3),
+                ..
+            }
+        ));
+
+        // 2. Переключение на sing-box сохраняет настройки Mihomo нетронутыми
+        let _ = rt.handle_request(ServiceRequestEnvelope {
+            client_ipc_version: SERVICE_IPC_VERSION,
+            actor: ClientActor::Gui,
+            request_id: None,
+            op: ServiceOp::SwitchEngine {
+                expected_revision: Revision(3),
+                engine: EngineKind::SingBox,
+            },
+        });
+        match rt.handle_request(ServiceRequestEnvelope {
+            client_ipc_version: SERVICE_IPC_VERSION,
+            actor: ClientActor::Gui,
+            request_id: None,
+            op: ServiceOp::GetSettings,
+        }) {
+            ServiceResponseEnvelope::Settings { bundle, .. } => {
+                assert_eq!(bundle.active_engine, EngineKind::SingBox);
+                assert_eq!(bundle.advanced.mihomo.stack, MihomoTunStack::Mips);
+                assert!(bundle.advanced.mihomo.prefer_h3);
+                assert_eq!(
+                    bundle.advanced.singbox.tls_fragment_mode,
+                    SingBoxTlsFragmentMode::ClientHello
+                );
+            }
+            other => panic!("unexpected settings: {other:?}"),
+        }
+
+        // 3. MCP получает отказ на allow_lan / mixed_port / raw_overrides / QdSettings
+        let mut forbidden_vpn = VpnSettings::default();
+        forbidden_vpn.allow_lan = true;
+        let denied_lan = rt.handle_request(ServiceRequestEnvelope {
+            client_ipc_version: SERVICE_IPC_VERSION,
+            actor: ClientActor::Mcp,
+            request_id: None,
+            op: ServiceOp::UpdateVpnSettings {
+                expected_revision: Revision(4),
+                settings: forbidden_vpn,
+                verify_tunnel: true,
+            },
+        });
+        assert!(matches!(
+            denied_lan,
+            ServiceResponseEnvelope::Error { ref code, .. } if code == "mcp_setting_forbidden"
+        ));
+
+        let denied_qd = rt.handle_request(ServiceRequestEnvelope {
+            client_ipc_version: SERVICE_IPC_VERSION,
+            actor: ClientActor::Mcp,
+            request_id: None,
+            op: ServiceOp::UpdateQdSettings {
+                expected_revision: Revision(4),
+                settings: QdSettings::default(),
+            },
+        });
+        assert!(matches!(
+            denied_qd,
+            ServiceResponseEnvelope::Error { ref code, .. } if code == "mcp_setting_forbidden"
+        ));
+
+        let mut forbidden_adv = adv.clone();
+        forbidden_adv
+            .singbox
+            .raw_overrides
+            .insert("ipv6".to_string(), serde_json::json!(true));
+        let denied_raw = rt.handle_request(ServiceRequestEnvelope {
+            client_ipc_version: SERVICE_IPC_VERSION,
+            actor: ClientActor::Mcp,
+            request_id: None,
+            op: ServiceOp::UpdateAdvancedSettings {
+                expected_revision: Revision(4),
+                settings: forbidden_adv,
+                verify_tunnel: true,
+            },
+        });
+        assert!(matches!(
+            denied_raw,
+            ServiceResponseEnvelope::Error { ref code, .. } if code == "mcp_setting_forbidden"
+        ));
+
+        // 4. MCP успешно меняет безопасный ipv6 + tun_mtu с проверкой >=32 КиБ
+        let mut allowed_vpn = VpnSettings::default();
+        allowed_vpn.ipv6 = true;
+        allowed_vpn.tun_mtu = Some(1380);
+        let ok_mcp = rt.handle_request(ServiceRequestEnvelope {
+            client_ipc_version: SERVICE_IPC_VERSION,
+            actor: ClientActor::Mcp,
+            request_id: None,
+            op: ServiceOp::UpdateVpnSettings {
+                expected_revision: Revision(4),
+                settings: allowed_vpn,
+                verify_tunnel: true,
+            },
+        });
+        assert!(matches!(
+            ok_mcp,
+            ServiceResponseEnvelope::VerifiedChangeApplied {
+                revision: Revision(5),
+                ..
+            }
+        ));
     }
 }

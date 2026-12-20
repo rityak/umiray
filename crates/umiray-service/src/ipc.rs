@@ -18,6 +18,7 @@ use umiray_core::crypto::RedactedProfileExport;
 use umiray_core::diagnostics::{JournalPage, JournalQuery, TunnelProbeResult};
 use umiray_core::domain::{EngineKind, NodeOverride, ProtectionPolicy, Revision};
 use umiray_core::parser::ReconcileConflict;
+use umiray_core::settings::{AdvancedEngineSettings, QdSettings, SettingsBundle, VpnSettings};
 use umiray_helper::{HelperCompatibility, PlatformBackend};
 
 pub const MAX_SERVICE_FRAME_BYTES: usize = 2 * 1024 * 1024;
@@ -146,6 +147,21 @@ pub enum ServiceOp {
     QueryDiagnostics {
         query: JournalQuery,
     },
+    GetSettings,
+    UpdateVpnSettings {
+        expected_revision: Revision,
+        settings: VpnSettings,
+        verify_tunnel: bool,
+    },
+    UpdateQdSettings {
+        expected_revision: Revision,
+        settings: QdSettings,
+    },
+    UpdateAdvancedSettings {
+        expected_revision: Revision,
+        settings: AdvancedEngineSettings,
+        verify_tunnel: bool,
+    },
     CheckHelper,
     ExportRedacted,
 }
@@ -195,6 +211,10 @@ pub enum ServiceResponseEnvelope {
     },
     DiagnosticsPage {
         page: JournalPage,
+    },
+    Settings {
+        revision: Revision,
+        bundle: SettingsBundle,
     },
     SubscriptionImported {
         revision: Revision,

@@ -1,4 +1,4 @@
-//! Компилятор конфигурации для `Mihomo` / `Miray` (`rules` + `proxy-groups` + `dns` + `tun`, T-007).
+//! Компилятор конфигурации для `Mihomo` / `Miray` (`rules` + `proxy-groups` + `dns` + `tun`, T-007, D-018).
 
 use crate::compiler::ruleset::RuleSetCatalog;
 use crate::compiler::{
@@ -10,6 +10,9 @@ use crate::domain::{
     RuleMatcher,
 };
 use crate::redaction::scrub_secrets;
+use crate::settings::{
+    CoreLogLevel, DnsMode, InterceptMode, MihomoAdvancedSettings, VpnSettings,
+};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -38,12 +41,29 @@ pub fn compile_mihomo(
         })?;
 
     validate_native_override_keys(conn.engine_settings.keys().map(String::as_str))?;
+    validate_native_override_keys(conn.advanced.mihomo.raw_overrides.keys().map(String::as_str))?;
+
+    let vpn = &conn.vpn_settings;
+    let adv = &conn.advanced.mihomo;
+    let dns_mode = conn.advanced.dns_mode;
+
+    let effective_mixed_port = opts.mixed_port_override.unwrap_or(vpn.mixed_port);
+    let enable_tun = opts
+        .enable_tun_override
+        .unwrap_or(matches!(vpn.intercept_mode, InterceptMode::Tun));
 
     let dns_target = route_profile
         .dns_authority
         .resolve_target(&route_profile.dns_policy);
     let mut plan = prepare_compile_plan(engine, dns_target.clone(), &doc.protection)?;
     let mut warnings: Vec<CompileWarning> = Vec::new();
+
+    if vpn.strict_route && plan.disable_engine_firewall {
+        warnings.push(CompileWarning {
+            code: "strict_route_overridden_by_killswitch".to_string(),
+            message: "Настройка strict-route временно отключена в конфиге ядра, т.к. активен Kill Switch в режиме SingleOwner (D-014)".to_string(),
+        });
+    }
 
     // 1. Фильтрация и сборка прокси-узлов
     let mut node_name_by_id: BTreeMap<String, String> = BTreeMap::new();
@@ -52,7 +72,9 @@ pub fn compile_mihomo(
 
     for node in &doc.nodes {
         let effective = node.effective_protocol();
-        if let Some(reason) = unsupported_reason_for_mihomo(engine, &effective.protocol, effective.transport.as_deref()) {
+        if let Some(reason) =
+            unsupported_reason_for_mihomo(engine, &effective.protocol, effective.transport.as_deref())
+        {
             incompatible_nodes.insert(node.id.clone(), reason);
             continue;
         }
@@ -117,11 +139,11 @@ pub fn compile_mihomo(
         );
         g_obj.insert("proxies".to_string(), json!(group_entries));
         if !matches!(resolved_strategy, GroupStrategy::Select) {
+            g_obj.insert("url".to_string(), json!(vpn.health_check_url));
             g_obj.insert(
-                "url".to_string(),
-                json!("https://www.gstatic.com/generate_204"),
+                "interval".to_string(),
+                json!(vpn.health_check_interval_sec),
             );
-            g_obj.insert("interval".to_string(), json!(300));
         }
         proxy_groups.push(Value::Object(g_obj));
     }
@@ -221,24 +243,75 @@ pub fn compile_mihomo(
     }
 
     // 5. DNS-секция (`EngineManaged` или заготовка `ClientManaged` / LocalUpstream)
-    let dns_obj = build_mihomo_dns(&dns_target, &proxied_domains_for_dns);
+    let dns_obj = build_mihomo_dns(&dns_target, &proxied_domains_for_dns, vpn, adv, dns_mode);
 
-    // 6. Итоговый документ YAML + безопасное слияние незащищённых engine_settings
-    let mut root = Map::new();
-    root.insert("mixed-port".to_string(), json!(opts.mixed_port));
-    root.insert("allow-lan".to_string(), json!(false));
-    root.insert("mode".to_string(), json!("rule"));
-    root.insert("log-level".to_string(), json!("info"));
-    root.insert(
-        "tun".to_string(),
+    // 6. TUN-секция с общими и расширенными параметрами Mihomo
+    let effective_strict_route = enable_tun && vpn.strict_route && !plan.disable_engine_firewall;
+    let mut tun_obj = Map::new();
+    tun_obj.insert("enable".to_string(), json!(enable_tun));
+    tun_obj.insert("stack".to_string(), json!(adv.stack.as_str()));
+    tun_obj.insert("auto-route".to_string(), json!(enable_tun));
+    tun_obj.insert("strict-route".to_string(), json!(effective_strict_route));
+    tun_obj.insert("auto-detect-interface".to_string(), json!(true));
+    if let Some(mtu) = vpn.tun_mtu {
+        tun_obj.insert("mtu".to_string(), json!(mtu));
+    }
+    if let Some(dev) = adv.device_name.as_deref().filter(|s| !s.trim().is_empty()) {
+        tun_obj.insert("device".to_string(), json!(dev));
+    }
+    if adv.endpoint_independent_nat {
+        tun_obj.insert("endpoint-independent-nat".to_string(), json!(true));
+    }
+    if let Some(udp_timeout) = adv.udp_timeout_sec {
+        tun_obj.insert("udp-timeout".to_string(), json!(udp_timeout));
+    }
+    if vpn.dns_hijack {
+        tun_obj.insert("dns-hijack".to_string(), json!(["any:53", "tcp://any:53"]));
+    }
+
+    // 7. Sniffer
+    let sniffer_obj = if vpn.sniffer_enabled {
         json!({
-            "enable": opts.enable_tun,
-            "stack": "system",
-            "auto-route": opts.enable_tun,
-            "strict-route": opts.enable_tun && !plan.disable_engine_firewall,
-            "auto-detect-interface": true,
+            "enable": true,
+            "parse-pure-ip": true,
+            "sniff": {
+                "HTTP": { "ports": [80, "8080-8880"] },
+                "TLS": { "ports": [443, 8443] },
+                "QUIC": { "ports": [443, 8443] }
+            }
+        })
+    } else {
+        json!({ "enable": false })
+    };
+
+    // 8. Итоговый документ YAML + безопасное слияние незащищённых overrides
+    let mut root = Map::new();
+    root.insert("mixed-port".to_string(), json!(effective_mixed_port));
+    root.insert("allow-lan".to_string(), json!(vpn.allow_lan));
+    root.insert("ipv6".to_string(), json!(vpn.ipv6));
+    root.insert("mode".to_string(), json!("rule"));
+    root.insert(
+        "log-level".to_string(),
+        json!(match vpn.log_level {
+            CoreLogLevel::Silent => "silent",
+            CoreLogLevel::Error => "error",
+            CoreLogLevel::Warn => "warning",
+            CoreLogLevel::Info => "info",
+            CoreLogLevel::Debug => "debug",
         }),
     );
+    root.insert(
+        "find-process-mode".to_string(),
+        json!(adv.find_process_mode.as_str()),
+    );
+    root.insert("tcp-concurrent".to_string(), json!(adv.tcp_concurrent));
+    root.insert("unified-delay".to_string(), json!(adv.unified_delay));
+    root.insert(
+        "geodata-loader".to_string(),
+        json!(adv.geodata_loader.as_str()),
+    );
+    root.insert("sniffer".to_string(), sniffer_obj);
+    root.insert("tun".to_string(), Value::Object(tun_obj));
     root.insert("dns".to_string(), dns_obj);
     root.insert("proxies".to_string(), Value::Array(proxies));
     root.insert("proxy-groups".to_string(), Value::Array(proxy_groups));
@@ -248,6 +321,9 @@ pub fn compile_mihomo(
     root.insert("rules".to_string(), json!(rules));
 
     for (k, v) in &conn.engine_settings {
+        root.insert(k.clone(), v.clone());
+    }
+    for (k, v) in &adv.raw_overrides {
         root.insert(k.clone(), v.clone());
     }
 
@@ -351,24 +427,37 @@ fn build_mihomo_proxy(tag: &str, cfg: &crate::domain::ProtocolConfig) -> Value {
     Value::Object(m)
 }
 
-fn build_mihomo_dns(target: &DnsTarget, proxied_domains: &[String]) -> Value {
+fn build_mihomo_dns(
+    target: &DnsTarget,
+    proxied_domains: &[String],
+    vpn: &VpnSettings,
+    adv: &MihomoAdvancedSettings,
+    dns_mode: DnsMode,
+) -> Value {
     match target {
         DnsTarget::Native(policy) => {
             let mut ns_policy = Map::new();
             for domain in proxied_domains {
                 ns_policy.insert(domain.clone(), json!(policy.proxy_servers));
             }
+            let use_fake_ip = matches!(dns_mode, DnsMode::FakeIp) && policy.fake_ip_enabled;
+
             let mut dns = Map::new();
             dns.insert("enable".to_string(), json!(true));
+            dns.insert("ipv6".to_string(), json!(vpn.ipv6));
+            dns.insert("prefer-h3".to_string(), json!(adv.prefer_h3));
+            dns.insert(
+                "cache-algorithm".to_string(),
+                json!(adv.cache_algorithm.as_str()),
+            );
             dns.insert(
                 "enhanced-mode".to_string(),
-                json!(if policy.fake_ip_enabled {
-                    "fake-ip"
-                } else {
-                    "redir-host"
-                }),
+                json!(if use_fake_ip { "fake-ip" } else { "redir-host" }),
             );
-            dns.insert("default-nameserver".to_string(), json!(policy.bootstrap_servers));
+            dns.insert(
+                "default-nameserver".to_string(),
+                json!(policy.bootstrap_servers),
+            );
             dns.insert("nameserver".to_string(), json!(policy.direct_servers));
             dns.insert(
                 "proxy-server-nameserver".to_string(),
@@ -377,11 +466,18 @@ fn build_mihomo_dns(target: &DnsTarget, proxied_domains: &[String]) -> Value {
             if !ns_policy.is_empty() {
                 dns.insert("nameserver-policy".to_string(), Value::Object(ns_policy));
             }
-            if policy.fake_ip_enabled {
+            if use_fake_ip {
                 dns.insert(
-                    "fake-ip-filter".to_string(),
-                    json!(["+.lan", "+.local", "time.*.com"]),
+                    "fake-ip-filter-mode".to_string(),
+                    json!(adv.fake_ip_filter_mode.as_str()),
                 );
+                let mut filters = vec![
+                    "+.lan".to_string(),
+                    "+.local".to_string(),
+                    "time.*.com".to_string(),
+                ];
+                filters.extend(adv.extra_fake_ip_filters.iter().cloned());
+                dns.insert("fake-ip-filter".to_string(), json!(filters));
             }
             Value::Object(dns)
         }
@@ -396,6 +492,7 @@ fn build_mihomo_dns(target: &DnsTarget, proxied_domains: &[String]) -> Value {
             }
             json!({
                 "enable": true,
+                "ipv6": vpn.ipv6,
                 "enhanced-mode": "redir-host",
                 "default-nameserver": bootstrap_servers,
                 "nameserver": [addr],

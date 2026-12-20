@@ -1,5 +1,5 @@
-//! Живая проверка скомпилированных конфигов T-007 и `CoreSupervisor` реальными бинарниками
-//! `mihomo` (v1.19.35) и `sing-box` (v1.14.10), установленными через `umiray engines install` (S-003, T-009).
+//! Живая проверка скомпилированных конфигов T-007 / D-018 и `CoreSupervisor` реальными бинарниками
+//! `mihomo` (v1.19.35), `miray` (v1.19.33-miray.1) и `sing-box` (v1.14.10) (S-003, T-009).
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -12,6 +12,10 @@ use umiray_core::deps::{
 use umiray_core::domain::{
     DnsAuthority, EngineKind, Group, GroupStrategy, KillSwitchMode, Node, ProfileDocument,
     ProtocolConfig, Rule, RuleAction, RuleMatcher, Source, SourceKind,
+};
+use umiray_core::settings::{
+    CoreLogLevel, DnsMode, InterceptMode, MihomoDnsCache, MihomoProcessMode, MihomoTunStack,
+    SingBoxDnsStrategy, SingBoxRejectMethod, SingBoxTlsFragmentMode,
 };
 use umiray_service::supervisor::CoreSupervisor;
 
@@ -145,16 +149,13 @@ fn sample_real_profile() -> ProfileDocument {
 }
 
 #[test]
-fn real_mihomo_validates_and_runs_compiled_configs() {
+fn real_mihomo_validates_and_runs_compiled_configs_with_basic_and_advanced_settings() {
     let Some(spec) = pinned_core_for_current_platform(EngineKind::Mihomo) else {
         return;
     };
     let cores_dir = default_cores_cache_dir();
     let Some(installed) = load_verified_installed_core(spec, &cores_dir) else {
-        eprintln!(
-            "skip real_mihomo test: binary not installed in {}",
-            cores_dir.display()
-        );
+        eprintln!("skip real_mihomo test: binary not installed");
         return;
     };
 
@@ -162,31 +163,38 @@ fn real_mihomo_validates_and_runs_compiled_configs() {
     let _ = fs::remove_dir_all(&work_dir);
     let mut sup = CoreSupervisor::new(&work_dir);
 
-    // 1. Проверка конфига EngineManaged + SingleOwner через `mihomo -t`
     let mut doc = sample_real_profile();
     doc.protection.kill_switch_enabled = true;
     doc.protection.mode = KillSwitchMode::SingleOwner;
+    doc.connection_profiles[0].vpn_settings.ipv6 = true;
+    doc.connection_profiles[0].vpn_settings.tun_mtu = Some(1400);
+    doc.connection_profiles[0].vpn_settings.sniffer_enabled = true;
+    doc.connection_profiles[0].vpn_settings.log_level = CoreLogLevel::Warn;
+    doc.connection_profiles[0].advanced.mihomo.stack = MihomoTunStack::Mips;
+    doc.connection_profiles[0].advanced.mihomo.find_process_mode = MihomoProcessMode::Strict;
+    doc.connection_profiles[0].advanced.mihomo.tcp_concurrent = true;
+    doc.connection_profiles[0].advanced.mihomo.unified_delay = true;
+    doc.connection_profiles[0].advanced.mihomo.prefer_h3 = true;
+    doc.connection_profiles[0].advanced.mihomo.cache_algorithm = MihomoDnsCache::Lru;
+    doc.connection_profiles[0].advanced.mihomo.endpoint_independent_nat = true;
+
     let port = pick_free_loopback_port();
     let compiled = compile_profile(
         &doc,
         &CompileOptions {
             engine_override: Some(EngineKind::Mihomo),
-            mixed_port: port,
-            enable_tun: false,
+            mixed_port_override: Some(port),
+            enable_tun_override: Some(false),
             ..CompileOptions::default()
         },
     )
     .expect("compile mihomo");
 
-    let check_out = sup
-        .validate_config_with_binary(&installed.binary_path, &installed.binary_sha256, &compiled)
-        .expect("real mihomo -t must succeed");
-    assert!(
-        check_out.contains("successful") || check_out.contains("test is successful") || !check_out.is_empty(),
-        "unexpected mihomo -t output: {check_out}"
-    );
+    sup.validate_config_with_binary(&installed.binary_path, &installed.binary_sha256, &compiled)
+        .expect("real mihomo -t must succeed with basic + advanced settings");
 
-    // 2. Проверка заготовки ClientManaged Smart DNS через `mihomo -t`
+    // Режим RealIp + LocalUpstream Smart DNS
+    doc.connection_profiles[0].advanced.dns_mode = DnsMode::RealIp;
     doc.route_profiles[0].dns_authority = DnsAuthority::ClientManaged {
         listen_addr: "127.0.0.1:5353".to_string(),
         bypass_domains: vec!["vpn-boot.invalid".to_string()],
@@ -195,8 +203,8 @@ fn real_mihomo_validates_and_runs_compiled_configs() {
         &doc,
         &CompileOptions {
             engine_override: Some(EngineKind::Mihomo),
-            mixed_port: port,
-            enable_tun: false,
+            mixed_port_override: Some(port),
+            enable_tun_override: Some(false),
             ..CompileOptions::default()
         },
     )
@@ -206,9 +214,9 @@ fn real_mihomo_validates_and_runs_compiled_configs() {
         &installed.binary_sha256,
         &compiled_smart,
     )
-    .expect("real mihomo -t must accept LocalUpstream Smart DNS");
+    .expect("real mihomo -t must accept RealIp + LocalUpstream Smart DNS");
 
-    // 3. Живой запуск процесса `mihomo` на loopback mixed_port и чистая остановка с удалением 0600-конфига
+    // Живой запуск процесса mihomo на loopback mixed_port и чистая остановка
     let running = sup
         .spawn_core_process(
             &installed.binary_path,
@@ -221,7 +229,99 @@ fn real_mihomo_validates_and_runs_compiled_configs() {
     let cfg_path = running.config_path().to_path_buf();
     assert!(cfg_path.exists());
     running.stop();
-    assert!(!cfg_path.exists(), "private runtime config must be removed on stop");
+    assert!(!cfg_path.exists());
+
+    let _ = fs::remove_dir_all(&work_dir);
+}
+
+#[test]
+fn real_singbox_validates_and_runs_compiled_configs_with_basic_and_advanced_settings() {
+    let Some(spec) = pinned_core_for_current_platform(EngineKind::SingBox) else {
+        return;
+    };
+    let cores_dir = default_cores_cache_dir();
+    let Some(installed) = load_verified_installed_core(spec, &cores_dir) else {
+        eprintln!("skip real_singbox test: binary not installed");
+        return;
+    };
+
+    let work_dir =
+        std::env::temp_dir().join(format!("umiray-real-singbox-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&work_dir);
+    let mut sup = CoreSupervisor::new(&work_dir);
+
+    let mut doc = sample_real_profile();
+    doc.connection_profiles[0].vpn_settings.ipv6 = true;
+    doc.connection_profiles[0].vpn_settings.tun_mtu = Some(1400);
+    doc.connection_profiles[0].vpn_settings.sniffer_enabled = true;
+    doc.connection_profiles[0].vpn_settings.log_level = CoreLogLevel::Warn;
+    doc.connection_profiles[0].advanced.singbox.tls_fragment_mode =
+        SingBoxTlsFragmentMode::ClientHello;
+    doc.connection_profiles[0]
+        .advanced
+        .singbox
+        .tls_fragment_fallback_delay_ms = Some(500);
+    doc.connection_profiles[0].advanced.singbox.dns_strategy =
+        Some(SingBoxDnsStrategy::PreferIpv4);
+    doc.connection_profiles[0]
+        .advanced
+        .singbox
+        .independent_dns_cache = true;
+    doc.connection_profiles[0].advanced.singbox.reject_method = SingBoxRejectMethod::Drop;
+    doc.connection_profiles[0].advanced.singbox.sniff_timeout_ms = Some(300);
+
+    let port = pick_free_loopback_port();
+    let compiled = compile_profile(
+        &doc,
+        &CompileOptions {
+            engine_override: Some(EngineKind::SingBox),
+            mixed_port_override: Some(port),
+            enable_tun_override: Some(false),
+            ..CompileOptions::default()
+        },
+    )
+    .expect("compile singbox");
+
+    sup.validate_config_with_binary(&installed.binary_path, &installed.binary_sha256, &compiled)
+        .expect("real sing-box check must succeed with basic + advanced settings");
+
+    // Проверка TUN-конфига (без запуска TUN, только sing-box check) + LocalUpstream Smart DNS
+    doc.connection_profiles[0].vpn_settings.intercept_mode = InterceptMode::Tun;
+    doc.connection_profiles[0].advanced.dns_mode = DnsMode::RealIp;
+    doc.route_profiles[0].dns_authority = DnsAuthority::ClientManaged {
+        listen_addr: "127.0.0.1:5353".to_string(),
+        bypass_domains: vec!["vpn-boot.invalid".to_string()],
+    };
+    let compiled_tun_smart = compile_profile(
+        &doc,
+        &CompileOptions {
+            engine_override: Some(EngineKind::SingBox),
+            mixed_port_override: Some(port),
+            ..CompileOptions::default()
+        },
+    )
+    .expect("compile singbox tun + smart dns");
+    sup.validate_config_with_binary(
+        &installed.binary_path,
+        &installed.binary_sha256,
+        &compiled_tun_smart,
+    )
+    .expect("real sing-box check must accept TUN + RealIp + LocalUpstream");
+
+    // Живой запуск процесса sing-box на loopback mixed_port
+    let running = sup
+        .spawn_core_process(
+            &installed.binary_path,
+            &installed.binary_sha256,
+            &compiled,
+            port,
+            Duration::from_secs(5),
+        )
+        .expect("spawn live sing-box");
+    let cfg_path = running.config_path().to_path_buf();
+    assert!(cfg_path.exists());
+    running.stop();
+    assert!(!cfg_path.exists());
 
     let _ = fs::remove_dir_all(&work_dir);
 }
@@ -233,10 +333,7 @@ fn real_miray_validates_and_runs_compiled_configs() {
     };
     let cores_dir = default_cores_cache_dir();
     let Some(installed) = load_verified_installed_core(spec, &cores_dir) else {
-        eprintln!(
-            "skip real_miray test: binary not installed in {}",
-            cores_dir.display()
-        );
+        eprintln!("skip real_miray test: binary not installed");
         return;
     };
 
@@ -250,8 +347,8 @@ fn real_miray_validates_and_runs_compiled_configs() {
         &doc,
         &CompileOptions {
             engine_override: Some(EngineKind::Miray),
-            mixed_port: port,
-            enable_tun: false,
+            mixed_port_override: Some(port),
+            enable_tun_override: Some(false),
             ..CompileOptions::default()
         },
     )
@@ -272,83 +369,7 @@ fn real_miray_validates_and_runs_compiled_configs() {
     let cfg_path = running.config_path().to_path_buf();
     assert!(cfg_path.exists());
     running.stop();
-    assert!(!cfg_path.exists(), "private runtime config must be removed on stop");
-
-    let _ = fs::remove_dir_all(&work_dir);
-}
-
-#[test]
-fn real_singbox_validates_and_runs_compiled_configs() {
-    let Some(spec) = pinned_core_for_current_platform(EngineKind::SingBox) else {
-        return;
-    };
-    let cores_dir = default_cores_cache_dir();
-    let Some(installed) = load_verified_installed_core(spec, &cores_dir) else {
-        eprintln!(
-            "skip real_singbox test: binary not installed in {}",
-            cores_dir.display()
-        );
-        return;
-    };
-
-    let work_dir =
-        std::env::temp_dir().join(format!("umiray-real-singbox-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&work_dir);
-    let mut sup = CoreSupervisor::new(&work_dir);
-
-    // 1. Проверка конфига EngineManaged через `sing-box check`
-    let mut doc = sample_real_profile();
-    let port = pick_free_loopback_port();
-    let compiled = compile_profile(
-        &doc,
-        &CompileOptions {
-            engine_override: Some(EngineKind::SingBox),
-            mixed_port: port,
-            enable_tun: false,
-            ..CompileOptions::default()
-        },
-    )
-    .expect("compile singbox");
-
-    sup.validate_config_with_binary(&installed.binary_path, &installed.binary_sha256, &compiled)
-        .expect("real sing-box check must succeed");
-
-    // 2. Проверка заготовки ClientManaged Smart DNS через `sing-box check`
-    doc.route_profiles[0].dns_authority = DnsAuthority::ClientManaged {
-        listen_addr: "127.0.0.1:5353".to_string(),
-        bypass_domains: vec!["vpn-boot.invalid".to_string()],
-    };
-    let compiled_smart = compile_profile(
-        &doc,
-        &CompileOptions {
-            engine_override: Some(EngineKind::SingBox),
-            mixed_port: port,
-            enable_tun: false,
-            ..CompileOptions::default()
-        },
-    )
-    .expect("compile singbox smart dns");
-    sup.validate_config_with_binary(
-        &installed.binary_path,
-        &installed.binary_sha256,
-        &compiled_smart,
-    )
-    .expect("real sing-box check must accept LocalUpstream Smart DNS");
-
-    // 3. Живой запуск процесса `sing-box` на loopback mixed_port и чистая остановка
-    let running = sup
-        .spawn_core_process(
-            &installed.binary_path,
-            &installed.binary_sha256,
-            &compiled,
-            port,
-            Duration::from_secs(5),
-        )
-        .expect("spawn live sing-box");
-    let cfg_path = running.config_path().to_path_buf();
-    assert!(cfg_path.exists());
-    running.stop();
-    assert!(!cfg_path.exists(), "private runtime config must be removed on stop");
+    assert!(!cfg_path.exists());
 
     let _ = fs::remove_dir_all(&work_dir);
 }

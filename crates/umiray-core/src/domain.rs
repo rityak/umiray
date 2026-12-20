@@ -1,6 +1,10 @@
 //! Базовые доменные сущности Umiray 2.0 (`docs/architecture/domain.md`, D-013…D-016).
 
 use crate::compiler::{validate_native_override_keys, CompileError};
+use crate::settings::{
+    validate_advanced_settings, validate_qd_settings, validate_vpn_settings,
+    AdvancedEngineSettings, QdSettings, VpnSettings,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use thiserror::Error;
@@ -315,7 +319,8 @@ impl Default for RouteProfile {
     }
 }
 
-/// Профиль подключения: связывает выбранный движок, профиль маршрутов и активную цель.
+/// Профиль подключения: связывает выбранный движок, профиль маршрутов, активную цель
+/// и разделённые настройки (`vpn_settings` в обычном режиме, `advanced` в расширенном).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConnectionProfile {
     pub id: String,
@@ -324,6 +329,13 @@ pub struct ConnectionProfile {
     pub route_profile_id: String,
     #[serde(default)]
     pub active_target: Option<RuleAction>,
+    /// Общие настройки VPN (Обычный режим) — переносимы между Mihomo/Miray и sing-box.
+    #[serde(default)]
+    pub vpn_settings: VpnSettings,
+    /// Расширенный режим: `dns_mode` + отдельные типизированные блоки `mihomo` и `singbox`.
+    #[serde(default)]
+    pub advanced: AdvancedEngineSettings,
+    /// Устаревшее поле совместимости с v1 (сливается с `raw_overrides` активного движка).
     #[serde(default)]
     pub engine_settings: BTreeMap<String, serde_json::Value>,
 }
@@ -336,6 +348,8 @@ impl Default for ConnectionProfile {
             engine: EngineKind::Mihomo,
             route_profile_id: "route-default".to_string(),
             active_target: None,
+            vpn_settings: VpnSettings::default(),
+            advanced: AdvancedEngineSettings::default(),
             engine_settings: BTreeMap::new(),
         }
     }
@@ -394,6 +408,8 @@ pub struct ProfileDocument {
     pub connection_profiles: Vec<ConnectionProfile>,
     pub active_connection_id: String,
     pub protection: ProtectionPolicy,
+    #[serde(default)]
+    pub qd_settings: QdSettings,
     pub mcp_enabled: bool,
 }
 
@@ -410,6 +426,7 @@ impl Default for ProfileDocument {
             active_connection_id: default_conn.id.clone(),
             connection_profiles: vec![default_conn],
             protection: ProtectionPolicy::default(),
+            qd_settings: QdSettings::default(),
             mcp_enabled: false,
         }
     }
@@ -455,6 +472,8 @@ pub enum ValidationError {
     GroupCycle { cycle: String },
     #[error("профиль подключения «{connection_id}» нарушает запрещённое нативное поле «{key}»")]
     ProtectedEngineSetting { connection_id: String, key: String },
+    #[error("некорректные настройки ({scope}): {reason}")]
+    InvalidSettings { scope: String, reason: String },
 }
 
 /// Описание входящей ссылки на сущность (для проверки перед удалением).
@@ -564,6 +583,25 @@ pub fn validate_profile(doc: &ProfileDocument) -> Result<(), Vec<ValidationError
                 key,
             });
         }
+        if let Err(e) = validate_vpn_settings(&conn.vpn_settings) {
+            errors.push(ValidationError::InvalidSettings {
+                scope: format!("connection:{}:vpn", conn.id),
+                reason: e.to_string(),
+            });
+        }
+        if let Err(e) = validate_advanced_settings(&conn.advanced) {
+            errors.push(ValidationError::InvalidSettings {
+                scope: format!("connection:{}:advanced", conn.id),
+                reason: e.to_string(),
+            });
+        }
+    }
+
+    if let Err(e) = validate_qd_settings(&doc.qd_settings) {
+        errors.push(ValidationError::InvalidSettings {
+            scope: "qd".to_string(),
+            reason: e.to_string(),
+        });
     }
 
     if !conn_ids.contains(doc.active_connection_id.as_str()) {

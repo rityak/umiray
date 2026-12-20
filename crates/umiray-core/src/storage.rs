@@ -14,6 +14,7 @@ use crate::domain::{
     validate_profile, ConnectionProfile, Group, Node, NodeOverride, ProfileDocument,
     ProtectionPolicy, ProtocolConfig, Revision, RouteProfile, Source, SourceKind, ValidationError,
 };
+use crate::settings::{AdvancedEngineSettings, QdSettings, VpnSettings};
 use rusqlite::{params, Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -23,7 +24,7 @@ use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 
-pub const CURRENT_SCHEMA_VERSION: u32 = 1;
+pub const CURRENT_SCHEMA_VERSION: u32 = 2;
 const SQLITE_HEADER_MAGIC: &[u8; 16] = b"SQLite format 3\0";
 
 #[derive(Debug, Error)]
@@ -184,6 +185,9 @@ impl ProfileStore {
                     supported: CURRENT_SCHEMA_VERSION,
                 });
             }
+            if found < 2 {
+                self.migrate_v1_to_v2()?;
+            }
             return Ok(());
         }
 
@@ -198,6 +202,7 @@ impl ProfileStore {
                 revision INTEGER NOT NULL,
                 active_connection_id TEXT NOT NULL,
                 protection_json TEXT NOT NULL,
+                qd_settings_json TEXT NOT NULL,
                 mcp_enabled INTEGER NOT NULL,
                 updated_at INTEGER NOT NULL
             );
@@ -246,6 +251,8 @@ impl ProfileStore {
                 engine TEXT NOT NULL,
                 route_profile_id TEXT NOT NULL REFERENCES route_profiles(id),
                 active_target_json TEXT,
+                vpn_settings_json TEXT NOT NULL,
+                advanced_settings_json TEXT NOT NULL,
                 engine_settings_json TEXT NOT NULL,
                 sort_order INTEGER NOT NULL
             );
@@ -268,20 +275,64 @@ impl ProfileStore {
         Ok(())
     }
 
+    fn migrate_v1_to_v2(&self) -> Result<(), StorageError> {
+        let default_qd = serde_json::to_string(&QdSettings::default())?;
+        let default_vpn = serde_json::to_string(&VpnSettings::default())?;
+        let default_adv = serde_json::to_string(&AdvancedEngineSettings::default())?;
+
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute(
+            "ALTER TABLE profile_state ADD COLUMN qd_settings_json TEXT NOT NULL DEFAULT ''",
+            [],
+        )?;
+        tx.execute(
+            "UPDATE profile_state SET qd_settings_json = ?1 WHERE qd_settings_json = ''",
+            params![default_qd],
+        )?;
+        tx.execute(
+            "ALTER TABLE connection_profiles ADD COLUMN vpn_settings_json TEXT NOT NULL DEFAULT ''",
+            [],
+        )?;
+        tx.execute(
+            "UPDATE connection_profiles SET vpn_settings_json = ?1 WHERE vpn_settings_json = ''",
+            params![default_vpn],
+        )?;
+        tx.execute(
+            "ALTER TABLE connection_profiles ADD COLUMN advanced_settings_json TEXT NOT NULL DEFAULT ''",
+            [],
+        )?;
+        tx.execute(
+            "UPDATE connection_profiles SET advanced_settings_json = ?1 WHERE advanced_settings_json = ''",
+            params![default_adv],
+        )?;
+        tx.execute(
+            "UPDATE schema_meta SET value = '2' WHERE key = 'schema_version'",
+            [],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Загружает текущий согласованный профиль из SQLite с расшифровкой секретных полей.
     pub fn load_profile(&self) -> Result<ProfileDocument, StorageError> {
-        let (revision_val, active_connection_id, protection_json, mcp_enabled_int): (
+        let (revision_val, active_connection_id, protection_json, qd_settings_json, mcp_enabled_int): (
             i64,
+            String,
             String,
             String,
             i64,
         ) = self.conn.query_row(
-            "SELECT revision, active_connection_id, protection_json, mcp_enabled FROM profile_state WHERE id = 1",
+            "SELECT revision, active_connection_id, protection_json, qd_settings_json, mcp_enabled FROM profile_state WHERE id = 1",
             [],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
         )?;
 
         let protection: ProtectionPolicy = serde_json::from_str(&protection_json)?;
+        let qd_settings: QdSettings = if qd_settings_json.trim().is_empty() {
+            QdSettings::default()
+        } else {
+            serde_json::from_str(&qd_settings_json)?
+        };
 
         let mut sources = Vec::new();
         {
@@ -444,7 +495,7 @@ impl ProfileStore {
         let mut connection_profiles = Vec::new();
         {
             let mut stmt = self.conn.prepare(
-                "SELECT id, name, engine, route_profile_id, active_target_json, engine_settings_json FROM connection_profiles ORDER BY sort_order ASC",
+                "SELECT id, name, engine, route_profile_id, active_target_json, vpn_settings_json, advanced_settings_json, engine_settings_json FROM connection_profiles ORDER BY sort_order ASC",
             )?;
             let rows = stmt.query_map([], |r| {
                 Ok((
@@ -454,13 +505,34 @@ impl ProfileStore {
                     r.get::<_, String>(3)?,
                     r.get::<_, Option<String>>(4)?,
                     r.get::<_, String>(5)?,
+                    r.get::<_, String>(6)?,
+                    r.get::<_, String>(7)?,
                 ))
             })?;
             for row in rows {
-                let (id, name, engine_j, route_profile_id, active_target_j, settings_j) = row?;
+                let (
+                    id,
+                    name,
+                    engine_j,
+                    route_profile_id,
+                    active_target_j,
+                    vpn_j,
+                    adv_j,
+                    settings_j,
+                ) = row?;
                 let active_target = match active_target_j {
                     Some(j) => Some(serde_json::from_str(&j)?),
                     None => None,
+                };
+                let vpn_settings = if vpn_j.trim().is_empty() {
+                    VpnSettings::default()
+                } else {
+                    serde_json::from_str(&vpn_j)?
+                };
+                let advanced = if adv_j.trim().is_empty() {
+                    AdvancedEngineSettings::default()
+                } else {
+                    serde_json::from_str(&adv_j)?
                 };
                 connection_profiles.push(ConnectionProfile {
                     id,
@@ -468,6 +540,8 @@ impl ProfileStore {
                     engine: serde_json::from_str(&engine_j)?,
                     route_profile_id,
                     active_target,
+                    vpn_settings,
+                    advanced,
                     engine_settings: serde_json::from_str(&settings_j)?,
                 });
             }
@@ -482,6 +556,7 @@ impl ProfileStore {
             connection_profiles,
             active_connection_id,
             protection,
+            qd_settings,
             mcp_enabled: mcp_enabled_int != 0,
         })
     }
@@ -682,13 +757,15 @@ impl ProfileStore {
                 None => None,
             };
             tx.execute(
-                "INSERT INTO connection_profiles (id, name, engine, route_profile_id, active_target_json, engine_settings_json, sort_order) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                "INSERT INTO connection_profiles (id, name, engine, route_profile_id, active_target_json, vpn_settings_json, advanced_settings_json, engine_settings_json, sort_order) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
                 params![
                     conn.id,
                     conn.name,
                     serde_json::to_string(&conn.engine)?,
                     conn.route_profile_id,
                     active_target_json,
+                    serde_json::to_string(&conn.vpn_settings)?,
+                    serde_json::to_string(&conn.advanced)?,
                     serde_json::to_string(&conn.engine_settings)?,
                     idx as i64
                 ],
@@ -696,11 +773,12 @@ impl ProfileStore {
         }
 
         tx.execute(
-            "INSERT OR REPLACE INTO profile_state (id, revision, active_connection_id, protection_json, mcp_enabled, updated_at) VALUES (1, ?1, ?2, ?3, ?4, ?5)",
+            "INSERT OR REPLACE INTO profile_state (id, revision, active_connection_id, protection_json, qd_settings_json, mcp_enabled, updated_at) VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6)",
             params![
                 doc.revision.0 as i64,
                 doc.active_connection_id,
                 serde_json::to_string(&doc.protection)?,
+                serde_json::to_string(&doc.qd_settings)?,
                 i64::from(doc.mcp_enabled),
                 now as i64
             ],

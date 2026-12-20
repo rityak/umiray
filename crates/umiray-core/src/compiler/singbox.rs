@@ -1,4 +1,4 @@
-//! Компилятор конфигурации для `sing-box` 1.14+ (`route` actions + согласованный `dns` + `.srs`, T-007).
+//! Компилятор конфигурации для `sing-box` 1.14+ (`route` actions + согласованный `dns` + `.srs`, T-007, D-018).
 
 use crate::compiler::ruleset::RuleSetCatalog;
 use crate::compiler::{
@@ -10,6 +10,10 @@ use crate::domain::{
     RuleMatcher,
 };
 use crate::redaction::scrub_secrets;
+use crate::settings::{
+    CoreLogLevel, DnsMode, InterceptMode, SingBoxAdvancedSettings, SingBoxRejectMethod,
+    SingBoxTlsFragmentMode, VpnSettings,
+};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -34,12 +38,41 @@ pub fn compile_singbox(
         })?;
 
     validate_native_override_keys(conn.engine_settings.keys().map(String::as_str))?;
+    validate_native_override_keys(
+        conn.advanced
+            .singbox
+            .raw_overrides
+            .keys()
+            .map(String::as_str),
+    )?;
+
+    let vpn = &conn.vpn_settings;
+    let adv = &conn.advanced.singbox;
+    let dns_mode = conn.advanced.dns_mode;
+
+    let effective_mixed_port = opts.mixed_port_override.unwrap_or(vpn.mixed_port);
+    let enable_tun = opts
+        .enable_tun_override
+        .unwrap_or(matches!(vpn.intercept_mode, InterceptMode::Tun));
 
     let dns_target = route_profile
         .dns_authority
         .resolve_target(&route_profile.dns_policy);
     let mut plan = prepare_compile_plan(engine, dns_target.clone(), &doc.protection)?;
     let mut warnings: Vec<CompileWarning> = Vec::new();
+
+    if vpn.strict_route && plan.disable_engine_firewall {
+        warnings.push(CompileWarning {
+            code: "strict_route_overridden_by_killswitch".to_string(),
+            message: "Настройка strict_route временно отключена в конфиге sing-box, т.к. активен Kill Switch в режиме SingleOwner (D-014)".to_string(),
+        });
+    }
+    if adv.auto_redirect && plan.disable_engine_firewall {
+        warnings.push(CompileWarning {
+            code: "auto_redirect_overridden_by_killswitch".to_string(),
+            message: "Настройка auto_redirect отключена в конфиге sing-box при Kill Switch SingleOwner во избежание конфликта nftables".to_string(),
+        });
+    }
 
     // 1. Outbounds узлов с проверкой совместимости транспортов стокового sing-box
     // В sing-box 1.14+ блокировка выполняется через route action: "reject" (legacy block outbound удалён)
@@ -49,7 +82,9 @@ pub fn compile_singbox(
 
     for node in &doc.nodes {
         let effective = node.effective_protocol();
-        if let Some(reason) = unsupported_reason_for_singbox(&effective.protocol, effective.transport.as_deref()) {
+        if let Some(reason) =
+            unsupported_reason_for_singbox(&effective.protocol, effective.transport.as_deref())
+        {
             incompatible_nodes.insert(node.id.clone(), reason);
             continue;
         }
@@ -110,18 +145,50 @@ pub fn compile_singbox(
                     "type": "urltest",
                     "tag": group_tag,
                     "outbounds": member_tags,
-                    "url": "https://www.gstatic.com/generate_204",
-                    "interval": "5m",
+                    "url": vpn.health_check_url,
+                    "interval": format!("{}s", vpn.health_check_interval_sec),
                 }));
             }
         }
     }
 
     // 3. Конвейер route (sing-box 1.14+ actions) + синхронные dns.rules
-    let mut route_rules: Vec<Value> = vec![
-        json!({"action": "sniff"}),
-        json!({"protocol": "dns", "action": "hijack-dns"}),
-    ];
+    let mut route_rules: Vec<Value> = Vec::new();
+    if vpn.sniffer_enabled {
+        let mut sniff = Map::new();
+        sniff.insert("action".to_string(), json!("sniff"));
+        if let Some(ms) = adv.sniff_timeout_ms {
+            sniff.insert("timeout".to_string(), json!(format!("{ms}ms")));
+        }
+        route_rules.push(Value::Object(sniff));
+    }
+    if vpn.dns_hijack {
+        route_rules.push(json!({"protocol": "dns", "action": "hijack-dns"}));
+    }
+    match adv.tls_fragment_mode {
+        SingBoxTlsFragmentMode::Off => {}
+        SingBoxTlsFragmentMode::ClientHello => {
+            let mut ro = Map::new();
+            ro.insert("protocol".to_string(), json!("tls"));
+            ro.insert("action".to_string(), json!("route-options"));
+            ro.insert("tls_fragment".to_string(), json!(true));
+            if let Some(delay_ms) = adv.tls_fragment_fallback_delay_ms {
+                ro.insert(
+                    "tls_fragment_fallback_delay".to_string(),
+                    json!(format!("{delay_ms}ms")),
+                );
+            }
+            route_rules.push(Value::Object(ro));
+        }
+        SingBoxTlsFragmentMode::TlsRecord => {
+            route_rules.push(json!({
+                "protocol": "tls",
+                "action": "route-options",
+                "tls_record_fragment": true,
+            }));
+        }
+    }
+
     let mut dns_rules: Vec<Value> = Vec::new();
     let mut used_rulesets: BTreeSet<String> = BTreeSet::new();
 
@@ -155,13 +222,11 @@ pub fn compile_singbox(
                     &rule.action,
                 );
             }
-            RuleMatcher::Cidr { value, no_resolve } => {
+            RuleMatcher::Cidr {
+                value,
+                no_resolve: _,
+            } => {
                 r_obj.insert("ip_cidr".to_string(), json!([value]));
-                // В sing-box 1.14+ IP-правила не вызывают DNS-резолвинг без явного `action: "resolve"`,
-                // сохраняем явную пометку в семантике (при no_resolve=false добавляем resolve до маршрутизации)
-                if !*no_resolve {
-                    // Для доменов с принудительным IP-резолвингом порядок контролируется на уровне route
-                }
             }
             RuleMatcher::RuleSet { id } => {
                 if opts.ruleset_catalog.get(id).is_none() {
@@ -180,6 +245,9 @@ pub fn compile_singbox(
         match action_target {
             SingBoxRouteTarget::Reject => {
                 r_obj.insert("action".to_string(), json!("reject"));
+                if matches!(adv.reject_method, SingBoxRejectMethod::Drop) {
+                    r_obj.insert("method".to_string(), json!("drop"));
+                }
             }
             SingBoxRouteTarget::Outbound(tag) => {
                 r_obj.insert("action".to_string(), json!("route"));
@@ -196,7 +264,7 @@ pub fn compile_singbox(
         &incompatible_nodes,
         &empty_groups,
     )? {
-        SingBoxRouteTarget::Reject => "block".to_string(),
+        SingBoxRouteTarget::Reject => "direct".to_string(),
         SingBoxRouteTarget::Outbound(tag) => tag,
     };
 
@@ -216,24 +284,55 @@ pub fn compile_singbox(
     }
 
     // 5. DNS-секция (`EngineManaged` или заготовка `ClientManaged` / LocalUpstream)
-    let dns_obj = build_singbox_dns(&dns_target, dns_rules, &default_final);
+    let dns_obj = build_singbox_dns(&dns_target, dns_rules, &default_final, vpn, adv, dns_mode);
 
-    // 6. Inbounds (`mixed` + опциональный `tun` с учётом Kill Switch D-014)
+    // 6. Inbounds (`mixed` + опциональный `tun` с учётом VpnSettings, SingBoxAdvanced и D-014)
+    let mixed_listen = if vpn.allow_lan { "0.0.0.0" } else { "127.0.0.1" };
     let mut inbounds: Vec<Value> = vec![json!({
         "type": "mixed",
         "tag": "mixed-in",
-        "listen": "127.0.0.1",
-        "listen_port": opts.mixed_port,
+        "listen": mixed_listen,
+        "listen_port": effective_mixed_port,
     })];
-    if opts.enable_tun {
-        inbounds.push(json!({
-            "type": "tun",
-            "tag": "tun-in",
-            "address": ["172.19.0.1/30"],
-            "auto_route": true,
-            "strict_route": !plan.disable_engine_firewall,
-            "auto_redirect": !plan.disable_engine_firewall,
-        }));
+    if enable_tun {
+        let mut tun = Map::new();
+        tun.insert("type".to_string(), json!("tun"));
+        tun.insert("tag".to_string(), json!("tun-in"));
+        let addresses = if vpn.ipv6 {
+            vec!["172.19.0.1/30", "fdfe:dcba:9876::1/126"]
+        } else {
+            vec!["172.19.0.1/30"]
+        };
+        tun.insert("address".to_string(), json!(addresses));
+        if let Some(mtu) = vpn.tun_mtu {
+            tun.insert("mtu".to_string(), json!(mtu));
+        }
+        if let Some(name) = adv
+            .interface_name
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+        {
+            tun.insert("interface_name".to_string(), json!(name));
+        }
+        if let Some(stack) = adv.stack.as_opt_str() {
+            tun.insert("stack".to_string(), json!(stack));
+        }
+        tun.insert("auto_route".to_string(), json!(true));
+        tun.insert(
+            "strict_route".to_string(),
+            json!(vpn.strict_route && !plan.disable_engine_firewall),
+        );
+        tun.insert(
+            "auto_redirect".to_string(),
+            json!(adv.auto_redirect && !plan.disable_engine_firewall),
+        );
+        if adv.endpoint_independent_nat {
+            tun.insert("endpoint_independent_nat".to_string(), json!(true));
+        }
+        if let Some(udp_timeout) = adv.udp_timeout_sec {
+            tun.insert("udp_timeout".to_string(), json!(format!("{udp_timeout}s")));
+        }
+        inbounds.push(Value::Object(tun));
     }
 
     let mut route_obj = Map::new();
@@ -245,14 +344,25 @@ pub fn compile_singbox(
     }
     route_obj.insert("final".to_string(), json!(default_final));
 
+    let log_obj = match vpn.log_level {
+        CoreLogLevel::Silent => json!({"disabled": true}),
+        CoreLogLevel::Error => json!({"level": "error"}),
+        CoreLogLevel::Warn => json!({"level": "warn"}),
+        CoreLogLevel::Info => json!({"level": "info"}),
+        CoreLogLevel::Debug => json!({"level": "debug"}),
+    };
+
     let mut root = Map::new();
-    root.insert("log".to_string(), json!({"level": "info"}));
+    root.insert("log".to_string(), log_obj);
     root.insert("dns".to_string(), dns_obj);
     root.insert("inbounds".to_string(), Value::Array(inbounds));
     root.insert("outbounds".to_string(), Value::Array(outbounds));
     root.insert("route".to_string(), Value::Object(route_obj));
 
     for (k, v) in &conn.engine_settings {
+        root.insert(k.clone(), v.clone());
+    }
+    for (k, v) in &adv.raw_overrides {
         root.insert(k.clone(), v.clone());
     }
 
@@ -443,7 +553,6 @@ fn parse_singbox_dns_server(
         obj.insert("server".to_string(), json!(trimmed));
     }
 
-    // domain_resolver нужен, если адрес DNS-сервера указан доменом (а не IP)
     if let Some(resolver) = domain_resolver {
         let server_is_ip = obj
             .get("server")
@@ -454,7 +563,6 @@ fn parse_singbox_dns_server(
         }
     }
     if let Some(d) = detour {
-        // В sing-box 1.14+ указывать detour="direct" на DNS-сервере не нужно (direct используется по умолчанию)
         if d != "direct" {
             obj.insert("detour".to_string(), json!(d));
         }
@@ -466,7 +574,15 @@ fn build_singbox_dns(
     target: &DnsTarget,
     sync_rules: Vec<Value>,
     default_outbound: &str,
+    vpn: &VpnSettings,
+    adv: &SingBoxAdvancedSettings,
+    dns_mode: DnsMode,
 ) -> Value {
+    let strategy = adv
+        .dns_strategy
+        .map(|s| s.as_str())
+        .or_else(|| if !vpn.ipv6 { Some("ipv4_only") } else { None });
+
     match target {
         DnsTarget::Native(policy) => {
             let bootstrap = policy
@@ -496,13 +612,16 @@ fn build_singbox_dns(
                 parse_singbox_dns_server("direct-dns", &direct, Some("bootstrap"), None),
                 parse_singbox_dns_server("proxy-dns", &proxy, Some("bootstrap"), proxy_detour),
             ];
-            if policy.fake_ip_enabled {
-                servers.push(json!({
-                    "type": "fakeip",
-                    "tag": "fakeip",
-                    "inet4_range": "198.18.0.0/15",
-                    "inet6_range": "fc00::/18",
-                }));
+            let use_fake_ip = matches!(dns_mode, DnsMode::FakeIp) && policy.fake_ip_enabled;
+            if use_fake_ip {
+                let mut fip = Map::new();
+                fip.insert("type".to_string(), json!("fakeip"));
+                fip.insert("tag".to_string(), json!("fakeip"));
+                fip.insert("inet4_range".to_string(), json!("198.18.0.0/15"));
+                if vpn.ipv6 {
+                    fip.insert("inet6_range".to_string(), json!("fc00::/18"));
+                }
+                servers.push(Value::Object(fip));
             }
 
             let mut dns = Map::new();
@@ -516,6 +635,18 @@ fn build_singbox_dns(
                     "proxy-dns"
                 }),
             );
+            if let Some(st) = strategy {
+                dns.insert("strategy".to_string(), json!(st));
+            }
+            if adv.independent_dns_cache {
+                dns.insert("independent_cache".to_string(), json!(true));
+            }
+            if adv.dns_disable_cache {
+                dns.insert("disable_cache".to_string(), json!(true));
+            }
+            if adv.dns_disable_expire {
+                dns.insert("disable_expire".to_string(), json!(true));
+            }
             Value::Object(dns)
         }
         DnsTarget::LocalUpstream {
@@ -534,14 +665,20 @@ fn build_singbox_dns(
                     "server": "bootstrap",
                 }));
             }
-            json!({
-                "servers": [
+            let mut dns = Map::new();
+            dns.insert(
+                "servers".to_string(),
+                json!([
                     parse_singbox_dns_server("bootstrap", &bootstrap, None, None),
                     parse_singbox_dns_server("local-smart-dns", addr, None, None),
-                ],
-                "rules": rules,
-                "final": "local-smart-dns",
-            })
+                ]),
+            );
+            dns.insert("rules".to_string(), Value::Array(rules));
+            dns.insert("final".to_string(), json!("local-smart-dns"));
+            if let Some(st) = strategy {
+                dns.insert("strategy".to_string(), json!(st));
+            }
+            Value::Object(dns)
         }
     }
 }

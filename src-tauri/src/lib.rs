@@ -4,6 +4,7 @@
 //! через локальный IPC (`ServiceClient`), на Android — с фоновым Kotlin `VpnService`.
 
 use umiray_core::domain::{EngineKind, Revision};
+use umiray_core::settings::{AdvancedEngineSettings, QdSettings, SettingsBundle, VpnSettings};
 use umiray_service::ipc::{ServiceClient, ServiceEndpoint, ServiceOp, ServiceResponseEnvelope};
 use umiray_service::{ClientActor, ServiceSnapshot};
 
@@ -69,6 +70,83 @@ fn preview_config(engine: Option<EngineKind>) -> Result<String, String> {
     }
 }
 
+#[tauri::command]
+fn get_settings() -> Result<SettingsBundle, String> {
+    match gui_client().send(ServiceOp::GetSettings, None) {
+        Ok(ServiceResponseEnvelope::Settings { bundle, .. }) => Ok(bundle),
+        Ok(ServiceResponseEnvelope::Error { code, message, .. }) => {
+            Err(format!("{code}: {message}"))
+        }
+        Ok(other) => Err(format!("неожиданный ответ службы: {other:?}")),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+#[tauri::command]
+fn update_vpn_settings(
+    expected_revision: u64,
+    settings: VpnSettings,
+) -> Result<ServiceSnapshot, String> {
+    match gui_client().send(
+        ServiceOp::UpdateVpnSettings {
+            expected_revision: Revision(expected_revision),
+            settings,
+            verify_tunnel: false,
+        },
+        None,
+    ) {
+        Ok(ServiceResponseEnvelope::MutationApplied { snapshot, .. }) => Ok(snapshot),
+        Ok(ServiceResponseEnvelope::Error { code, message, .. }) => {
+            Err(format!("{code}: {message}"))
+        }
+        Ok(other) => Err(format!("неожиданный ответ службы: {other:?}")),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+#[tauri::command]
+fn update_qd_settings(
+    expected_revision: u64,
+    settings: QdSettings,
+) -> Result<ServiceSnapshot, String> {
+    match gui_client().send(
+        ServiceOp::UpdateQdSettings {
+            expected_revision: Revision(expected_revision),
+            settings,
+        },
+        None,
+    ) {
+        Ok(ServiceResponseEnvelope::MutationApplied { snapshot, .. }) => Ok(snapshot),
+        Ok(ServiceResponseEnvelope::Error { code, message, .. }) => {
+            Err(format!("{code}: {message}"))
+        }
+        Ok(other) => Err(format!("неожиданный ответ службы: {other:?}")),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+#[tauri::command]
+fn update_advanced_settings(
+    expected_revision: u64,
+    settings: AdvancedEngineSettings,
+) -> Result<ServiceSnapshot, String> {
+    match gui_client().send(
+        ServiceOp::UpdateAdvancedSettings {
+            expected_revision: Revision(expected_revision),
+            settings,
+            verify_tunnel: false,
+        },
+        None,
+    ) {
+        Ok(ServiceResponseEnvelope::MutationApplied { snapshot, .. }) => Ok(snapshot),
+        Ok(ServiceResponseEnvelope::Error { code, message, .. }) => {
+            Err(format!("{code}: {message}"))
+        }
+        Ok(other) => Err(format!("неожиданный ответ службы: {other:?}")),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -77,6 +155,10 @@ pub fn run() {
             switch_engine,
             set_mcp_enabled,
             preview_config,
+            get_settings,
+            update_vpn_settings,
+            update_qd_settings,
+            update_advanced_settings,
         ])
         .run(tauri::generate_context!())
         .expect("ошибка запуска оболочки umiray-gui");

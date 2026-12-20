@@ -181,6 +181,27 @@ fn main() -> ExitCode {
                 }
             }
         }
+        CliCommand::SettingsGet { json, socket } => {
+            let endpoint = socket
+                .as_deref()
+                .map(ServiceEndpoint::unix)
+                .unwrap_or_else(ServiceEndpoint::default_platform);
+            let client = ServiceClient::new(endpoint, ClientActor::Cli);
+            match client.send(ServiceOp::GetSettings, None) {
+                Ok(resp) => {
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&resp).unwrap_or_default());
+                    } else {
+                        println!("{resp:?}");
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("ошибка чтения настроек службы: {e}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
         CliCommand::KillSwitchOff { helper_socket } => {
             if helper_socket.is_some() {
                 match execute_emergency_killswitch_off(helper_socket.as_deref()) {

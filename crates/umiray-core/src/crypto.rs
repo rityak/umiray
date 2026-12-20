@@ -13,6 +13,7 @@ use crate::domain::{
     SourceKind,
 };
 use crate::redaction::RedactedProtocolConfig;
+use crate::settings::QdSettings;
 use argon2::{Algorithm, Argon2, Params, Version};
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine as _;
@@ -407,6 +408,8 @@ pub struct RedactedProfileExport {
     pub connection_profiles: Vec<ConnectionProfile>,
     pub active_connection_id: String,
     pub protection: ProtectionPolicy,
+    #[serde(default)]
+    pub qd_settings: QdSettings,
 }
 
 /// Строит открытый экспорт структуры профиля без секретов и URL подписок (Q-011).
@@ -442,6 +445,7 @@ pub fn export_redacted_structure(doc: &ProfileDocument) -> RedactedProfileExport
         connection_profiles: doc.connection_profiles.clone(),
         active_connection_id: doc.active_connection_id.clone(),
         protection: doc.protection.clone(),
+        qd_settings: doc.qd_settings.clone(),
     }
 }
 

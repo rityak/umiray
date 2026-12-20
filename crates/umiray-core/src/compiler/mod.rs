@@ -65,8 +65,10 @@ pub struct CompilePlan {
 #[derive(Debug, Clone)]
 pub struct CompileOptions {
     pub engine_override: Option<EngineKind>,
-    pub mixed_port: u16,
-    pub enable_tun: bool,
+    /// Переопределение локального порта (например, эфемерный порт в тестах); `None` берёт `vpn_settings.mixed_port`.
+    pub mixed_port_override: Option<u16>,
+    /// Переопределение включения TUN (например, loopback-тест без root); `None` берёт `vpn_settings.intercept_mode == Tun`.
+    pub enable_tun_override: Option<bool>,
     pub ruleset_catalog: RuleSetCatalog,
 }
 
@@ -74,8 +76,8 @@ impl Default for CompileOptions {
     fn default() -> Self {
         Self {
             engine_override: None,
-            mixed_port: 7890,
-            enable_tun: true,
+            mixed_port_override: None,
+            enable_tun_override: None,
             ruleset_catalog: RuleSetCatalog::default(),
         }
     }
@@ -382,7 +384,20 @@ mod tests {
 
     #[test]
     fn cross_engine_compilation_mihomo_and_singbox_parity_dns_killswitch_and_redaction() {
+        use crate::settings::{
+            InterceptMode, MihomoTunStack, SingBoxRejectMethod, SingBoxTlsFragmentMode,
+        };
+
         let mut doc = sample_multi_engine_profile();
+        doc.connection_profiles[0].vpn_settings.intercept_mode = InterceptMode::Tun;
+        doc.connection_profiles[0].vpn_settings.ipv6 = true;
+        doc.connection_profiles[0].vpn_settings.tun_mtu = Some(1400);
+        doc.connection_profiles[0].vpn_settings.allow_lan = true;
+        doc.connection_profiles[0].advanced.mihomo.stack = MihomoTunStack::Mips;
+        doc.connection_profiles[0].advanced.mihomo.prefer_h3 = true;
+        doc.connection_profiles[0].advanced.singbox.tls_fragment_mode =
+            SingBoxTlsFragmentMode::ClientHello;
+        doc.connection_profiles[0].advanced.singbox.reject_method = SingBoxRejectMethod::Drop;
         doc.protection.kill_switch_enabled = true;
         doc.protection.mode = KillSwitchMode::SingleOwner;
 
@@ -391,6 +406,16 @@ mod tests {
         assert_eq!(mihomo.format, "yaml");
         assert!(mihomo.plan.disable_engine_firewall);
         assert!(mihomo.rendered.contains("strict-route: false"));
+        assert!(mihomo.rendered.contains("ipv6: true"));
+        assert!(mihomo.rendered.contains("allow-lan: true"));
+        assert!(mihomo.rendered.contains("mtu: 1400"));
+        assert!(mihomo.rendered.contains("stack: mips"));
+        assert!(mihomo.rendered.contains("prefer-h3: true"));
+        assert!(mihomo
+            .plan
+            .warnings
+            .iter()
+            .any(|w| w.code == "strict_route_overridden_by_killswitch"));
         assert!(mihomo.rendered.contains("RULE-SET,rs_geosite_ru,DIRECT"));
         assert!(mihomo.rendered.contains("IP-CIDR,192.168.0.0/16,DIRECT,no-resolve"));
         assert!(mihomo.rendered.contains("DOMAIN-SUFFIX,openai.com,AI-Fallback"));
@@ -421,10 +446,15 @@ mod tests {
             .any(|w| w.code == "node_excluded_incompatible"));
 
         let parsed: serde_json::Value = serde_json::from_str(&sb.rendered).expect("valid json");
+        assert_eq!(parsed["inbounds"][0]["listen"], "0.0.0.0");
+        assert_eq!(parsed["inbounds"][1]["mtu"], 1400);
         assert_eq!(parsed["inbounds"][1]["strict_route"], false);
         assert_eq!(parsed["inbounds"][1]["auto_redirect"], false);
+        assert_eq!(parsed["inbounds"][1]["address"].as_array().unwrap().len(), 2);
         assert_eq!(parsed["route"]["rules"][0]["action"], "sniff");
         assert_eq!(parsed["route"]["rules"][1]["action"], "hijack-dns");
+        assert_eq!(parsed["route"]["rules"][2]["action"], "route-options");
+        assert_eq!(parsed["route"]["rules"][2]["tls_fragment"], true);
         assert_eq!(parsed["route"]["rule_set"][0]["path"], "./rulesets/geosite-ads.srs");
         // Синхронный DNS для openai.com -> proxy-dns
         assert!(parsed["dns"]["rules"]

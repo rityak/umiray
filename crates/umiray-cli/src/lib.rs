@@ -46,6 +46,10 @@ pub enum CliCommand {
         cores_dir: Option<PathBuf>,
         json: bool,
     },
+    SettingsGet {
+        json: bool,
+        socket: Option<PathBuf>,
+    },
     KillSwitchOff {
         helper_socket: Option<PathBuf>,
     },
@@ -137,6 +141,7 @@ where
             }
             _ => CliCommand::EnginesList { json },
         },
+        Some("settings") => CliCommand::SettingsGet { json, socket },
         Some("mcp") => CliCommand::Mcp {
             socket,
             mcp_guard,

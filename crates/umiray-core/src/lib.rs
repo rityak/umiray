@@ -12,6 +12,7 @@ pub mod diagnostics;
 pub mod domain;
 pub mod parser;
 pub mod redaction;
+pub mod settings;
 pub mod storage;
 pub mod verify;
 

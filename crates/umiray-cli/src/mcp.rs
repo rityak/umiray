@@ -9,6 +9,7 @@ use serde_json::{json, Value};
 use std::io::{BufRead, Write};
 use umiray_core::diagnostics::JournalQuery;
 use umiray_core::domain::{EngineKind, NodeOverride, Revision};
+use umiray_core::settings::{AdvancedEngineSettings, VpnSettings};
 use umiray_service::ipc::{ServiceClient, ServiceOp};
 
 pub const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
@@ -138,6 +139,37 @@ fn mcp_tool_definitions() -> Value {
             "inputSchema": {"type": "object", "properties": {}}
         },
         {
+            "name": "umiray_settings_get",
+            "description": "Получить текущие общие настройки VPN, настройки QD, расширенные настройки ядер и эффективные перекрытия Kill Switch.",
+            "inputSchema": {"type": "object", "properties": {}}
+        },
+        {
+            "name": "umiray_vpn_settings_update",
+            "description": "Изменить технические общие настройки VPN (ipv6, strict_route, tun_mtu, sniffer_enabled, dns_hijack) с проверкой >=32 КиБ. Поля allow_lan и mixed_port для MCP запрещены.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["expected_revision", "settings"],
+                "properties": {
+                    "expected_revision": {"type": "integer"},
+                    "settings": {"type": "object"},
+                    "verify_tunnel": {"type": "boolean"}
+                }
+            }
+        },
+        {
+            "name": "umiray_advanced_settings_update",
+            "description": "Изменить расширенные технические настройки (dns_mode, mihomo/singbox stack, tls_fragment, prefer_h3 и т.д.) с проверкой >=32 КиБ. Поле raw_overrides для MCP запрещено.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["expected_revision", "settings"],
+                "properties": {
+                    "expected_revision": {"type": "integer"},
+                    "settings": {"type": "object"},
+                    "verify_tunnel": {"type": "boolean"}
+                }
+            }
+        },
+        {
             "name": "umiray_subscription_import",
             "description": "Импортировать недоверенную подписку/JSON/URI-список (секреты обратно не выдаются).",
             "inputSchema": {
@@ -173,6 +205,51 @@ fn dispatch_tool_call(id: Value, name: &str, args: &Value, client: &ServiceClien
         "umiray_diagnostics_query" => {
             let query = serde_json::from_value::<JournalQuery>(args.clone()).unwrap_or_default();
             ServiceOp::QueryDiagnostics { query }
+        }
+        "umiray_settings_get" => ServiceOp::GetSettings,
+        "umiray_vpn_settings_update" => {
+            let Some(rev) = args.get("expected_revision").and_then(|v| v.as_u64()) else {
+                return jsonrpc_error(id, -32602, "отсутствует expected_revision");
+            };
+            let settings = match args
+                .get("settings")
+                .cloned()
+                .map(serde_json::from_value::<VpnSettings>)
+            {
+                Some(Ok(s)) => s,
+                _ => return jsonrpc_error(id, -32602, "некорректный объект settings"),
+            };
+            let verify_tunnel = args
+                .get("verify_tunnel")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            ServiceOp::UpdateVpnSettings {
+                expected_revision: Revision(rev),
+                settings,
+                verify_tunnel,
+            }
+        }
+        "umiray_advanced_settings_update" => {
+            let Some(rev) = args.get("expected_revision").and_then(|v| v.as_u64()) else {
+                return jsonrpc_error(id, -32602, "отсутствует expected_revision");
+            };
+            let settings = match args
+                .get("settings")
+                .cloned()
+                .map(serde_json::from_value::<AdvancedEngineSettings>)
+            {
+                Some(Ok(s)) => s,
+                _ => return jsonrpc_error(id, -32602, "некорректный объект settings"),
+            };
+            let verify_tunnel = args
+                .get("verify_tunnel")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            ServiceOp::UpdateAdvancedSettings {
+                expected_revision: Revision(rev),
+                settings,
+                verify_tunnel,
+            }
         }
         "umiray_node_update_technical" => {
             let Some(rev) = args.get("expected_revision").and_then(|v| v.as_u64()) else {
