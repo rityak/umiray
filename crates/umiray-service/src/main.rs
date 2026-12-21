@@ -16,11 +16,9 @@ fn flag_value(args: &[String], name: &str) -> Option<PathBuf> {
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "--serve") {
-        let base_dir = std::env::var_os("XDG_STATE_HOME")
-            .map(PathBuf::from)
-            .unwrap_or_else(std::env::temp_dir)
-            .join("umiray");
-        let socket = flag_value(&args, "--socket").unwrap_or_else(|| base_dir.join("service.sock"));
+        let base_dir = umiray_core::paths::default_state_dir();
+        let socket = flag_value(&args, "--socket")
+            .unwrap_or_else(umiray_core::paths::default_service_socket_path);
         let db_path = flag_value(&args, "--db").unwrap_or_else(|| base_dir.join("profile.db"));
         let key_path = flag_value(&args, "--key").unwrap_or_else(|| base_dir.join("local.key"));
         let lock_path = flag_value(&args, "--lock").unwrap_or_else(|| base_dir.join("service.lock"));

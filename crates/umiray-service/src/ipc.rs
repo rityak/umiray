@@ -16,8 +16,10 @@ use thiserror::Error;
 use umiray_core::compiler::{CompileWarning, EngineCompatibilityReport};
 use umiray_core::crypto::RedactedProfileExport;
 use umiray_core::diagnostics::{JournalPage, JournalQuery, TunnelProbeResult};
-use umiray_core::domain::{EngineKind, NodeOverride, ProtectionPolicy, Revision};
+use umiray_core::domain::{EngineKind, NodeOverride, ProtectionPolicy, Revision, RuleAction};
+use umiray_core::migration::{LegacyImportOptions, LegacyImportReport, LegacyInspection};
 use umiray_core::parser::ReconcileConflict;
+use umiray_core::presets::BuiltinPresetInfo;
 use umiray_core::settings::{AdvancedEngineSettings, QdSettings, SettingsBundle, VpnSettings};
 use umiray_helper::{HelperCompatibility, PlatformBackend};
 
@@ -50,14 +52,11 @@ impl ServiceEndpoint {
     pub fn default_platform() -> Self {
         #[cfg(windows)]
         {
-            Self::WindowsNamedPipe(r"\\.\pipe\umiray-service-v1".to_string())
+            Self::WindowsNamedPipe(umiray_core::paths::SERVICE_PIPE_NAME.to_string())
         }
         #[cfg(not(windows))]
         {
-            let base = std::env::var_os("XDG_RUNTIME_DIR")
-                .map(PathBuf::from)
-                .unwrap_or_else(std::env::temp_dir);
-            Self::UnixSocket(base.join("umiray-service.sock"))
+            Self::UnixSocket(umiray_core::paths::default_service_socket_path())
         }
     }
 
@@ -94,6 +93,17 @@ pub fn is_mcp_enabled_in_guard(path: &Path) -> bool {
     serde_json::from_str::<McpGuardState>(&raw)
         .map(|s| s.mcp_enabled)
         .unwrap_or(false)
+}
+
+/// Статус установки сетевого ядра в `DependencyManager` для GUI/CLI.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EngineInstallView {
+    pub engine: EngineKind,
+    pub version: String,
+    pub license: String,
+    pub installed: bool,
+    pub binary_path: Option<String>,
+    pub binary_sha256: Option<String>,
 }
 
 /// Конверт локального IPC-запроса к `umiray-service`.
@@ -174,6 +184,37 @@ pub enum ServiceOp {
     Disconnect,
     CheckHelper,
     ExportRedacted,
+    SelectTarget {
+        expected_revision: Revision,
+        target: Option<RuleAction>,
+    },
+    ListEngines,
+    InspectLegacyV1 {
+        #[serde(default)]
+        db_path: Option<String>,
+    },
+    ImportLegacyV1 {
+        expected_revision: Revision,
+        #[serde(default)]
+        db_path: Option<String>,
+        #[serde(default)]
+        options: LegacyImportOptions,
+    },
+    FetchSubscriptionUrl {
+        expected_revision: Revision,
+        source_id: String,
+        source_name: String,
+        url: String,
+    },
+    RefreshSubscription {
+        expected_revision: Revision,
+        source_id: String,
+    },
+    ListRoutePresets,
+    SelectRoutePreset {
+        expected_revision: Revision,
+        preset_id: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -259,6 +300,29 @@ pub enum ServiceResponseEnvelope {
     },
     RedactedExport {
         export: RedactedProfileExport,
+    },
+    EnginesStatus {
+        engines: Vec<EngineInstallView>,
+    },
+    LegacyV1Inspection {
+        inspection: LegacyInspection,
+    },
+    LegacyV1Imported {
+        snapshot: ServiceSnapshot,
+        report: LegacyImportReport,
+    },
+    SubscriptionRefreshed {
+        snapshot: ServiceSnapshot,
+        not_modified: bool,
+        added: usize,
+        updated: usize,
+        removed: usize,
+        transport: crate::subscription::FetchTransportUsed,
+        userinfo: Option<umiray_core::domain::SubscriptionUserinfo>,
+    },
+    RoutePresets {
+        active_preset_id: String,
+        presets: Vec<BuiltinPresetInfo>,
     },
     Error {
         code: String,

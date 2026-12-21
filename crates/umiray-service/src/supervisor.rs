@@ -222,6 +222,38 @@ impl CoreSupervisor {
         self.state = CoreSessionState::Stopped;
     }
 
+    /// В dev-сборке (`cfg!(debug_assertions)`) запускает ядро под именем `*-dev` (симлинк в `runtime_dir/bin/`),
+    /// чтобы процессы dev-клиента не пересекались с боевым Umiray на той же машине.
+    fn prepare_launch_binary(
+        runtime_dir: &Path,
+        engine: EngineKind,
+        binary_path: &Path,
+    ) -> Result<PathBuf, SupervisorError> {
+        #[cfg(all(unix, debug_assertions))]
+        {
+            let bin_dir = runtime_dir.join("bin");
+            fs::create_dir_all(&bin_dir)?;
+            let link_path = bin_dir.join(umiray_core::paths::core_binary_name(engine));
+            let target = fs::canonicalize(binary_path).unwrap_or_else(|_| binary_path.to_path_buf());
+            let needs_link = match fs::read_link(&link_path) {
+                Ok(existing) => existing != target,
+                Err(_) => true,
+            };
+            if needs_link {
+                if link_path.exists() || link_path.symlink_metadata().is_ok() {
+                    let _ = fs::remove_file(&link_path);
+                }
+                std::os::unix::fs::symlink(&target, &link_path)?;
+            }
+            Ok(link_path)
+        }
+        #[cfg(not(all(unix, debug_assertions)))]
+        {
+            let _ = (runtime_dir, engine);
+            Ok(binary_path.to_path_buf())
+        }
+    }
+
     /// Проверяет скомпилированную конфигурацию реальным бинарником `mihomo -t` или `sing-box check`
     /// после обязательной сверки SHA-256 бинарника (D-015, S-003).
     pub fn validate_config_with_binary(
@@ -238,7 +270,12 @@ impl CoreSupervisor {
         )?;
         let output = match compiled.plan.engine {
             EngineKind::Mihomo | EngineKind::Miray => {
-                let mut cmd = Command::new(binary_path);
+                let launch_binary = Self::prepare_launch_binary(
+            &self.runtime_dir,
+            compiled.plan.engine,
+            binary_path,
+        )?;
+        let mut cmd = Command::new(&launch_binary);
                 cmd.arg("-t")
                     .arg("-d")
                     .arg(&self.runtime_dir)
@@ -288,7 +325,12 @@ impl CoreSupervisor {
             compiled,
         )?;
 
-        let mut cmd = Command::new(binary_path);
+        let launch_binary = Self::prepare_launch_binary(
+            &self.runtime_dir,
+            compiled.plan.engine,
+            binary_path,
+        )?;
+        let mut cmd = Command::new(&launch_binary);
         match compiled.plan.engine {
             EngineKind::Mihomo | EngineKind::Miray => {
                 cmd.arg("-d")

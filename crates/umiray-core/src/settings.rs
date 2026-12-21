@@ -81,6 +81,12 @@ pub struct VpnSettings {
     pub health_check_url: String,
     #[serde(default = "default_health_interval")]
     pub health_check_interval_sec: u32,
+    /// Включена ли маршрутизация по правилам пресета (выкл — весь трафик идёт в выбранный выход).
+    #[serde(default = "default_true")]
+    pub routing_enabled: bool,
+    /// Включена ли блокировка рекламы (AdBlock).
+    #[serde(default)]
+    pub adblock_enabled: bool,
 }
 
 fn default_true() -> bool {
@@ -88,7 +94,7 @@ fn default_true() -> bool {
 }
 
 fn default_mixed_port() -> u16 {
-    7890
+    crate::paths::DEFAULT_MIXED_PORT
 }
 
 fn default_health_url() -> String {
@@ -113,6 +119,8 @@ impl Default for VpnSettings {
             log_level: CoreLogLevel::Info,
             health_check_url: default_health_url(),
             health_check_interval_sec: default_health_interval(),
+            routing_enabled: true,
+            adblock_enabled: false,
         }
     }
 }

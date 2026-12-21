@@ -21,7 +21,7 @@
         "minHeight": 540,
         "decorations": false,
         "transparent": false,
-        "visible": false
+        "visible": true
       }
     ],
     "security": {

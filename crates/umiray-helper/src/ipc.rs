@@ -34,11 +34,11 @@ impl HelperEndpoint {
     pub fn default_platform() -> Self {
         #[cfg(windows)]
         {
-            Self::WindowsNamedPipe(r"\\.\pipe\umiray-helper-v1".to_string())
+            Self::WindowsNamedPipe(umiray_core::paths::HELPER_PIPE_NAME.to_string())
         }
         #[cfg(not(windows))]
         {
-            Self::UnixSocket(PathBuf::from("/run/umiray/helper.sock"))
+            Self::UnixSocket(umiray_core::paths::default_helper_socket_path())
         }
     }
 

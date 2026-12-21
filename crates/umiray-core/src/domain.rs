@@ -54,6 +54,19 @@ pub enum GroupStrategy {
     LoadBalance,
 }
 
+/// Сведения о трафике и сроке подписки из заголовка `Subscription-Userinfo`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct SubscriptionUserinfo {
+    #[serde(default)]
+    pub upload_bytes: u64,
+    #[serde(default)]
+    pub download_bytes: u64,
+    #[serde(default)]
+    pub total_bytes: u64,
+    #[serde(default)]
+    pub expire_unix: Option<u64>,
+}
+
 /// Ссылка на источник или локальную коллекцию узлов.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Source {

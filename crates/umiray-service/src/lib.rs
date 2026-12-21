@@ -8,6 +8,7 @@ pub mod lock;
 pub mod probe;
 pub mod qd;
 pub mod rulesets;
+pub mod subscription;
 pub mod supervisor;
 
 use crate::ipc::{
@@ -120,6 +121,8 @@ pub struct ServiceSnapshot {
     #[serde(default)]
     pub nodes_count: usize,
     #[serde(default)]
+    pub active_target: Option<umiray_core::domain::RuleAction>,
+    #[serde(default)]
     pub connection: ConnectionState,
 }
 
@@ -133,6 +136,7 @@ impl Default for ServiceSnapshot {
             mcp_enabled: false,
             sources_count: 0,
             nodes_count: 0,
+            active_target: None,
             connection: ConnectionState::Disconnected,
         }
     }
@@ -151,6 +155,9 @@ impl ServiceSnapshot {
             .active_connection()
             .map(|c| c.engine)
             .unwrap_or(EngineKind::Mihomo);
+        let active_target = doc
+            .active_connection()
+            .and_then(|c| c.active_target.clone());
         let dns_authority = doc
             .active_route_profile()
             .map(|r| r.dns_authority.clone())
@@ -163,6 +170,7 @@ impl ServiceSnapshot {
             mcp_enabled: doc.mcp_enabled,
             sources_count: doc.sources.len(),
             nodes_count: doc.nodes.len(),
+            active_target,
             connection,
         }
     }
@@ -535,6 +543,38 @@ impl ServiceRuntime {
                     current_revision: Some(self.doc.revision),
                 },
             },
+            ServiceOp::SelectTarget {
+                expected_revision,
+                target,
+            } => self.handle_select_target(req.actor, expected_revision, target),
+            ServiceOp::ListEngines => self.handle_list_engines(),
+            ServiceOp::InspectLegacyV1 { db_path } => self.handle_inspect_legacy_v1(db_path),
+            ServiceOp::ImportLegacyV1 {
+                expected_revision,
+                db_path,
+                options,
+            } => self.handle_import_legacy_v1(req.actor, expected_revision, db_path, options),
+            ServiceOp::FetchSubscriptionUrl {
+                expected_revision,
+                source_id,
+                source_name,
+                url,
+            } => self.handle_fetch_subscription_url(
+                req.actor,
+                expected_revision,
+                source_id,
+                source_name,
+                url,
+            ),
+            ServiceOp::RefreshSubscription {
+                expected_revision,
+                source_id,
+            } => self.handle_refresh_subscription(req.actor, expected_revision, source_id),
+            ServiceOp::ListRoutePresets => self.handle_list_route_presets(),
+            ServiceOp::SelectRoutePreset {
+                expected_revision,
+                preset_id,
+            } => self.handle_select_route_preset(req.actor, expected_revision, preset_id),
         };
 
         if let Some(req_id) = req.request_id {
@@ -1774,6 +1814,405 @@ impl ServiceRuntime {
         }
         self.idempotency.insert(req_id.clone(), resp);
         self.idempotency_order.push_back(req_id);
+    }
+
+    fn handle_select_target(
+        &mut self,
+        actor: ClientActor,
+        expected_revision: Revision,
+        target: Option<umiray_core::domain::RuleAction>,
+    ) -> ServiceResponseEnvelope {
+        if expected_revision != self.doc.revision {
+            return ServiceResponseEnvelope::Error {
+                code: "revision_conflict".to_string(),
+                message: format!(
+                    "конфликт ревизий: ожидалась {}, актуальная {}",
+                    expected_revision.0, self.doc.revision.0
+                ),
+                current_revision: Some(self.doc.revision),
+            };
+        }
+
+        let mut candidate = self.doc.clone();
+        if let Some(conn) = candidate.active_connection_mut() {
+            conn.active_target = target.clone();
+        }
+        if let Err(errs) = umiray_core::domain::validate_profile(&candidate) {
+            let message = errs
+                .into_iter()
+                .map(|e| e.to_string())
+                .collect::<Vec<_>>()
+                .join("; ");
+            return ServiceResponseEnvelope::Error {
+                code: "validation_error".to_string(),
+                message,
+                current_revision: Some(self.doc.revision),
+            };
+        }
+        match self.store.save_profile(
+            expected_revision,
+            candidate.clone(),
+            actor.as_str(),
+            "select_target",
+        ) {
+            Ok(new_rev) => {
+                candidate.revision = new_rev;
+                self.doc = candidate;
+                let snapshot = self.snapshot();
+                self.push_event(actor, "select_target");
+                ServiceResponseEnvelope::MutationApplied {
+                    revision: self.doc.revision,
+                    snapshot,
+                    idempotent_replay: false,
+                }
+            }
+            Err(err) => ServiceResponseEnvelope::Error {
+                code: "storage_error".to_string(),
+                message: err.to_string(),
+                current_revision: Some(self.doc.revision),
+            },
+        }
+    }
+
+    fn handle_list_engines(&self) -> ServiceResponseEnvelope {
+        let engines = [
+            EngineKind::Mihomo,
+            EngineKind::Miray,
+            EngineKind::SingBox,
+            EngineKind::Qd,
+        ]
+        .into_iter()
+        .filter_map(|engine| {
+            let spec = umiray_core::deps::pinned_core_for_current_platform(engine)?;
+            let installed = umiray_core::deps::load_verified_installed_core(spec, &self.cores_dir);
+            Some(ipc::EngineInstallView {
+                engine,
+                version: spec.version.to_string(),
+                license: spec.license.to_string(),
+                installed: installed.is_some(),
+                binary_path: installed
+                    .as_ref()
+                    .map(|r| r.binary_path.display().to_string()),
+                binary_sha256: installed.map(|r| r.binary_sha256),
+            })
+        })
+        .collect();
+        ServiceResponseEnvelope::EnginesStatus { engines }
+    }
+
+    fn default_legacy_v1_paths(db_override: Option<String>) -> (PathBuf, PathBuf, PathBuf) {
+        let home = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        let data_dir = std::env::var_os("XDG_DATA_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home.join(".local").join("share"))
+            .join("umiray");
+        let autostart_dir = std::env::var_os("XDG_CONFIG_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home.join(".config"))
+            .join("autostart");
+        let db_path = db_override
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| data_dir.join("umiray.db"));
+        (db_path, data_dir, autostart_dir)
+    }
+
+    fn handle_inspect_legacy_v1(&self, db_path: Option<String>) -> ServiceResponseEnvelope {
+        let (db, data_dir, autostart_dir) = Self::default_legacy_v1_paths(db_path);
+        match umiray_core::migration::inspect_legacy_v1_db(&db, &data_dir, &autostart_dir) {
+            Ok(inspection) => ServiceResponseEnvelope::LegacyV1Inspection { inspection },
+            Err(err) => ServiceResponseEnvelope::Error {
+                code: "legacy_inspect_failed".to_string(),
+                message: err.to_string(),
+                current_revision: Some(self.doc.revision),
+            },
+        }
+    }
+
+    fn handle_import_legacy_v1(
+        &mut self,
+        actor: ClientActor,
+        expected_revision: Revision,
+        db_path: Option<String>,
+        options: umiray_core::migration::LegacyImportOptions,
+    ) -> ServiceResponseEnvelope {
+        if expected_revision != self.doc.revision {
+            return ServiceResponseEnvelope::Error {
+                code: "revision_conflict".to_string(),
+                message: format!(
+                    "конфликт ревизий: ожидалась {}, актуальная {}",
+                    expected_revision.0, self.doc.revision.0
+                ),
+                current_revision: Some(self.doc.revision),
+            };
+        }
+        let (db, _, _) = Self::default_legacy_v1_paths(db_path);
+        let mut candidate = self.doc.clone();
+        let report =
+            match umiray_core::migration::import_legacy_v1_into_profile(&db, &mut candidate, options)
+            {
+                Ok(r) => r,
+                Err(err) => {
+                    return ServiceResponseEnvelope::Error {
+                        code: "legacy_import_failed".to_string(),
+                        message: err.to_string(),
+                        current_revision: Some(self.doc.revision),
+                    };
+                }
+            };
+        if let Err(errs) = umiray_core::domain::validate_profile(&candidate) {
+            let message = errs
+                .into_iter()
+                .map(|e| e.to_string())
+                .collect::<Vec<_>>()
+                .join("; ");
+            return ServiceResponseEnvelope::Error {
+                code: "validation_error".to_string(),
+                message,
+                current_revision: Some(self.doc.revision),
+            };
+        }
+        if candidate.revision != self.doc.revision {
+            match self.store.save_profile(
+                expected_revision,
+                candidate.clone(),
+                actor.as_str(),
+                "import_legacy_v1",
+            ) {
+                Ok(new_rev) => {
+                    candidate.revision = new_rev;
+                    self.doc = candidate;
+                    self.push_event(actor, "import_legacy_v1");
+                }
+                Err(err) => {
+                    return ServiceResponseEnvelope::Error {
+                        code: "storage_error".to_string(),
+                        message: err.to_string(),
+                        current_revision: Some(self.doc.revision),
+                    };
+                }
+            }
+        }
+        ServiceResponseEnvelope::LegacyV1Imported {
+            snapshot: self.snapshot(),
+            report,
+        }
+    }
+
+    fn active_proxy_port(&self) -> Option<u16> {
+        match self.connection {
+            ConnectionState::Connected { mixed_port, .. } => Some(mixed_port),
+            _ => None,
+        }
+    }
+
+    fn handle_fetch_subscription_url(
+        &mut self,
+        actor: ClientActor,
+        expected_revision: Revision,
+        source_id: String,
+        source_name: String,
+        url: String,
+    ) -> ServiceResponseEnvelope {
+        if expected_revision != self.doc.revision {
+            return ServiceResponseEnvelope::Error {
+                code: "revision_conflict".to_string(),
+                message: format!(
+                    "конфликт ревизий: ожидалась {}, актуальная {}",
+                    expected_revision.0, self.doc.revision.0
+                ),
+                current_revision: Some(self.doc.revision),
+            };
+        }
+        let existing_etag = self
+            .doc
+            .sources
+            .iter()
+            .find(|s| s.id == source_id)
+            .and_then(|s| s.etag.as_deref());
+
+        let outcome =
+            match subscription::fetch_subscription_auto(&url, existing_etag, self.active_proxy_port())
+            {
+                Ok(o) => o,
+                Err(err) => {
+                    return ServiceResponseEnvelope::Error {
+                        code: "subscription_fetch_failed".to_string(),
+                        message: err.to_string(),
+                        current_revision: Some(self.doc.revision),
+                    };
+                }
+            };
+
+        match outcome {
+            subscription::SubscriptionFetchOutcome::NotModified { transport, .. } => {
+                ServiceResponseEnvelope::SubscriptionRefreshed {
+                    snapshot: self.snapshot(),
+                    not_modified: true,
+                    added: 0,
+                    updated: 0,
+                    removed: 0,
+                    transport,
+                    userinfo: None,
+                }
+            }
+            subscription::SubscriptionFetchOutcome::Downloaded {
+                transport,
+                body,
+                etag,
+                userinfo,
+                ..
+            } => {
+                let imported = self.handle_import_subscription(
+                    actor,
+                    expected_revision,
+                    source_id.clone(),
+                    source_name,
+                    Some(url),
+                    body,
+                );
+                match imported {
+                    ServiceResponseEnvelope::SubscriptionImported {
+                        added,
+                        updated,
+                        removed,
+                        ..
+                    } => {
+                        if let Some(etag_val) = etag {
+                            let mut next = self.doc.clone();
+                            if let Some(src) = next.sources.iter_mut().find(|s| s.id == source_id) {
+                                src.etag = Some(etag_val);
+                                if let Ok(rev) = self.store.save_profile(
+                                    self.doc.revision,
+                                    next.clone(),
+                                    actor.as_str(),
+                                    "update_source_etag",
+                                ) {
+                                    next.revision = rev;
+                                    self.doc = next;
+                                }
+                            }
+                        }
+                        ServiceResponseEnvelope::SubscriptionRefreshed {
+                            snapshot: self.snapshot(),
+                            not_modified: false,
+                            added,
+                            updated,
+                            removed,
+                            transport,
+                            userinfo,
+                        }
+                    }
+                    other => other,
+                }
+            }
+        }
+    }
+
+    fn handle_refresh_subscription(
+        &mut self,
+        actor: ClientActor,
+        expected_revision: Revision,
+        source_id: String,
+    ) -> ServiceResponseEnvelope {
+        let Some(src) = self.doc.sources.iter().find(|s| s.id == source_id).cloned() else {
+            return ServiceResponseEnvelope::Error {
+                code: "source_not_found".to_string(),
+                message: format!("источник «{source_id}» не найден"),
+                current_revision: Some(self.doc.revision),
+            };
+        };
+        let Some(url) = src.url else {
+            return ServiceResponseEnvelope::Error {
+                code: "source_has_no_url".to_string(),
+                message: format!("у источника «{}» нет URL для обновления", src.name),
+                current_revision: Some(self.doc.revision),
+            };
+        };
+        self.handle_fetch_subscription_url(actor, expected_revision, src.id, src.name, url)
+    }
+
+    fn handle_list_route_presets(&self) -> ServiceResponseEnvelope {
+        let active_preset_id = self
+            .doc
+            .active_connection()
+            .map(|c| c.route_profile_id.clone())
+            .unwrap_or_else(|| "route-default".to_string());
+        ServiceResponseEnvelope::RoutePresets {
+            active_preset_id,
+            presets: umiray_core::presets::builtin_presets(),
+        }
+    }
+
+    fn handle_select_route_preset(
+        &mut self,
+        actor: ClientActor,
+        expected_revision: Revision,
+        preset_id: String,
+    ) -> ServiceResponseEnvelope {
+        if expected_revision != self.doc.revision {
+            return ServiceResponseEnvelope::Error {
+                code: "revision_conflict".to_string(),
+                message: format!(
+                    "конфликт ревизий: ожидалась {}, актуальная {}",
+                    expected_revision.0, self.doc.revision.0
+                ),
+                current_revision: Some(self.doc.revision),
+            };
+        }
+        let adblock = self
+            .doc
+            .active_connection()
+            .map(|c| c.vpn_settings.adblock_enabled)
+            .unwrap_or(false);
+        let Some(built) = umiray_core::presets::build_builtin_route_profile(&preset_id, adblock)
+        else {
+            return ServiceResponseEnvelope::Error {
+                code: "unknown_preset".to_string(),
+                message: format!("неизвестный пресет «{preset_id}»"),
+                current_revision: Some(self.doc.revision),
+            };
+        };
+        let mut candidate = self.doc.clone();
+        if let Some(existing) = candidate
+            .route_profiles
+            .iter_mut()
+            .find(|r| r.id == preset_id)
+        {
+            *existing = built;
+        } else {
+            candidate.route_profiles.push(built);
+        }
+        if let Some(conn) = candidate.active_connection_mut() {
+            conn.route_profile_id = preset_id;
+        }
+        match self.store.save_profile(
+            expected_revision,
+            candidate.clone(),
+            actor.as_str(),
+            "select_route_preset",
+        ) {
+            Ok(new_rev) => {
+                candidate.revision = new_rev;
+                self.doc = candidate;
+                let snapshot = self.snapshot();
+                self.push_event(actor, "select_route_preset");
+                ServiceResponseEnvelope::MutationApplied {
+                    revision: self.doc.revision,
+                    snapshot,
+                    idempotent_replay: false,
+                }
+            }
+            Err(err) => ServiceResponseEnvelope::Error {
+                code: "storage_error".to_string(),
+                message: err.to_string(),
+                current_revision: Some(self.doc.revision),
+            },
+        }
     }
 }
 
