@@ -154,10 +154,35 @@ fn is_process_alive(pid: u32) -> bool {
     {
         Path::new(&format!("/proc/{pid}")).exists()
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "windows")]
     {
-        // Консервативное допущение на не-Linux без вызова unsafe FFI: считаем PID живым
-        true
+        use std::os::windows::process::CommandExt;
+        use std::process::{Command, Stdio};
+        let mut cmd = Command::new("tasklist");
+        cmd.args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        match cmd.output() {
+            Ok(out) if out.status.success() => {
+                let text = String::from_utf8_lossy(&out.stdout);
+                let needle = format!(",\"{pid}\",");
+                text.contains(&needle)
+            }
+            _ => false,
+        }
+    }
+    #[cfg(all(unix, not(target_os = "linux")))]
+    {
+        use std::process::{Command, Stdio};
+        Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
     }
 }
 

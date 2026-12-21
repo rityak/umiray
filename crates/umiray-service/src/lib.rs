@@ -1310,6 +1310,15 @@ impl ServiceRuntime {
         }
         next.nodes.retain(|n| n.source_id != source_id);
         next.nodes.extend(plan.resulting_nodes);
+        if let Some(first_node) = next.nodes.first().cloned() {
+            if let Some(conn) = next.active_connection_mut() {
+                if conn.active_target.is_none() {
+                    conn.active_target = Some(RuleAction::Node {
+                        node_id: first_node.id,
+                    });
+                }
+            }
+        }
 
         match self
             .store

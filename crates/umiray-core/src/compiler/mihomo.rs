@@ -221,8 +221,18 @@ pub fn compile_mihomo(
         rules.push(line);
     }
 
+    let effective_default_action = if matches!(route_profile.default_action, RuleAction::Direct)
+        && route_profile.id != "preset-direct-only"
+    {
+        conn.active_target
+            .as_ref()
+            .unwrap_or(&route_profile.default_action)
+    } else {
+        &route_profile.default_action
+    };
+
     let default_target = resolve_mihomo_action(
-        &route_profile.default_action,
+        effective_default_action,
         &node_name_by_id,
         &group_name_by_id,
         &incompatible_nodes,

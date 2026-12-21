@@ -276,8 +276,18 @@ pub fn compile_singbox(
         route_rules.push(Value::Object(r_obj));
     }
 
+    let effective_default_action = if matches!(route_profile.default_action, RuleAction::Direct)
+        && route_profile.id != "preset-direct-only"
+    {
+        conn.active_target
+            .as_ref()
+            .unwrap_or(&route_profile.default_action)
+    } else {
+        &route_profile.default_action
+    };
+
     let default_final = match resolve_singbox_action(
-        &route_profile.default_action,
+        effective_default_action,
         &node_tag_by_id,
         &group_tag_by_id,
         &incompatible_nodes,

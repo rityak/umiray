@@ -8,7 +8,7 @@
 
 use crate::domain::EngineKind;
 use crate::verify::{sha256_hex, verify_sha256_hex};
-use flate2::read::GzDecoder;
+use flate2::read::{DeflateDecoder, GzDecoder};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
 use std::io::{Cursor, Read, Write};
@@ -25,6 +25,10 @@ pub enum ArchiveFormat {
     GzipSingleBinary,
     /// Tar.gz архив, внутри которого лежит нужный исполняемый файл (`sing-box-*.tar.gz`, `qd-*.tar.gz`).
     TarGzBinary,
+    /// Zip-архив, внутри которого лежит нужный исполняемый файл (`mihomo-windows-*.zip`, `sing-box-*-windows-*.zip`).
+    ZipBinary,
+    /// Прямой исполняемый файл без упаковки (`qd-client-windows-amd64.exe`).
+    RawBinary,
 }
 
 /// Закреплённый артефакт официального релиза ядра (T-019, D-015).
@@ -127,20 +131,83 @@ pub const GEODATA_COMPONENTS: &[GeodataComponentSpec] = &[
     },
 ];
 
+/// Закреплённые официальные сборки для Windows x86-64 (сверенные 21.12.2026 по GitHub Releases).
+pub const PINNED_WINDOWS_X64_CORES: &[PinnedCoreArtifact] = &[
+    PinnedCoreArtifact {
+        engine: EngineKind::Mihomo,
+        version: "v1.19.35",
+        repo: "MetaCubeX/mihomo",
+        license: "GPL-3.0-or-later",
+        os_arch: "windows-x86_64",
+        asset_name: "mihomo-windows-amd64-compatible-v1.19.35.zip",
+        url: "https://github.com/MetaCubeX/mihomo/releases/download/v1.19.35/mihomo-windows-amd64-compatible-v1.19.35.zip",
+        archive_sha256: "ef7dd4dfd66a3c0f89325b6a69a946ca0962f5419c2e35df70d64647cde5dc6a",
+        format: ArchiveFormat::ZipBinary,
+        binary_name: "mihomo.exe",
+    },
+    PinnedCoreArtifact {
+        engine: EngineKind::Miray,
+        version: "v1.19.33-miray.1",
+        repo: "rityak/miray",
+        license: "GPL-3.0-or-later",
+        os_arch: "windows-x86_64",
+        asset_name: "miray-windows-amd64-v1-v1.19.33-miray.1.zip",
+        url: "https://github.com/rityak/miray/releases/download/v1.19.33-miray.1/miray-windows-amd64-v1-v1.19.33-miray.1.zip",
+        archive_sha256: "e75b3997127f89e20829e8471d91638b626b2eb54ee56a79e8da9c7df67c7818",
+        format: ArchiveFormat::ZipBinary,
+        binary_name: "miray.exe",
+    },
+    PinnedCoreArtifact {
+        engine: EngineKind::SingBox,
+        version: "v1.14.10",
+        repo: "SagerNet/sing-box",
+        license: "GPL-3.0-or-later",
+        os_arch: "windows-x86_64",
+        asset_name: "sing-box-1.14.10-windows-amd64.zip",
+        url: "https://github.com/SagerNet/sing-box/releases/download/v1.14.10/sing-box-1.14.10-windows-amd64.zip",
+        archive_sha256: "d7511909646e200c4e37ca518755d9c111d890eb41db7314e88c92c5f8005a77",
+        format: ArchiveFormat::ZipBinary,
+        binary_name: "sing-box.exe",
+    },
+    PinnedCoreArtifact {
+        engine: EngineKind::Qd,
+        version: "v0.4.5-alpha",
+        repo: "jaywehosl/qd",
+        license: "MIT",
+        os_arch: "windows-x86_64",
+        asset_name: "qd-client-windows-amd64.exe",
+        url: "https://github.com/jaywehosl/qd/releases/download/v0.4.5-alpha/qd-client-windows-amd64.exe",
+        archive_sha256: "45b5ffa947e35b0d15063faac9c65742431d6dfe06262880718d8a58c92e02ee",
+        format: ArchiveFormat::RawBinary,
+        binary_name: "qd-client.exe",
+    },
+];
+
 pub fn pinned_core_for_current_platform(engine: EngineKind) -> Option<&'static PinnedCoreArtifact> {
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     {
         PINNED_LINUX_X64_CORES.iter().find(|a| a.engine == engine)
     }
-    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    {
+        PINNED_WINDOWS_X64_CORES.iter().find(|a| a.engine == engine)
+    }
+    #[cfg(not(any(
+        all(target_os = "linux", target_arch = "x86_64"),
+        all(target_os = "windows", target_arch = "x86_64")
+    )))]
     {
         let _ = engine;
         None
     }
 }
 
-/// Каталог кэша скачанных ядер клиента (`$XDG_CACHE_HOME/umiray-reload/cores` или `~/.cache/umiray-reload/cores`).
+/// Каталог кэша скачанных ядер клиента (`$XDG_CACHE_HOME/umiray-reload/cores`, `%LOCALAPPDATA%\umiray-reload\cores` или `~/.cache/umiray-reload/cores`).
 pub fn default_cores_cache_dir() -> PathBuf {
+    #[cfg(windows)]
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        return PathBuf::from(local).join("umiray-reload").join("cores");
+    }
     if let Some(xdg) = std::env::var_os("XDG_CACHE_HOME") {
         return PathBuf::from(xdg).join("umiray-reload").join("cores");
     }
@@ -211,6 +278,8 @@ pub fn install_verified_archive(
             out
         }
         ArchiveFormat::TarGzBinary => extract_tar_gz_binary(archive_bytes, spec)?,
+        ArchiveFormat::ZipBinary => extract_zip_binary(archive_bytes, spec)?,
+        ArchiveFormat::RawBinary => archive_bytes.to_vec(),
     };
 
     let engine_dir = cores_root.join(spec.binary_name).join(spec.version);
@@ -291,6 +360,109 @@ fn extract_tar_gz_binary(
         asset: spec.asset_name.to_string(),
         binary: spec.binary_name.to_string(),
     })
+}
+
+/// Минимальный zero-dependency распаковщик ZIP (Store=0 и Deflate=8) по Central Directory.
+fn extract_zip_binary(
+    archive_bytes: &[u8],
+    spec: &PinnedCoreArtifact,
+) -> Result<Vec<u8>, DepsError> {
+    let read_u16 = |off: usize| -> Option<u16> {
+        let s = archive_bytes.get(off..off + 2)?;
+        Some(u16::from_le_bytes([s[0], s[1]]))
+    };
+    let read_u32 = |off: usize| -> Option<u32> {
+        let s = archive_bytes.get(off..off + 4)?;
+        Some(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+    };
+
+    // Ищем End of Central Directory (PK\x05\x06) с конца файла
+    let min_eocd = archive_bytes.len().saturating_sub(65_557);
+    let mut eocd_off = None;
+    if archive_bytes.len() >= 22 {
+        for i in (min_eocd..=archive_bytes.len() - 22).rev() {
+            if &archive_bytes[i..i + 4] == b"PK\x05\x06" {
+                eocd_off = Some(i);
+                break;
+            }
+        }
+    }
+    let Some(eocd) = eocd_off else {
+        return Err(DepsError::BinaryNotFoundInArchive {
+            asset: spec.asset_name.to_string(),
+            binary: spec.binary_name.to_string(),
+        });
+    };
+
+    let entries_count = read_u16(eocd + 10).unwrap_or(0) as usize;
+    let cd_offset = read_u32(eocd + 16).unwrap_or(0) as usize;
+
+    let mut pos = cd_offset;
+    let mut fallback_exe: Option<(u16, usize, usize)> = None;
+    let mut exact_match: Option<(u16, usize, usize)> = None;
+
+    for _ in 0..entries_count {
+        if archive_bytes.get(pos..pos + 4) != Some(b"PK\x01\x02") {
+            break;
+        }
+        let method = read_u16(pos + 10).unwrap_or(u16::MAX);
+        let comp_size = read_u32(pos + 20).unwrap_or(0) as usize;
+        let name_len = read_u16(pos + 28).unwrap_or(0) as usize;
+        let extra_len = read_u16(pos + 30).unwrap_or(0) as usize;
+        let comment_len = read_u16(pos + 32).unwrap_or(0) as usize;
+        let local_off = read_u32(pos + 42).unwrap_or(0) as usize;
+
+        let name_bytes = archive_bytes.get(pos + 46..pos + 46 + name_len).unwrap_or(&[]);
+        let name = std::str::from_utf8(name_bytes).unwrap_or("");
+        let basename = name.rsplit(['/', '\\']).next().unwrap_or(name);
+
+        if basename.eq_ignore_ascii_case(spec.binary_name) {
+            exact_match = Some((method, local_off, comp_size));
+            break;
+        }
+        if fallback_exe.is_none() && basename.to_ascii_lowercase().ends_with(".exe") {
+            fallback_exe = Some((method, local_off, comp_size));
+        }
+
+        pos = pos.saturating_add(46 + name_len + extra_len + comment_len);
+    }
+
+    let Some((method, local_off, comp_size)) = exact_match.or(fallback_exe) else {
+        return Err(DepsError::BinaryNotFoundInArchive {
+            asset: spec.asset_name.to_string(),
+            binary: spec.binary_name.to_string(),
+        });
+    };
+
+    if archive_bytes.get(local_off..local_off + 4) != Some(b"PK\x03\x04") {
+        return Err(DepsError::BinaryNotFoundInArchive {
+            asset: spec.asset_name.to_string(),
+            binary: spec.binary_name.to_string(),
+        });
+    }
+    let l_name_len = read_u16(local_off + 26).unwrap_or(0) as usize;
+    let l_extra_len = read_u16(local_off + 28).unwrap_or(0) as usize;
+    let data_start = local_off + 30 + l_name_len + l_extra_len;
+    let Some(comp_data) = archive_bytes.get(data_start..data_start + comp_size) else {
+        return Err(DepsError::BinaryNotFoundInArchive {
+            asset: spec.asset_name.to_string(),
+            binary: spec.binary_name.to_string(),
+        });
+    };
+
+    match method {
+        0 => Ok(comp_data.to_vec()),
+        8 => {
+            let mut dec = DeflateDecoder::new(Cursor::new(comp_data));
+            let mut out = Vec::new();
+            dec.read_to_end(&mut out)?;
+            Ok(out)
+        }
+        _ => Err(DepsError::BinaryNotFoundInArchive {
+            asset: spec.asset_name.to_string(),
+            binary: spec.binary_name.to_string(),
+        }),
+    }
 }
 
 #[cfg(test)]

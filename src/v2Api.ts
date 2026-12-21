@@ -400,13 +400,40 @@ export async function initialSnapshot(): Promise<ServiceSnapshot> {
 
 export async function listNodes(): Promise<RedactedNodeView[]> {
   if (!isTauriRuntime()) return structuredClone(previewState.nodes);
-  const raw = await invoke<RedactedNodeView[]>("list_nodes");
-  return raw.map((n) => ({
-    ...n,
-    name: n.display_name ?? n.name ?? n.id,
-    endpoint: n.server && n.port ? `${n.server}:${n.port}` : (n.endpoint ?? null),
-    compatible: n.compatible ?? true,
-  }));
+  const raw = await invoke<Array<Record<string, unknown>>>("list_nodes");
+  return raw.map((n) => {
+    const protoObj =
+      n.protocol && typeof n.protocol === "object"
+        ? (n.protocol as Record<string, unknown>)
+        : null;
+    const protoName = protoObj
+      ? String(protoObj.protocol ?? "unknown")
+      : String(n.protocol ?? "unknown");
+    const transport = protoObj
+      ? (protoObj.transport as string | null | undefined)
+      : (n.transport as string | null | undefined);
+    const port = protoObj
+      ? (protoObj.port as number | undefined)
+      : (n.port as number | undefined);
+    return {
+      ...n,
+      id: String(n.id ?? ""),
+      source_id: n.source_id ? String(n.source_id) : undefined,
+      display_name: n.display_name ? String(n.display_name) : undefined,
+      name: String(n.display_name ?? n.name ?? n.id ?? ""),
+      protocol: protoName,
+      transport: transport ?? null,
+      port,
+      favorite: Boolean(n.favorite),
+      endpoint:
+        n.server && port
+          ? `${n.server}:${port}`
+          : n.endpoint
+            ? String(n.endpoint)
+            : null,
+      compatible: n.compatible !== undefined ? Boolean(n.compatible) : true,
+    } as RedactedNodeView;
+  });
 }
 
 export async function importSubscription(

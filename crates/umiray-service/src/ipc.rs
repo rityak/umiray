@@ -784,8 +784,10 @@ pub fn spawn_loopback_server(
         while !stop_flag.load(Ordering::SeqCst) {
             match listener.accept() {
                 Ok((mut stream, _)) => {
-                    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-                    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+                    // На Windows принятый сокет наследует nonblocking от listener — обязательно сбрасываем.
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+                    let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
                     let mut reader = BufReader::new(match stream.try_clone() {
                         Ok(s) => s,
                         Err(_) => continue,
