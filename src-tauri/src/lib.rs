@@ -16,7 +16,8 @@ use umiray_core::migration::{LegacyImportOptions, LegacyImportReport, LegacyInsp
 use umiray_core::presets::BuiltinPresetInfo;
 use umiray_core::settings::{AdvancedEngineSettings, QdSettings, SettingsBundle, VpnSettings};
 use umiray_service::ipc::{
-    EngineInstallView, ServiceClient, ServiceEndpoint, ServiceOp, ServiceResponseEnvelope,
+    EngineInstallView, NodePingResult, RedactedSourceView, ServiceClient, ServiceEndpoint,
+    ServiceOp, ServiceResponseEnvelope,
 };
 use umiray_service::subscription::FetchTransportUsed;
 use umiray_service::{ClientActor, RedactedNodeView, ServiceSnapshot};
@@ -42,6 +43,20 @@ struct SubscriptionRefreshGuiResult {
 struct RoutePresetsGuiResult {
     active_preset_id: String,
     presets: Vec<BuiltinPresetInfo>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct RefreshAllGuiResult {
+    snapshot: ServiceSnapshot,
+    refreshed: usize,
+    not_modified: usize,
+    failed: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct NodesPingGuiResult {
+    results: Vec<NodePingResult>,
+    throttled: usize,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -563,6 +578,178 @@ fn select_route_preset(
 }
 
 #[tauri::command]
+fn list_sources() -> Result<Vec<RedactedSourceView>, String> {
+    let _ = ensure_service_running();
+    match gui_client().send(ServiceOp::ListSources, None) {
+        Ok(ServiceResponseEnvelope::SourcesList { sources }) => Ok(sources),
+        Ok(ServiceResponseEnvelope::Error { code, message, .. }) => {
+            Err(format!("{code}: {message}"))
+        }
+        Ok(other) => Err(format!("неожиданный ответ службы: {other:?}")),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+#[tauri::command]
+fn refresh_subscription(
+    expected_revision: u64,
+    source_id: String,
+) -> Result<SubscriptionRefreshGuiResult, String> {
+    let _ = ensure_service_running();
+    match gui_client().send(
+        ServiceOp::RefreshSubscription {
+            expected_revision: Revision(expected_revision),
+            source_id,
+        },
+        None,
+    ) {
+        Ok(ServiceResponseEnvelope::SubscriptionRefreshed {
+            snapshot,
+            not_modified,
+            added,
+            updated,
+            removed,
+            transport,
+            userinfo,
+        }) => Ok(SubscriptionRefreshGuiResult {
+            snapshot,
+            not_modified,
+            added,
+            updated,
+            removed,
+            transport,
+            userinfo,
+        }),
+        Ok(ServiceResponseEnvelope::Error { code, message, .. }) => {
+            Err(format!("{code}: {message}"))
+        }
+        Ok(other) => Err(format!("неожиданный ответ службы: {other:?}")),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+#[tauri::command]
+fn refresh_all_subscriptions(expected_revision: u64) -> Result<RefreshAllGuiResult, String> {
+    let _ = ensure_service_running();
+    match gui_client().send(
+        ServiceOp::RefreshAllSubscriptions {
+            expected_revision: Revision(expected_revision),
+        },
+        None,
+    ) {
+        Ok(ServiceResponseEnvelope::AllSubscriptionsRefreshed {
+            snapshot,
+            refreshed,
+            not_modified,
+            failed,
+        }) => Ok(RefreshAllGuiResult {
+            snapshot,
+            refreshed,
+            not_modified,
+            failed,
+        }),
+        Ok(ServiceResponseEnvelope::Error { code, message, .. }) => {
+            Err(format!("{code}: {message}"))
+        }
+        Ok(other) => Err(format!("неожиданный ответ службы: {other:?}")),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+#[tauri::command]
+fn delete_source(expected_revision: u64, source_id: String) -> Result<ServiceSnapshot, String> {
+    let _ = ensure_service_running();
+    match gui_client().send(
+        ServiceOp::DeleteSource {
+            expected_revision: Revision(expected_revision),
+            source_id,
+        },
+        None,
+    ) {
+        Ok(ServiceResponseEnvelope::MutationApplied { snapshot, .. }) => Ok(snapshot),
+        Ok(ServiceResponseEnvelope::Error { code, message, .. }) => {
+            Err(format!("{code}: {message}"))
+        }
+        Ok(other) => Err(format!("неожиданный ответ службы: {other:?}")),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+#[tauri::command]
+fn ping_nodes(
+    node_ids: Option<Vec<String>>,
+    timeout_ms: Option<u64>,
+) -> Result<NodesPingGuiResult, String> {
+    let _ = ensure_service_running();
+    match gui_client().send(
+        ServiceOp::PingNodes {
+            node_ids,
+            timeout_ms,
+        },
+        None,
+    ) {
+        Ok(ServiceResponseEnvelope::NodesPinged { results, throttled }) => {
+            Ok(NodesPingGuiResult { results, throttled })
+        }
+        Ok(ServiceResponseEnvelope::Error { code, message, .. }) => {
+            Err(format!("{code}: {message}"))
+        }
+        Ok(other) => Err(format!("неожиданный ответ службы: {other:?}")),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+#[tauri::command]
+fn export_encrypted_backup(password: String) -> Result<String, String> {
+    let _ = ensure_service_running();
+    match gui_client().send(ServiceOp::ExportEncryptedBackup { password }, None) {
+        Ok(ServiceResponseEnvelope::EncryptedBackupExported { backup_json }) => Ok(backup_json),
+        Ok(ServiceResponseEnvelope::Error { code, message, .. }) => {
+            Err(format!("{code}: {message}"))
+        }
+        Ok(other) => Err(format!("неожиданный ответ службы: {other:?}")),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+#[tauri::command]
+fn import_encrypted_backup(
+    expected_revision: u64,
+    password: String,
+    backup_json: String,
+) -> Result<ServiceSnapshot, String> {
+    let _ = ensure_service_running();
+    match gui_client().send(
+        ServiceOp::ImportEncryptedBackup {
+            expected_revision: Revision(expected_revision),
+            password,
+            backup_json,
+        },
+        None,
+    ) {
+        Ok(ServiceResponseEnvelope::MutationApplied { snapshot, .. }) => Ok(snapshot),
+        Ok(ServiceResponseEnvelope::Error { code, message, .. }) => {
+            Err(format!("{code}: {message}"))
+        }
+        Ok(other) => Err(format!("неожиданный ответ службы: {other:?}")),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+#[tauri::command]
+fn install_engine(engine: EngineKind) -> Result<EngineInstallView, String> {
+    let _ = ensure_service_running();
+    match gui_client().send(ServiceOp::InstallEngine { engine }, None) {
+        Ok(ServiceResponseEnvelope::EngineInstalled { engine }) => Ok(engine),
+        Ok(ServiceResponseEnvelope::Error { code, message, .. }) => {
+            Err(format!("{code}: {message}"))
+        }
+        Ok(other) => Err(format!("неожиданный ответ службы: {other:?}")),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+#[tauri::command]
 fn window_minimize(window: tauri::Window) {
     let _ = window.minimize();
 }
@@ -609,6 +796,14 @@ pub fn run() {
             fetch_subscription_url,
             list_route_presets,
             select_route_preset,
+            list_sources,
+            refresh_subscription,
+            refresh_all_subscriptions,
+            delete_source,
+            ping_nodes,
+            export_encrypted_backup,
+            import_encrypted_backup,
+            install_engine,
             window_minimize,
             window_toggle_maximize,
             window_close,

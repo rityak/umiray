@@ -16,7 +16,9 @@ use thiserror::Error;
 use umiray_core::compiler::{CompileWarning, EngineCompatibilityReport};
 use umiray_core::crypto::RedactedProfileExport;
 use umiray_core::diagnostics::{JournalPage, JournalQuery, TunnelProbeResult};
-use umiray_core::domain::{EngineKind, NodeOverride, ProtectionPolicy, Revision, RuleAction};
+use umiray_core::domain::{
+    EngineKind, NodeOverride, ProtectionPolicy, Revision, RuleAction, SourceKind,
+};
 use umiray_core::migration::{LegacyImportOptions, LegacyImportReport, LegacyInspection};
 use umiray_core::parser::ReconcileConflict;
 use umiray_core::presets::BuiltinPresetInfo;
@@ -104,6 +106,27 @@ pub struct EngineInstallView {
     pub installed: bool,
     pub binary_path: Option<String>,
     pub binary_sha256: Option<String>,
+}
+
+/// Обезличенное представление источника подписки (без раскрытия сырого URL).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RedactedSourceView {
+    pub id: String,
+    pub name: String,
+    pub kind: SourceKind,
+    pub has_url: bool,
+    pub nodes_count: usize,
+    pub updated_at: Option<u64>,
+    pub etag: Option<String>,
+    pub enabled: bool,
+}
+
+/// Результат замера задержки отдельного узла.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodePingResult {
+    pub node_id: String,
+    pub latency_ms: Option<u32>,
+    pub error: Option<String>,
 }
 
 /// Конверт локального IPC-запроса к `umiray-service`.
@@ -215,6 +238,31 @@ pub enum ServiceOp {
         expected_revision: Revision,
         preset_id: String,
     },
+    ListSources,
+    RefreshAllSubscriptions {
+        expected_revision: Revision,
+    },
+    DeleteSource {
+        expected_revision: Revision,
+        source_id: String,
+    },
+    PingNodes {
+        #[serde(default)]
+        node_ids: Option<Vec<String>>,
+        #[serde(default)]
+        timeout_ms: Option<u64>,
+    },
+    ExportEncryptedBackup {
+        password: String,
+    },
+    ImportEncryptedBackup {
+        expected_revision: Revision,
+        password: String,
+        backup_json: String,
+    },
+    InstallEngine {
+        engine: EngineKind,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -323,6 +371,25 @@ pub enum ServiceResponseEnvelope {
     RoutePresets {
         active_preset_id: String,
         presets: Vec<BuiltinPresetInfo>,
+    },
+    SourcesList {
+        sources: Vec<RedactedSourceView>,
+    },
+    AllSubscriptionsRefreshed {
+        snapshot: ServiceSnapshot,
+        refreshed: usize,
+        not_modified: usize,
+        failed: Vec<String>,
+    },
+    NodesPinged {
+        results: Vec<NodePingResult>,
+        throttled: usize,
+    },
+    EncryptedBackupExported {
+        backup_json: String,
+    },
+    EngineInstalled {
+        engine: EngineInstallView,
     },
     Error {
         code: String,

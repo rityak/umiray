@@ -65,6 +65,16 @@ pub enum CliCommand {
         json: bool,
         socket: Option<PathBuf>,
     },
+    MigrateInspect {
+        db_path: Option<String>,
+        json: bool,
+        socket: Option<PathBuf>,
+    },
+    MigrateImport {
+        db_path: Option<String>,
+        json: bool,
+        socket: Option<PathBuf>,
+    },
     KillSwitchOff {
         helper_socket: Option<PathBuf>,
     },
@@ -181,6 +191,21 @@ where
             socket,
         },
         Some("disconnect") => CliCommand::Disconnect { json, socket },
+        Some("migrate") => {
+            let db_path = extract_flag_str(&items, "--db");
+            match items.get(1).map(|s| s.as_str()) {
+                Some("import") => CliCommand::MigrateImport {
+                    db_path,
+                    json,
+                    socket,
+                },
+                _ => CliCommand::MigrateInspect {
+                    db_path,
+                    json,
+                    socket,
+                },
+            }
+        }
         Some("mcp") => CliCommand::Mcp {
             socket,
             mcp_guard,

@@ -94,6 +94,39 @@ pub const PINNED_LINUX_X64_CORES: &[PinnedCoreArtifact] = &[
     },
 ];
 
+/// Реестр источников геобаз и наборов правил (`.mrs` / `.srs` / `.dat`, T-019, D-015).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GeodataComponentSpec {
+    pub id: &'static str,
+    pub repo: &'static str,
+    pub license: &'static str,
+    pub format: &'static str,
+    pub bundled_in_desktop_full: bool,
+    pub bundled_in_android_apk: bool,
+    pub upstream_url: &'static str,
+}
+
+pub const GEODATA_COMPONENTS: &[GeodataComponentSpec] = &[
+    GeodataComponentSpec {
+        id: "mihomo-geoip-mrs",
+        repo: "MetaCubeX/meta-rules-dat",
+        license: "CC-BY-SA-4.0 / GPL-3.0-or-later",
+        format: "mrs",
+        bundled_in_desktop_full: true,
+        bundled_in_android_apk: false,
+        upstream_url: "https://github.com/MetaCubeX/meta-rules-dat/releases/latest",
+    },
+    GeodataComponentSpec {
+        id: "singbox-ruleset-srs",
+        repo: "SagerNet/sing-geosite",
+        license: "GPL-3.0-or-later",
+        format: "srs",
+        bundled_in_desktop_full: false,
+        bundled_in_android_apk: true,
+        upstream_url: "https://github.com/SagerNet/sing-geosite/releases/latest",
+    },
+];
+
 pub fn pinned_core_for_current_platform(engine: EngineKind) -> Option<&'static PinnedCoreArtifact> {
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     {

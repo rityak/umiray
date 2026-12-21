@@ -29,6 +29,7 @@ import {
   X,
 } from "lucide-react";
 import { type CSSProperties, type ReactNode, useCallback, useEffect, useMemo, useState } from "react";
+import { FlagSvg } from "./shell/Flag";
 import * as splash from "./splash";
 import {
   type AdvancedEngineSettings,
@@ -37,17 +38,21 @@ import {
   appMeta,
   type BuiltinPresetInfo,
   connectVpn,
+  deleteSource,
   disconnectVpn,
   type EngineCompatibilityReport,
   type EngineInstallView,
   type EngineKind,
+  exportEncryptedBackup,
   extractRevision,
   fetchSubscriptionUrl,
   getSettings,
+  importEncryptedBackup,
   importLegacyV1,
   importSubscription,
   initialSnapshot,
   inspectLegacyV1,
+  installEngine,
   isSnapshotConnected,
   isTauriRuntime,
   type JournalEntry,
@@ -55,12 +60,17 @@ import {
   listEngines,
   listNodes,
   listRoutePresets,
+  listSources,
   normalizeEngine,
+  pingNodes,
   previewConfig,
   type ProtectionPolicy,
   type QdSettings,
   queryDiagnostics,
   type RedactedNodeView,
+  type RedactedSourceView,
+  refreshAllSubscriptions,
+  refreshSubscription,
   type RuleAction,
   selectRoutePreset,
   selectTarget,
@@ -124,6 +134,23 @@ const DEFAULT_ADVANCED: AdvancedEngineSettings = {
   mihomo: {},
   singbox: {},
 };
+
+function inferCountryCode(node: RedactedNodeView): string | null {
+  if (node.country && /^[A-Za-z]{2}$/.test(node.country)) return node.country.toUpperCase();
+  const text = `${node.name ?? ""} ${node.display_name ?? ""}`.toLowerCase();
+  const pairs: [string, string][] = [
+    ["germany", "DE"], ["frankfurt", "DE"], ["finland", "FI"], ["helsinki", "FI"],
+    ["poland", "PL"], ["estonia", "EE"], ["sweden", "SE"], ["netherlands", "NL"],
+    ["amsterdam", "NL"], ["serbia", "RS"], ["turkey", "TR"], ["norway", "NO"],
+    ["denmark", "DK"], ["russia", "RU"], ["msk", "RU"], ["lte", "RU"],
+    ["france", "FR"], ["japan", "JP"], ["singapore", "SG"], ["united states", "US"],
+    ["usa", "US"], ["london", "GB"], ["uk", "GB"], ["latvia", "LV"], ["lithuania", "LT"],
+  ];
+  for (const [needle, code] of pairs) {
+    if (text.includes(needle)) return code;
+  }
+  return null;
+}
 
 function formatError(err: unknown): string {
   if (err instanceof Error) return err.message;
@@ -409,6 +436,9 @@ export default function AppV2() {
   const [legacyInfo, setLegacyInfo] = useState<LegacyInspection | null>(null);
   const [presets, setPresets] = useState<BuiltinPresetInfo[]>([]);
   const [activePresetId, setActivePresetId] = useState<string>("route-default");
+  const [networkSubTab, setNetworkSubTab] = useState<"nodes" | "sources">("nodes");
+  const [sources, setSources] = useState<RedactedSourceView[]>([]);
+  const [backupPassword, setBackupPassword] = useState("");
 
   const showNotice = useCallback((tone: "info" | "success" | "danger", text: string) => {
     setNotice({ tone, text });
@@ -434,8 +464,12 @@ export default function AppV2() {
   }, []);
 
   const refreshNodes = useCallback(async () => {
-    const list = await listNodes();
+    const [list, srcs] = await Promise.all([
+      listNodes(),
+      listSources().catch(() => [] as RedactedSourceView[]),
+    ]);
     setNodes(list);
+    setSources(srcs);
     setSelectedNodeId((prev) => prev ?? list[0]?.id ?? null);
   }, []);
 
@@ -494,12 +528,14 @@ export default function AppV2() {
       listEngines().catch(() => [] as EngineInstallView[]),
       inspectLegacyV1().catch(() => null),
       listRoutePresets().catch(() => null),
+      listSources().catch(() => [] as RedactedSourceView[]),
     ])
-      .then(([m, s, n, cfg, engs, leg, presetRes]) => {
+      .then(([m, s, n, cfg, engs, leg, presetRes, srcs]) => {
         if (!active) return;
         if (m) setMeta(m);
         if (s) applySnapshot(s);
         setNodes(n);
+        setSources(srcs);
         setEnginesStatus(engs);
         setLegacyInfo(leg);
         if (presetRes) {
@@ -695,6 +731,138 @@ export default function AppV2() {
       if (tab === "routes") void refreshRoutes(target);
     } catch (err) {
       showNotice("danger", `Ошибка переключения движка: ${formatError(err)}`);
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handlePingNodes = async () => {
+    setBusyAction("ping");
+    try {
+      const res = await pingNodes(null, 1500);
+      const map = new Map(res.results.map((r) => [r.node_id, r.latency_ms]));
+      setNodes((prev) =>
+        prev.map((n) => (map.has(n.id) ? { ...n, latency_ms: map.get(n.id) ?? null } : n)),
+      );
+      const okCount = res.results.filter((r) => r.latency_ms !== null).length;
+      showNotice(
+        "info",
+        `Пинг завершён: ответили ${okCount}/${res.results.length}${res.throttled > 0 ? ` (ограничено: ${res.throttled})` : ""}`,
+      );
+    } catch (err) {
+      showNotice("danger", `Ошибка пинга: ${formatError(err)}`);
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleRefreshSource = async (sourceId: string) => {
+    setBusyAction(`refresh-${sourceId}`);
+    try {
+      const res = await refreshSubscription(revision, sourceId);
+      applySnapshot(res.snapshot);
+      await refreshNodes();
+      showNotice(
+        "success",
+        res.not_modified
+          ? `Подписка актуальна (304, ${res.transport})`
+          : `Обновлено (${res.transport}): +${res.added} / ~${res.updated} / -${res.removed}`,
+      );
+    } catch (err) {
+      showNotice("danger", `Ошибка обновления: ${formatError(err)}`);
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleRefreshAllSources = async () => {
+    setBusyAction("refresh-all");
+    try {
+      const res = await refreshAllSubscriptions(revision);
+      applySnapshot(res.snapshot);
+      await refreshNodes();
+      if (res.failed.length > 0) {
+        showNotice("danger", `Обновлено: ${res.refreshed}, 304: ${res.not_modified}, ошибок: ${res.failed.length}`);
+      } else {
+        showNotice("success", `Подписки проверены: обновлено ${res.refreshed}, актуальных ${res.not_modified}`);
+      }
+    } catch (err) {
+      showNotice("danger", `Ошибка обновления подписок: ${formatError(err)}`);
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleInstallEngine = async (engine: EngineKind) => {
+    setBusyAction(`install-${engine}`);
+    try {
+      const installed = await installEngine(engine);
+      setEnginesStatus((prev) =>
+        prev.map((e) => (e.engine === engine ? installed : e)),
+      );
+      showNotice("success", `Ядро ${engine} ${installed.version} установлено (SHA-256 OK)`);
+    } catch (err) {
+      showNotice("danger", `Ошибка установки ${engine}: ${formatError(err)}`);
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleExportBackup = async () => {
+    if (backupPassword.length < 4) {
+      showNotice("danger", "Введите пароль для .umiray-backup (минимум 4 символа)");
+      return;
+    }
+    setBusyAction("backup-export");
+    try {
+      const json = await exportEncryptedBackup(backupPassword);
+      const blob = new Blob([json], { type: "application/json" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `umiray-profile-${new Date().toISOString().slice(0, 10)}.umiray-backup`;
+      a.click();
+      URL.revokeObjectURL(url);
+      showNotice("success", "Зашифрованный .umiray-backup сохранён (Argon2id + XChaCha20Poly1305)");
+    } catch (err) {
+      showNotice("danger", `Ошибка экспорта бэкапа: ${formatError(err)}`);
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleImportBackupFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file) return;
+    if (backupPassword.length < 4) {
+      showNotice("danger", "Сначала введите пароль от файла .umiray-backup");
+      return;
+    }
+    setBusyAction("backup-import");
+    try {
+      const text = await file.text();
+      const next = await importEncryptedBackup(revision, backupPassword, text);
+      applySnapshot(next);
+      await refreshNodes();
+      await refreshSettings();
+      showNotice("success", "Профиль восстановлен из .umiray-backup");
+    } catch (err) {
+      showNotice("danger", `Ошибка импорта бэкапа: ${formatError(err)}`);
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleDeleteSource = async (sourceId: string) => {
+    setBusyAction(`del-${sourceId}`);
+    try {
+      const next = await deleteSource(revision, sourceId);
+      applySnapshot(next);
+      await refreshNodes();
+      showNotice("info", "Источник удалён");
+    } catch (err) {
+      showNotice("danger", `Ошибка удаления: ${formatError(err)}`);
     } finally {
       setBusyAction(null);
     }
@@ -1127,6 +1295,109 @@ export default function AppV2() {
       <main className="um-content" style={{ flex: 1, minHeight: 0, padding: "12px 14px", display: "flex", flexDirection: "column" }}>
         {tab === "network" ? (
           <div className="um-directory-layout" style={{ gap: 10 }}>
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexShrink: 0 }}>
+              <div style={{ display: "flex", alignItems: "center", gap: 14 }}>
+                <button
+                  type="button"
+                  onClick={() => setNetworkSubTab("nodes")}
+                  style={{
+                    background: "transparent",
+                    border: "none",
+                    borderBottom: networkSubTab === "nodes" ? "2px solid var(--rk-primary)" : "2px solid transparent",
+                    padding: "4px 2px",
+                    fontSize: "var(--rk-text-xs)",
+                    fontWeight: 600,
+                    color: networkSubTab === "nodes" ? "var(--rk-fg-primary)" : "var(--rk-fg-muted)",
+                    cursor: "pointer",
+                  }}
+                >
+                  Узлы <span style={{ color: "var(--rk-fg-muted)", marginLeft: 3 }}>{nodes.length}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setNetworkSubTab("sources")}
+                  style={{
+                    background: "transparent",
+                    border: "none",
+                    borderBottom: networkSubTab === "sources" ? "2px solid var(--rk-primary)" : "2px solid transparent",
+                    padding: "4px 2px",
+                    fontSize: "var(--rk-text-xs)",
+                    fontWeight: 600,
+                    color: networkSubTab === "sources" ? "var(--rk-fg-primary)" : "var(--rk-fg-muted)",
+                    cursor: "pointer",
+                  }}
+                >
+                  Источники <span style={{ color: "var(--rk-fg-muted)", marginLeft: 3 }}>{sources.length}</span>
+                </button>
+              </div>
+              {networkSubTab === "sources" ? (
+                <button
+                  type="button"
+                  onClick={() => void handleRefreshAllSources()}
+                  disabled={busyAction === "refresh-all" || sources.length === 0}
+                  style={{ ...btnBase, height: 28, fontSize: 11 }}
+                >
+                  {busyAction === "refresh-all" ? <Loader2 size={12} className="animate-spin" /> : <RefreshCw size={12} />}
+                  <span>Обновить все</span>
+                </button>
+              ) : null}
+            </div>
+
+            {networkSubTab === "sources" ? (
+              <div className="um-directory" style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                {sources.length === 0 ? (
+                  <div style={{ ...cardStyle, padding: 24, textAlign: "center", fontSize: "var(--rk-text-xs)", color: "var(--rk-fg-secondary)" }}>
+                    Источников подписок пока нет. Нажмите «+» или «Импорт», чтобы добавить HTTPS URL или ссылки.
+                  </div>
+                ) : (
+                  sources.map((src) => (
+                    <div
+                      key={src.id}
+                      style={{
+                        ...cardStyle,
+                        padding: "10px 12px",
+                        display: "flex",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                        gap: 10,
+                      }}
+                    >
+                      <div style={{ minWidth: 0 }}>
+                        <div style={{ fontSize: "var(--rk-text-xs)", fontWeight: 600 }}>
+                          {maskText(src.name, privacyHidden)}
+                        </div>
+                        <div style={{ fontSize: 11, color: "var(--rk-fg-muted)" }}>
+                          {src.nodes_count} узл. · {src.has_url ? "HTTPS-подписка" : "локальный"}
+                          {src.etag ? ` · ETag` : ""}
+                        </div>
+                      </div>
+                      <div style={{ display: "flex", gap: 6 }}>
+                        {src.has_url ? (
+                          <button
+                            type="button"
+                            onClick={() => void handleRefreshSource(src.id)}
+                            disabled={busyAction === `refresh-${src.id}`}
+                            style={{ ...btnBase, height: 28, padding: "0 9px", fontSize: 11 }}
+                          >
+                            {busyAction === `refresh-${src.id}` ? <Loader2 size={12} className="animate-spin" /> : <RefreshCw size={12} />}
+                            <span>Обновить</span>
+                          </button>
+                        ) : null}
+                        <button
+                          type="button"
+                          onClick={() => void handleDeleteSource(src.id)}
+                          disabled={busyAction === `del-${src.id}`}
+                          style={{ ...btnBase, height: 28, padding: "0 9px", fontSize: 11, color: "var(--rk-danger)" }}
+                        >
+                          <X size={12} />
+                        </button>
+                      </div>
+                    </div>
+                  ))
+                )}
+              </div>
+            ) : (
+            <>
             <div style={{ display: "flex", alignItems: "center", gap: 8, flexShrink: 0 }}>
               <div style={{ position: "relative", flex: 1, minWidth: 0 }}>
                 <Search
@@ -1171,6 +1442,20 @@ export default function AppV2() {
                 }}
               >
                 DIRECT
+              </button>
+              <button
+                type="button"
+                onClick={() => void handlePingNodes()}
+                disabled={busyAction === "ping" || nodes.length === 0}
+                title="Замерить задержку узлов (с лимитом параллельности)"
+                aria-label="Замерить задержку узлов"
+                style={{
+                  ...btnBase,
+                  height: 32,
+                  color: busyAction === "ping" ? "var(--rk-primary)" : "var(--rk-fg-secondary)",
+                }}
+              >
+                {busyAction === "ping" ? <Loader2 size={14} className="animate-spin" /> : <Activity size={14} />}
               </button>
               <button
                 type="button"
@@ -1263,19 +1548,26 @@ export default function AppV2() {
                       >
                         <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
                           <div style={{ display: "flex", alignItems: "center", gap: 7, minWidth: 0 }}>
-                            <span
-                              style={{
-                                fontSize: 10,
-                                fontWeight: 700,
-                                padding: "2px 5px",
-                                borderRadius: "var(--rk-radius-sm)",
-                                background: "var(--rk-bg-recessed)",
-                                color: "var(--rk-fg-secondary)",
-                                flexShrink: 0,
-                              }}
-                            >
-                              {node.country || node.region || "??"}
-                            </span>
+                            {(() => {
+                              const cc = inferCountryCode(node);
+                              return cc ? (
+                                <FlagSvg code={cc} />
+                              ) : (
+                                <span
+                                  style={{
+                                    fontSize: 10,
+                                    fontWeight: 700,
+                                    padding: "2px 5px",
+                                    borderRadius: "var(--rk-radius-sm)",
+                                    background: "var(--rk-bg-recessed)",
+                                    color: "var(--rk-fg-secondary)",
+                                    flexShrink: 0,
+                                  }}
+                                >
+                                  {node.country || node.region || "??"}
+                                </span>
+                              );
+                            })()}
                             <span
                               style={{
                                 fontSize: "var(--rk-text-xs)",
@@ -1321,6 +1613,8 @@ export default function AppV2() {
                 </div>
               )}
             </div>
+            </>
+            )}
           </div>
         ) : null}
 
@@ -1854,11 +2148,54 @@ export default function AppV2() {
                       <span style={{ fontWeight: 600 }}>
                         {eng.engine} <span style={{ color: "var(--rk-fg-muted)", fontWeight: 400 }}>{eng.version}</span>
                       </span>
-                      <span style={{ color: eng.installed ? "var(--rk-success)" : "var(--rk-fg-muted)" }}>
-                        {eng.installed ? "SHA-256 OK" : "не скачано"}
-                      </span>
+                      {eng.installed ? (
+                        <span style={{ color: "var(--rk-success)" }}>SHA-256 OK</span>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => void handleInstallEngine(eng.engine)}
+                          disabled={busyAction === `install-${eng.engine}`}
+                          style={{ ...btnBase, height: 22, padding: "0 8px", fontSize: 10 }}
+                        >
+                          {busyAction === `install-${eng.engine}` ? "..." : "Скачать"}
+                        </button>
+                      )}
                     </div>
                   ))}
+                </div>
+              </div>
+
+              {/* Encrypted .umiray-backup Card (D-017) */}
+              <div style={{ ...cardStyle, padding: 14, display: "flex", flexDirection: "column", gap: 8 }}>
+                <div style={{ display: "inline-flex", alignItems: "center", gap: 7, fontSize: "var(--rk-text-xs)", fontWeight: 600 }}>
+                  <Lock size={14} color="var(--rk-primary)" />
+                  <span>Резервная копия (.umiray-backup · Argon2id)</span>
+                </div>
+                <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                  <input
+                    type="password"
+                    value={backupPassword}
+                    onChange={(e) => setBackupPassword(e.target.value)}
+                    placeholder="Пароль для шифрования / расшифровки"
+                    style={{ ...inputStyle, flex: 1, minWidth: 180 }}
+                  />
+                  <button
+                    type="button"
+                    onClick={() => void handleExportBackup()}
+                    disabled={busyAction === "backup-export"}
+                    style={{ ...btnPrimary, height: 32 }}
+                  >
+                    Экспорт
+                  </button>
+                  <label style={{ ...btnBase, height: 32, cursor: "pointer" }}>
+                    Импорт
+                    <input
+                      type="file"
+                      accept=".umiray-backup,.json"
+                      onChange={(e) => void handleImportBackupFile(e)}
+                      style={{ display: "none" }}
+                    />
+                  </label>
                 </div>
               </div>
             </div>

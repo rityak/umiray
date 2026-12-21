@@ -17,6 +17,7 @@ pub mod presets;
 pub mod redaction;
 pub mod settings;
 pub mod storage;
+pub mod updater;
 pub mod verify;
 
 pub const CORE_VERSION: &str = env!("CARGO_PKG_VERSION");

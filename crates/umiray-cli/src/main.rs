@@ -312,6 +312,67 @@ fn main() -> ExitCode {
                 ExitCode::SUCCESS
             }
         }
+        CliCommand::MigrateInspect {
+            db_path,
+            json,
+            socket,
+        } => {
+            let endpoint = socket
+                .as_deref()
+                .map(ServiceEndpoint::unix)
+                .unwrap_or_else(ServiceEndpoint::default_platform);
+            let client = ServiceClient::new(endpoint, ClientActor::Cli);
+            match client.send(ServiceOp::InspectLegacyV1 { db_path }, None) {
+                Ok(resp) => {
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&resp).unwrap_or_default());
+                    } else {
+                        println!("{resp:?}");
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("ошибка инспекции 1.x: {e}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        CliCommand::MigrateImport {
+            db_path,
+            json,
+            socket,
+        } => {
+            let endpoint = socket
+                .as_deref()
+                .map(ServiceEndpoint::unix)
+                .unwrap_or_else(ServiceEndpoint::default_platform);
+            let client = ServiceClient::new(endpoint, ClientActor::Cli);
+            let rev = match client.send(ServiceOp::GetSnapshot, None) {
+                Ok(ServiceResponseEnvelope::Snapshot { snapshot, .. }) => snapshot.revision,
+                _ => umiray_core::domain::Revision(1),
+            };
+            match client.send(
+                ServiceOp::ImportLegacyV1 {
+                    expected_revision: rev,
+                    db_path,
+                    options: Default::default(),
+                },
+                None,
+            ) {
+                Ok(resp) => {
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&resp).unwrap_or_default());
+                    } else {
+                        println!("{resp:?}");
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("ошибка переноса 1.x: {e}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
         CliCommand::Mcp {
             socket,
             mcp_guard,
@@ -348,7 +409,7 @@ fn main() -> ExitCode {
         }
         CliCommand::Help => {
             println!(
-                "Использование: umiray [status [--json] [--socket PATH] | connect [--no-tun] [--verify] | disconnect | nodes [--json] | preview [--engine mihomo|sing-box] | engines [list|install <engine>|analyze <engine>] | settings [--json] | diagnostics [--domain D] [--limit N] | helper-status [--json] | mcp [--mcp-guard PATH] [--stdio] | --killswitch-off [--helper-socket PATH]]"
+                "Использование: umiray [status [--json] [--socket PATH] | connect [--no-tun] [--verify] | disconnect | nodes [--json] | preview [--engine mihomo|sing-box] | engines [list|install <engine>|analyze <engine>] | settings [--json] | migrate [inspect|import] [--db PATH] | diagnostics [--domain D] [--limit N] | helper-status [--json] | mcp [--mcp-guard PATH] [--stdio] | --killswitch-off [--helper-socket PATH]]"
             );
             ExitCode::SUCCESS
         }

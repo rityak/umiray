@@ -149,10 +149,41 @@ export interface JournalEntry {
   [key: string]: unknown;
 }
 
+export interface RedactedSourceView {
+  id: string;
+  name: string;
+  kind: "subscription-url" | "local-manual" | "imported-file" | string;
+  has_url: boolean;
+  nodes_count: number;
+  updated_at?: number | null;
+  etag?: string | null;
+  enabled: boolean;
+}
+
+export interface NodePingResult {
+  node_id: string;
+  latency_ms: number | null;
+  error: string | null;
+}
+
+export interface NodesPingResult {
+  results: NodePingResult[];
+  throttled: number;
+}
+
+export interface RefreshAllResult {
+  snapshot: ServiceSnapshot;
+  refreshed: number;
+  not_modified: number;
+  failed: string[];
+}
+
 export interface JournalPage {
-  entries: JournalEntry[];
+  events?: JournalEntry[];
+  entries?: JournalEntry[];
   total?: number;
-  next_cursor?: string | null;
+  total_matched?: number;
+  next_cursor?: string | number | null;
   [key: string]: unknown;
 }
 
@@ -494,9 +525,11 @@ export async function previewConfig(engine: EngineKind | null): Promise<string> 
 
 export async function queryDiagnostics(limit = 100): Promise<JournalPage> {
   if (!isTauriRuntime()) {
-    return { entries: structuredClone(previewState.logs), total: previewState.logs.length };
+    return { events: structuredClone(previewState.logs), entries: structuredClone(previewState.logs), total: previewState.logs.length };
   }
-  return invoke<JournalPage>("query_diagnostics", { limit });
+  const page = await invoke<JournalPage>("query_diagnostics", { limit });
+  const list = Array.isArray(page.events) ? page.events : Array.isArray(page.entries) ? page.entries : [];
+  return { ...page, events: list, entries: list };
 }
 
 export async function getSettings(): Promise<SettingsBundle> {
@@ -653,6 +686,122 @@ export async function selectRoutePreset(
     return structuredClone(previewState.snapshot);
   }
   return invoke<ServiceSnapshot>("select_route_preset", { expectedRevision, presetId });
+}
+
+export async function listSources(): Promise<RedactedSourceView[]> {
+  if (!isTauriRuntime()) {
+    return [
+      {
+        id: "preview-src",
+        name: "Основная подписка",
+        kind: "subscription-url",
+        has_url: true,
+        nodes_count: previewState.nodes.length,
+        updated_at: Math.floor(Date.now() / 1000),
+        enabled: true,
+      },
+    ];
+  }
+  return invoke<RedactedSourceView[]>("list_sources");
+}
+
+export async function refreshSubscription(
+  expectedRevision: number,
+  sourceId: string,
+): Promise<SubscriptionRefreshResult> {
+  if (!isTauriRuntime()) {
+    return {
+      snapshot: structuredClone(previewState.snapshot),
+      not_modified: true,
+      added: 0,
+      updated: 0,
+      removed: 0,
+      transport: "direct",
+    };
+  }
+  return invoke<SubscriptionRefreshResult>("refresh_subscription", {
+    expectedRevision,
+    sourceId,
+  });
+}
+
+export async function refreshAllSubscriptions(
+  expectedRevision: number,
+): Promise<RefreshAllResult> {
+  if (!isTauriRuntime()) {
+    return {
+      snapshot: structuredClone(previewState.snapshot),
+      refreshed: 0,
+      not_modified: 1,
+      failed: [],
+    };
+  }
+  return invoke<RefreshAllResult>("refresh_all_subscriptions", { expectedRevision });
+}
+
+export async function deleteSource(
+  expectedRevision: number,
+  sourceId: string,
+): Promise<ServiceSnapshot> {
+  if (!isTauriRuntime()) {
+    bumpRev();
+    return structuredClone(previewState.snapshot);
+  }
+  return invoke<ServiceSnapshot>("delete_source", { expectedRevision, sourceId });
+}
+
+export async function pingNodes(
+  nodeIds: string[] | null = null,
+  timeoutMs = 1500,
+): Promise<NodesPingResult> {
+  if (!isTauriRuntime()) {
+    return {
+      results: previewState.nodes.map((n) => ({
+        node_id: n.id,
+        latency_ms: Math.floor(35 + Math.random() * 60),
+        error: null,
+      })),
+      throttled: 0,
+    };
+  }
+  return invoke<NodesPingResult>("ping_nodes", { nodeIds, timeoutMs });
+}
+
+export async function exportEncryptedBackup(password: string): Promise<string> {
+  if (!isTauriRuntime()) {
+    return JSON.stringify({ format: "umiray-backup-v1", preview: true }, null, 2);
+  }
+  return invoke<string>("export_encrypted_backup", { password });
+}
+
+export async function importEncryptedBackup(
+  expectedRevision: number,
+  password: string,
+  backupJson: string,
+): Promise<ServiceSnapshot> {
+  if (!isTauriRuntime()) {
+    bumpRev();
+    return structuredClone(previewState.snapshot);
+  }
+  return invoke<ServiceSnapshot>("import_encrypted_backup", {
+    expectedRevision,
+    password,
+    backupJson,
+  });
+}
+
+export async function installEngine(engine: EngineKind): Promise<EngineInstallView> {
+  if (!isTauriRuntime()) {
+    return {
+      engine,
+      version: "preview",
+      license: "GPL-3.0-or-later",
+      installed: true,
+      binary_path: null,
+      binary_sha256: "preview",
+    };
+  }
+  return invoke<EngineInstallView>("install_engine", { engine });
 }
 
 export async function windowMinimize(): Promise<void> {

@@ -575,6 +575,32 @@ impl ServiceRuntime {
                 expected_revision,
                 preset_id,
             } => self.handle_select_route_preset(req.actor, expected_revision, preset_id),
+            ServiceOp::ListSources => self.handle_list_sources(),
+            ServiceOp::RefreshAllSubscriptions { expected_revision } => {
+                self.handle_refresh_all_subscriptions(req.actor, expected_revision)
+            }
+            ServiceOp::DeleteSource {
+                expected_revision,
+                source_id,
+            } => self.handle_delete_source(req.actor, expected_revision, source_id),
+            ServiceOp::PingNodes {
+                node_ids,
+                timeout_ms,
+            } => self.handle_ping_nodes(node_ids, timeout_ms),
+            ServiceOp::ExportEncryptedBackup { password } => {
+                self.handle_export_encrypted_backup(req.actor, &password)
+            }
+            ServiceOp::ImportEncryptedBackup {
+                expected_revision,
+                password,
+                backup_json,
+            } => self.handle_import_encrypted_backup(
+                req.actor,
+                expected_revision,
+                &password,
+                &backup_json,
+            ),
+            ServiceOp::InstallEngine { engine } => self.handle_install_engine(req.actor, engine),
         };
 
         if let Some(req_id) = req.request_id {
@@ -2214,6 +2240,449 @@ impl ServiceRuntime {
             },
         }
     }
+
+    fn handle_list_sources(&self) -> ServiceResponseEnvelope {
+        let sources = self
+            .doc
+            .sources
+            .iter()
+            .map(|s| {
+                let nodes_count = self
+                    .doc
+                    .nodes
+                    .iter()
+                    .filter(|n| n.source_id == s.id)
+                    .count();
+                ipc::RedactedSourceView {
+                    id: s.id.clone(),
+                    name: s.name.clone(),
+                    kind: s.kind.clone(),
+                    has_url: s.url.as_deref().is_some_and(|u| !u.trim().is_empty()),
+                    nodes_count,
+                    updated_at: s.updated_at,
+                    etag: s.etag.clone(),
+                    enabled: s.enabled,
+                }
+            })
+            .collect();
+        ServiceResponseEnvelope::SourcesList { sources }
+    }
+
+    fn handle_refresh_all_subscriptions(
+        &mut self,
+        actor: ClientActor,
+        expected_revision: Revision,
+    ) -> ServiceResponseEnvelope {
+        if expected_revision != self.doc.revision {
+            return ServiceResponseEnvelope::Error {
+                code: "revision_conflict".to_string(),
+                message: format!(
+                    "конфликт ревизий: ожидалась {}, актуальная {}",
+                    expected_revision.0, self.doc.revision.0
+                ),
+                current_revision: Some(self.doc.revision),
+            };
+        }
+        let targets: Vec<(String, String, String)> = self
+            .doc
+            .sources
+            .iter()
+            .filter_map(|s| {
+                let url = s.url.as_deref()?.trim();
+                if url.is_empty() {
+                    None
+                } else {
+                    Some((s.id.clone(), s.name.clone(), url.to_string()))
+                }
+            })
+            .collect();
+
+        let mut refreshed = 0usize;
+        let mut not_modified = 0usize;
+        let mut failed = Vec::new();
+
+        for (id, name, url) in targets {
+            let cur_rev = self.doc.revision;
+            match self.handle_fetch_subscription_url(actor, cur_rev, id, name.clone(), url) {
+                ServiceResponseEnvelope::SubscriptionRefreshed {
+                    not_modified: true, ..
+                } => not_modified += 1,
+                ServiceResponseEnvelope::SubscriptionRefreshed { .. } => refreshed += 1,
+                ServiceResponseEnvelope::Error { message, .. } => {
+                    failed.push(format!("{name}: {message}"));
+                }
+                _ => {}
+            }
+        }
+
+        ServiceResponseEnvelope::AllSubscriptionsRefreshed {
+            snapshot: self.snapshot(),
+            refreshed,
+            not_modified,
+            failed,
+        }
+    }
+
+    fn handle_delete_source(
+        &mut self,
+        actor: ClientActor,
+        expected_revision: Revision,
+        source_id: String,
+    ) -> ServiceResponseEnvelope {
+        if expected_revision != self.doc.revision {
+            return ServiceResponseEnvelope::Error {
+                code: "revision_conflict".to_string(),
+                message: format!(
+                    "конфликт ревизий: ожидалась {}, актуальная {}",
+                    expected_revision.0, self.doc.revision.0
+                ),
+                current_revision: Some(self.doc.revision),
+            };
+        }
+        let mut candidate = self.doc.clone();
+        let before = candidate.sources.len();
+        candidate.sources.retain(|s| s.id != source_id);
+        if candidate.sources.len() == before {
+            return ServiceResponseEnvelope::Error {
+                code: "source_not_found".to_string(),
+                message: format!("источник «{source_id}» не найден"),
+                current_revision: Some(self.doc.revision),
+            };
+        }
+        let removed_node_ids: std::collections::BTreeSet<String> = candidate
+            .nodes
+            .iter()
+            .filter(|n| n.source_id == source_id)
+            .map(|n| n.id.clone())
+            .collect();
+        candidate.nodes.retain(|n| n.source_id != source_id);
+        for g in &mut candidate.groups {
+            g.source_ids.retain(|id| id != &source_id);
+            g.node_ids.retain(|id| !removed_node_ids.contains(id));
+        }
+        for conn in &mut candidate.connection_profiles {
+            if let Some(umiray_core::domain::RuleAction::Node { node_id }) = &conn.active_target {
+                if removed_node_ids.contains(node_id) {
+                    conn.active_target = None;
+                }
+            }
+        }
+        if let Err(errs) = umiray_core::domain::validate_profile(&candidate) {
+            let message = errs
+                .into_iter()
+                .map(|e| e.to_string())
+                .collect::<Vec<_>>()
+                .join("; ");
+            return ServiceResponseEnvelope::Error {
+                code: "validation_error".to_string(),
+                message,
+                current_revision: Some(self.doc.revision),
+            };
+        }
+        match self.store.save_profile(
+            expected_revision,
+            candidate.clone(),
+            actor.as_str(),
+            "delete_source",
+        ) {
+            Ok(new_rev) => {
+                candidate.revision = new_rev;
+                self.doc = candidate;
+                let snapshot = self.snapshot();
+                self.push_event(actor, "delete_source");
+                ServiceResponseEnvelope::MutationApplied {
+                    revision: self.doc.revision,
+                    snapshot,
+                    idempotent_replay: false,
+                }
+            }
+            Err(err) => ServiceResponseEnvelope::Error {
+                code: "storage_error".to_string(),
+                message: err.to_string(),
+                current_revision: Some(self.doc.revision),
+            },
+        }
+    }
+
+    fn handle_ping_nodes(
+        &self,
+        node_ids: Option<Vec<String>>,
+        timeout_ms: Option<u64>,
+    ) -> ServiceResponseEnvelope {
+        use std::net::{TcpStream, ToSocketAddrs};
+        use std::sync::{Arc, Mutex};
+        use std::time::Instant;
+
+        let timeout = Duration::from_millis(timeout_ms.unwrap_or(1500).clamp(200, 10_000));
+        let filter: Option<std::collections::BTreeSet<String>> =
+            node_ids.map(|ids| ids.into_iter().collect());
+
+        let targets: Vec<(String, String, String, u16)> = self
+            .doc
+            .nodes
+            .iter()
+            .filter(|n| filter.as_ref().is_none_or(|f| f.contains(&n.id)))
+            .map(|n| {
+                let eff = n.effective_protocol();
+                let sni = eff.sni.unwrap_or_else(|| eff.server.clone());
+                (n.id.clone(), sni, eff.server, eff.port)
+            })
+            .collect();
+
+        let limiter = Arc::new(Mutex::new(umiray_core::diagnostics::PingRateLimiter::default()));
+        let results = Arc::new(Mutex::new(Vec::<ipc::NodePingResult>::with_capacity(
+            targets.len(),
+        )));
+        let throttled = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+        std::thread::scope(|s| {
+            for (node_id, sni, server, port) in targets {
+                // Ждём слот в PingRateLimiter (не превышаем max_global и max_per_sni)
+                let mut acquired = false;
+                for _ in 0..40 {
+                    if limiter.lock().unwrap().try_acquire(&sni) {
+                        acquired = true;
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                if !acquired {
+                    throttled.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    results.lock().unwrap().push(ipc::NodePingResult {
+                        node_id,
+                        latency_ms: None,
+                        error: Some("ограничение параллельности пинга".to_string()),
+                    });
+                    continue;
+                }
+
+                let limiter_ref = Arc::clone(&limiter);
+                let results_ref = Arc::clone(&results);
+                s.spawn(move || {
+                    let start = Instant::now();
+                    let res = match (server.as_str(), port).to_socket_addrs() {
+                        Ok(mut addrs) => match addrs.next() {
+                            Some(addr) => match TcpStream::connect_timeout(&addr, timeout) {
+                                Ok(_) => ipc::NodePingResult {
+                                    node_id,
+                                    latency_ms: Some(start.elapsed().as_millis().min(u32::MAX as u128) as u32),
+                                    error: None,
+                                },
+                                Err(e) => ipc::NodePingResult {
+                                    node_id,
+                                    latency_ms: None,
+                                    error: Some(e.kind().to_string()),
+                                },
+                            },
+                            None => ipc::NodePingResult {
+                                node_id,
+                                latency_ms: None,
+                                error: Some("dns_empty".to_string()),
+                            },
+                        },
+                        Err(e) => ipc::NodePingResult {
+                            node_id,
+                            latency_ms: None,
+                            error: Some(e.kind().to_string()),
+                        },
+                    };
+                    limiter_ref.lock().unwrap().release(&sni);
+                    results_ref.lock().unwrap().push(res);
+                });
+            }
+        });
+
+        let final_results = Arc::try_unwrap(results).unwrap().into_inner().unwrap();
+        ServiceResponseEnvelope::NodesPinged {
+            results: final_results,
+            throttled: throttled.load(std::sync::atomic::Ordering::Relaxed),
+        }
+    }
+
+    fn handle_export_encrypted_backup(
+        &self,
+        actor: ClientActor,
+        password: &str,
+    ) -> ServiceResponseEnvelope {
+        if matches!(actor, ClientActor::Mcp) {
+            return ServiceResponseEnvelope::Error {
+                code: "mcp_forbidden".to_string(),
+                message: "агенту MCP запрещён экспорт зашифрованного бэкапа с секретами".to_string(),
+                current_revision: Some(self.doc.revision),
+            };
+        }
+        match umiray_core::crypto::encrypt_backup(&self.doc, password) {
+            Ok(bytes) => {
+                use base64::Engine as _;
+                let backup_json = base64::engine::general_purpose::STANDARD.encode(bytes);
+                ServiceResponseEnvelope::EncryptedBackupExported { backup_json }
+            }
+            Err(e) => ServiceResponseEnvelope::Error {
+                code: "backup_export_failed".to_string(),
+                message: e.to_string(),
+                current_revision: Some(self.doc.revision),
+            },
+        }
+    }
+
+    fn handle_import_encrypted_backup(
+        &mut self,
+        actor: ClientActor,
+        expected_revision: Revision,
+        password: &str,
+        backup_json: &str,
+    ) -> ServiceResponseEnvelope {
+        if matches!(actor, ClientActor::Mcp) {
+            return ServiceResponseEnvelope::Error {
+                code: "mcp_forbidden".to_string(),
+                message: "агенту MCP запрещён импорт зашифрованного бэкапа".to_string(),
+                current_revision: Some(self.doc.revision),
+            };
+        }
+        if expected_revision != self.doc.revision {
+            return ServiceResponseEnvelope::Error {
+                code: "revision_conflict".to_string(),
+                message: format!(
+                    "конфликт ревизий: ожидалась {}, актуальная {}",
+                    expected_revision.0, self.doc.revision.0
+                ),
+                current_revision: Some(self.doc.revision),
+            };
+        }
+        use base64::Engine as _;
+        let raw_bytes = match base64::engine::general_purpose::STANDARD.decode(backup_json.trim()) {
+            Ok(b) => b,
+            Err(_) => backup_json.as_bytes().to_vec(),
+        };
+        let mut restored = match umiray_core::crypto::decrypt_backup(&raw_bytes, password) {
+            Ok(doc) => doc,
+            Err(e) => {
+                return ServiceResponseEnvelope::Error {
+                    code: "backup_decrypt_failed".to_string(),
+                    message: e.to_string(),
+                    current_revision: Some(self.doc.revision),
+                };
+            }
+        };
+        if let Err(errs) = umiray_core::domain::validate_profile(&restored) {
+            let message = errs
+                .into_iter()
+                .map(|e| e.to_string())
+                .collect::<Vec<_>>()
+                .join("; ");
+            return ServiceResponseEnvelope::Error {
+                code: "validation_error".to_string(),
+                message,
+                current_revision: Some(self.doc.revision),
+            };
+        }
+        match self.store.save_profile(
+            expected_revision,
+            restored.clone(),
+            actor.as_str(),
+            "import_encrypted_backup",
+        ) {
+            Ok(new_rev) => {
+                restored.revision = new_rev;
+                self.doc = restored;
+                let snapshot = self.snapshot();
+                self.push_event(actor, "import_encrypted_backup");
+                ServiceResponseEnvelope::MutationApplied {
+                    revision: self.doc.revision,
+                    snapshot,
+                    idempotent_replay: false,
+                }
+            }
+            Err(e) => ServiceResponseEnvelope::Error {
+                code: "storage_error".to_string(),
+                message: e.to_string(),
+                current_revision: Some(self.doc.revision),
+            },
+        }
+    }
+
+    fn handle_install_engine(
+        &mut self,
+        actor: ClientActor,
+        engine: EngineKind,
+    ) -> ServiceResponseEnvelope {
+        if matches!(actor, ClientActor::Mcp) {
+            return ServiceResponseEnvelope::Error {
+                code: "mcp_forbidden".to_string(),
+                message: "агенту MCP запрещена загрузка исполняемых бинарников".to_string(),
+                current_revision: Some(self.doc.revision),
+            };
+        }
+        let Some(spec) = umiray_core::deps::pinned_core_for_current_platform(engine) else {
+            return ServiceResponseEnvelope::Error {
+                code: "unsupported_platform".to_string(),
+                message: format!("для текущей платформы нет закреплённого артефакта {engine:?}"),
+                current_revision: Some(self.doc.revision),
+            };
+        };
+        if let Some(existing) =
+            umiray_core::deps::load_verified_installed_core(spec, &self.cores_dir)
+        {
+            return ServiceResponseEnvelope::EngineInstalled {
+                engine: ipc::EngineInstallView {
+                    engine,
+                    version: existing.version,
+                    license: existing.license,
+                    installed: true,
+                    binary_path: Some(existing.binary_path.display().to_string()),
+                    binary_sha256: Some(existing.binary_sha256),
+                },
+            };
+        }
+
+        let agent = ureq::AgentBuilder::new()
+            .timeout_connect(Duration::from_secs(15))
+            .timeout_read(Duration::from_secs(120))
+            .build();
+        let resp = match agent.get(spec.url).set("User-Agent", "Umiray/2.0").call() {
+            Ok(r) => r,
+            Err(e) => {
+                return ServiceResponseEnvelope::Error {
+                    code: "download_failed".to_string(),
+                    message: format!("ошибка скачивания {}: {e}", spec.asset_name),
+                    current_revision: Some(self.doc.revision),
+                };
+            }
+        };
+        use std::io::Read;
+        let mut bytes = Vec::new();
+        if let Err(e) = resp
+            .into_reader()
+            .take((umiray_core::deps::MAX_CORE_ARCHIVE_BYTES + 1) as u64)
+            .read_to_end(&mut bytes)
+        {
+            return ServiceResponseEnvelope::Error {
+                code: "download_read_failed".to_string(),
+                message: e.to_string(),
+                current_revision: Some(self.doc.revision),
+            };
+        }
+        match umiray_core::deps::install_verified_archive(spec, &bytes, &self.cores_dir) {
+            Ok(installed) => {
+                self.push_event(actor, "install_engine");
+                ServiceResponseEnvelope::EngineInstalled {
+                    engine: ipc::EngineInstallView {
+                        engine,
+                        version: installed.version,
+                        license: installed.license,
+                        installed: true,
+                        binary_path: Some(installed.binary_path.display().to_string()),
+                        binary_sha256: Some(installed.binary_sha256),
+                    },
+                }
+            }
+            Err(e) => ServiceResponseEnvelope::Error {
+                code: "install_verify_failed".to_string(),
+                message: e.to_string(),
+                current_revision: Some(self.doc.revision),
+            },
+        }
+    }
 }
 
 fn now_unix_secs() -> u64 {
@@ -2929,6 +3398,178 @@ mod tests {
                 revision: Revision(5),
                 ..
             }
+        ));
+    }
+
+    #[test]
+    fn mvp_sources_presets_ping_backup_and_mcp_boundaries() {
+        use std::net::TcpListener;
+
+        let store = ProfileStore::open_in_memory(StorageCipher::Plaintext).unwrap();
+        let mut rt = ServiceRuntime::new(store, "owner-mvp").unwrap();
+
+        // Поднимаем локальный TCP-сокет для проверки реального TCP RTT пинга
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let ping_port = listener.local_addr().unwrap().port();
+        let accept_handle = std::thread::spawn(move || {
+            let _ = listener.accept();
+        });
+
+        // 1. Импорт подписки с узлом на наш локальный TCP-порт
+        let imp = rt.handle_request(ServiceRequestEnvelope {
+            client_ipc_version: SERVICE_IPC_VERSION,
+            actor: ClientActor::Gui,
+            request_id: None,
+            op: ServiceOp::ImportSubscription {
+                expected_revision: Revision(1),
+                source_id: "src-mvp".to_string(),
+                source_name: "MVP Sub".to_string(),
+                source_url: Some("https://sub.example.invalid/secret".to_string()),
+                raw_payload: format!(
+                    "vless://11111111-2222-3333-4444-555555555555@127.0.0.1:{ping_port}?sni=localhost#Local-MVP"
+                ),
+            },
+        });
+        assert!(matches!(
+            imp,
+            ServiceResponseEnvelope::SubscriptionImported { added: 1, .. }
+        ));
+
+        // 2. ListSources скрывает сырой URL, но сообщает has_url=true и nodes_count=1
+        match rt.handle_request(ServiceRequestEnvelope {
+            client_ipc_version: SERVICE_IPC_VERSION,
+            actor: ClientActor::Gui,
+            request_id: None,
+            op: ServiceOp::ListSources,
+        }) {
+            ServiceResponseEnvelope::SourcesList { sources } => {
+                assert_eq!(sources.len(), 1);
+                assert!(sources[0].has_url);
+                assert_eq!(sources[0].nodes_count, 1);
+                let json = serde_json::to_string(&sources).unwrap();
+                assert!(!json.contains("sub.example.invalid/secret"));
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+
+        // 3. PingNodes замеряет реальный RTT до локального TCP-сокета
+        match rt.handle_request(ServiceRequestEnvelope {
+            client_ipc_version: SERVICE_IPC_VERSION,
+            actor: ClientActor::Gui,
+            request_id: None,
+            op: ServiceOp::PingNodes {
+                node_ids: None,
+                timeout_ms: Some(1500),
+            },
+        }) {
+            ServiceResponseEnvelope::NodesPinged { results, throttled } => {
+                assert_eq!(throttled, 0);
+                assert_eq!(results.len(), 1);
+                assert!(results[0].latency_ms.is_some());
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+        let _ = accept_handle.join();
+
+        // 4. SelectRoutePreset применяет встроенный пресет preset-smart-ru
+        let preset_resp = rt.handle_request(ServiceRequestEnvelope {
+            client_ipc_version: SERVICE_IPC_VERSION,
+            actor: ClientActor::Gui,
+            request_id: None,
+            op: ServiceOp::SelectRoutePreset {
+                expected_revision: Revision(2),
+                preset_id: "preset-smart-ru".to_string(),
+            },
+        });
+        assert!(matches!(
+            preset_resp,
+            ServiceResponseEnvelope::MutationApplied {
+                revision: Revision(3),
+                ..
+            }
+        ));
+
+        // 5. MCP запрещено экспортировать .umiray-backup и устанавливать ядра
+        let _ = rt.handle_request(ServiceRequestEnvelope {
+            client_ipc_version: SERVICE_IPC_VERSION,
+            actor: ClientActor::Gui,
+            request_id: None,
+            op: ServiceOp::SetMcpEnabled {
+                expected_revision: Revision(3),
+                enabled: true,
+            },
+        });
+        assert!(matches!(
+            rt.handle_request(ServiceRequestEnvelope {
+                client_ipc_version: SERVICE_IPC_VERSION,
+                actor: ClientActor::Mcp,
+                request_id: None,
+                op: ServiceOp::ExportEncryptedBackup {
+                    password: "secret-password".to_string(),
+                },
+            }),
+            ServiceResponseEnvelope::Error { ref code, .. } if code == "mcp_forbidden"
+        ));
+        assert!(matches!(
+            rt.handle_request(ServiceRequestEnvelope {
+                client_ipc_version: SERVICE_IPC_VERSION,
+                actor: ClientActor::Mcp,
+                request_id: None,
+                op: ServiceOp::InstallEngine {
+                    engine: EngineKind::Mihomo,
+                },
+            }),
+            ServiceResponseEnvelope::Error { ref code, .. } if code == "mcp_forbidden"
+        ));
+
+        // 6. GUI экспортирует .umiray-backup, удаляет источник и восстанавливает профиль обратно
+        let backup_json = match rt.handle_request(ServiceRequestEnvelope {
+            client_ipc_version: SERVICE_IPC_VERSION,
+            actor: ClientActor::Gui,
+            request_id: None,
+            op: ServiceOp::ExportEncryptedBackup {
+                password: "mvp-strong-password".to_string(),
+            },
+        }) {
+            ServiceResponseEnvelope::EncryptedBackupExported { backup_json } => backup_json,
+            other => panic!("unexpected: {other:?}"),
+        };
+
+        let del = rt.handle_request(ServiceRequestEnvelope {
+            client_ipc_version: SERVICE_IPC_VERSION,
+            actor: ClientActor::Gui,
+            request_id: None,
+            op: ServiceOp::DeleteSource {
+                expected_revision: Revision(4),
+                source_id: "src-mvp".to_string(),
+            },
+        });
+        assert!(matches!(
+            del,
+            ServiceResponseEnvelope::MutationApplied {
+                revision: Revision(5),
+                ref snapshot,
+                ..
+            } if snapshot.nodes_count == 0
+        ));
+
+        let restored = rt.handle_request(ServiceRequestEnvelope {
+            client_ipc_version: SERVICE_IPC_VERSION,
+            actor: ClientActor::Gui,
+            request_id: None,
+            op: ServiceOp::ImportEncryptedBackup {
+                expected_revision: Revision(5),
+                password: "mvp-strong-password".to_string(),
+                backup_json,
+            },
+        });
+        assert!(matches!(
+            restored,
+            ServiceResponseEnvelope::MutationApplied {
+                revision: Revision(6),
+                ref snapshot,
+                ..
+            } if snapshot.nodes_count == 1
         ));
     }
 }
