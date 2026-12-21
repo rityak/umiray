@@ -212,7 +212,9 @@ pub fn spawn_helper_server(
     }
 
     let listener = UnixListener::bind(&path)?;
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+    // Системный помощник работает от root (`umiray-helper.service`), а клиенты (`umiray-service`,
+    // `umiray --killswitch-off`) — от обычного пользователя; права 0666 позволяют локальное подключение.
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o666))?;
     listener.set_nonblocking(true)?;
 
     let stop = Arc::new(AtomicBool::new(false));
