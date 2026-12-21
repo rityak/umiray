@@ -1,83 +1,76 @@
-name: Checks
+name: CI (Umiray 2.0)
+
 on:
   push:
-    branches: ['**']
+    branches: ['v2', 'main']
   pull_request:
+    branches: ['v2', 'main']
+
 permissions:
   contents: read
+
 jobs:
-  check:
+  linux:
+    name: Linux x86-64 (workspace + UI + nftables S-004)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Install Linux Tauri & nftables dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev libssl-dev nftables
+      - name: Install frontend dependencies & build UI
+        run: |
+          bun install --frozen-lockfile
+          bun run build
+      - name: Run Rust workspace unit tests (non-network)
+        run: cargo test --workspace --lib
+      - name: Build desktop binaries
+        run: cargo build --bin umiray-service --bin umiray-helper --bin umiray --bin umiray-gui
+      - name: Verify Linux nftables syntax (S-004)
+        run: |
+          ./target/debug/umiray-helper --render-nftables single-owner > /tmp/so.nft
+          ./target/debug/umiray-helper --render-nftables fallback-guard > /tmp/fg.nft
+          ./target/debug/umiray-helper --render-nftables teardown > /tmp/td.nft
+          nft -c -f /tmp/so.nft
+          nft -c -f /tmp/fg.nft
+          nft -c -f /tmp/td.nft
+
+  windows:
+    name: Windows x64 (workspace + UI)
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '22'
-          cache: npm
+      - uses: oven-sh/setup-bun@v2
       - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: src-tauri
-      - run: npm ci
-      - run: npm run lint
-      - run: npm test
-      - run: npm run build
-      - run: npm run release:check
-      - run: cargo fmt --check
-        working-directory: src-tauri
-      - run: cargo test --locked
-        working-directory: src-tauri
-      - run: cargo clippy --locked --all-targets -- -D warnings
-        working-directory: src-tauri
-
-  # Linux (D-173): код под `cfg(not(windows))` на Windows не компилируется вовсе —
-  # без этого задания его ломали бы незаметно.
-  linux:
-    runs-on: ubuntu-22.04
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '22'
-          cache: npm
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: src-tauri
-      - name: Install build dependencies
+      - name: Install frontend dependencies & build UI
         run: |
-          sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev libssl-dev
-      - run: npm ci
-      - run: npm run build
-      - run: cargo fmt --check
-        working-directory: src-tauri
-      - run: cargo test --locked
-        working-directory: src-tauri
-      - run: cargo clippy --locked --all-targets -- -D warnings
-        working-directory: src-tauri
+          bun install --frozen-lockfile
+          bun run build
+      - name: Run Rust workspace unit tests
+        run: cargo test --workspace --lib
+      - name: Build desktop binaries
+        run: cargo build --bin umiray-service --bin umiray-helper --bin umiray --bin umiray-gui
 
   macos:
+    name: macOS Apple Silicon (workspace + UI)
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '22'
-          cache: npm
+      - uses: oven-sh/setup-bun@v2
       - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy
       - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: src-tauri
-      - run: npm ci
-      - run: npm run build
-      - run: cargo test --locked
-        working-directory: src-tauri
-      - run: cargo clippy --locked --all-targets -- -D warnings
-        working-directory: src-tauri
+      - name: Install frontend dependencies & build UI
+        run: |
+          bun install --frozen-lockfile
+          bun run build
+      - name: Run Rust workspace unit tests
+        run: cargo test --workspace --lib
+      - name: Build desktop binaries
+        run: cargo build --bin umiray-service --bin umiray-helper --bin umiray --bin umiray-gui

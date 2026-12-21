@@ -1,0 +1,21 @@
+[Unit]
+Description=Umiray 2.0 System Helper (TUN & Kill Switch)
+After=network-pre.target
+Before=network.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/umiray-helper --serve --socket /run/umiray/helper.sock
+RuntimeDirectory=umiray
+RuntimeDirectoryMode=0755
+Restart=on-failure
+RestartSec=2
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW CAP_NET_BIND_SERVICE
+AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW CAP_NET_BIND_SERVICE
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC
+ "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
+<policyconfig>
+  <vendor>Umiray</vendor>
+  <vendor_url>https://github.com/rityak/umiray</vendor_url>
+  <action id="com.umiray.helper.manage">
+    <description>Manage Umiray System Helper (TUN and Kill Switch)</description>
+    <description xml:lang="ru">Управление системным помощником Umiray (TUN и Kill Switch)</description>
+    <message>Authentication is required once to configure Umiray System Helper</message>
+    <message xml:lang="ru">Требуется разовое подтверждение прав для настройки системного помощника Umiray</message>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+  </action>
+</policyconfig>

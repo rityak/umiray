@@ -1,0 +1,68 @@
+name: Release 2.0 (Full / Min Desktop Matrix)
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Версия релиза (например, 2.0.0-alpha.1)"
+        required: true
+        type: string
+      channel:
+        description: "Канал сборки (desktop-full пакует только Mihomo; desktop-min без ядер)"
+        required: true
+        default: "desktop-full"
+        type: choice
+        options:
+          - desktop-full
+          - desktop-min
+
+permissions:
+  contents: read
+
+jobs:
+  build-matrix:
+    name: Build ${{ inputs.channel }} (${{ matrix.platform }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux-x86_64
+            os: ubuntu-24.04
+            bundles: "deb,rpm,appimage"
+          - platform: windows-x86_64
+            os: windows-latest
+            bundles: "nsis"
+          - platform: darwin-aarch64
+            os: macos-15
+            bundles: "dmg"
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install Linux Tauri dependencies
+        if: matrix.platform == 'linux-x86_64'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev libssl-dev
+      - name: Build frontend
+        run: |
+          bun install --frozen-lockfile
+          bun run build
+      - name: Build companion binaries (service, helper, cli)
+        run: cargo build --release --bin umiray-service --bin umiray-helper --bin umiray
+      - name: Build Tauri bundles (${{ matrix.bundles }})
+        env:
+          UMIRAY_RELEASE_CHANNEL: ${{ inputs.channel }}
+        run: bun run tauri build --bundles ${{ matrix.bundles }}
+      - name: Generate SHA-256 manifest fragment
+        shell: bash
+        run: |
+          mkdir -p release-artifacts
+          find target/release/bundle -type f \( -name "*.deb" -o -name "*.rpm" -o -name "*.AppImage" -o -name "*.exe" -o -name "*.dmg" \) -exec cp {} release-artifacts/ \;
+          (cd release-artifacts && sha256sum * > "SHA256SUMS-${{ inputs.channel }}-${{ matrix.platform }}.txt" || true)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: umiray-${{ inputs.version }}-${{ inputs.channel }}-${{ matrix.platform }}
+          path: release-artifacts/

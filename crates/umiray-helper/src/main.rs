@@ -5,12 +5,48 @@ use umiray_helper::{HelperRuntime, PlatformBackend, HELPER_PROTOCOL_VERSION};
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(mode) = args
+        .windows(2)
+        .find(|w| w[0] == "--render-nftables")
+        .map(|w| w[1].as_str())
+    {
+        let ctx = umiray_helper::firewall::FirewallContext::default();
+        let rendered = match mode {
+            "single-owner" => {
+                let policy = umiray_core::domain::ProtectionPolicy {
+                    kill_switch_enabled: true,
+                    mode: umiray_core::domain::KillSwitchMode::SingleOwner,
+                    allow_lan: true,
+                    allow_service_network: true,
+                    allow_bootstrap_dns: true,
+                };
+                umiray_helper::firewall::render_linux_nftables(&policy, &ctx)
+            }
+            "fallback-guard" => {
+                let policy = umiray_core::domain::ProtectionPolicy {
+                    kill_switch_enabled: true,
+                    mode: umiray_core::domain::KillSwitchMode::ExperimentalFallbackGuard,
+                    allow_lan: true,
+                    allow_service_network: true,
+                    allow_bootstrap_dns: true,
+                };
+                umiray_helper::firewall::render_linux_nftables(&policy, &ctx)
+            }
+            "teardown" => umiray_helper::firewall::render_linux_nftables_teardown(),
+            other => {
+                eprintln!("неизвестный режим --render-nftables: {other} (ожидается single-owner|fallback-guard|teardown)");
+                return ExitCode::from(2);
+            }
+        };
+        println!("{rendered}");
+        return ExitCode::SUCCESS;
+    }
     if args.iter().any(|a| a == "--serve") {
         let socket = args
             .windows(2)
             .find(|w| w[0] == "--socket")
             .map(|w| PathBuf::from(&w[1]))
-            .unwrap_or_else(|| PathBuf::from("/run/umiray/helper.sock"));
+            .unwrap_or_else(umiray_core::paths::default_helper_socket_path);
 
         #[cfg(unix)]
         {
