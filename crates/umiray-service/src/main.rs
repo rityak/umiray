@@ -26,6 +26,9 @@ fn main() -> ExitCode {
         let lock_path = flag_value(&args, "--lock").unwrap_or_else(|| base_dir.join("service.lock"));
         let guard_path =
             flag_value(&args, "--mcp-guard").unwrap_or_else(|| base_dir.join("mcp-guard.json"));
+        let runtime_dir =
+            flag_value(&args, "--runtime-dir").unwrap_or_else(|| base_dir.join("runtime"));
+        let cores_dir = flag_value(&args, "--cores-dir");
         let helper_socket = flag_value(&args, "--helper-socket");
 
         let owner_tag = format!("pid:{}", std::process::id());
@@ -58,12 +61,19 @@ fn main() -> ExitCode {
         };
 
         let mut rt = match ServiceRuntime::new(store, owner_tag) {
-            Ok(r) => r.with_mcp_guard_path(guard_path),
+            Ok(r) => r
+                .with_mcp_guard_path(guard_path)
+                .with_runtime_dir(runtime_dir)
+                .with_profile_db_path(db_path),
             Err(e) => {
                 eprintln!("ошибка инициализации службы: {e}");
                 return ExitCode::FAILURE;
             }
         };
+
+        if let Some(cd) = cores_dir {
+            rt = rt.with_cores_dir(cd);
+        }
 
         if let Some(hs) = helper_socket {
             rt = rt.with_helper_client(HelperClient::new(HelperEndpoint::unix(hs)));

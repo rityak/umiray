@@ -145,6 +145,28 @@ fn mcp_tool_definitions() -> Value {
             }
         },
         {
+            "name": "umiray_connect",
+            "description": "Запустить активное ядро через службу с проверкой SHA-256 и материализацией .mrs/.srs.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "enable_tun": {"type": "boolean"},
+                    "verify_tunnel": {"type": "boolean"},
+                    "request_id": {"type": "string"}
+                }
+            }
+        },
+        {
+            "name": "umiray_disconnect",
+            "description": "Остановить активное ядро и удалить временный 0600-конфиг.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "request_id": {"type": "string"}
+                }
+            }
+        },
+        {
             "name": "umiray_diagnostics_query",
             "description": "Ограниченная фильтрованная выборка диагностического журнала (domain, node_id, levels, limit, cursor).",
             "inputSchema": {"type": "object", "properties": {}}
@@ -222,6 +244,14 @@ fn dispatch_tool_call(id: Value, name: &str, args: &Value, client: &ServiceClien
             };
             ServiceOp::AnalyzeEngineSwitch { target_engine }
         }
+        "umiray_connect" => ServiceOp::Connect {
+            enable_tun: args.get("enable_tun").and_then(|v| v.as_bool()),
+            verify_tunnel: args
+                .get("verify_tunnel")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true),
+        },
+        "umiray_disconnect" => ServiceOp::Disconnect,
         "umiray_diagnostics_query" => {
             let query = serde_json::from_value::<JournalQuery>(args.clone()).unwrap_or_default();
             ServiceOp::QueryDiagnostics { query }

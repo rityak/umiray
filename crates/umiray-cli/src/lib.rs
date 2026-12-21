@@ -55,6 +55,16 @@ pub enum CliCommand {
         json: bool,
         socket: Option<PathBuf>,
     },
+    Connect {
+        no_tun: bool,
+        verify: bool,
+        json: bool,
+        socket: Option<PathBuf>,
+    },
+    Disconnect {
+        json: bool,
+        socket: Option<PathBuf>,
+    },
     KillSwitchOff {
         helper_socket: Option<PathBuf>,
     },
@@ -164,6 +174,13 @@ where
             _ => CliCommand::EnginesList { json },
         },
         Some("settings") => CliCommand::SettingsGet { json, socket },
+        Some("connect") => CliCommand::Connect {
+            no_tun: items.iter().any(|a| a == "--no-tun"),
+            verify: items.iter().any(|a| a == "--verify"),
+            json,
+            socket,
+        },
+        Some("disconnect") => CliCommand::Disconnect { json, socket },
         Some("mcp") => CliCommand::Mcp {
             socket,
             mcp_guard,
@@ -262,6 +279,22 @@ mod tests {
             CliCommand::EnginesAnalyze {
                 engine: EngineKind::SingBox,
                 json: true,
+                socket: Some(PathBuf::from("/tmp/s.sock")),
+            }
+        );
+        assert_eq!(
+            parse_args(["connect", "--no-tun", "--verify", "--json"]),
+            CliCommand::Connect {
+                no_tun: true,
+                verify: true,
+                json: true,
+                socket: None,
+            }
+        );
+        assert_eq!(
+            parse_args(["disconnect", "--socket", "/tmp/s.sock"]),
+            CliCommand::Disconnect {
+                json: false,
                 socket: Some(PathBuf::from("/tmp/s.sock")),
             }
         );

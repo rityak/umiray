@@ -165,6 +165,13 @@ pub enum ServiceOp {
         settings: AdvancedEngineSettings,
         verify_tunnel: bool,
     },
+    Connect {
+        #[serde(default)]
+        enable_tun: Option<bool>,
+        #[serde(default)]
+        verify_tunnel: bool,
+    },
+    Disconnect,
     CheckHelper,
     ExportRedacted,
 }
@@ -203,6 +210,16 @@ pub enum ServiceResponseEnvelope {
         restored_revision: Revision,
         reason: String,
         probe: TunnelProbeResult,
+        idempotent_replay: bool,
+    },
+    Connected {
+        snapshot: ServiceSnapshot,
+        probe: Option<TunnelProbeResult>,
+        warnings: Vec<CompileWarning>,
+        idempotent_replay: bool,
+    },
+    Disconnected {
+        snapshot: ServiceSnapshot,
         idempotent_replay: bool,
     },
     ConfigPreview {

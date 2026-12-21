@@ -7,11 +7,14 @@
 //! - считает backoff при перезапусках.
 
 use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{BufRead, BufReader, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::thread;
 use std::time::{Duration, Instant};
 use thiserror::Error;
 use umiray_core::compiler::CompiledConfig;
@@ -306,20 +309,28 @@ impl CoreSupervisor {
         }
         let mut child = cmd
             .stdin(Stdio::null())
-            .stdout(Stdio::null())
+            .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()?;
+
+        let log_buffer: Arc<Mutex<VecDeque<String>>> = Arc::new(Mutex::new(VecDeque::new()));
+        if let Some(stderr) = child.stderr.take() {
+            spawn_pipe_drainer(stderr, Arc::clone(&log_buffer));
+        }
+        if let Some(stdout) = child.stdout.take() {
+            spawn_pipe_drainer(stdout, Arc::clone(&log_buffer));
+        }
 
         let deadline = Instant::now() + startup_timeout;
         let addr = format!("127.0.0.1:{mixed_port}");
         let mut ready = false;
         while Instant::now() < deadline {
             if let Some(status) = child.try_wait()? {
-                let mut err_buf = String::new();
-                if let Some(mut stderr) = child.stderr.take() {
-                    use std::io::Read;
-                    let _ = stderr.read_to_string(&mut err_buf);
-                }
+                thread::sleep(Duration::from_millis(30));
+                let err_buf = log_buffer
+                    .lock()
+                    .map(|q| q.iter().cloned().collect::<Vec<_>>().join("\n"))
+                    .unwrap_or_default();
                 return Err(SupervisorError::CoreStartupTimeout {
                     engine: compiled.plan.engine,
                     port: mixed_port,
@@ -336,7 +347,7 @@ impl CoreSupervisor {
                 ready = true;
                 break;
             }
-            std::thread::sleep(Duration::from_millis(50));
+            thread::sleep(Duration::from_millis(50));
         }
 
         if !ready {
@@ -350,24 +361,54 @@ impl CoreSupervisor {
             });
         }
 
+        let config_sha256 = cfg_guard.sha256().to_string();
         self.state = CoreSessionState::Running {
             engine: compiled.plan.engine,
-            config_sha256: cfg_guard.sha256().to_string(),
+            config_sha256: config_sha256.clone(),
             restart_count: 0,
         };
 
         Ok(RunningCoreProcess {
             engine: compiled.plan.engine,
+            mixed_port,
+            config_sha256,
             child,
+            log_buffer,
             _config_guard: cfg_guard,
         })
     }
 }
 
-/// Живой дочерний процесс сетевого ядра с автоматической остановкой и очисткой временного конфига.
+const MAX_CAPTURED_LOG_LINES: usize = 256;
+
+fn spawn_pipe_drainer<R: std::io::Read + Send + 'static>(
+    pipe: R,
+    buf: Arc<Mutex<VecDeque<String>>>,
+) {
+    thread::spawn(move || {
+        let reader = BufReader::new(pipe);
+        for line in reader.lines().map_while(Result::ok) {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Ok(mut guard) = buf.lock() {
+                if guard.len() >= MAX_CAPTURED_LOG_LINES {
+                    guard.pop_front();
+                }
+                guard.push_back(trimmed.to_string());
+            }
+        }
+    });
+}
+
+/// Живой дочерний процесс сетевого ядра с автоматической остановкой, дренированием логов и очисткой временного конфига.
 pub struct RunningCoreProcess {
     engine: EngineKind,
+    mixed_port: u16,
+    config_sha256: String,
     child: Child,
+    log_buffer: Arc<Mutex<VecDeque<String>>>,
     _config_guard: RuntimeConfigGuard,
 }
 
@@ -380,8 +421,24 @@ impl RunningCoreProcess {
         self.child.id()
     }
 
+    pub fn mixed_port(&self) -> u16 {
+        self.mixed_port
+    }
+
+    pub fn config_sha256(&self) -> &str {
+        &self.config_sha256
+    }
+
     pub fn config_path(&self) -> &Path {
         self._config_guard.path()
+    }
+
+    /// Забирает накопленные строки stdout/stderr живого процесса ядра (для `EventJournal`, S-008).
+    pub fn drain_logs(&self) -> Vec<String> {
+        let Ok(mut guard) = self.log_buffer.lock() else {
+            return Vec::new();
+        };
+        guard.drain(..).collect()
     }
 
     pub fn stop(mut self) {

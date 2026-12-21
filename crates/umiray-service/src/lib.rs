@@ -5,6 +5,7 @@
 
 pub mod ipc;
 pub mod lock;
+pub mod probe;
 pub mod qd;
 pub mod rulesets;
 pub mod supervisor;
@@ -12,14 +13,22 @@ pub mod supervisor;
 use crate::ipc::{
     write_mcp_guard, ServiceOp, ServiceRequestEnvelope, ServiceResponseEnvelope,
 };
-use crate::supervisor::CoreSupervisor;
+use crate::probe::parse_core_log_line;
+use crate::qd::QdLaunchPlan;
+use crate::rulesets::materialize_catalog;
+use crate::supervisor::{CoreSupervisor, RunningCoreProcess};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, VecDeque};
 use std::path::PathBuf;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use thiserror::Error;
+use umiray_core::compiler::ruleset::RuleSetCatalog;
 use umiray_core::compiler::{
     analyze_engine_compatibility, compile_profile, CompileOptions, CompiledConfig,
+};
+use umiray_core::deps::{
+    default_cores_cache_dir, load_verified_installed_core, pinned_core_for_current_platform,
+    InstalledCoreRecord,
 };
 use umiray_core::diagnostics::{
     DiagnosticEvent, EventJournal, LogLevel, TunnelProbeResult,
@@ -75,6 +84,29 @@ pub enum ServiceError {
     McpProtectionForbidden,
 }
 
+/// Текущее состояние живого подключения ядра в `umiray-service` (T-009).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(tag = "state", rename_all = "kebab-case")]
+pub enum ConnectionState {
+    #[default]
+    Disconnected,
+    Connected {
+        engine: EngineKind,
+        pid: u32,
+        mixed_port: u16,
+        config_sha256: String,
+        rulesets_materialized: bool,
+    },
+    QdPrepared {
+        state_db_path: String,
+        args: Vec<String>,
+        manage_external_service: bool,
+    },
+    Error {
+        message: String,
+    },
+}
+
 /// Снимок состояния службы для GUI, CLI и MCP (без секретов).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ServiceSnapshot {
@@ -87,6 +119,8 @@ pub struct ServiceSnapshot {
     pub sources_count: usize,
     #[serde(default)]
     pub nodes_count: usize,
+    #[serde(default)]
+    pub connection: ConnectionState,
 }
 
 impl Default for ServiceSnapshot {
@@ -99,12 +133,20 @@ impl Default for ServiceSnapshot {
             mcp_enabled: false,
             sources_count: 0,
             nodes_count: 0,
+            connection: ConnectionState::Disconnected,
         }
     }
 }
 
 impl ServiceSnapshot {
     pub fn from_profile(doc: &ProfileDocument) -> Self {
+        Self::from_profile_with_connection(doc, ConnectionState::Disconnected)
+    }
+
+    pub fn from_profile_with_connection(
+        doc: &ProfileDocument,
+        connection: ConnectionState,
+    ) -> Self {
         let active_engine = doc
             .active_connection()
             .map(|c| c.engine)
@@ -121,6 +163,7 @@ impl ServiceSnapshot {
             mcp_enabled: doc.mcp_enabled,
             sources_count: doc.sources.len(),
             nodes_count: doc.nodes.len(),
+            connection,
         }
     }
 }
@@ -226,7 +269,13 @@ pub struct ServiceRuntime {
     owner_tag: String,
     helper_client: Option<HelperClient>,
     mcp_guard_path: Option<PathBuf>,
+    cores_dir: PathBuf,
+    rulesets_dir: PathBuf,
+    profile_db_path: PathBuf,
     supervisor: CoreSupervisor,
+    active_process: Option<RunningCoreProcess>,
+    connection: ConnectionState,
+    last_enable_tun: Option<bool>,
     journal: EventJournal,
     tunnel_verifier: TunnelVerifierFn,
     event_seq: u64,
@@ -239,13 +288,23 @@ impl ServiceRuntime {
     pub fn new(store: ProfileStore, owner_tag: impl Into<String>) -> Result<Self, String> {
         let doc = store.load_profile().map_err(|e| e.to_string())?;
         let runtime_dir = std::env::temp_dir().join("umiray-runtime");
+        let rulesets_dir = runtime_dir.join("rulesets");
+        let profile_db_path = runtime_dir.join("profile.db");
+        let supervisor =
+            CoreSupervisor::new(&runtime_dir).with_safe_paths(vec![rulesets_dir.clone()]);
         Ok(Self {
             store,
             doc,
             owner_tag: owner_tag.into(),
             helper_client: None,
             mcp_guard_path: None,
-            supervisor: CoreSupervisor::new(runtime_dir),
+            cores_dir: default_cores_cache_dir(),
+            rulesets_dir,
+            profile_db_path,
+            supervisor,
+            active_process: None,
+            connection: ConnectionState::Disconnected,
+            last_enable_tun: None,
             journal: EventJournal::default(),
             tunnel_verifier: Box::new(|_cfg| TunnelProbeResult {
                 reachable: true,
@@ -272,7 +331,25 @@ impl ServiceRuntime {
     }
 
     pub fn with_runtime_dir(mut self, dir: PathBuf) -> Self {
-        self.supervisor = CoreSupervisor::new(dir);
+        self.rulesets_dir = dir.join("rulesets");
+        self.supervisor =
+            CoreSupervisor::new(dir).with_safe_paths(vec![self.rulesets_dir.clone()]);
+        self
+    }
+
+    pub fn with_cores_dir(mut self, dir: PathBuf) -> Self {
+        self.cores_dir = dir;
+        self
+    }
+
+    pub fn with_rulesets_dir(mut self, dir: PathBuf) -> Self {
+        self.supervisor.add_safe_path(&dir);
+        self.rulesets_dir = dir;
+        self
+    }
+
+    pub fn with_profile_db_path(mut self, path: PathBuf) -> Self {
+        self.profile_db_path = path;
         self
     }
 
@@ -290,7 +367,30 @@ impl ServiceRuntime {
     }
 
     pub fn snapshot(&self) -> ServiceSnapshot {
-        ServiceSnapshot::from_profile(&self.doc)
+        ServiceSnapshot::from_profile_with_connection(&self.doc, self.connection.clone())
+    }
+
+    /// Переносит накопленные строки stdout/stderr живого процесса ядра в `EventJournal` со скраббингом секретов (S-008).
+    pub fn ingest_live_core_logs(&mut self) -> usize {
+        let Some((engine, lines)) = self
+            .active_process
+            .as_ref()
+            .map(|p| (p.engine(), p.drain_logs()))
+        else {
+            return 0;
+        };
+        if lines.is_empty() {
+            return 0;
+        }
+        let secret_vals = self.collect_secret_values();
+        let refs: Vec<&str> = secret_vals.iter().map(String::as_str).collect();
+        let ts = now_unix_secs();
+        let count = lines.len();
+        for line in lines {
+            let ev = parse_core_log_line(engine, ts, &line);
+            self.journal.push_scrubbed(ev, &refs);
+        }
+        count
     }
 
     pub fn event_seq(&self) -> u64 {
@@ -395,9 +495,12 @@ impl ServiceRuntime {
                     report: analyze_engine_compatibility(&self.doc, target_engine),
                 }
             }
-            ServiceOp::QueryDiagnostics { query } => ServiceResponseEnvelope::DiagnosticsPage {
-                page: self.journal.query(&query),
-            },
+            ServiceOp::QueryDiagnostics { query } => {
+                self.ingest_live_core_logs();
+                ServiceResponseEnvelope::DiagnosticsPage {
+                    page: self.journal.query(&query),
+                }
+            }
             ServiceOp::GetSettings => self.handle_get_settings(),
             ServiceOp::UpdateVpnSettings {
                 expected_revision,
@@ -418,6 +521,11 @@ impl ServiceRuntime {
                 settings,
                 verify_tunnel,
             ),
+            ServiceOp::Connect {
+                enable_tun,
+                verify_tunnel,
+            } => self.handle_connect(req.actor, enable_tun, verify_tunnel),
+            ServiceOp::Disconnect => self.handle_disconnect(req.actor),
             ServiceOp::CheckHelper => self.handle_check_helper(),
             ServiceOp::ExportRedacted => match self.store.export_redacted() {
                 Ok(export) => ServiceResponseEnvelope::RedactedExport { export },
@@ -457,17 +565,486 @@ impl ServiceRuntime {
         }
     }
 
+    fn prepare_compiled_for_engine(
+        &mut self,
+        doc: &ProfileDocument,
+        engine: EngineKind,
+        enable_tun: Option<bool>,
+    ) -> Result<(CompiledConfig, InstalledCoreRecord, bool), (String, String)> {
+        let report = analyze_engine_compatibility(doc, engine);
+        if !report.can_activate {
+            return Err((
+                "incompatible_engine".to_string(),
+                format!(
+                    "Профиль несовместим с {:?}: {}",
+                    engine,
+                    report.blocking_errors.join("; ")
+                ),
+            ));
+        }
+
+        let Some(spec) = pinned_core_for_current_platform(engine) else {
+            return Err((
+                "unsupported_platform".to_string(),
+                format!("Для текущей ОС нет закреплённой сборки {:?}", engine),
+            ));
+        };
+        let Some(installed) = load_verified_installed_core(spec, &self.cores_dir) else {
+            return Err((
+                "core_not_installed".to_string(),
+                format!(
+                    "Ядро {:?} не установлено или не прошло проверку SHA-256 в {}",
+                    engine,
+                    self.cores_dir.display()
+                ),
+            ));
+        };
+
+        let base_catalog = RuleSetCatalog::default();
+        let (mihomo_bin, singbox_bin) = match engine {
+            EngineKind::Mihomo | EngineKind::Miray => (
+                Some((installed.binary_path.as_path(), installed.binary_sha256.as_str())),
+                None,
+            ),
+            EngineKind::SingBox => (
+                None,
+                Some((installed.binary_path.as_path(), installed.binary_sha256.as_str())),
+            ),
+            EngineKind::Qd => (None, None),
+        };
+        let resolved_catalog =
+            materialize_catalog(&base_catalog, &self.rulesets_dir, mihomo_bin, singbox_bin)
+                .map_err(|e| ("ruleset_materialize_failed".to_string(), e.to_string()))?;
+        self.supervisor.add_safe_path(&self.rulesets_dir);
+
+        let opts = CompileOptions {
+            engine_override: Some(engine),
+            mixed_port_override: None,
+            enable_tun_override: enable_tun,
+            ruleset_catalog: resolved_catalog,
+        };
+        let compiled =
+            compile_profile(doc, &opts).map_err(|e| ("compile_error".to_string(), e.to_string()))?;
+        self.supervisor
+            .validate_config_with_binary(
+                &installed.binary_path,
+                &installed.binary_sha256,
+                &compiled,
+            )
+            .map_err(|e| ("core_validation_failed".to_string(), e.to_string()))?;
+
+        Ok((compiled, installed, true))
+    }
+
+    fn stop_active_process(&mut self) {
+        self.ingest_live_core_logs();
+        if let Some(proc) = self.active_process.take() {
+            proc.stop();
+        }
+        self.supervisor.stop();
+    }
+
+    fn handle_connect(
+        &mut self,
+        actor: ClientActor,
+        enable_tun: Option<bool>,
+        verify_tunnel: bool,
+    ) -> ServiceResponseEnvelope {
+        let Some(conn) = self.doc.active_connection().cloned() else {
+            return ServiceResponseEnvelope::Error {
+                code: "missing_connection".to_string(),
+                message: "Отсутствует активный профиль подключения".to_string(),
+                current_revision: Some(self.doc.revision),
+            };
+        };
+        let engine = conn.engine;
+
+        if matches!(engine, EngineKind::Qd) {
+            let Some(spec) = pinned_core_for_current_platform(EngineKind::Qd) else {
+                return ServiceResponseEnvelope::Error {
+                    code: "unsupported_platform".to_string(),
+                    message: "QD не поддерживается на текущей платформе".to_string(),
+                    current_revision: Some(self.doc.revision),
+                };
+            };
+            let Some(installed) = load_verified_installed_core(spec, &self.cores_dir) else {
+                return ServiceResponseEnvelope::Error {
+                    code: "core_not_installed".to_string(),
+                    message: format!(
+                        "Ядро QD не установлено или не прошло проверку SHA-256 в {}",
+                        self.cores_dir.display()
+                    ),
+                    current_revision: Some(self.doc.revision),
+                };
+            };
+            let qd_dir = self
+                .rulesets_dir
+                .parent()
+                .unwrap_or(&self.rulesets_dir)
+                .join("qd-state");
+            match QdLaunchPlan::build(
+                &self.doc.qd_settings,
+                &installed,
+                &self.profile_db_path,
+                &qd_dir,
+            ) {
+                Ok(plan) => {
+                    self.stop_active_process();
+                    self.connection = ConnectionState::QdPrepared {
+                        state_db_path: plan.state_db_path.display().to_string(),
+                        args: plan.args,
+                        manage_external_service: plan.manage_external_service,
+                    };
+                    self.push_event(actor, "connected_qd");
+                    self.record_diag(
+                        LogLevel::Info,
+                        actor.as_str(),
+                        Some("qd_prepared"),
+                        None,
+                        format!(
+                            "Автономный план QD подтверждён (SHA-256 OK, изолированная БД {})",
+                            plan.state_db_path.display()
+                        ),
+                    );
+                    return ServiceResponseEnvelope::Connected {
+                        snapshot: self.snapshot(),
+                        probe: None,
+                        warnings: Vec::new(),
+                        idempotent_replay: false,
+                    };
+                }
+                Err(e) => {
+                    return ServiceResponseEnvelope::Error {
+                        code: "qd_plan_error".to_string(),
+                        message: e.to_string(),
+                        current_revision: Some(self.doc.revision),
+                    };
+                }
+            }
+        }
+
+        let doc_snapshot = self.doc.clone();
+        let (compiled, installed, rulesets_materialized) =
+            match self.prepare_compiled_for_engine(&doc_snapshot, engine, enable_tun) {
+                Ok(v) => v,
+                Err((code, message)) => {
+                    return ServiceResponseEnvelope::Error {
+                        code,
+                        message,
+                        current_revision: Some(self.doc.revision),
+                    };
+                }
+            };
+
+        let mixed_port = conn.vpn_settings.mixed_port;
+        self.stop_active_process();
+        let proc = match self.supervisor.spawn_core_process(
+            &installed.binary_path,
+            &installed.binary_sha256,
+            &compiled,
+            mixed_port,
+            Duration::from_secs(5),
+        ) {
+            Ok(p) => p,
+            Err(e) => {
+                self.connection = ConnectionState::Error {
+                    message: e.to_string(),
+                };
+                self.record_diag(
+                    LogLevel::Error,
+                    actor.as_str(),
+                    Some("core_spawn_failed"),
+                    None,
+                    format!("Не удалось запустить ядро {:?}: {e}", engine),
+                );
+                return ServiceResponseEnvelope::Error {
+                    code: "core_spawn_failed".to_string(),
+                    message: e.to_string(),
+                    current_revision: Some(self.doc.revision),
+                };
+            }
+        };
+
+        let pid = proc.pid();
+        let config_sha256 = proc.config_sha256().to_string();
+        self.active_process = Some(proc);
+        self.last_enable_tun = enable_tun;
+
+        let probe_opt = if verify_tunnel {
+            let probe = (self.tunnel_verifier)(&compiled);
+            if !probe.passes_stall_check() {
+                self.stop_active_process();
+                self.connection = ConnectionState::Disconnected;
+                self.record_diag(
+                    LogLevel::Warn,
+                    actor.as_str(),
+                    Some("connect_stall_rollback"),
+                    None,
+                    format!(
+                        "Подключение {:?} отменено: получено {} Б (< {} Б): {}",
+                        engine, probe.transferred_bytes, MIN_STALL_CHECK_BYTES, probe.detail
+                    ),
+                );
+                return ServiceResponseEnvelope::ChangeRolledBack {
+                    restored_revision: self.doc.revision,
+                    reason: format!(
+                        "Проверка подключения не прошла порог >= {} Б (получено {} Б)",
+                        MIN_STALL_CHECK_BYTES, probe.transferred_bytes
+                    ),
+                    probe,
+                    idempotent_replay: false,
+                };
+            }
+            Some(probe)
+        } else {
+            None
+        };
+
+        self.connection = ConnectionState::Connected {
+            engine,
+            pid,
+            mixed_port,
+            config_sha256,
+            rulesets_materialized,
+        };
+        self.ingest_live_core_logs();
+        self.push_event(actor, "connected");
+        self.record_diag(
+            LogLevel::Info,
+            actor.as_str(),
+            Some("core_connected"),
+            None,
+            format!("Ядро {:?} запущено (pid={pid}, mixed_port={mixed_port})", engine),
+        );
+
+        ServiceResponseEnvelope::Connected {
+            snapshot: self.snapshot(),
+            probe: probe_opt,
+            warnings: compiled.plan.warnings,
+            idempotent_replay: false,
+        }
+    }
+
+    fn handle_disconnect(&mut self, actor: ClientActor) -> ServiceResponseEnvelope {
+        self.stop_active_process();
+        self.connection = ConnectionState::Disconnected;
+        self.push_event(actor, "disconnected");
+        self.record_diag(
+            LogLevel::Info,
+            actor.as_str(),
+            Some("core_disconnected"),
+            None,
+            "Подключение ядра остановлено, временный 0600-конфиг удалён".to_string(),
+        );
+        ServiceResponseEnvelope::Disconnected {
+            snapshot: self.snapshot(),
+            idempotent_replay: false,
+        }
+    }
+
     fn handle_switch_engine(
         &mut self,
         actor: ClientActor,
         expected_revision: Revision,
         engine: EngineKind,
     ) -> ServiceResponseEnvelope {
+        if self.doc.revision != expected_revision {
+            return ServiceResponseEnvelope::Error {
+                code: "revision_conflict".to_string(),
+                message: format!(
+                    "Конфликт ревизий: ожидалась {}, актуальная {}",
+                    expected_revision.0, self.doc.revision.0
+                ),
+                current_revision: Some(self.doc.revision),
+            };
+        }
+
         let mut next = self.doc.clone();
+        let prev_engine = next
+            .active_connection()
+            .map(|c| c.engine)
+            .unwrap_or(EngineKind::Mihomo);
         if let Some(conn) = next.active_connection_mut() {
             conn.engine = engine;
         }
-        self.commit_mutation(actor, expected_revision, next, "switch_engine")
+
+        // Если активного живого процесса нет — быстрое переключение конфигурации профиля.
+        if self.active_process.is_none() || matches!(engine, EngineKind::Qd) {
+            if matches!(engine, EngineKind::Qd) && self.active_process.is_some() {
+                self.stop_active_process();
+                self.connection = ConnectionState::Disconnected;
+            }
+            return self.commit_mutation(actor, expected_revision, next, "switch_engine");
+        }
+
+        // Живое горячее переключение (hot-swap) с предпроверкой ДО остановки старого ядра
+        // и автоматическим откатом к предыдущему живому ядру при сбое или тихом stall (<32 КиБ)!
+        let enable_tun = self.last_enable_tun;
+        let (compiled, installed, rulesets_materialized) =
+            match self.prepare_compiled_for_engine(&next, engine, enable_tun) {
+                Ok(v) => v,
+                Err((code, message)) => {
+                    return ServiceResponseEnvelope::Error {
+                        code,
+                        message,
+                        current_revision: Some(self.doc.revision),
+                    };
+                }
+            };
+
+        let mixed_port = next
+            .active_connection()
+            .map(|c| c.vpn_settings.mixed_port)
+            .unwrap_or(7890);
+
+        self.stop_active_process();
+        let spawned = self.supervisor.spawn_core_process(
+            &installed.binary_path,
+            &installed.binary_sha256,
+            &compiled,
+            mixed_port,
+            Duration::from_secs(5),
+        );
+
+        let proc = match spawned {
+            Ok(p) => p,
+            Err(e) => {
+                self.restore_previous_live_engine(prev_engine, enable_tun, mixed_port);
+                let probe = TunnelProbeResult {
+                    reachable: false,
+                    transferred_bytes: 0,
+                    latency_ms: 0,
+                    detail: format!("ошибка запуска {:?}: {e}", engine),
+                };
+                self.record_diag(
+                    LogLevel::Warn,
+                    actor.as_str(),
+                    Some("engine_switch_rollback"),
+                    None,
+                    format!(
+                        "Переключение на {:?} откачено к {:?} (ревизия {}): {e}",
+                        engine, prev_engine, self.doc.revision.0
+                    ),
+                );
+                return ServiceResponseEnvelope::ChangeRolledBack {
+                    restored_revision: self.doc.revision,
+                    reason: format!(
+                        "Не удалось запустить {:?}; восстановлено предыдущее ядро {:?}",
+                        engine, prev_engine
+                    ),
+                    probe,
+                    idempotent_replay: false,
+                };
+            }
+        };
+
+        let pid = proc.pid();
+        let config_sha256 = proc.config_sha256().to_string();
+        self.active_process = Some(proc);
+
+        let probe = (self.tunnel_verifier)(&compiled);
+        if !probe.passes_stall_check() {
+            self.stop_active_process();
+            self.restore_previous_live_engine(prev_engine, enable_tun, mixed_port);
+            self.record_diag(
+                LogLevel::Warn,
+                actor.as_str(),
+                Some("engine_switch_stall_rollback"),
+                None,
+                format!(
+                    "Переключение на {:?} откачено к {:?} (ревизия {}): получено {} Б (< {} Б): {}",
+                    engine,
+                    prev_engine,
+                    self.doc.revision.0,
+                    probe.transferred_bytes,
+                    MIN_STALL_CHECK_BYTES,
+                    probe.detail
+                ),
+            );
+            return ServiceResponseEnvelope::ChangeRolledBack {
+                restored_revision: self.doc.revision,
+                reason: format!(
+                    "Проверка ядра {:?} не прошла порог >= {} Б (получено {} Б): восстановлено {:?}",
+                    engine, MIN_STALL_CHECK_BYTES, probe.transferred_bytes, prev_engine
+                ),
+                probe,
+                idempotent_replay: false,
+            };
+        }
+
+        match self
+            .store
+            .save_profile(expected_revision, next.clone(), actor.as_str(), "switch_engine")
+        {
+            Ok(new_rev) => {
+                next.revision = new_rev;
+                self.doc = next;
+                self.connection = ConnectionState::Connected {
+                    engine,
+                    pid,
+                    mixed_port,
+                    config_sha256,
+                    rulesets_materialized,
+                };
+                self.ingest_live_core_logs();
+                self.push_event(actor, "switch_engine");
+                self.record_diag(
+                    LogLevel::Info,
+                    actor.as_str(),
+                    Some("engine_switched_live"),
+                    None,
+                    format!(
+                        "Горячее переключение {:?} → {:?} подтверждено передачей {} Б (pid={pid})",
+                        prev_engine, engine, probe.transferred_bytes
+                    ),
+                );
+                ServiceResponseEnvelope::VerifiedChangeApplied {
+                    revision: new_rev,
+                    snapshot: self.snapshot(),
+                    probe,
+                    warnings: compiled.plan.warnings,
+                    idempotent_replay: false,
+                }
+            }
+            Err(e) => ServiceResponseEnvelope::Error {
+                code: "storage_error".to_string(),
+                message: e.to_string(),
+                current_revision: Some(self.doc.revision),
+            },
+        }
+    }
+
+    fn restore_previous_live_engine(
+        &mut self,
+        prev_engine: EngineKind,
+        enable_tun: Option<bool>,
+        mixed_port: u16,
+    ) {
+        let prev_doc = self.doc.clone();
+        if let Ok((prev_compiled, prev_installed, rulesets_ok)) =
+            self.prepare_compiled_for_engine(&prev_doc, prev_engine, enable_tun)
+        {
+            if let Ok(prev_proc) = self.supervisor.spawn_core_process(
+                &prev_installed.binary_path,
+                &prev_installed.binary_sha256,
+                &prev_compiled,
+                mixed_port,
+                Duration::from_secs(5),
+            ) {
+                let pid = prev_proc.pid();
+                let sha = prev_proc.config_sha256().to_string();
+                self.active_process = Some(prev_proc);
+                self.connection = ConnectionState::Connected {
+                    engine: prev_engine,
+                    pid,
+                    mixed_port,
+                    config_sha256: sha,
+                    rulesets_materialized: rulesets_ok,
+                };
+                return;
+            }
+        }
+        self.connection = ConnectionState::Disconnected;
     }
 
     fn handle_set_mcp_enabled(
@@ -1143,14 +1720,7 @@ impl ServiceRuntime {
         }
     }
 
-    fn record_diag(
-        &mut self,
-        level: LogLevel,
-        source: &str,
-        code: Option<&str>,
-        node_id: Option<String>,
-        message: String,
-    ) {
+    fn collect_secret_values(&self) -> Vec<String> {
         let mut secret_vals: Vec<String> = Vec::new();
         for s in &self.doc.sources {
             if let Some(u) = &s.url {
@@ -1162,11 +1732,20 @@ impl ServiceRuntime {
                 secret_vals.push(v.clone());
             }
         }
+        secret_vals
+    }
+
+    fn record_diag(
+        &mut self,
+        level: LogLevel,
+        source: &str,
+        code: Option<&str>,
+        node_id: Option<String>,
+        message: String,
+    ) {
+        let secret_vals = self.collect_secret_values();
         let refs: Vec<&str> = secret_vals.iter().map(String::as_str).collect();
-        let ts = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
+        let ts = now_unix_secs();
         let active_engine = self.doc.active_connection().map(|c| c.engine);
         self.journal.push_scrubbed(
             DiagnosticEvent {
@@ -1198,12 +1777,21 @@ impl ServiceRuntime {
     }
 }
 
+fn now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
 fn is_cacheable_write_response(resp: &ServiceResponseEnvelope) -> bool {
     matches!(
         resp,
         ServiceResponseEnvelope::MutationApplied { .. }
             | ServiceResponseEnvelope::VerifiedChangeApplied { .. }
             | ServiceResponseEnvelope::ChangeRolledBack { .. }
+            | ServiceResponseEnvelope::Connected { .. }
+            | ServiceResponseEnvelope::Disconnected { .. }
             | ServiceResponseEnvelope::SubscriptionImported { .. }
     )
 }
@@ -1241,6 +1829,23 @@ fn mark_idempotent_replay(resp: ServiceResponseEnvelope) -> ServiceResponseEnvel
             probe,
             idempotent_replay: true,
         },
+        ServiceResponseEnvelope::Connected {
+            snapshot,
+            probe,
+            warnings,
+            ..
+        } => ServiceResponseEnvelope::Connected {
+            snapshot,
+            probe,
+            warnings,
+            idempotent_replay: true,
+        },
+        ServiceResponseEnvelope::Disconnected { snapshot, .. } => {
+            ServiceResponseEnvelope::Disconnected {
+                snapshot,
+                idempotent_replay: true,
+            }
+        }
         ServiceResponseEnvelope::SubscriptionImported {
             revision,
             added,

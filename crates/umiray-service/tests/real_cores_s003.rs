@@ -780,3 +780,314 @@ fn real_cores_live_sequential_handoff_and_qd_plan_isolation() {
 
     let _ = fs::remove_dir_all(&work_dir);
 }
+
+#[cfg(unix)]
+#[test]
+fn real_service_e2e_connect_live_64kib_transfer_hot_swap_and_16kib_stall_rollback() {
+    use std::io::{Read, Write};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::thread;
+    use umiray_core::crypto::{SecretKey, StorageCipher};
+    use umiray_core::diagnostics::JournalQuery;
+    use umiray_core::domain::Revision;
+    use umiray_core::storage::ProfileStore;
+    use umiray_service::ipc::{
+        spawn_service_server, ServiceClient, ServiceEndpoint, ServiceOp, ServiceResponseEnvelope,
+    };
+    use umiray_service::probe::probe_http_proxy_transfer;
+    use umiray_service::{ClientActor, ConnectionState, ServiceRuntime};
+
+    let cores_dir = default_cores_cache_dir();
+    if pinned_core_for_current_platform(EngineKind::Mihomo)
+        .and_then(|s| load_verified_installed_core(s, &cores_dir))
+        .is_none()
+        || pinned_core_for_current_platform(EngineKind::SingBox)
+            .and_then(|s| load_verified_installed_core(s, &cores_dir))
+            .is_none()
+    {
+        eprintln!("skip live E2E test: mihomo or sing-box not installed");
+        return;
+    }
+
+    // 1. Локальный HTTP-сервер-мишень на loopback: отдаёт 64 КиБ в норме или зависает после 16 КиБ (S-009)
+    let target_listener = TcpListener::bind("127.0.0.1:0").expect("bind target http");
+    let target_addr = target_listener.local_addr().unwrap().to_string();
+    target_listener.set_nonblocking(true).unwrap();
+
+    let stop_target = Arc::new(AtomicBool::new(false));
+    let stall_mode = Arc::new(AtomicBool::new(false));
+    let stop_srv = Arc::clone(&stop_target);
+    let stall_srv = Arc::clone(&stall_mode);
+
+    let target_thread = thread::spawn(move || {
+        let body_64k = vec![b'U'; 65_536];
+        while !stop_srv.load(Ordering::SeqCst) {
+            match target_listener.accept() {
+                Ok((mut stream, _)) => {
+                    let stall = stall_srv.load(Ordering::SeqCst);
+                    let stop_conn = Arc::clone(&stop_srv);
+                    let payload = body_64k.clone();
+                    thread::spawn(move || {
+                        let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+                        let mut req_buf = [0u8; 1024];
+                        let _ = stream.read(&mut req_buf);
+                        let headers = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            payload.len()
+                        );
+                        if stream.write_all(headers.as_bytes()).is_err() {
+                            return;
+                        }
+                        if stall {
+                            // Тихий TCP stall (S-009): отдаём ровно 16 КиБ и держим сокет открытым
+                            let _ = stream.write_all(&payload[..16_384]);
+                            let _ = stream.flush();
+                            for _ in 0..40 {
+                                if stop_conn.load(Ordering::SeqCst) {
+                                    break;
+                                }
+                                thread::sleep(Duration::from_millis(100));
+                            }
+                        } else {
+                            let _ = stream.write_all(&payload);
+                            let _ = stream.flush();
+                        }
+                    });
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    // 2. Профиль в зашифрованной SQLite с DIRECT-правилом на 127.0.0.0/8 и свободным mixed_port
+    let work_dir = std::env::temp_dir().join(format!("umiray-live-e2e-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&work_dir);
+    fs::create_dir_all(&work_dir).unwrap();
+
+    let mixed_port = pick_free_loopback_port();
+    let mut doc = sample_real_profile();
+    doc.connection_profiles[0].vpn_settings.mixed_port = mixed_port;
+    doc.route_profiles[0].rules.insert(
+        0,
+        Rule {
+            id: "r-loopback-direct".to_string(),
+            matcher: RuleMatcher::Cidr {
+                value: "127.0.0.0/8".to_string(),
+                no_resolve: true,
+            },
+            action: RuleAction::Direct,
+            only_engines: None,
+        },
+    );
+
+    let db_path = work_dir.join("profile.db");
+    let mut store = ProfileStore::open_file(&db_path, StorageCipher::Encrypted(SecretKey::from_bytes([7u8; 32])))
+        .expect("open encrypted sqlite");
+    let rev = store
+        .save_profile(Revision(1), doc, "test", "seed_live_e2e")
+        .expect("seed profile");
+
+    let target_for_probe = target_addr.clone();
+    let runtime = ServiceRuntime::new(store, "live-e2e")
+        .expect("init runtime")
+        .with_runtime_dir(work_dir.join("runtime"))
+        .with_cores_dir(cores_dir)
+        .with_profile_db_path(db_path)
+        .with_tunnel_verifier(Box::new(move |_compiled| {
+            probe_http_proxy_transfer(
+                mixed_port,
+                &target_for_probe,
+                "/probe",
+                Duration::from_millis(1200),
+            )
+        }));
+
+    let sock = work_dir.join("service.sock");
+    let server = spawn_service_server(&sock, Arc::new(Mutex::new(runtime)))
+        .expect("spawn service unix ipc");
+    let client = ServiceClient::new(ServiceEndpoint::unix(&sock), ClientActor::Gui)
+        .with_timeout(Duration::from_secs(15));
+
+    // 3. Connect -> реальный Mihomo v1.19.35 + .mrs + живой трансфер 64 КиБ через mixed_port!
+    let conn_resp = client
+        .send(
+            ServiceOp::Connect {
+                enable_tun: Some(false),
+                verify_tunnel: true,
+            },
+            Some("req-connect-1".to_string()),
+        )
+        .expect("connect rpc");
+    match conn_resp {
+        ServiceResponseEnvelope::Connected {
+            snapshot, probe, ..
+        } => {
+            let probe = probe.expect("probe result");
+            assert!(
+                probe.passes_stall_check(),
+                "Mihomo live probe must pass >=32 KiB: {probe:?}"
+            );
+            assert_eq!(probe.transferred_bytes, 65_536);
+            assert!(matches!(
+                snapshot.connection,
+                ConnectionState::Connected {
+                    engine: EngineKind::Mihomo,
+                    mixed_port: p,
+                    rulesets_materialized: true,
+                    ..
+                } if p == mixed_port
+            ));
+        }
+        other => panic!("expected Connected for Mihomo, got {other:?}"),
+    }
+
+    // 4. Живой hot-swap Mihomo -> sing-box v1.14.10 на том же mixed_port + живой трансфер 64 КиБ!
+    let swap_resp = client
+        .send(
+            ServiceOp::SwitchEngine {
+                expected_revision: rev,
+                engine: EngineKind::SingBox,
+            },
+            Some("req-swap-sb".to_string()),
+        )
+        .expect("switch to sing-box rpc");
+    let rev_sb = match swap_resp {
+        ServiceResponseEnvelope::VerifiedChangeApplied {
+            revision,
+            snapshot,
+            probe,
+            ..
+        } => {
+            assert!(
+                probe.passes_stall_check(),
+                "sing-box live probe must pass >=32 KiB: {probe:?}"
+            );
+            assert_eq!(probe.transferred_bytes, 65_536);
+            assert_eq!(snapshot.active_engine, EngineKind::SingBox);
+            assert!(matches!(
+                snapshot.connection,
+                ConnectionState::Connected {
+                    engine: EngineKind::SingBox,
+                    mixed_port: p,
+                    rulesets_materialized: true,
+                    ..
+                } if p == mixed_port
+            ));
+            revision
+        }
+        other => panic!("expected VerifiedChangeApplied for sing-box, got {other:?}"),
+    };
+
+    // 5. Имитируем тихий TCP stall (16 КиБ, S-009) и пробуем переключиться обратно на Mihomo:
+    // служба должна поймать stall (<32 КиБ), откатить ревизию и ВОССТАНОВИТЬ живой sing-box!
+    stall_mode.store(true, Ordering::SeqCst);
+    let stalled_resp = client
+        .send(
+            ServiceOp::SwitchEngine {
+                expected_revision: rev_sb,
+                engine: EngineKind::Mihomo,
+            },
+            Some("req-swap-stall".to_string()),
+        )
+        .expect("stalled switch rpc");
+    match stalled_resp {
+        ServiceResponseEnvelope::ChangeRolledBack {
+            restored_revision,
+            probe,
+            ..
+        } => {
+            assert_eq!(restored_revision, rev_sb);
+            assert!(!probe.passes_stall_check());
+            assert_eq!(probe.transferred_bytes, 16_384);
+        }
+        other => panic!("expected ChangeRolledBack on 16 KiB stall, got {other:?}"),
+    }
+
+    // 6. Проверяем, что sing-box реально восстановлен на mixed_port и снова прокачивает 64 КиБ!
+    stall_mode.store(false, Ordering::SeqCst);
+    let snap_after = client
+        .send(ServiceOp::GetSnapshot, None)
+        .expect("snapshot after rollback");
+    match snap_after {
+        ServiceResponseEnvelope::Snapshot { snapshot, .. } => {
+            assert_eq!(snapshot.revision, rev_sb);
+            assert_eq!(snapshot.active_engine, EngineKind::SingBox);
+            assert!(matches!(
+                snapshot.connection,
+                ConnectionState::Connected {
+                    engine: EngineKind::SingBox,
+                    ..
+                }
+            ));
+        }
+        other => panic!("expected Snapshot, got {other:?}"),
+    }
+    let post_rollback_probe = probe_http_proxy_transfer(
+        mixed_port,
+        &target_addr,
+        "/after-rollback",
+        Duration::from_millis(1200),
+    );
+    assert!(
+        post_rollback_probe.passes_stall_check(),
+        "restored sing-box must still transfer 64 KiB after rollback: {post_rollback_probe:?}"
+    );
+    assert_eq!(post_rollback_probe.transferred_bytes, 65_536);
+
+    // 7. Проверяем журнал диагностики (S-008): собраны реальные события ядер + rollback, без утечки секретов
+    let diag_resp = client
+        .send(
+            ServiceOp::QueryDiagnostics {
+                query: JournalQuery {
+                    limit: Some(100),
+                    ..JournalQuery::default()
+                },
+            },
+            None,
+        )
+        .expect("query diagnostics");
+    match diag_resp {
+        ServiceResponseEnvelope::DiagnosticsPage { page } => {
+            assert!(
+                page.events
+                    .iter()
+                    .any(|e| e.code.as_deref() == Some("engine_switch_stall_rollback")),
+                "journal must contain stall rollback warning"
+            );
+            assert!(
+                page.events
+                    .iter()
+                    .any(|e| e.code.as_deref() == Some("core_runtime_log")),
+                "journal must capture real stdout/stderr log lines from live cores"
+            );
+            for ev in &page.events {
+                assert!(!ev.message.contains("11111111-2222-4333-8444-555555555555"));
+            }
+        }
+        other => panic!("expected DiagnosticsPage, got {other:?}"),
+    }
+
+    // 8. Disconnect останавливает процесс и очищает временный конфиг
+    let disc = client
+        .send(ServiceOp::Disconnect, Some("req-disc".to_string()))
+        .expect("disconnect rpc");
+    assert!(matches!(
+        disc,
+        ServiceResponseEnvelope::Disconnected {
+            snapshot: umiray_service::ServiceSnapshot {
+                connection: ConnectionState::Disconnected,
+                ..
+            },
+            ..
+        }
+    ));
+
+    server.shutdown();
+    stop_target.store(true, Ordering::SeqCst);
+    let _ = target_thread.join();
+    let _ = fs::remove_dir_all(&work_dir);
+}

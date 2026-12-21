@@ -30,7 +30,40 @@ fn switch_engine(expected_revision: u64, engine: EngineKind) -> Result<ServiceSn
         },
         None,
     ) {
-        Ok(ServiceResponseEnvelope::MutationApplied { snapshot, .. }) => Ok(snapshot),
+        Ok(ServiceResponseEnvelope::MutationApplied { snapshot, .. })
+        | Ok(ServiceResponseEnvelope::VerifiedChangeApplied { snapshot, .. }) => Ok(snapshot),
+        Ok(ServiceResponseEnvelope::ChangeRolledBack { reason, .. }) => Err(reason),
+        Ok(ServiceResponseEnvelope::Error { code, message, .. }) => {
+            Err(format!("{code}: {message}"))
+        }
+        Ok(other) => Err(format!("неожиданный ответ службы: {other:?}")),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+#[tauri::command]
+fn connect_vpn(enable_tun: Option<bool>, verify_tunnel: bool) -> Result<ServiceSnapshot, String> {
+    match gui_client().send(
+        ServiceOp::Connect {
+            enable_tun,
+            verify_tunnel,
+        },
+        None,
+    ) {
+        Ok(ServiceResponseEnvelope::Connected { snapshot, .. }) => Ok(snapshot),
+        Ok(ServiceResponseEnvelope::ChangeRolledBack { reason, .. }) => Err(reason),
+        Ok(ServiceResponseEnvelope::Error { code, message, .. }) => {
+            Err(format!("{code}: {message}"))
+        }
+        Ok(other) => Err(format!("неожиданный ответ службы: {other:?}")),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+#[tauri::command]
+fn disconnect_vpn() -> Result<ServiceSnapshot, String> {
+    match gui_client().send(ServiceOp::Disconnect, None) {
+        Ok(ServiceResponseEnvelope::Disconnected { snapshot, .. }) => Ok(snapshot),
         Ok(ServiceResponseEnvelope::Error { code, message, .. }) => {
             Err(format!("{code}: {message}"))
         }
@@ -165,6 +198,8 @@ pub fn run() {
     tauri::Builder::default()
         .invoke_handler(tauri::generate_handler![
             initial_snapshot,
+            connect_vpn,
+            disconnect_vpn,
             switch_engine,
             set_mcp_enabled,
             preview_config,
