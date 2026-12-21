@@ -82,7 +82,17 @@ pub fn default_state_dir() -> PathBuf {
         }
         return std::env::temp_dir().join(APP_NAME);
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+            return PathBuf::from(home)
+                .join("Library")
+                .join("Application Support")
+                .join(APP_NAME);
+        }
+        return std::env::temp_dir().join(APP_NAME);
+    }
+    #[cfg(all(not(windows), not(target_os = "macos")))]
     {
         if let Some(xdg) = std::env::var_os("XDG_STATE_HOME").filter(|v| !v.is_empty()) {
             return PathBuf::from(xdg).join(APP_NAME);
@@ -92,6 +102,11 @@ pub fn default_state_dir() -> PathBuf {
         }
         std::env::temp_dir().join(APP_NAME)
     }
+}
+
+/// Файл с адресом и случайным токеном loopback-IPC службы на Windows (работает без прав Admin).
+pub fn default_windows_endpoint_file() -> PathBuf {
+    default_state_dir().join("service.endpoint.json")
 }
 
 /// Единый путь Unix-сокета `umiray-service` для службы, CLI, MCP и GUI.

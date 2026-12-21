@@ -42,6 +42,19 @@ impl EngineKind {
     pub fn bundled_in_desktop_full(self) -> bool {
         matches!(self, Self::Mihomo)
     }
+
+    /// Движок поддерживается на текущей ОС (D-196: на macOS отключены `Miray` и `Qd`).
+    pub fn supported_on_current_os(self) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            matches!(self, Self::Mihomo | Self::SingBox)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = self;
+            true
+        }
+    }
 }
 
 /// Тип стратегии выбора узла в группе.

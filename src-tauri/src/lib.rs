@@ -97,14 +97,17 @@ fn ensure_service_running() -> bool {
         return false;
     }
 
-    if Command::new(&service_bin)
-        .arg("--serve")
+    let mut cmd = Command::new(&service_bin);
+    cmd.arg("--serve")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .is_err()
+        .stderr(Stdio::null());
+    #[cfg(windows)]
     {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    if cmd.spawn().is_err() {
         return false;
     }
 
@@ -124,7 +127,9 @@ fn ensure_service_running() -> bool {
 fn app_meta() -> AppMeta {
     let connected = ensure_service_running();
     let service_socket = match ServiceEndpoint::default_platform() {
-        ServiceEndpoint::UnixSocket(p) => p.display().to_string(),
+        ServiceEndpoint::UnixSocket(p) | ServiceEndpoint::LoopbackTokenFile(p) => {
+            p.display().to_string()
+        }
         ServiceEndpoint::WindowsNamedPipe(p) => p,
     };
     AppMeta {

@@ -99,9 +99,25 @@ fn main() -> ExitCode {
         }
         #[cfg(not(unix))]
         {
-            let _ = rt;
-            eprintln!("режим --serve Unix socket предназначен для Unix-платформ");
-            return ExitCode::FAILURE;
+            let ep_file = flag_value(&args, "--socket")
+                .unwrap_or_else(umiray_core::paths::default_windows_endpoint_file);
+            match umiray_service::ipc::spawn_loopback_server(&ep_file, Arc::new(Mutex::new(rt))) {
+                Ok(_handle) => {
+                    println!(
+                        "umiray-service {} (ipc v{}) serving loopback via {}",
+                        env!("CARGO_PKG_VERSION"),
+                        SERVICE_IPC_VERSION,
+                        ep_file.display()
+                    );
+                    loop {
+                        std::thread::sleep(std::time::Duration::from_secs(60));
+                    }
+                }
+                Err(e) => {
+                    eprintln!("ошибка запуска loopback IPC-сервера службы: {e}");
+                    return ExitCode::FAILURE;
+                }
+            }
         }
     }
 

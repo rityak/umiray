@@ -37,6 +37,8 @@ pub struct FirewallContext {
     pub tun_interfaces: Vec<String>,
     pub core_fwmark: u32,
     pub service_fwmark: u32,
+    /// Метка трафика QD на Linux (`SO_MARK = 0x5d71`, D-206).
+    pub qd_fwmark: u32,
     pub core_uid: Option<u32>,
     pub service_uid: Option<u32>,
     pub core_app_paths: Vec<String>,
@@ -47,9 +49,15 @@ pub struct FirewallContext {
 impl Default for FirewallContext {
     fn default() -> Self {
         Self {
-            tun_interfaces: vec!["tun*".to_string(), "utun*".to_string(), "umiray*".to_string()],
+            tun_interfaces: vec![
+                "tun*".to_string(),
+                "utun*".to_string(),
+                "umiray*".to_string(),
+                "qd*".to_string(),
+            ],
             core_fwmark: 0x1010,
             service_fwmark: 0x1020,
+            qd_fwmark: 0x5d71,
             core_uid: None,
             service_uid: None,
             core_app_paths: vec![
@@ -108,9 +116,10 @@ pub fn render_linux_nftables(policy: &ProtectionPolicy, ctx: &FirewallContext) -
         lines.push("    ip6 daddr { fc00::/7, fe80::/10 } accept".to_string());
     }
 
-    // Опция Service Network (скачивание ядер, обновлений, подписок, QD без самоблокировки)
+    // Опция Service Network (скачивание ядер, обновлений, подписок, QD без самоблокировки, D-206)
     if policy.allow_service_network {
         lines.push(format!("    meta mark 0x{:x} accept", ctx.service_fwmark));
+        lines.push(format!("    meta mark 0x{:x} accept", ctx.qd_fwmark));
         if let Some(uid) = ctx.service_uid {
             lines.push(format!("    meta skuid {uid} accept"));
         }
@@ -258,7 +267,7 @@ pub fn render_macos_pf_anchor(policy: &ProtectionPolicy, ctx: &FirewallContext) 
     let mut lines = vec![
         format!("# Umiray 2.0 macOS PF anchor {MACOS_PF_ANCHOR} ({:?})", policy.mode),
         "pass out quick on lo0 all".to_string(),
-        "pass out quick on { utun0, utun1, utun2, utun3, utun4, utun5, utun6, utun7 } all"
+        "pass out quick on { utun0, utun1, utun2, utun3, utun4, utun5, utun6, utun7, utun8, utun9, utun10, utun11, utun12, utun13, utun14, utun15 } all"
             .to_string(),
     ];
 

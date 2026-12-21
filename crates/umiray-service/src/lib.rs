@@ -1927,19 +1927,41 @@ impl ServiceRuntime {
     }
 
     fn default_legacy_v1_paths(db_override: Option<String>) -> (PathBuf, PathBuf, PathBuf) {
-        let home = std::env::var_os("HOME")
-            .map(PathBuf::from)
-            .unwrap_or_else(std::env::temp_dir);
-        let data_dir = std::env::var_os("XDG_DATA_HOME")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-            .unwrap_or_else(|| home.join(".local").join("share"))
-            .join("umiray");
-        let autostart_dir = std::env::var_os("XDG_CONFIG_HOME")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-            .unwrap_or_else(|| home.join(".config"))
-            .join("autostart");
+        #[cfg(windows)]
+        let (data_dir, autostart_dir) = {
+            let local = std::env::var_os("LOCALAPPDATA")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+                .unwrap_or_else(std::env::temp_dir);
+            (local.join("umiray"), local.join("umiray").join("autostart"))
+        };
+        #[cfg(target_os = "macos")]
+        let (data_dir, autostart_dir) = {
+            let home = std::env::var_os("HOME")
+                .map(PathBuf::from)
+                .unwrap_or_else(std::env::temp_dir);
+            (
+                home.join("Library").join("Application Support").join("umiray"),
+                home.join("Library").join("LaunchAgents"),
+            )
+        };
+        #[cfg(all(not(windows), not(target_os = "macos")))]
+        let (data_dir, autostart_dir) = {
+            let home = std::env::var_os("HOME")
+                .map(PathBuf::from)
+                .unwrap_or_else(std::env::temp_dir);
+            let data_dir = std::env::var_os("XDG_DATA_HOME")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+                .unwrap_or_else(|| home.join(".local").join("share"))
+                .join("umiray");
+            let autostart_dir = std::env::var_os("XDG_CONFIG_HOME")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+                .unwrap_or_else(|| home.join(".config"))
+                .join("autostart");
+            (data_dir, autostart_dir)
+        };
         let db_path = db_override
             .filter(|s| !s.trim().is_empty())
             .map(PathBuf::from)

@@ -47,6 +47,8 @@ pub enum ServiceIpcError {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ServiceEndpoint {
     UnixSocket(PathBuf),
+    /// Локальный 127.0.0.1-транспорт с файлом секретного токена (основной IPC на Windows без Admin).
+    LoopbackTokenFile(PathBuf),
     WindowsNamedPipe(String),
 }
 
@@ -54,7 +56,7 @@ impl ServiceEndpoint {
     pub fn default_platform() -> Self {
         #[cfg(windows)]
         {
-            Self::WindowsNamedPipe(umiray_core::paths::SERVICE_PIPE_NAME.to_string())
+            Self::LoopbackTokenFile(umiray_core::paths::default_windows_endpoint_file())
         }
         #[cfg(not(windows))]
         {
@@ -64,6 +66,10 @@ impl ServiceEndpoint {
 
     pub fn unix(path: impl Into<PathBuf>) -> Self {
         Self::UnixSocket(path.into())
+    }
+
+    pub fn loopback_file(path: impl Into<PathBuf>) -> Self {
+        Self::LoopbackTokenFile(path.into())
     }
 }
 
@@ -440,6 +446,7 @@ impl ServiceClient {
     ) -> Result<ServiceResponseEnvelope, ServiceIpcError> {
         match &self.endpoint {
             ServiceEndpoint::UnixSocket(path) => send_unix(path, req, self.timeout),
+            ServiceEndpoint::LoopbackTokenFile(path) => send_loopback(path, req, self.timeout),
             ServiceEndpoint::WindowsNamedPipe(pipe) => {
                 Err(ServiceIpcError::UnsupportedTransport(format!(
                     "Windows Named Pipe «{pipe}» доступен на Windows-сборке"
@@ -586,7 +593,9 @@ impl ServiceServerHandle {
         if let Some(handle) = self.join.take() {
             let _ = handle.join();
         }
-        if let ServiceEndpoint::UnixSocket(path) = &self.endpoint {
+        if let ServiceEndpoint::UnixSocket(path) | ServiceEndpoint::LoopbackTokenFile(path) =
+            &self.endpoint
+        {
             let _ = fs::remove_file(path);
         }
     }
@@ -598,7 +607,9 @@ impl Drop for ServiceServerHandle {
         if let Some(handle) = self.join.take() {
             let _ = handle.join();
         }
-        if let ServiceEndpoint::UnixSocket(path) = &self.endpoint {
+        if let ServiceEndpoint::UnixSocket(path) | ServiceEndpoint::LoopbackTokenFile(path) =
+            &self.endpoint
+        {
             let _ = fs::remove_file(path);
         }
     }
@@ -683,4 +694,185 @@ pub fn spawn_service_server(
         endpoint: ServiceEndpoint::UnixSocket(path),
         join: Some(join),
     })
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct LoopbackEndpointRecord {
+    addr: String,
+    token: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct LoopbackAuthFrame {
+    token: String,
+    request: ServiceRequestEnvelope,
+}
+
+fn generate_ephemeral_token() -> String {
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hasher};
+    let mut seed = Vec::with_capacity(64);
+    for i in 0u64..4 {
+        let mut h = RandomState::new().build_hasher();
+        h.write_u64(i);
+        h.write_u32(std::process::id());
+        seed.extend_from_slice(&h.finish().to_le_bytes());
+    }
+    umiray_core::verify::sha256_hex(&seed)
+}
+
+fn send_loopback(
+    endpoint_file: &Path,
+    req: &ServiceRequestEnvelope,
+    timeout: Duration,
+) -> Result<ServiceResponseEnvelope, ServiceIpcError> {
+    let raw = fs::read_to_string(endpoint_file)?;
+    let ep: LoopbackEndpointRecord = serde_json::from_str(&raw)?;
+    let mut stream = std::net::TcpStream::connect(&ep.addr)?;
+    stream.set_read_timeout(Some(timeout))?;
+    stream.set_write_timeout(Some(timeout))?;
+
+    let frame = LoopbackAuthFrame {
+        token: ep.token,
+        request: req.clone(),
+    };
+    let mut payload = serde_json::to_string(&frame)?;
+    if payload.len() > MAX_SERVICE_FRAME_BYTES {
+        return Err(ServiceIpcError::FrameTooLarge);
+    }
+    payload.push('\n');
+    stream.write_all(payload.as_bytes())?;
+    stream.flush()?;
+
+    let mut reader = BufReader::new(stream);
+    let mut line = String::new();
+    read_bounded_line(&mut reader, &mut line, MAX_SERVICE_FRAME_BYTES)?;
+    Ok(serde_json::from_str(&line)?)
+}
+
+/// Кроссплатформенный локальный `127.0.0.1` IPC-сервер с секретным токеном в файле (основной для Windows).
+pub fn spawn_loopback_server(
+    endpoint_file: impl Into<PathBuf>,
+    runtime: Arc<Mutex<ServiceRuntime>>,
+) -> Result<ServiceServerHandle, ServiceIpcError> {
+    let endpoint_file = endpoint_file.into();
+    if let Some(parent) = endpoint_file.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let addr = listener.local_addr()?.to_string();
+    listener.set_nonblocking(true)?;
+
+    let token = generate_ephemeral_token();
+    let rec = LoopbackEndpointRecord {
+        addr,
+        token: token.clone(),
+    };
+    let json = serde_json::to_string(&rec)?;
+    fs::write(&endpoint_file, json)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&endpoint_file, fs::Permissions::from_mode(0o600));
+    }
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_flag = Arc::clone(&stop);
+    let join = thread::spawn(move || {
+        while !stop_flag.load(Ordering::SeqCst) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+                    let mut reader = BufReader::new(match stream.try_clone() {
+                        Ok(s) => s,
+                        Err(_) => continue,
+                    });
+                    let mut line = String::new();
+                    let response = match read_bounded_line(
+                        &mut reader,
+                        &mut line,
+                        MAX_SERVICE_FRAME_BYTES,
+                    ) {
+                        Ok(_) => match serde_json::from_str::<LoopbackAuthFrame>(&line) {
+                            Ok(frame) if frame.token == token => {
+                                let mut guard = runtime.lock().unwrap();
+                                guard.handle_request(frame.request)
+                            }
+                            Ok(_) => ServiceResponseEnvelope::Error {
+                                code: "unauthorized".to_string(),
+                                message: "неверный токен локального IPC".to_string(),
+                                current_revision: None,
+                            },
+                            Err(e) => ServiceResponseEnvelope::Error {
+                                code: "invalid_request".to_string(),
+                                message: format!("некорректный IPC-запрос: {e}"),
+                                current_revision: None,
+                            },
+                        },
+                        Err(e) => ServiceResponseEnvelope::Error {
+                            code: "frame_error".to_string(),
+                            message: e.to_string(),
+                            current_revision: None,
+                        },
+                    };
+                    if let Ok(mut out) = serde_json::to_string(&response) {
+                        out.push('\n');
+                        let _ = stream.write_all(out.as_bytes());
+                        let _ = stream.flush();
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(15));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    Ok(ServiceServerHandle {
+        stop,
+        endpoint: ServiceEndpoint::LoopbackTokenFile(endpoint_file),
+        join: Some(join),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use umiray_core::crypto::StorageCipher;
+    use umiray_core::storage::ProfileStore;
+
+    #[test]
+    fn loopback_token_ipc_roundtrip_and_rejects_wrong_token() {
+        let ep_file = std::env::temp_dir().join(format!(
+            "umiray-loopback-ep-{}.json",
+            std::process::id()
+        ));
+        let store = ProfileStore::open_in_memory(StorageCipher::Plaintext).unwrap();
+        let rt = Arc::new(Mutex::new(ServiceRuntime::new(store, "owner-win").unwrap()));
+        let handle = spawn_loopback_server(&ep_file, rt).expect("spawn loopback");
+
+        let client = ServiceClient::new(ServiceEndpoint::loopback_file(&ep_file), ClientActor::Gui);
+        let resp = client.send(ServiceOp::Handshake, None).expect("handshake");
+        assert!(matches!(resp, ServiceResponseEnvelope::HandshakeOk { .. }));
+
+        // Подмена токена в файле -> сервер должен отклонить с unauthorized
+        let raw = fs::read_to_string(&ep_file).unwrap();
+        let mut parsed: LoopbackEndpointRecord = serde_json::from_str(&raw).unwrap();
+        parsed.token = "wrong-token".to_string();
+        let bad_file = ep_file.with_extension("bad.json");
+        fs::write(&bad_file, serde_json::to_string(&parsed).unwrap()).unwrap();
+        let bad_client = ServiceClient::new(ServiceEndpoint::loopback_file(&bad_file), ClientActor::Gui);
+        let bad_resp = bad_client.send(ServiceOp::Handshake, None).expect("bad resp");
+        assert!(matches!(
+            bad_resp,
+            ServiceResponseEnvelope::Error { ref code, .. } if code == "unauthorized"
+        ));
+
+        let _ = fs::remove_file(&bad_file);
+        handle.shutdown();
+    }
 }

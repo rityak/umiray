@@ -276,6 +276,11 @@ impl CoreSupervisor {
             binary_path,
         )?;
         let mut cmd = Command::new(&launch_binary);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        }
                 cmd.arg("-t")
                     .arg("-d")
                     .arg(&self.runtime_dir)
@@ -331,6 +336,11 @@ impl CoreSupervisor {
             binary_path,
         )?;
         let mut cmd = Command::new(&launch_binary);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        }
         match compiled.plan.engine {
             EngineKind::Mihomo | EngineKind::Miray => {
                 cmd.arg("-d")
