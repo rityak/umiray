@@ -235,7 +235,12 @@ pub fn classify_observation(obs: &ProbeObservation) -> ProbeOutcome {
                 == (ProbeTarget::Service {
                     service: ServiceKind::OpenAi,
                 })
-                && obs.http_status == Some(401));
+                && obs.http_status == Some(401))
+            || (obs.target
+                == (ProbeTarget::Service {
+                    service: ServiceKind::Instagram,
+                })
+                && obs.http_status == Some(400));
         return if !status_ok || obs.bytes_read != 0 || obs.failure_reason.is_some() {
             ProbeOutcome::Invalid
         } else if obs.elapsed_ms > SERVICE_TIMEOUT_MS {
@@ -473,5 +478,44 @@ mod tests {
             }),
             ProbeOutcome::Invalid
         );
+    }
+
+    #[test]
+    fn instagram_graph_me_accepts_verified_400_and_rejects_error_statuses() {
+        let base = ProbeObservation {
+            session_gen: 1,
+            network_gen: 1,
+            run_id: 1,
+            node_id: "n1".into(),
+            node_revision: 1,
+            attempt: 1,
+            target: ProbeTarget::Service {
+                service: ServiceKind::Instagram,
+            },
+            verified: true,
+            http_status: Some(400),
+            bytes_read: 0,
+            target_bytes: 0,
+            tls_ms: Some(100),
+            first_byte_ms: Some(250),
+            bytes_16k_ms: None,
+            bytes_32k_ms: None,
+            body_window_bytes: None,
+            body_window_us: None,
+            elapsed_ms: 550,
+            max_idle_ms: 0,
+            failure_reason: None,
+        };
+        assert_eq!(classify_observation(&base), ProbeOutcome::Ready);
+        for bad in [302, 403, 429, 451] {
+            assert_eq!(
+                classify_observation(&ProbeObservation {
+                    http_status: Some(bad),
+                    ..base.clone()
+                }),
+                ProbeOutcome::Invalid,
+                "status {bad} must be invalid"
+            );
+        }
     }
 }
