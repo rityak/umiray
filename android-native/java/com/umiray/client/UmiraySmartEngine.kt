@@ -201,6 +201,8 @@ object UmiraySmartEngine {
 
     fun <T> withProbeLock(block: () -> T): T = synchronized(probeLock) { block() }
 
+    fun currentNetworkGeneration(): Long = networkGenCounter.get()
+
     /** Немедленно отменяет любые активные пробы Smart (вызывается при остановке/отзыве VPN). */
     fun cancelAllActiveProbes() {
         cancelledRunId.set(Long.MAX_VALUE / 2)
@@ -290,6 +292,7 @@ object UmiraySmartEngine {
             if (bf.isFile) bf.writeText("")
         } catch (_: Exception) {
         }
+        SmartDevDiagnostics.clear(context)
     }
 
     /** Загружает настройки Smart из единого Rust-слоя (`smart_get_settings`). */
@@ -479,6 +482,23 @@ object UmiraySmartEngine {
             .put("trigger", trigger)
         val data = dispatchEventRaw(context, startEv)
             ?: throw IllegalStateException("Smart не принял запуск подбора")
+        run {
+            val st = data.optJSONObject("state") ?: JSONObject()
+            val settings = loadSettings(context)
+            SmartDevDiagnostics.recordSmartStart(
+                context,
+                sessionGen = st.optLong("session_generation", 0L),
+                netGen = st.optLong("network_generation", networkGenCounter.get()),
+                runId = st.optLong("run_id", 0L),
+                trigger = trigger,
+                checkDepth = st.optString("check_depth_setting", settings.checkDepth),
+                effectiveDepth = st.optString("effective_depth", "basic"),
+                manualMode = st.optBoolean("manual_mode", false),
+                autoSwitch = settings.autoSwitchEnabled,
+                autoCheck = settings.autoCheckEnabled,
+                activeNodeId = st.optString("active_node_id", "").takeIf { it.isNotBlank() && it != "null" },
+            )
+        }
         val cmds = data.optJSONArray("commands") ?: JSONArray()
         // Предыдущий цикл может ещё удерживать smartRunLock во время загрузки.
         for (i in 0 until cmds.length()) {
@@ -489,6 +509,7 @@ object UmiraySmartEngine {
         }
         if (cmds.length() == 0) {
             val st = data.optJSONObject("state") ?: getSmartState(context)
+            recordSmartDecisionFromState(context, st)
             UmiraySessionStore.saveSmartPoolFromState(context, st)
             return st
         }
@@ -613,6 +634,7 @@ object UmiraySmartEngine {
                 if (pending.isEmpty()) {
                     // Только этот поток отправляет результаты в FFI и исполняет команды смены выхода.
                     val obs = probes.take()
+                    recordProbeObservation(context, obs)
                     accept(dispatchEventRaw(context, JSONObject().put("type", "probe_result").put("observation", obs)))
                     continue
                 }
@@ -632,35 +654,72 @@ object UmiraySmartEngine {
                     }
                     "apply_outbound" -> withSwitchLock {
                         val nodeId = cmd.getString("node_id")
+                        val fromNode = latestState.optString("active_node_id", "").takeIf { it.isNotBlank() && it != "null" }
+                        val sGen = cmd.optLong("session_gen", 0L)
+                        val nGen = cmd.optLong("network_gen", networkGenCounter.get())
+                        SmartDevDiagnostics.recordSwitchPhase(context, sGen, nGen, runId, "apply_req", fromNode, nodeId)
+                        val t0 = System.nanoTime()
                         val permitted = !cancelled() && nativePermission("internal_smart_can_apply", cmd)
                         // Запоминаем попытку ДО PUT: ответ PUT может потеряться после применения.
                         if (permitted) applied = cmd
                         val ok = permitted && selectClashGroup("smart_auto", "node_$nodeId", creds) &&
                             getSelectedClashOutbound("smart_auto", creds) == "node_$nodeId" && !cancelled()
+                        val dtMs = ((System.nanoTime() - t0) / 1_000_000L).toInt().coerceAtLeast(0)
+                        SmartDevDiagnostics.recordSwitchPhase(
+                            context, sGen, nGen, runId,
+                            if (ok) "apply_ok" else "apply_fail",
+                            fromNode, nodeId,
+                            errorCategory = if (ok) null else "apply_failed",
+                            elapsedMs = dtMs,
+                        )
                         accept(dispatchEventRaw(context, JSONObject().put("type", "switch_applied")
                             .put("run_id", runId).put("node_id", nodeId).put("success", ok)
                             .put("error", if (ok) JSONObject.NULL else "применение отменено или не подтверждено")))
                     }
                     "verify_active_route" -> {
+                        val nodeId = cmd.getString("node_id")
                         val obs = if (cancelled()) failedObservation(cmd, "cancelled", "verify-active-route")
                             else executeVerifyActiveRoute(cmd, creds, cancelled)
+                        recordProbeObservation(context, obs)
+                        val vOk = obs.optBoolean("verified", false)
+                        SmartDevDiagnostics.recordSwitchPhase(
+                            context,
+                            cmd.optLong("session_gen", 0L),
+                            cmd.optLong("network_gen", networkGenCounter.get()),
+                            runId,
+                            if (vOk) "verify_ok" else "verify_fail",
+                            latestState.optString("active_node_id", "").takeIf { it.isNotBlank() && it != "null" },
+                            nodeId,
+                            errorCategory = if (vOk) null else obs.optString("failure_reason", "verify_fail"),
+                            elapsedMs = obs.optInt("elapsed_ms", 0),
+                        )
                         accept(dispatchEventRaw(context, JSONObject().put("type", "post_switch_verify_result")
-                            .put("run_id", runId).put("node_id", cmd.getString("node_id")).put("observation", obs)))
+                            .put("run_id", runId).put("node_id", nodeId).put("observation", obs)))
                     }
                     "persist_selected_node" -> withSwitchLock {
                         val nodeId = cmd.getString("node_id")
+                        val fromNode = latestState.optString("active_node_id", "").takeIf { it.isNotBlank() && it != "null" }
+                        val sGen = cmd.optLong("session_gen", 0L)
+                        val nGen = cmd.optLong("network_gen", networkGenCounter.get())
                         val res = if (!cancelled()) JSONObject(UmirayNative.invoke("internal_smart_persist", cmd.toString()))
                             else JSONObject().put("ok", false).put("error", "операция отменена")
                         if (res.optBoolean("ok")) {
                             // Успех FFI уже атомарно перевёл автомат через PersistResult.
                             applied = null
+                            SmartDevDiagnostics.recordSwitchPhase(context, sGen, nGen, runId, "persist_ok", fromNode, nodeId)
                             accept(res.getJSONObject("data"))
                             if (alive()) onSwitched(nodeId, lookupNodeLabel(context, nodeId))
                         } else {
                             val err = res.optString("error", "persist_failed")
+                            val conflict = err.contains("ревиз", true)
+                            SmartDevDiagnostics.recordSwitchPhase(
+                                context, sGen, nGen, runId,
+                                if (conflict) "persist_conflict" else "persist_fail",
+                                fromNode, nodeId, errorCategory = err,
+                            )
                             accept(dispatchEventRaw(context, JSONObject().put("type", "persist_result")
                                 .put("run_id", runId).put("node_id", nodeId).put("success", false)
-                                .put("revision_conflict", err.contains("ревиз", true)).put("error", err)))
+                                .put("revision_conflict", conflict).put("error", err)))
                         }
                     }
                     "rollback_outbound" -> {
@@ -685,6 +744,7 @@ object UmiraySmartEngine {
             probes.cancel()
             activeSmartRun.set(false)
             if (latestState.length() > 0) {
+                recordSmartDecisionFromState(context, latestState)
                 UmiraySessionStore.saveSmartPoolFromState(context, latestState)
             }
         }
@@ -718,6 +778,10 @@ object UmiraySmartEngine {
             val plan = withSwitchLock {
                 if (!current() || !permitted()) return@withSwitchLock null
                 val target = authoritativeTarget()
+                SmartDevDiagnostics.recordSwitchPhase(
+                    context, gen, networkGenCounter.get(), cmd.optLong("run_id"),
+                    "rollback_req", null, target.first,
+                )
                 val tag = "node_${target.first}"
                 val selected = selectClashGroup("smart_auto", tag, creds) && getSelectedClashOutbound("smart_auto", creds) == tag
                 target to selected
@@ -731,8 +795,20 @@ object UmiraySmartEngine {
                 if (authoritativeTarget() != plan.first) return@withSwitchLock null
                 val nodeId = plan.first.first
                 val ok = result.ok && getSelectedClashOutbound("smart_auto", creds) == "node_$nodeId"
-                if (ok) onSwitched(nodeId, lookupNodeLabel(context, nodeId))
-                else {
+                SmartDevDiagnostics.recordSwitchPhase(
+                    context, gen, networkGenCounter.get(), cmd.optLong("run_id"),
+                    if (ok) "rollback_ok" else "rollback_fail",
+                    null, nodeId,
+                    errorCategory = if (ok) null else result.error,
+                    elapsedMs = result.latencyMs,
+                )
+                if (ok) {
+                    SmartDevDiagnostics.recordRecoveryVerified(
+                        context, gen, networkGenCounter.get(), cmd.optLong("run_id"),
+                        nodeId, result.bytesRead, result.latencyMs,
+                    )
+                    onSwitched(nodeId, lookupNodeLabel(context, nodeId))
+                } else {
                     appendLog(context, "error", "не удалось проверить восстановление выхода")
                     onRecoveryFailed?.invoke(gen, "не удалось проверить восстановление выхода")
                 }
@@ -808,6 +884,68 @@ object UmiraySmartEngine {
                 "transfer256-k" -> TRANSFER_256K_BYTES
                 else -> 0
             }, null, null, null, null, cmd.optInt("timeout_ms", 1), 0, reason))
+
+    private fun recordProbeObservation(context: Context, obs: JSONObject) {
+        val targetObj = obs.optJSONObject("target")
+        val targetStr = when (targetObj?.optString("kind")) {
+            "service" -> "service:${targetObj.optString("service")}"
+            else -> targetObj?.optString("kind").orEmpty()
+        }
+        SmartDevDiagnostics.recordProbeResult(
+            context = context,
+            sessionGen = obs.optLong("session_gen", 0L),
+            netGen = obs.optLong("network_gen", networkGenCounter.get()),
+            runId = obs.optLong("run_id", 0L),
+            attempt = obs.optLong("attempt", 0L),
+            nodeId = obs.optString("node_id", "").takeIf { it.isNotBlank() },
+            target = targetStr,
+            verified = obs.optBoolean("verified", false),
+            httpStatus = if (obs.isNull("http_status")) null else obs.optInt("http_status"),
+            bytesRead = obs.optInt("bytes_read", 0),
+            targetBytes = obs.optInt("target_bytes", 0),
+            tlsMs = if (obs.isNull("tls_ms")) null else obs.optInt("tls_ms"),
+            firstByteMs = if (obs.isNull("first_byte_ms")) null else obs.optInt("first_byte_ms"),
+            bytes16kMs = if (obs.isNull("bytes_16k_ms")) null else obs.optInt("bytes_16k_ms"),
+            bytes32kMs = if (obs.isNull("bytes_32k_ms")) null else obs.optInt("bytes_32k_ms"),
+            elapsedMs = obs.optInt("elapsed_ms", 0),
+            maxIdleMs = obs.optInt("max_idle_ms", 0),
+            errorCategory = obs.optString("failure_reason", "").takeIf { it.isNotBlank() && it != "null" },
+        )
+    }
+
+    private fun recordSmartDecisionFromState(context: Context, state: JSONObject) {
+        val ld = state.optJSONObject("last_decision") ?: return
+        val ranked = state.optJSONArray("ranked_nodes")
+        var checked = 0
+        var admitted = 0
+        if (ranked != null) {
+            for (i in 0 until ranked.length()) {
+                val r = ranked.optJSONObject(i) ?: continue
+                if (!r.isNull("last_outcome")) checked++
+                if (r.optBoolean("admitted")) admitted++
+            }
+        }
+        val activeId = state.optString("active_node_id", "").takeIf { it.isNotBlank() && it != "null" }
+        val targetId = ld.optString("target_node_id", ld.optString("node_id", ""))
+            .takeIf { it.isNotBlank() && it != "null" }
+        SmartDevDiagnostics.recordSmartDecision(
+            context = context,
+            sessionGen = state.optLong("session_generation", 0L),
+            netGen = state.optLong("network_generation", networkGenCounter.get()),
+            runId = state.optLong("run_id", 0L),
+            decision = ld.optString("kind", "idle"),
+            activeNodeId = activeId,
+            targetNodeId = targetId,
+            reasonCategory = ld.optString("reason", ""),
+            bytesSpentHour = state.optLong("bytes_spent_hour", 0L),
+            winnerBytesHour = state.optLong("winner_bytes_spent_hour", 0L),
+            budgetHour = state.optLong("bytes_budget_hour", 0L),
+            budgetLimited = state.optBoolean("budget_limited", false),
+            consecFailures = state.optInt("consecutive_active_failures", 0),
+            candidatesChecked = checked,
+            candidatesAdmitted = admitted,
+        )
+    }
 
     private fun enqueueCommands(queue: ArrayDeque<JSONObject>, arr: JSONArray?) {
         if (arr == null) return

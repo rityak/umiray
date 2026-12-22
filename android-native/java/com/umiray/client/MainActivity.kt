@@ -32,6 +32,16 @@ class MainActivity : TauriActivity() {
     requestedOrientation = lockedOrientation
   }
 
+  override fun onStart() {
+    super.onStart()
+    SmartDevDiagnostics.recordUiVisibility(applicationContext, true)
+  }
+
+  override fun onStop() {
+    SmartDevDiagnostics.recordUiVisibility(applicationContext, false)
+    super.onStop()
+  }
+
   override fun onSaveInstanceState(outState: Bundle) {
     super.onSaveInstanceState(outState)
     if (lockedOrientation != ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED) {

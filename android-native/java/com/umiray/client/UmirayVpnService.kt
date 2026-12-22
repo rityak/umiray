@@ -171,6 +171,8 @@ class UmirayVpnService : VpnService(), PlatformInterface, CommandServerHandler {
 
     private val sessionGen = AtomicLong(0L)
     @Volatile private var publishedGeneration = 0L
+    @Volatile private var lastDiagNetKey: String = ""
+    @Volatile private var lastDiagNetMeta: String = ""
 
     private fun advanceGeneration() = sessionGen.updateAndGet { nextGeneration.incrementAndGet() }
     private val lastProtectWarnMs = AtomicLong(0L)
@@ -219,6 +221,7 @@ class UmirayVpnService : VpnService(), PlatformInterface, CommandServerHandler {
         destroyed.set(false)
         cleanupStarted.set(false)
         activeServiceInstance = this
+        SmartDevDiagnostics.initProcess(applicationContext, "service_create")
         ensureNotificationChannel()
         UmiraySmartEngine.onProgressWatchChanged = { enabled ->
             syncProgressWatcher(enabled)
@@ -462,15 +465,18 @@ class UmirayVpnService : VpnService(), PlatformInterface, CommandServerHandler {
             try {
                 bgScheduler.execute {
                     UmiraySessionStore.flushCheckpoint(applicationContext, isRunning.get())
+                    SmartDevDiagnostics.flush()
                 }
             } catch (_: Exception) {
             }
         }
+        SmartDevDiagnostics.flush()
         super.onTaskRemoved(rootIntent)
     }
 
     override fun onRevoke() {
         Log.w(TAG, "VPN permission revoked by system/user")
+        SmartDevDiagnostics.recordVpnState(applicationContext, sessionGen.get(), "revoked", currentActiveNodeId)
         explicitStopRequested.set(true)
         cancelActiveSessionOperations()
         try {
@@ -1066,6 +1072,17 @@ class UmirayVpnService : VpnService(), PlatformInterface, CommandServerHandler {
                     if (verify.ok) "проверка передачи OK: ${verify.bytesRead} Б за ${verify.latencyMs} мс через $effectiveNodeLabel"
                     else "рабочий маршрут подтверждён Smart через $effectiveNodeLabel"
                 )
+                if (verify.ok) {
+                    SmartDevDiagnostics.recordRecoveryVerified(
+                        applicationContext,
+                        sessionGen = gen,
+                        netGen = UmiraySmartEngine.currentNetworkGeneration(),
+                        runId = 0L,
+                        nodeId = effectiveNodeId,
+                        bytesRead = verify.bytesRead,
+                        elapsedMs = verify.latencyMs,
+                    )
+                }
             }
 
             if (sessionGen.get() != gen || destroyed.get() || cancelTok.isCancelled()) {
@@ -1218,6 +1235,8 @@ class UmirayVpnService : VpnService(), PlatformInterface, CommandServerHandler {
 
         stopForegroundCompat()
         UmirayTileService.requestSync(applicationContext)
+        SmartDevDiagnostics.recordVpnState(applicationContext, sessionGen.get(), "disconnected")
+        SmartDevDiagnostics.flush()
         UmiraySmartEngine.appendLog(applicationContext, "vpn", "туннель остановлен")
         Log.i(TAG, "VPN stopped cleanly")
 
@@ -1234,6 +1253,7 @@ class UmirayVpnService : VpnService(), PlatformInterface, CommandServerHandler {
                         .put("engine", "sing-box")
                 )
                 UmirayNative.invoke("set_connection_state", obj.toString())
+                SmartDevDiagnostics.recordVpnState(applicationContext, sessionGen.get(), "starting")
             } catch (_: Exception) {
             }
         }
@@ -1265,6 +1285,7 @@ class UmirayVpnService : VpnService(), PlatformInterface, CommandServerHandler {
                 .put("proxy_user", creds.proxyUser)
                 .put("proxy_pass", creds.proxyPass)
             UmirayNative.invoke("set_connection_state", connState.toString())
+            SmartDevDiagnostics.recordVpnState(applicationContext, expectedGen, "connected", currentActiveNodeId)
             return true
         }
     }
@@ -1278,6 +1299,7 @@ class UmirayVpnService : VpnService(), PlatformInterface, CommandServerHandler {
                     .put("message", message)
             )
             UmirayNative.invoke("set_connection_state", errObj.toString())
+            SmartDevDiagnostics.recordVpnState(applicationContext, sessionGen.get(), "error", currentActiveNodeId, message)
         } catch (_: Exception) {
         }
     }
@@ -1536,6 +1558,25 @@ class UmirayVpnService : VpnService(), PlatformInterface, CommandServerHandler {
             defaultNetwork = chosen?.network
             // Обновляем тип активной физической сети в модуле Smart без перезапуска туннеля (D-019)
             UmiraySmartEngine.syncNetworkState(applicationContext, chosen)
+            val diagKey = chosen?.networkKey.orEmpty()
+            val diagKind = chosen?.networkKind ?: "none"
+            val diagValidated = chosen?.isValidated ?: false
+            val diagMetered = chosen?.isMetered ?: false
+            val diagMeta = "$diagKind|$diagValidated|$diagMetered"
+            if (diagKey != lastDiagNetKey || diagMeta != lastDiagNetMeta) {
+                val routeChanged = diagKey != lastDiagNetKey
+                lastDiagNetKey = diagKey
+                lastDiagNetMeta = diagMeta
+                SmartDevDiagnostics.recordNetworkChange(
+                    applicationContext,
+                    netGen = UmiraySmartEngine.currentNetworkGeneration(),
+                    netKind = diagKind,
+                    networkKey = diagKey,
+                    validated = diagValidated,
+                    metered = diagMetered,
+                    routeChanged = routeChanged,
+                )
+            }
             if (chosen == null || !chosen.isValidated) {
                 if (lastNetworkKey.isNotEmpty()) {
                     lastNetworkKey = ""

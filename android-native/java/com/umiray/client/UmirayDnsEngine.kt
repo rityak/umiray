@@ -672,6 +672,18 @@ object UmirayDnsEngine {
                         "dns",
                         "bootstrap/direct DNS fallback: ${cand.label} (попытка #${idx + 1})"
                     )
+                    SmartDevDiagnostics.recordDnsEvent(
+                        context,
+                        sessionGen = UmiraySessionAuth.current()?.generation ?: 0L,
+                        netGen = UmiraySmartEngine.currentNetworkGeneration(),
+                        scope = "direct",
+                        netKind = inferDiagNetKind(networkKey),
+                        networkKey = networkKey,
+                        nodeId = null,
+                        outcome = "fallback",
+                        elapsedMs = ((System.nanoTime() / 1_000_000L) - (deadlineMs - LIVE_TOTAL_BUDGET_MS)).toInt().coerceAtLeast(0),
+                        count = idx + 1,
+                    )
                 }
                 return ans
             }
@@ -716,6 +728,7 @@ object UmirayDnsEngine {
         }
 
         try {
+            val probeStartNs = System.nanoTime()
             val canaryDomains = listOf("ya.ru", "cloudflare.com")
             UmiraySmartEngine.appendLog(
                 context,
@@ -754,6 +767,18 @@ object UmirayDnsEngine {
 
             // Отбрасываем устаревший результат, если физическая сеть уже изменилась
             if (!current()) {
+                SmartDevDiagnostics.recordDnsEvent(
+                    context,
+                    sessionGen = UmiraySessionAuth.current()?.generation ?: 0L,
+                    netGen = UmiraySmartEngine.currentNetworkGeneration(),
+                    scope = "direct",
+                    netKind = inferDiagNetKind(networkKey),
+                    networkKey = networkKey,
+                    nodeId = null,
+                    outcome = if (cancelToken?.isCancelled() == true) "cancelled" else "stale",
+                    elapsedMs = ((System.nanoTime() - probeStartNs) / 1_000_000L).toInt().coerceAtLeast(0),
+                    count = results.size,
+                )
                 val cur = loadState(context)
                 newFuture.complete(cur)
                 return cur
@@ -800,6 +825,18 @@ object UmirayDnsEngine {
             // Не перезаписываем и не продлеваем кэш пустым провальным замером
             if (top.isEmpty()) {
                 UmiraySmartEngine.appendLog(context, "dns", "Direct DNS: нет ответов (предыдущий кэш не продлён)")
+                SmartDevDiagnostics.recordDnsEvent(
+                    context,
+                    sessionGen = UmiraySessionAuth.current()?.generation ?: 0L,
+                    netGen = UmiraySmartEngine.currentNetworkGeneration(),
+                    scope = "direct",
+                    netKind = inferDiagNetKind(networkKey),
+                    networkKey = networkKey,
+                    nodeId = null,
+                    outcome = "empty",
+                    elapsedMs = ((System.nanoTime() - probeStartNs) / 1_000_000L).toInt().coerceAtLeast(0),
+                    count = 0,
+                )
                 newFuture.complete(prev)
                 return prev
             }
@@ -817,6 +854,18 @@ object UmirayDnsEngine {
                 "${it.candidate.label} (${it.latencyMs}мс, ${it.resolvedCount}/${it.totalCount})"
             }
             UmiraySmartEngine.appendLog(context, "dns", "Direct/Bootstrap DNS выбран: $summary")
+            SmartDevDiagnostics.recordDnsEvent(
+                context,
+                sessionGen = UmiraySessionAuth.current()?.generation ?: 0L,
+                netGen = UmiraySmartEngine.currentNetworkGeneration(),
+                scope = "direct",
+                netKind = inferDiagNetKind(networkKey),
+                networkKey = networkKey,
+                nodeId = null,
+                outcome = "ok",
+                elapsedMs = ((System.nanoTime() - probeStartNs) / 1_000_000L).toInt().coerceAtLeast(0),
+                count = top.size,
+            )
             newFuture.complete(next)
             return next
         } catch (e: Exception) {
@@ -857,6 +906,7 @@ object UmirayDnsEngine {
         // Синхронизируем и ПРОВЕРЯЕМ probe_sel под общим probeLock, чтобы конкуренция со Smart
         // не могла исказить или подменить выход во время замера Proxy DNS.
         val results = mutableListOf<DnsProbeResult>()
+        val proxyStartNs = System.nanoTime()
         var selectorVerified = false
         UmiraySmartEngine.withProbeLock {
             if (isStillValid != null && !isStillValid()) return@withProbeLock
@@ -937,13 +987,38 @@ object UmirayDnsEngine {
             }
         }
 
-        if (!selectorVerified || UmiraySessionAuth.current()?.generation != creds.generation) return prev
-        if (cancelToken?.isCancelled() == true) return prev
+        if (!selectorVerified || UmiraySessionAuth.current()?.generation != creds.generation) {
+            SmartDevDiagnostics.recordDnsEvent(
+                context, creds.generation, UmiraySmartEngine.currentNetworkGeneration(),
+                "proxy", inferDiagNetKind(networkKey), networkKey, effectiveNodeId,
+                outcome = "cancelled",
+                elapsedMs = ((System.nanoTime() - proxyStartNs) / 1_000_000L).toInt().coerceAtLeast(0),
+                count = results.size,
+            )
+            return prev
+        }
+        if (cancelToken?.isCancelled() == true) {
+            SmartDevDiagnostics.recordDnsEvent(
+                context, creds.generation, UmiraySmartEngine.currentNetworkGeneration(),
+                "proxy", inferDiagNetKind(networkKey), networkKey, effectiveNodeId,
+                outcome = "cancelled",
+                elapsedMs = ((System.nanoTime() - proxyStartNs) / 1_000_000L).toInt().coerceAtLeast(0),
+                count = results.size,
+            )
+            return prev
+        }
         if (isStillValid != null && !isStillValid()) {
             UmiraySmartEngine.appendLog(
                 context,
                 "dns",
                 "Proxy DNS: сеть/узел/сессия изменились во время замера — поздний результат отброшен"
+            )
+            SmartDevDiagnostics.recordDnsEvent(
+                context, creds.generation, UmiraySmartEngine.currentNetworkGeneration(),
+                "proxy", inferDiagNetKind(networkKey), networkKey, effectiveNodeId,
+                outcome = "stale",
+                elapsedMs = ((System.nanoTime() - proxyStartNs) / 1_000_000L).toInt().coerceAtLeast(0),
+                count = results.size,
             )
             return prev
         }
@@ -954,6 +1029,13 @@ object UmirayDnsEngine {
                 context,
                 "dns",
                 "Proxy DNS: ни один DoH-кандидат не ответил через текущий выход (кэш не продлён)"
+            )
+            SmartDevDiagnostics.recordDnsEvent(
+                context, creds.generation, UmiraySmartEngine.currentNetworkGeneration(),
+                "proxy", inferDiagNetKind(networkKey), networkKey, effectiveNodeId,
+                outcome = "empty",
+                elapsedMs = ((System.nanoTime() - proxyStartNs) / 1_000_000L).toInt().coerceAtLeast(0),
+                count = 0,
             )
             return prev
         }
@@ -995,6 +1077,20 @@ object UmirayDnsEngine {
             "dns",
             "Proxy DNS выбран: основной=${next.proxyBest?.candidate?.label ?: "нет"}, резерв=${next.proxyFallback?.candidate?.label ?: "нет"}, adblock=${next.proxyAdblockBest?.candidate?.label ?: "нет"} (резерв=${next.proxyAdblockFallback?.candidate?.label ?: "нет"})"
         )
+        SmartDevDiagnostics.recordDnsEvent(
+            context, creds.generation, UmiraySmartEngine.currentNetworkGeneration(),
+            "proxy", inferDiagNetKind(networkKey), networkKey, effectiveNodeId,
+            outcome = "ok",
+            elapsedMs = ((System.nanoTime() - proxyStartNs) / 1_000_000L).toInt().coerceAtLeast(0),
+            count = results.size,
+        )
         return next
+    }
+
+    private fun inferDiagNetKind(networkKey: String): String = when {
+        networkKey.startsWith("wifi") -> "wifi"
+        networkKey.startsWith("cell") -> "cellular"
+        networkKey.startsWith("eth") -> "ethernet"
+        else -> "unknown"
     }
 }
