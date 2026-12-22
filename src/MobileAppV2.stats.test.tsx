@@ -568,6 +568,31 @@ describe("MobileAppV2 cache restore & inline stats", () => {
     vi.unstubAllGlobals();
   });
 
+  it("ждёт ответа счётчиков трафика и приостанавливает опрос вне экрана сети", async () => {
+    vi.useFakeTimers();
+    vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+    setupConnectedMocks();
+    const traffic = vi.mocked(api.getTrafficStats).mockClear();
+    traffic.mockImplementationOnce(() => new Promise(() => {}));
+    const el = document.createElement("div");
+    const root = createRoot(el);
+    try {
+      await act(async () => { root.render(<ToastProvider><MobileAppV2 /></ToastProvider>); });
+      await act(async () => { vi.advanceTimersByTime(2200); });
+      expect(traffic).toHaveBeenCalledTimes(1);
+      const tabs = el.querySelectorAll<HTMLButtonElement>(".umm-b-tab");
+      await act(async () => { tabs[1].click(); });
+      await act(async () => { vi.advanceTimersByTime(2200); });
+      expect(traffic).toHaveBeenCalledTimes(1);
+      await act(async () => { tabs[0].click(); });
+      expect(traffic).toHaveBeenCalledTimes(2);
+    } finally {
+      await act(async () => root.unmount());
+      vi.useRealTimers();
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("позволяет быстро переключать финалистов Smart (A -> B -> C) во время measuring_winner и останавливает опрос на idle", async () => {
     vi.useFakeTimers();
     vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);

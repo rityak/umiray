@@ -497,6 +497,57 @@ function ServerTextScale() {
   return <span aria-hidden="true" ref={marker} className="umm-scale-marker">0</span>;
 }
 
+function PowerButton({ connected, onToggle }: { connected: boolean; onToggle: () => void }) {
+  const [powerWave, setPowerWave] = useState<{ id: number; x: number; y: number } | null>(null);
+  const press = (event: React.MouseEvent<HTMLButtonElement>) => {
+    const rect = event.currentTarget.getBoundingClientRect();
+    if (rect.width > 0) {
+      const scale = event.currentTarget.offsetWidth / rect.width;
+      setPowerWave({
+        id: event.timeStamp,
+        x: (event.clientX > 0 ? event.clientX - rect.left : rect.width / 2) * scale,
+        y: (event.clientY > 0 ? event.clientY - rect.top : rect.height / 2) * scale,
+      });
+    }
+    onToggle();
+  };
+  return (
+    <button
+      type="button"
+      className="umm-power-row"
+      onClick={press}
+      aria-label={connected ? "Отключить VPN" : "Подключить VPN"}
+    >
+      <span className="umm-orb-aura umm-orb-aura-idle" aria-hidden="true" />
+      <span className="umm-orb-aura umm-orb-aura-conn" aria-hidden="true" />
+      <span className="umm-orb-aura umm-orb-aura-on" aria-hidden="true" />
+
+      {powerWave && (
+        <span className="umm-power-wave-clip" aria-hidden="true">
+          <span
+            key={powerWave.id}
+            className="umm-power-wave"
+            onAnimationEnd={() => setPowerWave(null)}
+            style={{ left: powerWave.x, top: powerWave.y }}
+          />
+        </span>
+      )}
+
+      <span className="umm-orb-shell" aria-hidden="true">
+        <span className="umm-orb-ring-layer umm-orb-ring-idle" />
+        <span className="umm-orb-ring-layer umm-orb-ring-conn" />
+        <span className="umm-orb-ring-layer umm-orb-ring-on" />
+        <span className="umm-orb-core">
+          <span className="umm-orb-core-layer umm-orb-core-idle" />
+          <span className="umm-orb-core-layer umm-orb-core-conn" />
+          <span className="umm-orb-core-layer umm-orb-core-on" />
+          <PowerUMark />
+        </span>
+      </span>
+    </button>
+  );
+}
+
 export default function MobileAppV2() {
   const { toast } = useToast();
   const notifyOk = useCallback((title: string) => { toast({ title, tone: "success" }); }, [toast]);
@@ -548,7 +599,6 @@ export default function MobileAppV2() {
   const [connecting, setConnecting] = useState(false);
   const [disconnecting, setDisconnecting] = useState(false);
   const [manualProbing, setManualProbing] = useState(false);
-  const [powerWave, setPowerWave] = useState<{ id: number; x: number; y: number } | null>(null);
   const [busyRefreshSubs, setBusyRefreshSubs] = useState(false);
   const [collapsedSubs, setCollapsedSubs] = useState<Record<string, boolean>>({});
   const [lastError, setLastError] = useState<string | null>(null);
@@ -772,7 +822,7 @@ export default function MobileAppV2() {
       waveAreaRef.current?.setAttribute("d", area);
     };
 
-    if ((!connected && !connecting) || disconnecting) {
+    if (!connected || disconnecting) {
       waveHistoryRef.current = new Array(24).fill(0);
       lastStatsRef.current = null;
       connectedSinceRef.current = 0;
@@ -784,10 +834,13 @@ export default function MobileAppV2() {
       return;
     }
 
+    if (tab !== "network") return;
     paintWave(waveHistoryRef.current);
     let active = true;
+    let inFlight = false;
     const pollOnce = async () => {
-      if (!active || document.visibilityState !== "visible") return;
+      if (!active || inFlight || document.visibilityState !== "visible") return;
+      inFlight = true;
       try {
         const st = await getTrafficStats();
         if (!active) return;
@@ -802,17 +855,17 @@ export default function MobileAppV2() {
               ? Math.max(0, now - connectedSinceRef.current)
               : 0;
         const clockText = formatSessionClock(durMs);
-        if (connected && timerRef.current) {
+        if (timerRef.current) {
           timerRef.current.textContent = clockText;
         }
-        if (connected && statsClockRef.current) {
+        if (statsClockRef.current) {
           statsClockRef.current.textContent = clockText;
         }
         const totalSess = (st.session_rx_bytes ?? 0) + (st.session_tx_bytes ?? 0);
         if (sessionBytesRef.current) {
-          sessionBytesRef.current.textContent = connected && totalSess > 0 ? formatBytesRu(totalSess) : "";
+          sessionBytesRef.current.textContent = totalSess > 0 ? formatBytesRu(totalSess) : "";
         }
-        if (connected && statsVolumeRef.current && totalSess > 0) {
+        if (statsVolumeRef.current && totalSess > 0) {
           statsVolumeRef.current.textContent = formatBytesRu(totalSess);
         }
         const prev = lastStatsRef.current;
@@ -830,6 +883,8 @@ export default function MobileAppV2() {
         lastStatsRef.current = { rx: st.rx_bytes, tx: st.tx_bytes, ts: now };
       } catch {
         // Ignore transient poll errors
+      } finally {
+        inFlight = false;
       }
     };
     void pollOnce();
@@ -840,7 +895,7 @@ export default function MobileAppV2() {
       active = false;
       window.clearInterval(id);
     };
-  }, [connected, connecting, disconnecting]);
+  }, [connected, disconnecting, tab, showStatsPanel]);
 
   // Live refresh of stats panel only while it is visible on screen
   useEffect(() => {
@@ -913,10 +968,10 @@ export default function MobileAppV2() {
   useEffect(() => {
     if (!connected || smartPhase) return;
     let active = true;
-    let sequence = 0;
+    let inFlight = false;
     const sync = async () => {
-      if (document.visibilityState !== "visible") return;
-      const current = ++sequence;
+      if (inFlight || document.visibilityState !== "visible") return;
+      inFlight = true;
       const request = smartRequest.current;
       const [state, cached] = await Promise.all([
         getSmartState().catch(() => null),
@@ -924,18 +979,17 @@ export default function MobileAppV2() {
       ]);
       const changed = state?.connected && state.active_node_id && state.active_node_id !== activeNode?.id;
       const updated = changed ? await initialSnapshot().catch(() => null) : null;
-      if (active && current === sequence && request === smartRequest.current && !modePending.current) {
+      inFlight = false;
+      if (active && request === smartRequest.current && !modePending.current) {
         if (updated) setSnapshot(updated);
         setSmartState(state);
         if (cached) setPoolCache(cached);
       }
     };
     const timer = window.setInterval(sync, 5000);
-    document.addEventListener("visibilitychange", sync);
     return () => {
       active = false;
       window.clearInterval(timer);
-      document.removeEventListener("visibilitychange", sync);
     };
   }, [connected, smartPhase, activeNode?.id]);
 
@@ -1239,20 +1293,7 @@ export default function MobileAppV2() {
     }
   };
 
-  const handleTogglePower = async (e?: React.MouseEvent<HTMLElement>) => {
-    if (e) {
-      const rect = e.currentTarget.getBoundingClientRect();
-      const scale = e.currentTarget.offsetWidth / rect.width;
-      const waveId = Date.now();
-      setPowerWave({
-        id: waveId,
-        x: (e.clientX > 0 ? e.clientX - rect.left : rect.width * 0.5) * scale,
-        y: (e.clientY > 0 ? e.clientY - rect.top : rect.height * 0.5) * scale,
-      });
-      window.setTimeout(() => {
-        setPowerWave((prev) => (prev?.id === waveId ? null : prev));
-      }, 560);
-    }
+  const handleTogglePower = async () => {
     if (connecting || disconnecting || modePending.current) return;
     setShowStatsPanel(false);
     setConfirmResetStats(false);
@@ -2116,8 +2157,6 @@ export default function MobileAppV2() {
           ) : (
             /* SCREENS 3 & 4: Unified Constellation Stage (seamless center <-> top transit) */
             <div className="umm-network-stage">
-              <div className="umm-stage-spacer" aria-hidden="true" />
-
               <div className="umm-hero-stage">
                 <div className="umm-constellation">
                   {/* Diagonal connector lines linked from satellites to orb */}
@@ -2179,185 +2218,301 @@ export default function MobileAppV2() {
                     </button>
                   )}
 
-                  {/* Center circular Power-U orb */}
+                  <PowerButton connected={connected} onToggle={handleTogglePower} />
+                </div>
+
+                <div className="umm-hero-caption">
+                  <div className="umm-hero-status">
+                    {disconnecting ? (
+                      <span className="umm-hero-title is-subtle">Отключение…</span>
+                    ) : connecting ? (
+                      <>
+                        <span className="umm-hero-title">Подключение…</span>
+                        <span className="umm-hero-sub">{smartPhase ?? "запуск туннеля…"}</span>
+                      </>
+                    ) : connected && activeNode ? (
+                      <>
+                        <span className="umm-split-srv">
+                          {activeFlag ? (
+                            <FlagSvg code={activeFlag} className="umm-flag" />
+                          ) : (
+                            <Globe size={15} className="umm-muted" />
+                          )}
+                          <span className="umm-srv-main" title={activeNodeName} aria-label={activeNodeName}>
+                            {activeNodeName}
+                          </span>
+                        </span>
+                        <span className="umm-split-meta">
+                          <span className="umm-srv-proto">{getNodeProtocol(activeNode)}</span>
+                          <span className="umm-split-time" ref={timerRef} />
+                        </span>
+                      </>
+                    ) : connected ? (
+                      <span className="umm-hero-title">Подключено</span>
+                    ) : (
+                      <span className="umm-hero-title">Подключить</span>
+                    )}
+                  </div>
+                  {lastError && <div className="umm-error-line">{lastError}</div>}
+                </div>
+              </div>
+
+              <div className="umm-lower">
+                {/* Mode Switcher Bar (pinned near bottom in hero-center, glides up above tray in expanded) */}
+                <div className="umm-mode-bar">
                   <button
                     type="button"
-                    className="umm-power-row"
-                    onClick={(e) => void handleTogglePower(e)}
-                    aria-label={connected ? "Отключить VPN" : "Подключить VPN"}
+                    className="umm-mode-heading"
+                    onClick={() => handleSetConnectMode(mode === "smart" ? "manual" : "smart")}
                   >
-                    <span className="umm-orb-aura umm-orb-aura-idle" aria-hidden="true" />
-                    <span className="umm-orb-aura umm-orb-aura-conn" aria-hidden="true" />
-                    <span className="umm-orb-aura umm-orb-aura-on" aria-hidden="true" />
-
-                    {powerWave && (
-                      <span className="umm-power-wave-clip" aria-hidden="true">
-                        <span
-                          key={powerWave.id}
-                          className="umm-power-wave"
-                          style={{ left: powerWave.x, top: powerWave.y }}
-                        />
-                      </span>
-                    )}
-
-                    <span className="umm-orb-shell" aria-hidden="true">
-                      <span className="umm-orb-ring-layer umm-orb-ring-idle" />
-                      <span className="umm-orb-ring-layer umm-orb-ring-conn" />
-                      <span className="umm-orb-ring-layer umm-orb-ring-on" />
-                      <span className="umm-orb-core">
-                        <span className="umm-orb-core-layer umm-orb-core-idle" />
-                        <span className="umm-orb-core-layer umm-orb-core-conn" />
-                        <span className="umm-orb-core-layer umm-orb-core-on" />
-                        <PowerUMark />
-                      </span>
+                    <span className="umm-mode-title">
+                      {mode === "smart" ? "Умный подбор" : "Ручной выбор"}
                     </span>
+                    <span className="umm-mode-dots" aria-hidden="true">
+                      <span className={`umm-mode-dot ${mode === "smart" ? "is-on" : ""}`} />
+                      <span className={`umm-mode-dot ${mode === "manual" ? "is-on" : ""}`} />
+                    </span>
+                  </button>
+
+                  <button
+                    type="button"
+                    className="umm-mode-flip"
+                    onClick={() => handleSetConnectMode(mode === "smart" ? "manual" : "smart")}
+                  >
+                    <span className="umm-flip-arrows">
+                      <ArrowLeftRight size={16} strokeWidth={2.2} />
+                    </span>
+                    <span className="umm-flip-text">{mode === "smart" ? "Ручной" : "Умный"}</span>
                   </button>
                 </div>
 
-                {/* Status text underneath the orb */}
-                <div className="umm-hero-status">
-                  {disconnecting ? (
-                    <span className="umm-hero-title is-subtle">Отключение…</span>
-                  ) : connecting ? (
-                    <>
-                      <span className="umm-hero-title">Подключение…</span>
-                      <span className="umm-hero-sub">{smartPhase ?? "запуск туннеля…"}</span>
-                    </>
-                  ) : connected && activeNode ? (
-                    <>
-                      <span className="umm-split-srv">
-                        {activeFlag ? (
-                          <FlagSvg code={activeFlag} className="umm-flag" />
-                        ) : (
-                          <Globe size={15} className="umm-muted" />
-                        )}
-                        <span className="umm-srv-main" title={activeNodeName} aria-label={activeNodeName}>
-                          {activeNodeName}
-                        </span>
-                      </span>
-                      <span className="umm-split-meta">
-                        <span className="umm-srv-proto">{getNodeProtocol(activeNode)}</span>
-                        <span className="umm-split-time" ref={timerRef} />
-                      </span>
-                    </>
-                  ) : connected ? (
-                    <span className="umm-hero-title">Подключено</span>
-                  ) : (
-                    <span className="umm-hero-title">Подключить</span>
-                  )}
-                </div>
-                {lastError && <div className="umm-error-line">{lastError}</div>}
-              </div>
-
-              <div className="umm-stage-spacer" aria-hidden="true" />
-
-              {/* Mode Switcher Bar (pinned near bottom in hero-center, glides up above tray in expanded) */}
-              <div className="umm-mode-bar">
-                <button
-                  type="button"
-                  className="umm-mode-heading"
-                  onClick={() => handleSetConnectMode(mode === "smart" ? "manual" : "smart")}
-                >
-                  <span className="umm-mode-title">
-                    {mode === "smart" ? "Умный подбор" : "Ручной выбор"}
-                  </span>
-                  <span className="umm-mode-dots" aria-hidden="true">
-                    <span className={`umm-mode-dot ${mode === "smart" ? "is-on" : ""}`} />
-                    <span className={`umm-mode-dot ${mode === "manual" ? "is-on" : ""}`} />
-                  </span>
-                </button>
-
-                <button
-                  type="button"
-                  className="umm-mode-flip"
-                  onClick={() => handleSetConnectMode(mode === "smart" ? "manual" : "smart")}
-                >
-                  <span className="umm-flip-arrows">
-                    <ArrowLeftRight size={16} strokeWidth={2.2} />
-                  </span>
-                  <span className="umm-flip-text">{mode === "smart" ? "Ручной" : "Умный"}</span>
-                </button>
-              </div>
-
-              {/* Sliding tray with speed chart + server lists */}
-              <div className="umm-tray" aria-hidden={viewMode === "hero-center"}>
-                <div
-                  className="umm-canvas-vp"
-                  onPointerDown={(e) => {
-                    swipeStartXRef.current = e.clientX;
-                    swipeStartYRef.current = e.clientY;
-                  }}
-                  onPointerUp={(e) => {
-                    if (swipeStartXRef.current === null || swipeStartYRef.current === null) return;
-                    const dx = e.clientX - swipeStartXRef.current;
-                    const dy = Math.abs(e.clientY - swipeStartYRef.current);
-                    swipeStartXRef.current = null;
-                    swipeStartYRef.current = null;
-                    if (Math.abs(dx) > 48 && Math.abs(dx) > dy * 1.3) {
-                      if (dx < 0 && mode === "smart") handleSetConnectMode("manual");
-                      if (dx > 0 && mode === "manual") handleSetConnectMode("smart");
-                    }
-                  }}
-                >
+                {/* Sliding tray with speed chart + server lists */}
+                <div className="umm-tray" aria-hidden={viewMode === "hero-center"}>
                   <div
-                    className="umm-canvas-track"
-                    style={{ transform: `translateX(${mode === "smart" ? "0%" : "-50%"})` }}
+                    className="umm-canvas-vp"
+                    onPointerDown={(e) => {
+                      swipeStartXRef.current = e.clientX;
+                      swipeStartYRef.current = e.clientY;
+                    }}
+                    onPointerUp={(e) => {
+                      if (swipeStartXRef.current === null || swipeStartYRef.current === null) return;
+                      const dx = e.clientX - swipeStartXRef.current;
+                      const dy = Math.abs(e.clientY - swipeStartYRef.current);
+                      swipeStartXRef.current = null;
+                      swipeStartYRef.current = null;
+                      if (Math.abs(dx) > 48 && Math.abs(dx) > dy * 1.3) {
+                        if (dx < 0 && mode === "smart") handleSetConnectMode("manual");
+                        if (dx > 0 && mode === "manual") handleSetConnectMode("smart");
+                      }
+                    }}
                   >
-                    {/* Slide 0: Smart Mode */}
-                    <div className="umm-canvas-page umm-smart-page">
-                      {compatNodes.length > 0 && (
-                        <div className="umm-traffic">
-                          <div className="umm-speeds">
-                            <span className="umm-spd-main" ref={spdDownRef}>↓ 0 Б/с</span>
-                            <span className="umm-spd-sub" ref={spdUpRef}>↑ 0 Б/с</span>
-                            {inlineSmartPhase ? (
-                              <span className="umm-phase-inline" title={inlineSmartPhase} aria-label={inlineSmartPhase}>
-                                {inlineSmartPhase}
-                              </span>
-                            ) : (
-                              <span className="umm-session-bytes" ref={sessionBytesRef} />
-                            )}
-                          </div>
-                          <svg className="umm-spark-svg" viewBox="0 0 336 48" preserveAspectRatio="none">
-                            <defs>
-                              <linearGradient id="ummWaveGrad" x1="0" y1="0" x2="0" y2="1">
-                                <stop offset="0%" stopColor="#5aa8ff" stopOpacity="0.28" />
-                                <stop offset="100%" stopColor="#3268be" stopOpacity="0.06" />
-                              </linearGradient>
-                            </defs>
-                            <path ref={waveAreaRef} fill="url(#ummWaveGrad)" d="M 0 44 L 336 44 L 336 48 L 0 48 Z" />
-                            <path ref={waveLineRef} fill="none" stroke="#6ab4ff" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" d="M 0 44 L 336 44" />
-                          </svg>
-                        </div>
-                      )}
-
-                      <div className="umm-smart-scroll">
-                        {!smartPhase &&
-                          compatNodes.length > 0 &&
-                          smartPool.length > 0 &&
-                          (poolMeta.source === "active-only" ||
-                            (poolMeta.source === "cache" && (poolMeta.stale || poolMeta.networkChanged))) && (
-                            <div className="umm-cache-bar">
-                              <span className="umm-cache-text">
-                                {poolMeta.source === "active-only"
-                                  ? "Активный сервер · подбор ещё не запускался"
-                                  : poolMeta.networkChanged
-                                    ? `Другая сеть${poolMeta.updatedAtMs > 0 ? ` · проверено ${formatRelativeAge(poolMeta.updatedAtMs)}` : ""}`
-                                    : `Проверено ${formatRelativeAge(poolMeta.updatedAtMs)}`}
-                              </span>
-                              <button
-                                type="button"
-                                disabled={connecting || disconnecting || !!smartPhase}
-                                className="umm-cache-action"
-                                aria-label={poolMeta.source === "active-only" ? "Подобрать серверы" : "Обновить подбор"}
-                                onClick={() => void runSmartSelection(connected, "none")}
-                              >
-                                <RefreshCw size={21} strokeWidth={2.6} aria-hidden="true" />
-                              </button>
+                    <div
+                      className="umm-canvas-track"
+                      style={{ transform: `translateX(${mode === "smart" ? "0%" : "-50%"})` }}
+                    >
+                      {/* Slide 0: Smart Mode */}
+                      <div className="umm-canvas-page umm-smart-page">
+                        {compatNodes.length > 0 && (
+                          <div className="umm-traffic">
+                            <div className="umm-speeds">
+                              <span className="umm-spd-main" ref={spdDownRef}>↓ 0 Б/с</span>
+                              <span className="umm-spd-sub" ref={spdUpRef}>↑ 0 Б/с</span>
+                              {inlineSmartPhase ? (
+                                <span className="umm-phase-inline" title={inlineSmartPhase} aria-label={inlineSmartPhase}>
+                                  {inlineSmartPhase}
+                                </span>
+                              ) : (
+                                <span className="umm-session-bytes" ref={sessionBytesRef} />
+                              )}
                             </div>
-                          )}
+                            <svg className="umm-spark-svg" viewBox="0 0 336 48" preserveAspectRatio="none">
+                              <defs>
+                                <linearGradient id="ummWaveGrad" x1="0" y1="0" x2="0" y2="1">
+                                  <stop offset="0%" stopColor="#5aa8ff" stopOpacity="0.28" />
+                                  <stop offset="100%" stopColor="#3268be" stopOpacity="0.06" />
+                                </linearGradient>
+                              </defs>
+                              <path ref={waveAreaRef} fill="url(#ummWaveGrad)" d="M 0 44 L 336 44 L 336 48 L 0 48 Z" />
+                              <path ref={waveLineRef} fill="none" stroke="#6ab4ff" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" d="M 0 44 L 336 44" />
+                            </svg>
+                          </div>
+                        )}
 
-                        {compatNodes.length === 0 ? (
+                        <div className="umm-smart-scroll">
+                          {!smartPhase &&
+                            compatNodes.length > 0 &&
+                            smartPool.length > 0 &&
+                            (poolMeta.source === "active-only" ||
+                              (poolMeta.source === "cache" && (poolMeta.stale || poolMeta.networkChanged))) && (
+                              <div className="umm-cache-bar">
+                                <span className="umm-cache-text">
+                                  {poolMeta.source === "active-only"
+                                    ? "Активный сервер · подбор ещё не запускался"
+                                    : poolMeta.networkChanged
+                                      ? `Другая сеть${poolMeta.updatedAtMs > 0 ? ` · проверено ${formatRelativeAge(poolMeta.updatedAtMs)}` : ""}`
+                                      : `Проверено ${formatRelativeAge(poolMeta.updatedAtMs)}`}
+                                </span>
+                                <button
+                                  type="button"
+                                  disabled={connecting || disconnecting || !!smartPhase}
+                                  className="umm-cache-action"
+                                  aria-label={poolMeta.source === "active-only" ? "Подобрать серверы" : "Обновить подбор"}
+                                  onClick={() => void runSmartSelection(connected, "none")}
+                                >
+                                  <RefreshCw size={21} strokeWidth={2.6} aria-hidden="true" />
+                                </button>
+                              </div>
+                            )}
+
+                          {compatNodes.length === 0 ? (
+                            <button
+                              type="button"
+                              className="umm-placeholder"
+                              onClick={() => setSheetAddOpen(true)}
+                            >
+                              <div className="umm-ph-ico">
+                                <Plus size={30} strokeWidth={2} aria-hidden="true" />
+                              </div>
+                              <div className="umm-ph-title">Добавьте подписку или ключ</div>
+                              <div className="umm-ph-sub">
+                                Вставьте ссылку или отсканируйте QR-код
+                              </div>
+                            </button>
+                          ) : smartPool.length === 0 && smartPhase ? (
+                            <div className="umm-empty">Ожидаем первые результаты…</div>
+                          ) : smartPool.length === 0 ? (
+                            <button
+                              type="button"
+                              disabled={connecting || disconnecting || !!smartPhase}
+                              className="umm-placeholder"
+                              onClick={() => void runSmartSelection(true)}
+                            >
+                              <div className="umm-ph-ico is-smart">
+                                <Zap size={27} strokeWidth={2} aria-hidden="true" />
+                              </div>
+                              <div className="umm-ph-title">
+                                {connected
+                                  ? "Туннель активен"
+                                  : summary.checked > 0
+                                    ? "Повторить проверку"
+                                    : "Готов к подбору"}
+                              </div>
+                              <div className="umm-ph-sub">
+                                {connected
+                                  ? `Нажмите, чтобы проверить ${compatNodes.length} серверов и подобрать самый быстрый`
+                                  : "Нажмите, чтобы подключиться и подобрать сервер"}
+                              </div>
+                            </button>
+                          ) : (() => {
+                            let cursorY = 0;
+                            const layouts = smartPool.map((item) => {
+                              const okServices =
+                                showServices && !item.dead && item.stage === "done" && !item.activeFallback
+                                  ? getFreshOkServices(smartSettings, item)
+                                  : [];
+                              const deadText = item.dead
+                                ? item.outcome === "stalled"
+                                  ? "зависание передачи"
+                                  : item.outcome === "incomplete"
+                                    ? "неполная передача"
+                                    : "нет ответа"
+                                : null;
+                              const probingText =
+                                !item.dead && item.stage === "probing"
+                                  ? smartPhase ?? "проверка передачи…"
+                                  : null;
+                              const hasLeftSub = okServices.length > 0 || deadText !== null || probingText !== null;
+                              const hasRightSub =
+                                (!item.dead && item.stage === "probing") ||
+                                (!item.dead && item.stage === "done" && typeof item.kbps === "number");
+                              const hasBottom = hasLeftSub || hasRightSub;
+                              const h = hasBottom ? ROW_H_TWO : ROW_H_ONE;
+                              const y = cursorY;
+                              cursorY += h + ROW_GAP;
+                              return { item, okServices, deadText, probingText, hasLeftSub, hasBottom, y };
+                            });
+                            const totalH = Math.max(0, cursorY - ROW_GAP);
+                            return (
+                              <div
+                                className="umm-anim-list"
+                                style={{ height: `${totalH}em` }}
+                              >
+                                {layouts.map(({ item, okServices, deadText, probingText, hasLeftSub, hasBottom, y }) => {
+                                  const isActive = connected && activeNode?.id === item.id && item.stage === "done";
+                                  return (
+                                    <button
+                                      type="button"
+                                      disabled={!connected || isActive || connecting || disconnecting || !!smartPhase ||
+                                        (smartState?.phase !== "idle" && smartState?.phase !== "measuring_winner") || item.dead ||
+                                        item.stage !== "done" || item.activeFallback || poolMeta.stale || poolMeta.networkChanged}
+                                      aria-pressed={isActive}
+                                      onClick={() => void handleSelectNode(item.id, "smart")}
+                                      key={item.id}
+                                      className={`umm-anim-row ${hasBottom ? "has-bottom" : "is-single-line"} ${isActive ? "is-winner" : ""} ${item.stage === "probing" ? "is-testing" : ""} ${item.dead ? "is-dead" : ""}`}
+                                      style={{ transform: `translate3d(0, ${y}em, 0)` }}
+                                    >
+                                      <div className="umm-sr-left-col">
+                                        <div className="umm-sr-head">
+                                          {item.flag ? (
+                                            <FlagSvg code={item.flag} className="umm-flag" />
+                                          ) : (
+                                            <Globe size={15} className="umm-muted" />
+                                          )}
+                                          <span className="umm-sr-name" title={item.name} aria-label={item.name}>
+                                            {item.name}
+                                          </span>
+                                        </div>
+                                        {hasLeftSub && (
+                                          <div className="umm-sr-sub">
+                                            {deadText ? (
+                                              <span>{deadText}</span>
+                                            ) : probingText ? (
+                                              <span>{probingText}</span>
+                                            ) : (
+                                              <ServiceMiniBadges services={okServices} />
+                                            )}
+                                          </div>
+                                        )}
+                                      </div>
+                                      <div className="umm-sr-right">
+                                        {item.dead ? (
+                                          <span className="umm-ping-bad">
+                                            {item.outcome === "stalled" ? "обрыв" : "сбой"}
+                                          </span>
+                                        ) : item.stage === "probing" ? (
+                                          <>
+                                            {typeof item.ping === "number" && (
+                                              <span className={item.ping < 120 ? "umm-ping-good" : "umm-ping-warn"}>
+                                                HTTPS {item.ping} мс
+                                              </span>
+                                            )}
+                                            <span className="umm-stage">тест…</span>
+                                          </>
+                                        ) : (
+                                          <>
+                                            {typeof item.ping === "number" && (
+                                              <span className={item.ping < 85 ? "umm-ping-good" : "umm-ping-warn"}>
+                                                HTTPS {item.ping} мс
+                                              </span>
+                                            )}
+                                            {typeof item.kbps === "number" && (
+                                              <span className="umm-speed">{formatProbeRate(item.kbps)} · 4 МиБ</span>
+                                            )}
+                                          </>
+                                        )}
+                                      </div>
+                                    </button>
+                                  );
+                                })}
+                              </div>
+                            );
+                          })()}
+                        </div>
+                      </div>
+
+                      {/* Slide 1: Manual Mode (Grouped by Subscriptions) */}
+                      <div className="umm-canvas-page">
+                        {groupedBySource.length === 0 ? (
                           <button
                             type="button"
                             className="umm-placeholder"
@@ -2366,241 +2521,94 @@ export default function MobileAppV2() {
                             <div className="umm-ph-ico">
                               <Plus size={30} strokeWidth={2} aria-hidden="true" />
                             </div>
-                            <div className="umm-ph-title">Добавьте подписку или ключ</div>
+                            <div className="umm-ph-title">Нет серверов</div>
                             <div className="umm-ph-sub">
-                              Вставьте ссылку или отсканируйте QR-код
+                              Нажмите, чтобы добавить подписку или ключ
                             </div>
                           </button>
-                        ) : smartPool.length === 0 && smartPhase ? (
-                          <div className="umm-empty">Ожидаем первые результаты…</div>
-                        ) : smartPool.length === 0 ? (
-                          <button
-                            type="button"
-                            disabled={connecting || disconnecting || !!smartPhase}
-                            className="umm-placeholder"
-                            onClick={() => void runSmartSelection(true)}
-                          >
-                            <div className="umm-ph-ico is-smart">
-                              <Zap size={27} strokeWidth={2} aria-hidden="true" />
-                            </div>
-                            <div className="umm-ph-title">
-                              {connected
-                                ? "Туннель активен"
-                                : summary.checked > 0
-                                  ? "Повторить проверку"
-                                  : "Готов к подбору"}
-                            </div>
-                            <div className="umm-ph-sub">
-                              {connected
-                                ? `Нажмите, чтобы проверить ${compatNodes.length} серверов и подобрать самый быстрый`
-                                : "Нажмите, чтобы подключиться и подобрать сервер"}
-                            </div>
-                          </button>
-                        ) : (() => {
-                          let cursorY = 0;
-                          const layouts = smartPool.map((item) => {
-                            const okServices =
-                              showServices && !item.dead && item.stage === "done" && !item.activeFallback
-                                ? getFreshOkServices(smartSettings, item)
-                                : [];
-                            const deadText = item.dead
-                              ? item.outcome === "stalled"
-                                ? "зависание передачи"
-                                : item.outcome === "incomplete"
-                                  ? "неполная передача"
-                                  : "нет ответа"
-                              : null;
-                            const probingText =
-                              !item.dead && item.stage === "probing"
-                                ? smartPhase ?? "проверка передачи…"
-                                : null;
-                            const hasLeftSub = okServices.length > 0 || deadText !== null || probingText !== null;
-                            const hasRightSub =
-                              (!item.dead && item.stage === "probing") ||
-                              (!item.dead && item.stage === "done" && typeof item.kbps === "number");
-                            const hasBottom = hasLeftSub || hasRightSub;
-                            const h = hasBottom ? ROW_H_TWO : ROW_H_ONE;
-                            const y = cursorY;
-                            cursorY += h + ROW_GAP;
-                            return { item, okServices, deadText, probingText, hasLeftSub, hasBottom, y };
-                          });
-                          const totalH = Math.max(0, cursorY - ROW_GAP);
-                          return (
-                            <div
-                              className="umm-anim-list"
-                              style={{ height: `${totalH}em` }}
-                            >
-                              {layouts.map(({ item, okServices, deadText, probingText, hasLeftSub, hasBottom, y }) => {
-                                const isActive = connected && activeNode?.id === item.id && item.stage === "done";
-                                return (
-                                  <button
-                                    type="button"
-                                    disabled={!connected || isActive || connecting || disconnecting || !!smartPhase ||
-                                      (smartState?.phase !== "idle" && smartState?.phase !== "measuring_winner") || item.dead ||
-                                      item.stage !== "done" || item.activeFallback || poolMeta.stale || poolMeta.networkChanged}
-                                    aria-pressed={isActive}
-                                    onClick={() => void handleSelectNode(item.id, "smart")}
-                                    key={item.id}
-                                    className={`umm-anim-row ${hasBottom ? "has-bottom" : "is-single-line"} ${isActive ? "is-winner" : ""} ${item.stage === "probing" ? "is-testing" : ""} ${item.dead ? "is-dead" : ""}`}
-                                    style={{ transform: `translate3d(0, ${y}em, 0)` }}
-                                  >
-                                    <div className="umm-sr-left-col">
-                                      <div className="umm-sr-head">
-                                        {item.flag ? (
-                                          <FlagSvg code={item.flag} className="umm-flag" />
-                                        ) : (
-                                          <Globe size={15} className="umm-muted" />
-                                        )}
-                                        <span className="umm-sr-name" title={item.name} aria-label={item.name}>
-                                          {item.name}
-                                        </span>
-                                      </div>
-                                      {hasLeftSub && (
-                                        <div className="umm-sr-sub">
-                                          {deadText ? (
-                                            <span>{deadText}</span>
-                                          ) : probingText ? (
-                                            <span>{probingText}</span>
-                                          ) : (
-                                            <ServiceMiniBadges services={okServices} />
-                                          )}
-                                        </div>
-                                      )}
-                                    </div>
-                                    <div className="umm-sr-right">
-                                      {item.dead ? (
-                                        <span className="umm-ping-bad">
-                                          {item.outcome === "stalled" ? "обрыв" : "сбой"}
-                                        </span>
-                                      ) : item.stage === "probing" ? (
-                                        <>
-                                          {typeof item.ping === "number" && (
-                                            <span className={item.ping < 120 ? "umm-ping-good" : "umm-ping-warn"}>
-                                              HTTPS {item.ping} мс
+                        ) : (
+                          groupedBySource.map((grp) => {
+                            const isOpen = !collapsedSubs[grp.id];
+                            return (
+                              <div key={grp.id} className="umm-sub-section">
+                                <button
+                                  type="button"
+                                  className="umm-sub-head"
+                                  onClick={() =>
+                                    setCollapsedSubs((p) => ({ ...p, [grp.id]: !p[grp.id] }))
+                                  }
+                                >
+                                  <span>
+                                    {isOpen ? "▾" : "▸"} {grp.name}
+                                  </span>
+                                  <span className="umm-mono-muted">{grp.nodes.length}</span>
+                                </button>
+                                {isOpen &&
+                                  grp.nodes.map((n) => {
+                                    const bad = unsupportedSingBoxReason(n);
+                                    const isSel = activeNode?.id === n.id;
+                                    const rawName = n.display_name ?? n.name ?? n.id;
+                                    const name = stripLeadingFlag(rawName);
+                                    const flag = extractFlagCode(rawName);
+                                    const lat = latencies[n.id];
+                                    const spd = speeds[n.id];
+                                    const svc = showServices && !bad && smartPool.some((item) => item.id === n.id)
+                                      ? serviceChecks[n.id] : undefined;
+                                    const okServices = svc ? getFreshOkServices(smartSettings, svc) : [];
+                                    const hasLeftSub = Boolean(bad) || okServices.length > 0;
+                                    const hasBottom = hasLeftSub || typeof spd === "number";
+                                    return (
+                                      <button
+                                        key={n.id}
+                                        type="button"
+                                        disabled={Boolean(bad)}
+                                        onClick={() => void handleSelectNode(n.id, "manual")}
+                                        className={`umm-srv-row ${hasBottom ? "has-bottom" : "is-single-line"} ${isSel ? "is-selected" : ""} ${bad ? "is-disabled" : ""}`}
+                                      >
+                                        <div className="umm-sr-left-col">
+                                          <div className="umm-sr-head">
+                                            {flag ? (
+                                              <FlagSvg code={flag} className="umm-flag" />
+                                            ) : (
+                                              <Globe size={15} className="umm-muted" />
+                                            )}
+                                            <span className="umm-sr-name" title={name} aria-label={name}>
+                                              {name}
                                             </span>
-                                          )}
-                                          <span className="umm-stage">тест…</span>
-                                        </>
-                                      ) : (
-                                        <>
-                                          {typeof item.ping === "number" && (
-                                            <span className={item.ping < 85 ? "umm-ping-good" : "umm-ping-warn"}>
-                                              HTTPS {item.ping} мс
-                                            </span>
-                                          )}
-                                          {typeof item.kbps === "number" && (
-                                            <span className="umm-speed">{formatProbeRate(item.kbps)} · 4 МиБ</span>
-                                          )}
-                                        </>
-                                      )}
-                                    </div>
-                                  </button>
-                                );
-                              })}
-                            </div>
-                          );
-                        })()}
-                      </div>
-                    </div>
-
-                    {/* Slide 1: Manual Mode (Grouped by Subscriptions) */}
-                    <div className="umm-canvas-page">
-                      {groupedBySource.length === 0 ? (
-                        <button
-                          type="button"
-                          className="umm-placeholder"
-                          onClick={() => setSheetAddOpen(true)}
-                        >
-                          <div className="umm-ph-ico">
-                            <Plus size={30} strokeWidth={2} aria-hidden="true" />
-                          </div>
-                          <div className="umm-ph-title">Нет серверов</div>
-                          <div className="umm-ph-sub">
-                            Нажмите, чтобы добавить подписку или ключ
-                          </div>
-                        </button>
-                      ) : (
-                        groupedBySource.map((grp) => {
-                          const isOpen = !collapsedSubs[grp.id];
-                          return (
-                            <div key={grp.id} className="umm-sub-section">
-                              <button
-                                type="button"
-                                className="umm-sub-head"
-                                onClick={() =>
-                                  setCollapsedSubs((p) => ({ ...p, [grp.id]: !p[grp.id] }))
-                                }
-                              >
-                                <span>
-                                  {isOpen ? "▾" : "▸"} {grp.name}
-                                </span>
-                                <span className="umm-mono-muted">{grp.nodes.length}</span>
-                              </button>
-                              {isOpen &&
-                                grp.nodes.map((n) => {
-                                  const bad = unsupportedSingBoxReason(n);
-                                  const isSel = activeNode?.id === n.id;
-                                  const rawName = n.display_name ?? n.name ?? n.id;
-                                  const name = stripLeadingFlag(rawName);
-                                  const flag = extractFlagCode(rawName);
-                                  const lat = latencies[n.id];
-                                  const spd = speeds[n.id];
-                                  const svc = showServices && !bad && smartPool.some((item) => item.id === n.id)
-                                    ? serviceChecks[n.id] : undefined;
-                                  const okServices = svc ? getFreshOkServices(smartSettings, svc) : [];
-                                  const hasLeftSub = Boolean(bad) || okServices.length > 0;
-                                  const hasBottom = hasLeftSub || typeof spd === "number";
-                                  return (
-                                    <button
-                                      key={n.id}
-                                      type="button"
-                                      disabled={Boolean(bad)}
-                                      onClick={() => void handleSelectNode(n.id, "manual")}
-                                      className={`umm-srv-row ${hasBottom ? "has-bottom" : "is-single-line"} ${isSel ? "is-selected" : ""} ${bad ? "is-disabled" : ""}`}
-                                    >
-                                      <div className="umm-sr-left-col">
-                                        <div className="umm-sr-head">
-                                          {flag ? (
-                                            <FlagSvg code={flag} className="umm-flag" />
-                                          ) : (
-                                            <Globe size={15} className="umm-muted" />
-                                          )}
-                                          <span className="umm-sr-name" title={name} aria-label={name}>
-                                            {name}
-                                          </span>
-                                        </div>
-                                        {hasLeftSub && (
-                                          <div className="umm-sr-sub">
-                                            {bad ? <span>{bad}</span> : <ServiceMiniBadges services={okServices} />}
                                           </div>
-                                        )}
-                                      </div>
-                                      <div className="umm-sr-right">
-                                        <span className="umm-sr-ping-row">
-                                          {isSel && <Check size={15} className="umm-check" />}
-                                          <span
-                                            className={
-                                              typeof lat !== "number"
-                                                ? "umm-muted"
-                                                : lat < 85
-                                                  ? "umm-ping-good"
-                                                  : "umm-ping-warn"
-                                            }
-                                          >
-                                            {typeof lat === "number" ? `HTTPS ${lat} мс` : "—"}
+                                          {hasLeftSub && (
+                                            <div className="umm-sr-sub">
+                                              {bad ? <span>{bad}</span> : <ServiceMiniBadges services={okServices} />}
+                                            </div>
+                                          )}
+                                        </div>
+                                        <div className="umm-sr-right">
+                                          <span className="umm-sr-ping-row">
+                                            {isSel && <Check size={15} className="umm-check" />}
+                                            <span
+                                              className={
+                                                typeof lat !== "number"
+                                                  ? "umm-muted"
+                                                  : lat < 85
+                                                    ? "umm-ping-good"
+                                                    : "umm-ping-warn"
+                                              }
+                                            >
+                                              {typeof lat === "number" ? `HTTPS ${lat} мс` : "—"}
+                                            </span>
                                           </span>
-                                        </span>
-                                        {typeof spd === "number" && (
-                                          <span className="umm-speed">{formatProbeRate(spd)} · 4 МиБ</span>
-                                        )}
-                                      </div>
-                                    </button>
-                                  );
-                                })}
-                            </div>
-                          );
-                        })
-                      )}
+                                          {typeof spd === "number" && (
+                                            <span className="umm-speed">{formatProbeRate(spd)} · 4 МиБ</span>
+                                          )}
+                                        </div>
+                                      </button>
+                                    );
+                                  })}
+                              </div>
+                            );
+                          })
+                        )}
+                      </div>
                     </div>
                   </div>
                 </div>

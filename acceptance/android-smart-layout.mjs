@@ -133,24 +133,27 @@ try {
             modePinnedBottom: Boolean(modeBar && bar && Math.abs(bar.top - modeBar.bottom) <= 2),
             orbCenteredX: Boolean(orb && Math.abs((orb.left + orb.width / 2) - window.innerWidth / 2) <= 2),
             orbInMiddleZone: Boolean(orb && header && bar && orb.top > header.bottom + 20 && orb.bottom < modeBar.top - 20),
-            trayCollapsed: Boolean(tray && tray.height <= 2),
+            trayOffscreen: Boolean(tray && bar && tray.top >= bar.top - 1),
           };
         });
-        assert.deepEqual(check, { modePinnedBottom: true, orbCenteredX: true, orbInMiddleZone: true, trayCollapsed: true }, `${width}x${height} ${JSON.stringify(check)}`);
+        assert.deepEqual(check, { modePinnedBottom: true, orbCenteredX: true, orbInMiddleZone: true, trayOffscreen: true }, `${width}x${height} ${JSON.stringify(check)}`);
         await checkConnectors(page, false);
         console.log(state, width, height, "OK");
       }
       const orb = page.locator(".umm-power-row");
-      await orb.evaluate((button) => Promise.all(button.getAnimations().map((a) => a.finished)));
+      await page.locator(".umm-hero-stage").evaluate((hero) =>
+        Promise.all(hero.getAnimations({ subtree: true }).filter((a) => a instanceof CSSTransition).map((a) => a.finished)),
+      );
       const before = await orb.boundingBox();
       const layoutWidth = await orb.evaluate((button) => button.offsetWidth);
       await orb.evaluate((button) => {
         const bar = document.querySelector(".umm-mode-bar");
+        const tray = document.querySelector(".umm-tray");
         const samples = [];
         window.powerButtonFrames = samples;
         const start = performance.now();
         function sample(now) {
-          samples.push({ orb: button.getBoundingClientRect().top, bar: bar.getBoundingClientRect().top });
+          samples.push({ orb: button.getBoundingClientRect().top, bar: bar.getBoundingClientRect().top, height: tray.offsetHeight });
           if (now - start < 1100) requestAnimationFrame(sample);
         }
         requestAnimationFrame(sample);
@@ -160,10 +163,11 @@ try {
       await page.locator('.umm-shell[data-state="connected"] .umm-anim-list').waitFor();
       await page.waitForFunction(() =>
         window.powerButtonFrames.at(-1).orb < window.powerButtonFrames[0].orb - 40 &&
-        !document.querySelector(".umm-tray").getAnimations().some((a) => a.transitionProperty === "flex-grow"),
+        !document.querySelector(".umm-lower").getAnimations().some((a) => a.transitionProperty === "transform"),
       );
       const positions = await page.evaluate(() => window.powerButtonFrames);
       assert.equal(await page.locator(".umm-error-line").count(), 0);
+      assert.equal(new Set(positions.map((p) => p.height)).size, 1, "Высота списка меняется во время подъёма");
       for (const key of ["orb", "bar"]) {
         const maxReverse = Math.max(...positions.slice(1).map((p, i) => p[key] - positions[i][key]));
         assert.ok(maxReverse < 1.5, `${key} сместился вниз при подъёме на ${maxReverse.toFixed(2)} px`);
