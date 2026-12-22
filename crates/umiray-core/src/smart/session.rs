@@ -432,6 +432,12 @@ impl SmartEngine {
                 };
                 self.cancel_inflight_if_needed("ручной выбор сервера", now_ms, &mut cmds);
             }
+            SmartEvent::SmartNodeSwitchConfirmed {
+                node_id,
+                profile_revision,
+            } => {
+                self.handle_smart_node_switch_confirmed(node_id, profile_revision, now_ms, &mut cmds);
+            }
             SmartEvent::CancelSelection { reason } => {
                 self.cancel_inflight_if_needed(&reason, now_ms, &mut cmds);
             }
@@ -861,6 +867,9 @@ impl SmartEngine {
             return;
         }
 
+        if trigger == SelectionTrigger::SmartUserSelected {
+            return;
+        }
         let is_bg = Self::is_background_trigger(trigger);
         if is_bg {
             if !matches!(self.phase, Phase::Idle)
@@ -1978,6 +1987,99 @@ impl SmartEngine {
             return;
         };
         // Смена уже сохранена. Длинная проба использует новую ревизию и не вызывает откат.
+        self.run_profile_revision = self.profile_revision;
+        self.phase = Phase::MeasuringWinner { run_id };
+        self.issue_probe(run_id, node, ProbeTarget::WinnerSpeed, now_ms, cmds);
+    }
+
+    fn handle_smart_node_switch_confirmed(
+        &mut self,
+        node_id: String,
+        profile_revision: u64,
+        now_ms: u64,
+        cmds: &mut Vec<SmartCommand>,
+    ) {
+        if !self.connected
+            || self.manual_mode
+            || !self.unmetered_wifi()
+            || self.active_node_id.as_deref() != Some(node_id.as_str())
+            || self.profile_revision != profile_revision
+            || !self.finalists.contains(&node_id)
+            || !matches!(self.phase, Phase::Idle | Phase::MeasuringWinner { .. })
+        {
+            return;
+        }
+        let Some(node) = self
+            .nodes
+            .iter()
+            .find(|n| n.id == node_id && n.compatible)
+            .cloned()
+        else {
+            return;
+        };
+        let Some(t64) = self.history.latest(
+            self.network.generation,
+            &node.id,
+            node.revision,
+            ProbeTarget::Transfer64K,
+            now_ms,
+        ) else {
+            return;
+        };
+        if t64.outcome != ProbeOutcome::Ready {
+            return;
+        }
+        let policy = compute_policy(
+            &self.settings,
+            &self.network,
+            self.connected,
+            self.manual_mode,
+        );
+        let enabled_services = if policy.allow_service_probes {
+            self.settings.services().enabled_services()
+        } else {
+            Vec::new()
+        };
+        let depth = self.effective_depth();
+        if !evaluate_node(
+            &node,
+            &self.history,
+            self.network.generation,
+            now_ms,
+            &enabled_services,
+        )
+        .is_admitted_for_startup(depth)
+        {
+            return;
+        }
+        if self.pending_probes.values().any(|p| {
+            p.target == ProbeTarget::WinnerSpeed
+                && p.node.id == node_id
+                && p.network_gen == self.network.generation
+        }) {
+            return;
+        }
+        if self
+            .history
+            .latest(
+                self.network.generation,
+                &node.id,
+                node.revision,
+                ProbeTarget::WinnerSpeed,
+                now_ms,
+            )
+            .is_some_and(|rate| {
+                rate.obs.attempt > t64.obs.attempt
+                    && crate::smart::selection::body_speed_kbps(rate).is_some()
+            })
+        {
+            return;
+        }
+        if matches!(self.phase, Phase::MeasuringWinner { .. }) {
+            self.cancel_inflight_if_needed("смена выбранного сервера Smart", now_ms, cmds);
+        }
+        let run_id = self.alloc_run_id();
+        self.run_trigger = Some(SelectionTrigger::SmartUserSelected);
         self.run_profile_revision = self.profile_revision;
         self.phase = Phase::MeasuringWinner { run_id };
         self.issue_probe(run_id, node, ProbeTarget::WinnerSpeed, now_ms, cmds);

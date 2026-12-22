@@ -2368,3 +2368,413 @@ fn ambiguous_service_is_neutral_and_cannot_contaminate_another_route() {
         assert_eq!(ranked[0].node_id, if denied { "b" } else { "a" });
     }
 }
+
+fn winner_obs(
+    session_gen: u64,
+    network_gen: u64,
+    run_id: u64,
+    node_id: &str,
+    attempt: u64,
+    verified: bool,
+    bytes: usize,
+) -> ProbeObservation {
+    ProbeObservation {
+        session_gen,
+        network_gen,
+        run_id,
+        node_id: node_id.to_string(),
+        node_revision: 1,
+        attempt,
+        target: ProbeTarget::WinnerSpeed,
+        verified,
+        http_status: if verified { Some(200) } else { None },
+        bytes_read: bytes,
+        target_bytes: 4 * 1024 * 1024,
+        tls_ms: Some(100),
+        first_byte_ms: Some(200),
+        bytes_16k_ms: Some(260),
+        bytes_32k_ms: Some(300),
+        body_window_bytes: Some(bytes.saturating_sub(8_192)),
+        body_window_us: Some(250_000),
+        elapsed_ms: 600,
+        max_idle_ms: 50,
+        failure_reason: if verified { None } else { Some("eof_short".to_string()) },
+    }
+}
+
+fn setup_wifi_three_finalists(now_start: u64) -> (SmartEngine, u64) {
+    let mut engine = SmartEngine::new(SmartSettings::default());
+    let mut now = now_start;
+    engine.handle_event(
+        SmartEvent::SyncNodes {
+            nodes: vec![node("a"), node("b"), node("c"), node("d"), node("e"), node("extra")],
+            active_node_id: Some("a".into()),
+            profile_revision: 1,
+        },
+        now,
+    );
+    engine.handle_event(
+        SmartEvent::NetworkChanged {
+            network: NetworkState {
+                kind: NetworkKind::Wifi,
+                generation: 1,
+                key: "wifi:wlan0:home".into(),
+                validated: true,
+                metered: false,
+            },
+        },
+        now,
+    );
+    engine.handle_event(
+        SmartEvent::VpnConnected {
+            session_gen: 1,
+            active_node_id: Some("a".into()),
+            profile_revision: 1,
+        },
+        now,
+    );
+    let mut queue: VecDeque<SmartCommand> = engine
+        .handle_event(
+            SmartEvent::StartSelection {
+                trigger: SelectionTrigger::Startup,
+            },
+            now,
+        )
+        .into();
+    let mut winner_completed = false;
+    while let Some(cmd) = queue.pop_front() {
+        now += 100;
+        match cmd {
+            SmartCommand::RunProbe {
+                session_gen,
+                network_gen,
+                run_id,
+                node_id,
+                attempt,
+                target,
+                ..
+            } => {
+                let obs = match target {
+                    ProbeTarget::Ping => ProbeObservation {
+                        session_gen,
+                        network_gen,
+                        run_id,
+                        node_id,
+                        node_revision: 1,
+                        attempt,
+                        target,
+                        verified: true,
+                        http_status: Some(204),
+                        bytes_read: 0,
+                        target_bytes: 0,
+                        tls_ms: None,
+                        first_byte_ms: None,
+                        bytes_16k_ms: None,
+                        bytes_32k_ms: None,
+                        body_window_bytes: None,
+                        body_window_us: None,
+                        elapsed_ms: 40,
+                        max_idle_ms: 0,
+                        failure_reason: None,
+                    },
+                    ProbeTarget::Transfer64K => ProbeObservation {
+                        session_gen,
+                        network_gen,
+                        run_id,
+                        node_id: node_id.clone(),
+                        node_revision: 1,
+                        attempt,
+                        target,
+                        verified: true,
+                        http_status: Some(200),
+                        bytes_read: 65_536,
+                        target_bytes: 65_536,
+                        tls_ms: Some(100),
+                        first_byte_ms: Some(200),
+                        bytes_16k_ms: Some(300),
+                        bytes_32k_ms: Some(400),
+                        body_window_bytes: None,
+                        body_window_us: None,
+                        elapsed_ms: match node_id.as_str() {
+                            "a" => 400,
+                            "extra" => 900,
+                            _ => 500,
+                        },
+                        max_idle_ms: 20,
+                        failure_reason: None,
+                    },
+                    ProbeTarget::Transfer256K => ProbeObservation {
+                        session_gen,
+                        network_gen,
+                        run_id,
+                        node_id,
+                        node_revision: 1,
+                        attempt,
+                        target,
+                        verified: true,
+                        http_status: Some(200),
+                        bytes_read: 262_144,
+                        target_bytes: 262_144,
+                        tls_ms: Some(100),
+                        first_byte_ms: Some(200),
+                        bytes_16k_ms: Some(300),
+                        bytes_32k_ms: Some(400),
+                        body_window_bytes: None,
+                        body_window_us: None,
+                        elapsed_ms: 600,
+                        max_idle_ms: 20,
+                        failure_reason: None,
+                    },
+                    ProbeTarget::Service { .. } => ProbeObservation {
+                        session_gen,
+                        network_gen,
+                        run_id,
+                        node_id,
+                        node_revision: 1,
+                        attempt,
+                        target,
+                        verified: true,
+                        http_status: Some(204),
+                        bytes_read: 0,
+                        target_bytes: 0,
+                        tls_ms: Some(80),
+                        first_byte_ms: Some(120),
+                        bytes_16k_ms: None,
+                        bytes_32k_ms: None,
+                        body_window_bytes: None,
+                        body_window_us: None,
+                        elapsed_ms: 150,
+                        max_idle_ms: 0,
+                        failure_reason: None,
+                    },
+                    ProbeTarget::WinnerSpeed => {
+                        winner_completed = true;
+                        winner_obs(
+                            session_gen,
+                            network_gen,
+                            run_id,
+                            &node_id,
+                            attempt,
+                            true,
+                            4 * 1024 * 1024,
+                        )
+                    }
+                    _ => continue,
+                };
+                queue.extend(engine.handle_event(SmartEvent::ProbeResult { observation: obs }, now));
+            }
+            SmartCommand::ApplyOutbound { run_id, node_id, .. } => {
+                queue.extend(engine.handle_event(
+                    SmartEvent::SwitchApplied { run_id, node_id, success: true, error: None },
+                    now,
+                ));
+            }
+            SmartCommand::VerifyActiveRoute { session_gen, network_gen, run_id, node_id, attempt, .. } => {
+                let obs = ProbeObservation {
+                    session_gen,
+                    network_gen,
+                    run_id,
+                    node_id: node_id.clone(),
+                    node_revision: 1,
+                    attempt,
+                    target: ProbeTarget::VerifyActiveRoute,
+                    verified: true,
+                    http_status: Some(200),
+                    bytes_read: 65_536,
+                    target_bytes: 65_536,
+                    tls_ms: Some(80),
+                    first_byte_ms: Some(120),
+                    bytes_16k_ms: Some(160),
+                    bytes_32k_ms: Some(200),
+                    body_window_bytes: None,
+                    body_window_us: None,
+                    elapsed_ms: 300,
+                    max_idle_ms: 20,
+                    failure_reason: None,
+                };
+                queue.extend(engine.handle_event(
+                    SmartEvent::PostSwitchVerifyResult { run_id, node_id, observation: obs },
+                    now,
+                ));
+            }
+            SmartCommand::PersistSelectedNode { run_id, node_id, expected_revision } => {
+                queue.extend(engine.handle_event(
+                    SmartEvent::PersistResult {
+                        run_id,
+                        node_id,
+                        new_revision: Some(expected_revision + 1),
+                        success: true,
+                        revision_conflict: false,
+                        error: None,
+                    },
+                    now,
+                ));
+            }
+            _ => {}
+        }
+    }
+    assert!(winner_completed, "expected initial startup winner speed");
+    assert_eq!(engine.state_view(now).phase, "idle");
+    (engine, now)
+}
+
+#[test]
+fn smart_user_selected_measures_winner_speed_handles_abc_aba_and_exclusions() {
+    // 1) Pick reserve finalist B -> MeasuringWinner -> success populates speed, returns idle.
+    let (mut engine, mut now) = setup_wifi_three_finalists(1_000);
+    now += 100;
+    engine.handle_event(
+        SmartEvent::ManualNodeSelected {
+            node_id: "b".into(),
+            profile_revision: 2,
+        },
+        now,
+    );
+    let cmds_b = engine.handle_event(
+        SmartEvent::SmartNodeSwitchConfirmed {
+            node_id: "b".into(),
+            profile_revision: 2,
+        },
+        now,
+    );
+    assert_eq!(engine.state_view(now).phase, "measuring_winner");
+    let (run_b, att_b) = match cmds_b.as_slice() {
+        [SmartCommand::RunProbe { run_id, node_id, attempt, target: ProbeTarget::WinnerSpeed, .. }] => {
+            assert_eq!(node_id, "b");
+            (*run_id, *attempt)
+        }
+        other => panic!("expected single WinnerSpeed for b, got {other:?}"),
+    };
+    now += 500;
+    engine.handle_event(
+        SmartEvent::ProbeResult {
+            observation: winner_obs(1, 1, run_b, "b", att_b, true, 4 * 1024 * 1024),
+        },
+        now,
+    );
+    let st_b = engine.state_view(now);
+    assert_eq!(st_b.phase, "idle");
+    let row_b = st_b.ranked_nodes.iter().find(|r| r.node_id == "b").unwrap();
+    assert!(row_b.winner_speed_kbps.unwrap_or(0) > 0);
+
+    // 2) A -> B -> A reuse: returning to A skips duplicate 4 MiB download.
+    now += 100;
+    engine.handle_event(
+        SmartEvent::ManualNodeSelected {
+            node_id: "a".into(),
+            profile_revision: 3,
+        },
+        now,
+    );
+    let reuse_cmds = engine.handle_event(
+        SmartEvent::SmartNodeSwitchConfirmed {
+            node_id: "a".into(),
+            profile_revision: 3,
+        },
+        now,
+    );
+    assert!(reuse_cmds.is_empty(), "expected reuse without duplicate 4 MiB probe");
+    let st_a = engine.state_view(now);
+    assert_eq!(st_a.phase, "idle");
+    assert!(
+        st_a.ranked_nodes
+            .iter()
+            .find(|r| r.node_id == "a")
+            .unwrap()
+            .winner_speed_kbps
+            .unwrap_or(0)
+            > 0
+    );
+
+    // 3) Rapid A -> B -> C: late B rejected (bytes accounted), C accepted.
+    let (mut e2, mut t2) = setup_wifi_three_finalists(2_000);
+    t2 += 100;
+    e2.handle_event(SmartEvent::ManualNodeSelected { node_id: "b".into(), profile_revision: 2 }, t2);
+    let cmds_b2 = e2.handle_event(SmartEvent::SmartNodeSwitchConfirmed { node_id: "b".into(), profile_revision: 2 }, t2);
+    let (run_b2, att_b2) = match cmds_b2.as_slice() {
+        [SmartCommand::RunProbe { run_id, attempt, target: ProbeTarget::WinnerSpeed, .. }] => (*run_id, *attempt),
+        other => panic!("expected WinnerSpeed for b, got {other:?}"),
+    };
+    t2 += 50;
+    let cancel_c = e2.handle_event(SmartEvent::ManualNodeSelected { node_id: "c".into(), profile_revision: 3 }, t2);
+    assert!(cancel_c.iter().any(|c| matches!(c, SmartCommand::CancelInflightProbes { run_id, .. } if *run_id == run_b2)));
+    let cmds_c = e2.handle_event(SmartEvent::SmartNodeSwitchConfirmed { node_id: "c".into(), profile_revision: 3 }, t2);
+    let (run_c, att_c) = match cmds_c.as_slice() {
+        [SmartCommand::RunProbe { run_id, node_id, attempt, target: ProbeTarget::WinnerSpeed, .. }] => {
+            assert_eq!(node_id, "c");
+            (*run_id, *attempt)
+        }
+        other => panic!("expected WinnerSpeed for c, got {other:?}"),
+    };
+    let bytes_before_late = e2.state_view(t2).winner_bytes_spent_hour;
+    t2 += 100;
+    e2.handle_event(
+        SmartEvent::ProbeResult {
+            observation: winner_obs(1, 1, run_b2, "b", att_b2, true, 123_456),
+        },
+        t2,
+    );
+    assert_eq!(e2.state_view(t2).phase, "measuring_winner");
+    // Accept C -> idle and C speed populated.
+    t2 += 100;
+    e2.handle_event(
+        SmartEvent::ProbeResult {
+            observation: winner_obs(1, 1, run_c, "c", att_c, true, 4 * 1024 * 1024),
+        },
+        t2,
+    );
+    let st_c = e2.state_view(t2);
+    assert_eq!(st_c.phase, "idle");
+    assert!(st_c.winner_bytes_spent_hour >= bytes_before_late);
+    assert!(st_c.ranked_nodes.iter().find(|r| r.node_id == "c").unwrap().winner_speed_kbps.unwrap_or(0) > 0);
+    assert_eq!(st_c.active_node_id.as_deref(), Some("c"));
+
+    // 4) Failed WinnerSpeed keeps B active, returns idle, leaves speed empty.
+    let (mut e3, mut t3) = setup_wifi_three_finalists(3_000);
+    t3 += 100;
+    e3.handle_event(SmartEvent::ManualNodeSelected { node_id: "b".into(), profile_revision: 2 }, t3);
+    let cmds_fail = e3.handle_event(SmartEvent::SmartNodeSwitchConfirmed { node_id: "b".into(), profile_revision: 2 }, t3);
+    let (run_f, att_f) = match cmds_fail.as_slice() {
+        [SmartCommand::RunProbe { run_id, attempt, target: ProbeTarget::WinnerSpeed, .. }] => (*run_id, *attempt),
+        other => panic!("expected WinnerSpeed for b, got {other:?}"),
+    };
+    e3.handle_event(
+        SmartEvent::ProbeResult {
+            observation: winner_obs(1, 1, run_f, "b", att_f, false, 65_536),
+        },
+        t3 + 100,
+    );
+    let st_f = e3.state_view(t3 + 100);
+    assert_eq!(st_f.phase, "idle");
+    assert_eq!(st_f.active_node_id.as_deref(), Some("b"));
+    assert_eq!(st_f.ranked_nodes.iter().find(|r| r.node_id == "b").unwrap().winner_speed_kbps, None);
+
+    // 5) Exclusions: manual, cellular, metered wifi, ethernet, disconnected, non-finalist, mismatch.
+    let (mut e4, mut t4) = setup_wifi_three_finalists(4_000);
+    t4 += 100;
+    e4.handle_event(SmartEvent::ManualNodeSelected { node_id: "b".into(), profile_revision: 2 }, t4);
+    assert!(e4.handle_event(SmartEvent::SmartNodeSwitchConfirmed { node_id: "b".into(), profile_revision: 99 }, t4).is_empty());
+    assert!(e4.handle_event(SmartEvent::SmartNodeSwitchConfirmed { node_id: "a".into(), profile_revision: 2 }, t4).is_empty());
+    e4.handle_event(SmartEvent::ManualModeChanged { manual_mode: true }, t4);
+    assert!(e4.handle_event(SmartEvent::SmartNodeSwitchConfirmed { node_id: "b".into(), profile_revision: 2 }, t4).is_empty());
+    e4.handle_event(SmartEvent::ManualModeChanged { manual_mode: false }, t4);
+    e4.handle_event(SmartEvent::NetworkChanged { network: NetworkState { kind: NetworkKind::Wifi, generation: 1, key: "wifi:wlan0:home".into(), validated: true, metered: true } }, t4);
+    assert!(e4.handle_event(SmartEvent::SmartNodeSwitchConfirmed { node_id: "b".into(), profile_revision: 2 }, t4).is_empty());
+    e4.handle_event(SmartEvent::NetworkChanged { network: NetworkState { kind: NetworkKind::Cellular, generation: 2, key: "cell:rmnet0:1".into(), validated: true, metered: true } }, t4);
+    assert!(e4.handle_event(SmartEvent::SmartNodeSwitchConfirmed { node_id: "b".into(), profile_revision: 2 }, t4).is_empty());
+    e4.handle_event(SmartEvent::NetworkChanged { network: NetworkState { kind: NetworkKind::Ethernet, generation: 3, key: "eth:eth0:1".into(), validated: true, metered: false } }, t4);
+    assert!(e4.handle_event(SmartEvent::SmartNodeSwitchConfirmed { node_id: "b".into(), profile_revision: 2 }, t4).is_empty());
+    // Non-finalist
+    let (mut e5, mut t5) = setup_wifi_three_finalists(5_000);
+    t5 += 100;
+    assert!(!e5.state_view(t5).ranked_nodes.iter().find(|r| r.node_id == "extra").unwrap().finalist);
+    e5.handle_event(SmartEvent::ManualNodeSelected { node_id: "extra".into(), profile_revision: 2 }, t5);
+    assert!(e5.handle_event(SmartEvent::SmartNodeSwitchConfirmed { node_id: "extra".into(), profile_revision: 2 }, t5).is_empty());
+    // Network change / disconnect cancel active MeasuringWinner
+    t5 += 100;
+    e5.handle_event(SmartEvent::ManualNodeSelected { node_id: "b".into(), profile_revision: 3 }, t5);
+    let _ = e5.handle_event(SmartEvent::SmartNodeSwitchConfirmed { node_id: "b".into(), profile_revision: 3 }, t5);
+    assert_eq!(e5.state_view(t5).phase, "measuring_winner");
+    e5.handle_event(SmartEvent::VpnDisconnected, t5 + 50);
+    assert_eq!(e5.state_view(t5 + 50).phase, "idle");
+}

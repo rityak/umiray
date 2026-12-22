@@ -913,6 +913,35 @@ export default function MobileAppV2() {
     };
   }, [connected, smartPhase, activeNode?.id]);
 
+  // Неблокирующий опрос 4 МиБ замера скорости выбранного финалиста Smart (только на экране сети).
+  useEffect(() => {
+    if (!connected || tab !== "network" || smartPhase || smartState?.phase !== "measuring_winner") return;
+    let active = true;
+    let inFlight = false;
+    const poll = () => {
+      if (!active || inFlight || document.visibilityState !== "visible") return;
+      inFlight = true;
+      const request = smartRequest.current;
+      void getSmartState()
+        .then((st) => {
+          if (!active || !st || request !== smartRequest.current || modePending.current) return;
+          setSmartState(st);
+          if (st.phase !== "measuring_winner") {
+            getSmartPoolCache().then((c) => {
+              if (active && c) setPoolCache(c);
+            }).catch(() => {});
+          }
+        })
+        .catch(() => {})
+        .finally(() => { inFlight = false; });
+    };
+    const timer = window.setInterval(poll, 500);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+    };
+  }, [connected, tab, smartPhase, smartState?.phase]);
+
   const groupedBySource = useMemo(() => {
     const byId = new Map<string, { id: string; name: string; nodes: RedactedNodeView[] }>();
     for (const s of sources) {
@@ -1246,9 +1275,12 @@ export default function MobileAppV2() {
     }
   };
 
+  const inlineSmartPhase = smartPhase || (smartState?.phase === "measuring_winner" ? smartState.phase_label : null);
+
   const handleSelectNode = async (nodeId: string, from: ConnectMode) => {
     if (modePending.current || mode !== from || connecting || disconnecting || smartPhase) return;
-    if (from === "smart" && (!connected || smartState?.phase !== "idle" || nodeId === activeNode?.id || poolMeta.stale ||
+    const smartSelectable = smartState?.phase === "idle" || smartState?.phase === "measuring_winner";
+    if (from === "smart" && (!connected || !smartSelectable || nodeId === activeNode?.id || poolMeta.stale ||
         poolMeta.networkChanged || !smartPool.some((n) => n.id === nodeId && !n.dead && !n.activeFallback))) return;
     // Выбор в списке Smart меняет выход без перехода в ручной режим.
     ++smartRequest.current;
@@ -2066,9 +2098,9 @@ export default function MobileAppV2() {
                           <div className="umm-speeds">
                             <span className="umm-spd-main" ref={spdDownRef}>↓ 0 Б/с</span>
                             <span className="umm-spd-sub" ref={spdUpRef}>↑ 0 Б/с</span>
-                            {smartPhase ? (
-                              <span className="umm-phase-inline" title={smartPhase} aria-label={smartPhase}>
-                                {smartPhase}
+                            {inlineSmartPhase ? (
+                              <span className="umm-phase-inline" title={inlineSmartPhase} aria-label={inlineSmartPhase}>
+                                {inlineSmartPhase}
                               </span>
                             ) : (
                               <span className="umm-session-bytes" ref={sessionBytesRef} />
@@ -2191,7 +2223,8 @@ export default function MobileAppV2() {
                                 return (
                                   <button
                                     type="button"
-                                    disabled={!connected || isActive || connecting || disconnecting || !!smartPhase || smartState?.phase !== "idle" || item.dead ||
+                                    disabled={!connected || isActive || connecting || disconnecting || !!smartPhase ||
+                                      (smartState?.phase !== "idle" && smartState?.phase !== "measuring_winner") || item.dead ||
                                       item.stage !== "done" || item.activeFallback || poolMeta.stale || poolMeta.networkChanged}
                                     aria-pressed={isActive}
                                     onClick={() => void handleSelectNode(item.id, "smart")}

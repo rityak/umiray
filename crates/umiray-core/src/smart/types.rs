@@ -363,6 +363,8 @@ pub enum SelectionTrigger {
     StallSuspected,
     /// Отказ первичной проверки маршрута при старте туннеля.
     InitialVerifyFailed,
+    /// Пользователь выбрал финалиста внутри режима Smart (неблокирующий замер 4 МиБ на Wi-Fi).
+    SmartUserSelected,
 }
 
 /// Входные события для конечного автомата `SmartEngine`.
@@ -394,6 +396,11 @@ pub enum SmartEvent {
         manual_mode: bool,
     },
     ManualNodeSelected {
+        node_id: String,
+        profile_revision: u64,
+    },
+    /// Подтверждён выбор финалиста внутри Smart; при подходящем Wi-Fi запускает замер 4 МиБ.
+    SmartNodeSwitchConfirmed {
         node_id: String,
         profile_revision: u64,
     },

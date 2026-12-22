@@ -155,6 +155,9 @@ object UmiraySmartEngine {
     private val recoveryExecutor = Executors.newSingleThreadExecutor { r ->
         Thread(r, "umiray-smart-recovery").apply { isDaemon = true }
     }
+    private val winnerSpeedExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "umiray-smart-winner").apply { isDaemon = true }
+    }
 
     /** Общая граница с ручным выбором и инвалидацией поколения в службе. */
     fun <T> withSwitchLock(block: () -> T): T = synchronized(switchLock) { block() }
@@ -400,6 +403,79 @@ object UmiraySmartEngine {
             .put("node_id", nodeId)
             .put("profile_revision", profileRevision)
         return dispatchEventSync(context, ev)
+    }
+
+    /**
+     * Неблокирующий запуск замера скорости (4 МиБ) для финалиста, выбранного пользователем внутри Smart.
+     * Синхронно переводит автомат в `measuring_winner` (без I/O), а скачивание запускает на отдельном
+     * daemon-потоке; ошибка или отмена никогда не отключают VPN и не мешают повторному выбору.
+     */
+    fun measureSmartSelectedNodeAsync(
+        context: Context,
+        nodeId: String,
+        profileRevision: Long,
+        sessionGen: Long,
+    ) {
+        val appCtx = context.applicationContext
+        val ev = JSONObject()
+            .put("type", "smart_node_switch_confirmed")
+            .put("node_id", nodeId)
+            .put("profile_revision", profileRevision)
+        val data = dispatchEventRaw(appCtx, ev) ?: return
+        val cmds = data.optJSONArray("commands") ?: return
+        if (cmds.length() == 0) return
+
+        var runId = 0L
+        var hasRunProbe = false
+        for (i in 0 until cmds.length()) {
+            val cmd = cmds.optJSONObject(i) ?: continue
+            when (cmd.optString("type")) {
+                "cancel_inflight_probes" -> {
+                    val rid = cmd.optLong("run_id", 0L)
+                    if (rid > 0L) cancelledRunId.updateAndGet { maxOf(it, rid) }
+                }
+                "run_probe" -> {
+                    hasRunProbe = true
+                    runId = maxOf(runId, cmd.optLong("run_id", 0L))
+                }
+            }
+        }
+        if (!hasRunProbe) return
+        if (runId > 1L) {
+            cancelledRunId.updateAndGet { maxOf(it, runId - 1L) }
+        }
+        val st = data.optJSONObject("state") ?: JSONObject()
+        val settings = loadSettings(appCtx)
+        SmartDevDiagnostics.recordSmartStart(
+            appCtx,
+            sessionGen = st.optLong("session_generation", sessionGen),
+            netGen = st.optLong("network_generation", networkGenCounter.get()),
+            runId = runId,
+            trigger = "smart-user-selected",
+            checkDepth = st.optString("check_depth_setting", settings.checkDepth),
+            effectiveDepth = st.optString("effective_depth", "basic"),
+            manualMode = st.optBoolean("manual_mode", false),
+            autoSwitch = settings.autoSwitchEnabled,
+            autoCheck = settings.autoCheckEnabled,
+            activeNodeId = nodeId,
+        )
+        val capturedRunId = runId
+        winnerSpeedExecutor.execute {
+            if (cancelledRunId.get() >= capturedRunId || !UmirayVpnService.isSmartSessionAlive(sessionGen)) {
+                return@execute
+            }
+            runCatching {
+                executeCommandLoop(
+                    context = appCtx,
+                    initialCommands = cmds,
+                    isSessionAlive = { UmirayVpnService.isSmartSessionAlive(sessionGen) },
+                    credsOverride = null,
+                    onSwitched = { id, lbl -> onActiveNodeSwitched?.invoke(id, lbl) },
+                )
+            }.onFailure { e ->
+                Log.w(TAG, "winner-speed probe skipped/failed: ${e.javaClass.simpleName}")
+            }
+        }
     }
 
     /**

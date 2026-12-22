@@ -691,14 +691,22 @@ class UmirayAndroidPlugin(private val activity: Activity) : Plugin(activity) {
             try {
                 val ok = UmiraySmartEngine.withSwitchLock {
                     val gen = UmiraySessionAuth.current()?.generation ?: return@withSwitchLock false
-                    val target = JSONObject(UmirayNative.invoke("initial_snapshot", "{}"))
-                        .getJSONObject("data").optJSONObject("active_target")
+                    val snapData = JSONObject(UmirayNative.invoke("initial_snapshot", "{}"))
+                        .getJSONObject("data")
+                    val target = snapData.optJSONObject("active_target")
+                    val revision = snapData.getLong("revision")
                     check(target?.optString("node_id") == args.node_id) { "Выбран другой сервер" }
                     if (!UmirayVpnService.isPublishedSession(gen) ||
                         !UmiraySmartEngine.switchActiveProxy(activity.applicationContext, args.node_id)
                     ) return@withSwitchLock false
                     if (!UmirayVpnService.isSmartSessionAlive(gen)) return@withSwitchLock false
                     UmirayVpnService.onManualNodeSwitched(args.node_id, args.label)
+                    UmiraySmartEngine.measureSmartSelectedNodeAsync(
+                        activity.applicationContext,
+                        args.node_id,
+                        revision,
+                        gen,
+                    )
                     true
                 }
                 val raw = JSONObject().put("ok", true).put("data", ok).toString()

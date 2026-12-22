@@ -2008,6 +2008,12 @@ impl MobileRuntime {
                         return Err("ручной выбор уже изменён".into());
                     }
                 }
+                if let SmartEvent::SmartNodeSwitchConfirmed { node_id, profile_revision } = &a.event {
+                    self.check_revision(*profile_revision)?;
+                    if self.active_node_id().as_ref() != Some(node_id) {
+                        return Err("выбранный сервер уже изменён".into());
+                    }
+                }
                 // Выдаём отмену и откат исполнителю только на командном пути.
                 // Опрос smart_get_state не изменяет ревизию незавершённой операции.
                 let mut commands = self.sync_smart_nodes(now_ms);

@@ -101,7 +101,7 @@ function setupConnectedMocks() {
         ping_ms: 42,
         speed_kbps: 21_000,
         transfer_64k_ms: 420,
-        last_outcome: "ready",
+        last_outcome: "ready" as const,
         tg_ok: true,
         yt_ok: true,
         ig_ok: null,
@@ -115,7 +115,7 @@ function setupConnectedMocks() {
         ping_ms: 58,
         speed_kbps: 17_500,
         transfer_64k_ms: 520,
-        last_outcome: "ready",
+        last_outcome: "ready" as const,
         tg_ok: true,
         yt_ok: false,
         ig_ok: null,
@@ -543,5 +543,102 @@ describe("MobileAppV2 cache restore & inline stats", () => {
       }
     }
     vi.unstubAllGlobals();
+  });
+
+  it("позволяет быстро переключать финалистов Smart (A -> B -> C) во время measuring_winner и останавливает опрос на idle", async () => {
+    vi.useFakeTimers();
+    vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+    const { connectedSnap, smartState } = setupConnectedMocks();
+    const nodes: api.RedactedNodeView[] = [
+      { id: "n-a", source_id: "s1", name: "Node A", display_name: "Node A", protocol: "vless" },
+      { id: "n-b", source_id: "s1", name: "Node B", display_name: "Node B", protocol: "vless" },
+      { id: "n-c", source_id: "s1", name: "Node C", display_name: "Node C", protocol: "vless" },
+    ];
+    vi.mocked(api.listNodes).mockResolvedValue(nodes);
+    const ranked = (id: string, winnerKbps: number | null) =>
+      nodes.map((n) => ({
+        node_id: n.id,
+        ping_ms: 40,
+        speed_kbps: 4500,
+        winner_speed_kbps: n.id === id ? winnerKbps : null,
+        transfer_64k_ms: 420,
+        transfer_256k_ms: null,
+        ready_count: 2,
+        sample_count: 2,
+        services_passed: 2,
+        services_total: 2,
+        last_outcome: "ready" as const,
+        tg_ok: true,
+        yt_ok: true,
+        ig_ok: null,
+        openai_ok: null,
+        cf_ok: null,
+        admitted: true,
+        finalist: true,
+      }));
+    let currentSnap: api.ServiceSnapshot = { ...connectedSnap, active_target: { kind: "node", node_id: "n-a" }, revision: 5 };
+    let currentState: api.SmartStateView = {
+      ...smartState,
+      active_node_id: "n-a",
+      phase: "idle",
+      phase_label: "",
+      ranked_nodes: ranked("n-a", 40_000),
+    };
+    vi.mocked(api.initialSnapshot).mockImplementation(async () => currentSnap);
+    vi.mocked(api.getSmartState).mockImplementation(async () => currentState);
+    vi.mocked(api.selectTarget).mockImplementation(async (_rev, target) => {
+      const nid = target && target.kind === "node" ? target.node_id : "n-a";
+      currentSnap = { ...currentSnap, active_target: { kind: "node", node_id: nid }, revision: Number(currentSnap.revision) + 1 };
+      return currentSnap;
+    });
+    vi.mocked(api.switchActiveProxy).mockImplementation(async (nodeId) => {
+      currentState = {
+        ...currentState,
+        active_node_id: nodeId,
+        phase: "measuring_winner",
+        phase_label: "скорость выбранного сервера · 4 МиБ…",
+        ranked_nodes: ranked(nodeId, null),
+      };
+      return true;
+    });
+
+    const el = document.createElement("div");
+    const root = createRoot(el);
+    try {
+      await act(async () => { root.render(<ToastProvider><MobileAppV2 /></ToastProvider>); });
+      await act(async () => { await Promise.resolve(); });
+
+      const rows = () => Array.from(el.querySelectorAll<HTMLButtonElement>(".umm-anim-row"));
+      expect(rows().length).toBe(3);
+
+      // Выбираем B -> сразу measuring_winner, но C НЕ заблокирован!
+      await act(async () => { rows().find((r) => r.textContent?.includes("Node B"))!.click(); });
+      expect(el.querySelector(".umm-phase-inline")?.textContent).toContain("4 МиБ");
+      const btnC = rows().find((r) => r.textContent?.includes("Node C"))!;
+      expect(btnC.disabled).toBe(false);
+
+      // Быстро переключаем на C во время замера B
+      await act(async () => { btnC.click(); });
+      expect(api.switchActiveProxy).toHaveBeenLastCalledWith("n-c", "Node C");
+
+      // Завершаем замер C: опрос 500мс обновляет скорость и останавливается на idle
+      currentState = {
+        ...currentState,
+        active_node_id: "n-c",
+        phase: "idle",
+        phase_label: "",
+        ranked_nodes: ranked("n-c", 52_000),
+      };
+      await act(async () => { vi.advanceTimersByTime(550); });
+      await act(async () => { await Promise.resolve(); });
+      expect(el.querySelector(".umm-phase-inline")).toBeNull();
+      const callsAtIdle = vi.mocked(api.getSmartState).mock.calls.length;
+      await act(async () => { vi.advanceTimersByTime(1500); });
+      expect(vi.mocked(api.getSmartState).mock.calls.length).toBe(callsAtIdle);
+    } finally {
+      await act(async () => root.unmount());
+      vi.useRealTimers();
+      vi.unstubAllGlobals();
+    }
   });
 });
