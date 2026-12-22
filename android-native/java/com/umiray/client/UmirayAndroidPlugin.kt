@@ -763,19 +763,21 @@ class UmirayAndroidPlugin(private val activity: Activity) : Plugin(activity) {
                 val phys = UmirayNetworkHelper.findValidatedPhysicalNetwork(activity.applicationContext)
                 val net = phys?.network
                 val key = phys?.networkKey ?: ""
+                val kind = phys?.networkKind ?: ""
                 fun sameNetwork() = key.isNotBlank() &&
                     UmirayNetworkHelper.findValidatedPhysicalNetwork(activity.applicationContext)?.networkKey == key
                 val before = UmirayDnsEngine.loadState(activity.applicationContext)
                 var state = before
                 val wantDirect = args.scope == "all" || args.scope == "direct"
                 val wantProxy = args.scope == "proxy" || (args.scope == "all" && args.include_proxy)
-                if (wantDirect && (args.force || !UmirayDnsEngine.isDirectFresh(state, key))) {
+                if (wantDirect && (args.force || !UmirayDnsEngine.isDirectFresh(state, key, kind))) {
                     state = UmirayDnsEngine.probeDirectDns(
                         activity.applicationContext,
                         net,
                         key,
                         if (args.force) "manual" else "auto",
                         isStillCurrentNetwork = ::sameNetwork,
+                        networkKind = kind,
                     )
                 }
                 if (wantProxy) {
@@ -806,7 +808,8 @@ class UmirayAndroidPlugin(private val activity: Activity) : Plugin(activity) {
                 // Если победитель DNS изменился при работающем VPN:
                 // - изменение Proxy DNS применяем мгновенно к релею без reload tun0;
                 // - изменение Direct DNS применяем через ACTION_APPLY_DNS.
-                val directChanged = state.directRanked.firstOrNull()?.candidate?.id != before.directRanked.firstOrNull()?.candidate?.id
+                val directChanged = UmirayDnsEngine.validDirectWinner(state, key, kind)?.id !=
+                    UmirayDnsEngine.validDirectWinner(before, key, kind)?.id
                 val proxyChanged = state.proxyBest?.candidate?.id != before.proxyBest?.candidate?.id ||
                     state.proxyAdblockBest?.candidate?.id != before.proxyAdblockBest?.candidate?.id ||
                     state.proxyFallback?.candidate?.id != before.proxyFallback?.candidate?.id ||

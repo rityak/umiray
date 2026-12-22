@@ -84,10 +84,59 @@ data class DnsProbeResult(
     }
 }
 
+data class DirectDnsProfile(
+    val ranked: List<DnsProbeResult> = emptyList(),
+    val testedAtMs: Long = 0L,
+    val networkKey: String = "",
+    val lastAttemptAtMs: Long = 0L,
+    val lastAttemptNetworkKey: String = "",
+    val consecutiveFailures: Int = 0,
+) {
+    fun toJson(): JSONObject {
+        val arr = JSONArray()
+        for (d in ranked) arr.put(d.toJson())
+        return JSONObject()
+            .put("ranked", arr)
+            .put("tested_at_ms", testedAtMs)
+            .put("network_key", networkKey)
+            .put("last_attempt_at_ms", lastAttemptAtMs)
+            .put("last_attempt_network_key", lastAttemptNetworkKey)
+            .put("consecutive_failures", consecutiveFailures)
+    }
+
+    companion object {
+        fun fromJson(obj: JSONObject?): DirectDnsProfile {
+            if (obj == null) return DirectDnsProfile()
+            val list = mutableListOf<DnsProbeResult>()
+            val arr = obj.optJSONArray("ranked")
+            if (arr != null) {
+                for (i in 0 until arr.length()) {
+                    arr.optJSONObject(i)?.let {
+                        val r = DnsProbeResult.fromJson(it)
+                        if (!r.candidate.isAdblock) list.add(r)
+                    }
+                }
+            }
+            return DirectDnsProfile(
+                ranked = list,
+                testedAtMs = obj.optLong("tested_at_ms", 0L),
+                networkKey = obj.optString("network_key", ""),
+                lastAttemptAtMs = obj.optLong("last_attempt_at_ms", 0L),
+                lastAttemptNetworkKey = obj.optString("last_attempt_network_key", ""),
+                consecutiveFailures = obj.optInt("consecutive_failures", 0).coerceAtLeast(0),
+            )
+        }
+    }
+}
+
 data class DnsState(
     val directRanked: List<DnsProbeResult> = emptyList(),
     val directTestedAtMs: Long = 0L,
     val directNetworkKey: String = "",
+    val directProfiles: Map<String, DirectDnsProfile> = mapOf(
+        "wifi" to DirectDnsProfile(),
+        "cellular" to DirectDnsProfile(),
+    ),
     val proxyRanked: List<DnsProbeResult> = emptyList(),
     val proxyBest: DnsProbeResult? = null,
     val proxyFallback: DnsProbeResult? = null,
@@ -96,16 +145,32 @@ data class DnsState(
     val proxyTestedAtMs: Long = 0L,
     val proxyNetworkKey: String = "",
     val proxyNodeId: String = "",
+    val proxyLastAttemptAtMs: Long = 0L,
+    val proxyConsecutiveFailures: Int = 0,
+    val proxyLastAttemptKey: String = "",
 ) {
+    fun normalizedProfiles(): Map<String, DirectDnsProfile> {
+        val out = LinkedHashMap<String, DirectDnsProfile>()
+        out["wifi"] = directProfiles["wifi"] ?: DirectDnsProfile()
+        out["cellular"] = directProfiles["cellular"] ?: DirectDnsProfile()
+        for ((k, v) in directProfiles) {
+            if (k != "wifi" && k != "cellular") out[k] = v
+        }
+        return out
+    }
+
     fun toJson(): JSONObject {
         val dirArr = JSONArray()
         for (d in directRanked) dirArr.put(d.toJson())
         val proxyArr = JSONArray()
         for (p in proxyRanked) proxyArr.put(p.toJson())
+        val profObj = JSONObject()
+        for ((k, v) in normalizedProfiles()) profObj.put(k, v.toJson())
         return JSONObject()
             .put("direct_ranked", dirArr)
             .put("direct_tested_at_ms", directTestedAtMs)
             .put("direct_network_key", directNetworkKey)
+            .put("direct_profiles", profObj)
             .put("proxy_ranked", proxyArr)
             .put("proxy_best", proxyBest?.toJson() ?: JSONObject.NULL)
             .put("proxy_fallback", proxyFallback?.toJson() ?: JSONObject.NULL)
@@ -114,10 +179,13 @@ data class DnsState(
             .put("proxy_tested_at_ms", proxyTestedAtMs)
             .put("proxy_network_key", proxyNetworkKey)
             .put("proxy_node_id", proxyNodeId)
+            .put("proxy_last_attempt_at_ms", proxyLastAttemptAtMs)
+            .put("proxy_consecutive_failures", proxyConsecutiveFailures)
+            .put("proxy_last_attempt_key", proxyLastAttemptKey)
     }
 
     companion object {
-        fun fromJson(obj: JSONObject?): DnsState {
+        fun fromJson(obj: JSONObject?, nowMs: Long = UmirayDnsEngine.clockMs()): DnsState {
             if (obj == null) return DnsState()
             val dirList = mutableListOf<DnsProbeResult>()
             val arr = obj.optJSONArray("direct_ranked")
@@ -130,6 +198,32 @@ data class DnsState(
                     }
                 }
             }
+            val legacyTestedAt = obj.optLong("direct_tested_at_ms", 0L)
+            val legacyNetKey = obj.optString("direct_network_key", "")
+
+            val profiles = LinkedHashMap<String, DirectDnsProfile>()
+            profiles["wifi"] = DirectDnsProfile()
+            profiles["cellular"] = DirectDnsProfile()
+            val profObj = obj.optJSONObject("direct_profiles")
+            if (profObj != null) {
+                val keys = profObj.keys()
+                while (keys.hasNext()) {
+                    val k = keys.next()
+                    profiles[k] = DirectDnsProfile.fromJson(profObj.optJSONObject(k))
+                }
+            } else if (dirList.isNotEmpty()) {
+                // Строгая миграция legacy-кэша: только по распознанному префиксу и только если свежий (<24ч).
+                val kind = UmirayDnsEngine.inferNetworkKind(legacyNetKey)
+                val freshLegacy = (nowMs - legacyTestedAt) in 0 until UmirayDnsEngine.DIRECT_MAX_AGE_MS
+                if (kind.isNotEmpty() && freshLegacy) {
+                    profiles[kind] = DirectDnsProfile(
+                        ranked = dirList,
+                        testedAtMs = legacyTestedAt,
+                        networkKey = legacyNetKey,
+                    )
+                }
+            }
+
             val proxyList = mutableListOf<DnsProbeResult>()
             val pArr = obj.optJSONArray("proxy_ranked")
             if (pArr != null) {
@@ -151,8 +245,9 @@ data class DnsState(
                 ?.takeIf { it.candidate.isAdblock }
             return DnsState(
                 directRanked = dirList,
-                directTestedAtMs = obj.optLong("direct_tested_at_ms", 0L),
-                directNetworkKey = obj.optString("direct_network_key", ""),
+                directTestedAtMs = legacyTestedAt,
+                directNetworkKey = legacyNetKey,
+                directProfiles = profiles,
                 proxyRanked = proxyList,
                 proxyBest = pBest,
                 proxyFallback = pFallback,
@@ -161,6 +256,9 @@ data class DnsState(
                 proxyTestedAtMs = obj.optLong("proxy_tested_at_ms", 0L),
                 proxyNetworkKey = obj.optString("proxy_network_key", ""),
                 proxyNodeId = obj.optString("proxy_node_id", ""),
+                proxyLastAttemptAtMs = obj.optLong("proxy_last_attempt_at_ms", 0L),
+                proxyConsecutiveFailures = obj.optInt("proxy_consecutive_failures", 0).coerceAtLeast(0),
+                proxyLastAttemptKey = obj.optString("proxy_last_attempt_key", ""),
             )
         }
     }
@@ -182,9 +280,18 @@ data class DnsState(
 object UmirayDnsEngine {
     private const val TAG = "UmirayDns"
     private const val STATE_FILE = "dns_state.json"
-    private const val SEVEN_DAYS_MS = 7L * 24L * 3600L * 1000L
-    private const val ONE_DAY_MS = 24L * 3600L * 1000L
+    const val DIRECT_REFRESH_INTERVAL_MS = 12L * 3600L * 1000L
+    const val DIRECT_MAX_AGE_MS = 24L * 3600L * 1000L
+    const val PROXY_REFRESH_INTERVAL_MS = 24L * 3600L * 1000L
+    const val PROXY_MAX_AGE_MS = 7L * 24L * 3600L * 1000L
+    private const val BASE_RETRY_BACKOFF_MS = 5L * 60L * 1000L
+    private const val MAX_RETRY_BACKOFF_MS = 60L * 60L * 1000L
     private const val LIVE_TOTAL_BUDGET_MS = 4500L
+
+    internal var clockMs: () -> Long = { System.currentTimeMillis() }
+
+    @Volatile
+    var onDirectFallbackOccurred: ((networkKey: String, networkKind: String) -> Unit)? = null
 
     private fun daemonFactory(prefix: String): ThreadFactory {
         var n = 0
@@ -201,6 +308,7 @@ object UmirayDnsEngine {
     private val secureRng = SecureRandom()
     private val stateLock = Any()
     private val inflightDirectProbes = ConcurrentHashMap<String, CompletableFuture<DnsState>>()
+    private val inflightProxyProbes = ConcurrentHashMap<String, CompletableFuture<DnsState>>()
 
     @Volatile
     private var cachedState: DnsState? = null
@@ -264,23 +372,209 @@ object UmirayDnsEngine {
         }
     }
 
-    fun isDirectFresh(state: DnsState, networkKey: String): Boolean {
-        if (state.directRanked.isEmpty()) return false
-        if (networkKey.isBlank() || state.directNetworkKey != networkKey) return false
-        return (System.currentTimeMillis() - state.directTestedAtMs) in 0 until ONE_DAY_MS
+    fun inferNetworkKind(networkKey: String): String = when {
+        networkKey.startsWith("wifi:") -> "wifi"
+        networkKey.startsWith("cell:") -> "cellular"
+        networkKey.startsWith("eth:") -> "ethernet"
+        else -> ""
     }
 
-    fun isProxyFresh(state: DnsState, networkKey: String = "", activeNodeId: String = ""): Boolean {
+    internal fun profileKeyFor(networkKey: String, networkKind: String = ""): String {
+        val explicit = when (networkKind.trim().lowercase()) {
+            "wifi", "cellular", "ethernet" -> networkKind.trim().lowercase()
+            else -> ""
+        }
+        return explicit.ifEmpty { inferNetworkKind(networkKey) }
+    }
+
+    internal fun failureBackoffMs(consecutiveFailures: Int): Long {
+        if (consecutiveFailures <= 0) return 0L
+        val shift = (consecutiveFailures - 1).coerceIn(0, 4)
+        return (BASE_RETRY_BACKOFF_MS shl shift).coerceAtMost(MAX_RETRY_BACKOFF_MS)
+    }
+
+    fun directProfileFor(state: DnsState, networkKey: String, networkKind: String = ""): DirectDnsProfile {
+        val key = profileKeyFor(networkKey, networkKind)
+        if (key.isEmpty()) return DirectDnsProfile()
+        return state.directProfiles[key] ?: DirectDnsProfile()
+    }
+
+    fun isDirectFresh(
+        state: DnsState,
+        networkKey: String,
+        networkKind: String = "",
+        nowMs: Long = clockMs(),
+    ): Boolean {
+        if (networkKey.isBlank()) return false
+        val profile = directProfileFor(state, networkKey, networkKind)
+        if (profile.ranked.isEmpty() || profile.networkKey != networkKey) return false
+        return (nowMs - profile.testedAtMs) in 0 until DIRECT_MAX_AGE_MS
+    }
+
+    fun needsDirectRefresh(
+        state: DnsState,
+        networkKey: String,
+        networkKind: String = "",
+        nowMs: Long = clockMs(),
+    ): Boolean {
+        if (networkKey.isBlank()) return false
+        val profile = directProfileFor(state, networkKey, networkKind)
+        val age = nowMs - profile.testedAtMs
+        val staleOrDifferent = profile.ranked.isEmpty() ||
+            profile.networkKey != networkKey ||
+            age < 0 ||
+            age >= DIRECT_REFRESH_INTERVAL_MS
+        if (!staleOrDifferent) return false
+        if (profile.lastAttemptNetworkKey == networkKey && profile.consecutiveFailures > 0) {
+            val backoff = failureBackoffMs(profile.consecutiveFailures)
+            if ((nowMs - profile.lastAttemptAtMs) in 0 until backoff) return false
+        }
+        return true
+    }
+
+    fun isProxyFresh(
+        state: DnsState,
+        networkKey: String = "",
+        activeNodeId: String = "",
+        nowMs: Long = clockMs(),
+    ): Boolean {
         if (state.proxyBest == null && state.proxyAdblockBest == null) return false
         if (networkKey.isBlank() || state.proxyNetworkKey != networkKey) return false
         if (activeNodeId.isBlank() || state.proxyNodeId != activeNodeId) return false
-        return (System.currentTimeMillis() - state.proxyTestedAtMs) in 0 until SEVEN_DAYS_MS
+        return (nowMs - state.proxyTestedAtMs) in 0 until PROXY_MAX_AGE_MS
+    }
+
+    fun needsProxyRefresh(
+        state: DnsState,
+        networkKey: String,
+        activeNodeId: String,
+        nowMs: Long = clockMs(),
+    ): Boolean {
+        if (networkKey.isBlank() || activeNodeId.isBlank()) return false
+        val age = nowMs - state.proxyTestedAtMs
+        val staleOrDifferent = (state.proxyBest == null && state.proxyAdblockBest == null) ||
+            state.proxyNetworkKey != networkKey ||
+            state.proxyNodeId != activeNodeId ||
+            age < 0 ||
+            age >= PROXY_REFRESH_INTERVAL_MS
+        if (!staleOrDifferent) return false
+        val attemptKey = "$networkKey|$activeNodeId"
+        if (state.proxyLastAttemptKey == attemptKey && state.proxyConsecutiveFailures > 0) {
+            val backoff = failureBackoffMs(state.proxyConsecutiveFailures)
+            if ((nowMs - state.proxyLastAttemptAtMs) in 0 until backoff) return false
+        }
+        return true
     }
 
     /** Возвращает проверенного победителя Direct DNS только если кэш актуален для текущей сети. */
-    fun validDirectWinner(state: DnsState, networkKey: String): DnsCandidate? {
-        if (!isDirectFresh(state, networkKey)) return null
-        return state.directRanked.firstOrNull { !it.candidate.isAdblock }?.candidate
+    fun validDirectWinner(
+        state: DnsState,
+        networkKey: String,
+        networkKind: String = "",
+        nowMs: Long = clockMs(),
+    ): DnsCandidate? {
+        if (!isDirectFresh(state, networkKey, networkKind, nowMs)) return null
+        return directProfileFor(state, networkKey, networkKind)
+            .ranked.firstOrNull { !it.candidate.isAdblock }?.candidate
+    }
+
+    /** Чистое обновление состояния при успешном замере Direct DNS (удобно для JUnit). */
+    internal fun applyDirectProbeSuccess(
+        prev: DnsState,
+        networkKey: String,
+        networkKind: String,
+        top: List<DnsProbeResult>,
+        nowMs: Long,
+    ): DnsState {
+        if (top.isEmpty() || networkKey.isBlank()) return prev
+        val filtered = top.filter { !it.candidate.isAdblock }
+        if (filtered.isEmpty()) return prev
+        val pKey = profileKeyFor(networkKey, networkKind)
+        val profiles = prev.normalizedProfiles().toMutableMap()
+        if (pKey.isNotEmpty()) {
+            profiles[pKey] = DirectDnsProfile(
+                ranked = filtered,
+                testedAtMs = nowMs,
+                networkKey = networkKey,
+                lastAttemptAtMs = nowMs,
+                lastAttemptNetworkKey = networkKey,
+                consecutiveFailures = 0,
+            )
+        }
+        return prev.copy(
+            directRanked = filtered,
+            directTestedAtMs = nowMs,
+            directNetworkKey = networkKey,
+            directProfiles = profiles,
+        )
+    }
+
+    /** Чистое обновление счётчика отказа Direct DNS без продления testedAtMs. */
+    internal fun applyDirectProbeFailure(
+        prev: DnsState,
+        networkKey: String,
+        networkKind: String,
+        nowMs: Long,
+    ): DnsState {
+        val pKey = profileKeyFor(networkKey, networkKind)
+        if (pKey.isEmpty() || networkKey.isBlank()) return prev
+        val profiles = prev.normalizedProfiles().toMutableMap()
+        val old = profiles[pKey] ?: DirectDnsProfile()
+        val nextFailures = if (old.lastAttemptNetworkKey == networkKey) old.consecutiveFailures + 1 else 1
+        profiles[pKey] = old.copy(
+            lastAttemptAtMs = nowMs,
+            lastAttemptNetworkKey = networkKey,
+            consecutiveFailures = nextFailures,
+        )
+        return prev.copy(directProfiles = profiles)
+    }
+
+    /** Чистое обновление состояния при успешном замере Proxy DNS (с проверкой актуальности). */
+    internal fun applyProxyProbeSuccess(
+        prev: DnsState,
+        networkKey: String,
+        activeNodeId: String,
+        results: List<DnsProbeResult>,
+        nowMs: Long,
+        isStillValid: Boolean = true,
+    ): DnsState {
+        if (!isStillValid || results.isEmpty() || networkKey.isBlank() || activeNodeId.isBlank()) return prev
+        val sorted = results.sortedWith(
+            compareByDescending<DnsProbeResult> { it.resolvedCount }
+                .thenBy { it.latencyMs }
+        )
+        val generalRanked = sorted.filter { !it.candidate.isAdblock }
+        val adblockRanked = sorted.filter { it.candidate.isAdblock }
+        return prev.copy(
+            proxyRanked = sorted.take(7),
+            proxyBest = generalRanked.getOrNull(0),
+            proxyFallback = generalRanked.getOrNull(1),
+            proxyAdblockBest = adblockRanked.getOrNull(0),
+            proxyAdblockFallback = adblockRanked.getOrNull(1),
+            proxyTestedAtMs = nowMs,
+            proxyNetworkKey = networkKey,
+            proxyNodeId = activeNodeId,
+            proxyLastAttemptAtMs = nowMs,
+            proxyConsecutiveFailures = 0,
+            proxyLastAttemptKey = "$networkKey|$activeNodeId",
+        )
+    }
+
+    /** Чистое обновление счётчика отказа Proxy DNS без продления proxyTestedAtMs. */
+    internal fun applyProxyProbeFailure(
+        prev: DnsState,
+        networkKey: String,
+        activeNodeId: String,
+        nowMs: Long,
+    ): DnsState {
+        if (networkKey.isBlank() || activeNodeId.isBlank()) return prev
+        val attemptKey = "$networkKey|$activeNodeId"
+        val nextFailures = if (prev.proxyLastAttemptKey == attemptKey) prev.proxyConsecutiveFailures + 1 else 1
+        return prev.copy(
+            proxyLastAttemptAtMs = nowMs,
+            proxyConsecutiveFailures = nextFailures,
+            proxyLastAttemptKey = attemptKey,
+        )
     }
 
     /**
@@ -636,12 +930,13 @@ object UmirayDnsEngine {
         network: Network?,
         cancelToken: DnsCancelToken,
         networkKey: String = "",
+        networkKind: String = "",
     ): ByteArray? {
         val state = loadState(context)
         val ordered = LinkedHashMap<String, DnsCandidate>()
-        // Используем сохранённый рейтинг Direct ТОЛЬКО если он относится к текущей сети и не устарел
-        if (isDirectFresh(state, networkKey)) {
-            for (r in state.directRanked) {
+        // Используем сохранённый рейтинг Direct ТОЛЬКО если профиль относится к текущей сети и не устарел
+        if (isDirectFresh(state, networkKey, networkKind)) {
+            for (r in directProfileFor(state, networkKey, networkKind).ranked) {
                 if (!r.candidate.isAdblock) ordered[r.candidate.id] = r.candidate
             }
         }
@@ -656,6 +951,7 @@ object UmirayDnsEngine {
         }
 
         val deadlineMs = (System.nanoTime() / 1_000_000L) + LIVE_TOTAL_BUDGET_MS
+        val effectiveKind = profileKeyFor(networkKey, networkKind)
         for ((idx, cand) in candidates.withIndex()) {
             if (cancelToken.isCancelled()) return null
             val remaining = (deadlineMs - (System.nanoTime() / 1_000_000L)).toInt()
@@ -677,13 +973,14 @@ object UmirayDnsEngine {
                         sessionGen = UmiraySessionAuth.current()?.generation ?: 0L,
                         netGen = UmiraySmartEngine.currentNetworkGeneration(),
                         scope = "direct",
-                        netKind = inferDiagNetKind(networkKey),
+                        netKind = effectiveKind.ifEmpty { "unknown" },
                         networkKey = networkKey,
                         nodeId = null,
                         outcome = "fallback",
                         elapsedMs = ((System.nanoTime() / 1_000_000L) - (deadlineMs - LIVE_TOTAL_BUDGET_MS)).toInt().coerceAtLeast(0),
                         count = idx + 1,
                     )
+                    onDirectFallbackOccurred?.invoke(networkKey, effectiveKind)
                 }
                 return ans
             }
@@ -705,9 +1002,11 @@ object UmirayDnsEngine {
         reason: String,
         isStillCurrentNetwork: (() -> Boolean)? = null,
         cancelToken: DnsCancelToken? = null,
+        networkKind: String = "",
     ): DnsState {
         fun current() = cancelToken?.isCancelled() != true && isStillCurrentNetwork?.invoke() != false
         if (networkKey.isBlank() || network == null || !current()) return loadState(context)
+        val effectiveKind = profileKeyFor(networkKey, networkKind)
         val coalesceKey = networkKey.ifBlank { "default" }
         val newFuture = CompletableFuture<DnsState>()
         val existing = inflightDirectProbes.putIfAbsent(coalesceKey, newFuture)
@@ -772,7 +1071,7 @@ object UmirayDnsEngine {
                     sessionGen = UmiraySessionAuth.current()?.generation ?: 0L,
                     netGen = UmiraySmartEngine.currentNetworkGeneration(),
                     scope = "direct",
-                    netKind = inferDiagNetKind(networkKey),
+                    netKind = effectiveKind.ifEmpty { "unknown" },
                     networkKey = networkKey,
                     nodeId = null,
                     outcome = if (cancelToken?.isCancelled() == true) "cancelled" else "stale",
@@ -825,29 +1124,31 @@ object UmirayDnsEngine {
             // Не перезаписываем и не продлеваем кэш пустым провальным замером
             if (top.isEmpty()) {
                 UmiraySmartEngine.appendLog(context, "dns", "Direct DNS: нет ответов (предыдущий кэш не продлён)")
+                val updatedFail = synchronized(stateLock) {
+                    val latest = loadState(context)
+                    if (!current()) latest else applyDirectProbeFailure(latest, networkKey, effectiveKind, clockMs())
+                        .also { saveState(context, it) }
+                }
                 SmartDevDiagnostics.recordDnsEvent(
                     context,
                     sessionGen = UmiraySessionAuth.current()?.generation ?: 0L,
                     netGen = UmiraySmartEngine.currentNetworkGeneration(),
                     scope = "direct",
-                    netKind = inferDiagNetKind(networkKey),
+                    netKind = effectiveKind.ifEmpty { "unknown" },
                     networkKey = networkKey,
                     nodeId = null,
                     outcome = "empty",
                     elapsedMs = ((System.nanoTime() - probeStartNs) / 1_000_000L).toInt().coerceAtLeast(0),
                     count = 0,
                 )
-                newFuture.complete(prev)
-                return prev
+                newFuture.complete(updatedFail)
+                return updatedFail
             }
 
             val next = synchronized(stateLock) {
                 val latest = loadState(context)
-                if (!current()) latest else latest.copy(
-                    directRanked = top,
-                    directTestedAtMs = System.currentTimeMillis(),
-                    directNetworkKey = networkKey,
-                ).also { saveState(context, it) }
+                if (!current()) latest else applyDirectProbeSuccess(latest, networkKey, effectiveKind, top, clockMs())
+                    .also { saveState(context, it) }
             }
 
             val summary = top.take(3).joinToString(", ") {
@@ -859,7 +1160,7 @@ object UmirayDnsEngine {
                 sessionGen = UmiraySessionAuth.current()?.generation ?: 0L,
                 netGen = UmiraySmartEngine.currentNetworkGeneration(),
                 scope = "direct",
-                netKind = inferDiagNetKind(networkKey),
+                netKind = effectiveKind.ifEmpty { "unknown" },
                 networkKey = networkKey,
                 nodeId = null,
                 outcome = "ok",
@@ -894,7 +1195,7 @@ object UmirayDnsEngine {
     ): DnsState {
         val prev = loadState(context)
         if (networkKey.isBlank() || activeNodeId.isBlank()) return prev
-        if (!force && isProxyFresh(prev, networkKey, activeNodeId)) return prev
+        if (!force && !needsProxyRefresh(prev, networkKey, activeNodeId)) return prev
         if (isStillValid != null && !isStillValid()) return prev
         if (cancelToken?.isCancelled() == true) return prev
         if (!UmiraySmartEngine.isClashApiAlive()) return prev
@@ -902,195 +1203,194 @@ object UmirayDnsEngine {
         val creds = UmiraySessionAuth.current() ?: return prev
         val effectiveNodeId = activeNodeId.ifBlank { UmiraySmartEngine.getCurrentActiveNodeId(context) }
         val targetTag = if (effectiveNodeId.isNotBlank()) "node_$effectiveNodeId" else ""
-
-        // Синхронизируем и ПРОВЕРЯЕМ probe_sel под общим probeLock, чтобы конкуренция со Smart
-        // не могла исказить или подменить выход во время замера Proxy DNS.
-        val results = mutableListOf<DnsProbeResult>()
-        val proxyStartNs = System.nanoTime()
-        var selectorVerified = false
-        UmiraySmartEngine.withProbeLock {
-            if (isStillValid != null && !isStillValid()) return@withProbeLock
-            if (UmiraySessionAuth.current()?.generation != creds.generation || targetTag.isBlank()) return@withProbeLock
-            if (UmiraySmartEngine.getSelectedClashOutbound("smart_auto", creds) != targetTag) return@withProbeLock
-            val prevSel = UmiraySmartEngine.getSelectedClashOutbound("probe_sel", creds)
-                ?: return@withProbeLock
-            val batchCancel = DnsCancelToken()
-            val detachCancel = cancelToken?.register { batchCancel.cancel() }
-            try {
-                if (targetTag.isNotBlank()) {
-                    val setOk = UmiraySmartEngine.selectProbeOutbound(targetTag, creds)
-                    val confirmedBefore = setOk &&
-                        UmiraySmartEngine.getSelectedClashOutbound("probe_sel", creds) == targetTag
-                    if (!confirmedBefore) {
-                        UmiraySmartEngine.appendLog(
-                            context,
-                            "dns",
-                            "Proxy DNS: не удалось переключить probe_sel на $targetTag — замер отменён"
-                        )
-                        return@withProbeLock
-                    }
-                }
-                UmiraySmartEngine.appendLog(
-                    context,
-                    "dns",
-                    "подбор Proxy DNS через текущий выход (${effectiveNodeId.ifBlank { "default" }}, сеть=${networkKey.ifBlank { "?" }}, кандидатов=${PROXY_CANDIDATES.size})"
-                )
-
-                val testDomains = listOf("api.telegram.org", "www.youtube.com")
-                val tasks = PROXY_CANDIDATES.map { cand ->
-                    Callable<DnsProbeResult?> {
-                        var ok = 0
-                        var msSum = 0L
-                        for (dom in testDomains) {
-                            if (Thread.currentThread().isInterrupted || UmiraySessionAuth.current()?.generation != creds.generation || cancelToken?.isCancelled() == true) return@Callable null
-                            if (isStillValid != null && !isStillValid()) return@Callable null
-                            val q = buildDnsAQuery(dom)
-                            val t0 = System.nanoTime()
-                            val resp = exchangeDoHViaProbeProxy(cand, q, 3500, batchCancel, creds)
-                            val dt = ((System.nanoTime() - t0) / 1_000_000L).coerceAtLeast(1L)
-                            if (resp != null && DnsPacketCodec.validateResponse(q, resp).isValidProbeAnswer()) {
-                                ok++
-                                msSum += dt
-                            }
-                        }
-                        if (ok == 0) return@Callable null
-                        DnsProbeResult(cand, (msSum / ok).toInt().coerceAtLeast(1), ok, testDomains.size)
-                    }
-                }
-
-                val futures = probePool.invokeAll(tasks, 12, TimeUnit.SECONDS)
-                for (f in futures) {
+        val coalesceKey = "${creds.generation}|$networkKey|$effectiveNodeId"
+        val newFuture = CompletableFuture<DnsState>()
+        val existing = inflightProxyProbes.putIfAbsent(coalesceKey, newFuture)
+        if (existing != null) {
+            return try {
+                val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(14)
+                while (cancelToken?.isCancelled() != true && isStillValid?.invoke() != false && System.nanoTime() < deadline) {
                     try {
-                        if (!f.isCancelled) f.get()?.let { results.add(it) }
-                    } catch (_: Exception) {
+                        return existing.get(100, TimeUnit.MILLISECONDS)
+                    } catch (_: java.util.concurrent.TimeoutException) {
+                        continue
                     }
                 }
-
-                val confirmedAfter = UmiraySmartEngine.getSelectedClashOutbound("probe_sel", creds) == targetTag &&
-                    UmiraySmartEngine.getSelectedClashOutbound("smart_auto", creds) == targetTag
-                selectorVerified = confirmedAfter
-                if (!confirmedAfter) {
-                    UmiraySmartEngine.appendLog(
-                        context,
-                        "dns",
-                        "Proxy DNS: probe_sel изменился во время замера — результат отброшен"
-                    )
-                }
-            } finally {
-                // invokeAll.cancel прерывает Future, но не закрывает блокирующий сокет.
-                // Закрываем все оставшиеся DoH до возврата владения селектором.
-                batchCancel.cancel()
-                detachCancel?.invoke()
-                val restored = UmiraySmartEngine.selectProbeOutbound(prevSel, creds) &&
-                    UmiraySmartEngine.getSelectedClashOutbound("probe_sel", creds) == prevSel
-                selectorVerified = selectorVerified && restored && UmiraySessionAuth.current()?.generation == creds.generation
+                loadState(context)
+            } catch (_: Exception) {
+                loadState(context)
             }
         }
 
-        if (!selectorVerified || UmiraySessionAuth.current()?.generation != creds.generation) {
-            SmartDevDiagnostics.recordDnsEvent(
-                context, creds.generation, UmiraySmartEngine.currentNetworkGeneration(),
-                "proxy", inferDiagNetKind(networkKey), networkKey, effectiveNodeId,
-                outcome = "cancelled",
-                elapsedMs = ((System.nanoTime() - proxyStartNs) / 1_000_000L).toInt().coerceAtLeast(0),
-                count = results.size,
-            )
-            return prev
-        }
-        if (cancelToken?.isCancelled() == true) {
-            SmartDevDiagnostics.recordDnsEvent(
-                context, creds.generation, UmiraySmartEngine.currentNetworkGeneration(),
-                "proxy", inferDiagNetKind(networkKey), networkKey, effectiveNodeId,
-                outcome = "cancelled",
-                elapsedMs = ((System.nanoTime() - proxyStartNs) / 1_000_000L).toInt().coerceAtLeast(0),
-                count = results.size,
-            )
-            return prev
-        }
-        if (isStillValid != null && !isStillValid()) {
+        try {
+            // Синхронизируем и ПРОВЕРЯЕМ probe_sel под общим probeLock, чтобы конкуренция со Smart
+            // не могла исказить или подменить выход во время замера Proxy DNS.
+            val results = mutableListOf<DnsProbeResult>()
+            val proxyStartNs = System.nanoTime()
+            var selectorVerified = false
+            UmiraySmartEngine.withProbeLock {
+                if (isStillValid != null && !isStillValid()) return@withProbeLock
+                if (UmiraySessionAuth.current()?.generation != creds.generation || targetTag.isBlank()) return@withProbeLock
+                if (UmiraySmartEngine.getSelectedClashOutbound("smart_auto", creds) != targetTag) return@withProbeLock
+                val prevSel = UmiraySmartEngine.getSelectedClashOutbound("probe_sel", creds)
+                    ?: return@withProbeLock
+                val batchCancel = DnsCancelToken()
+                val detachCancel = cancelToken?.register { batchCancel.cancel() }
+                try {
+                    if (targetTag.isNotBlank()) {
+                        val setOk = UmiraySmartEngine.selectProbeOutbound(targetTag, creds)
+                        val confirmedBefore = setOk &&
+                            UmiraySmartEngine.getSelectedClashOutbound("probe_sel", creds) == targetTag
+                        if (!confirmedBefore) {
+                            UmiraySmartEngine.appendLog(
+                                context,
+                                "dns",
+                                "Proxy DNS: не удалось переключить probe_sel на $targetTag — замер отменён"
+                            )
+                            return@withProbeLock
+                        }
+                    }
+                    UmiraySmartEngine.appendLog(
+                        context,
+                        "dns",
+                        "подбор Proxy DNS через текущий выход (${effectiveNodeId.ifBlank { "default" }}, сеть=${networkKey.ifBlank { "?" }}, кандидатов=${PROXY_CANDIDATES.size})"
+                    )
+
+                    val testDomains = listOf("api.telegram.org", "www.youtube.com")
+                    val tasks = PROXY_CANDIDATES.map { cand ->
+                        Callable<DnsProbeResult?> {
+                            var ok = 0
+                            var msSum = 0L
+                            for (dom in testDomains) {
+                                if (Thread.currentThread().isInterrupted || UmiraySessionAuth.current()?.generation != creds.generation || cancelToken?.isCancelled() == true) return@Callable null
+                                if (isStillValid != null && !isStillValid()) return@Callable null
+                                val q = buildDnsAQuery(dom)
+                                val t0 = System.nanoTime()
+                                val resp = exchangeDoHViaProbeProxy(cand, q, 3500, batchCancel, creds)
+                                val dt = ((System.nanoTime() - t0) / 1_000_000L).coerceAtLeast(1L)
+                                if (resp != null && DnsPacketCodec.validateResponse(q, resp).isValidProbeAnswer()) {
+                                    ok++
+                                    msSum += dt
+                                }
+                            }
+                            if (ok == 0) return@Callable null
+                            DnsProbeResult(cand, (msSum / ok).toInt().coerceAtLeast(1), ok, testDomains.size)
+                        }
+                    }
+
+                    val futures = probePool.invokeAll(tasks, 12, TimeUnit.SECONDS)
+                    for (f in futures) {
+                        try {
+                            if (!f.isCancelled) f.get()?.let { results.add(it) }
+                        } catch (_: Exception) {
+                        }
+                    }
+
+                    val confirmedAfter = UmiraySmartEngine.getSelectedClashOutbound("probe_sel", creds) == targetTag &&
+                        UmiraySmartEngine.getSelectedClashOutbound("smart_auto", creds) == targetTag
+                    selectorVerified = confirmedAfter
+                    if (!confirmedAfter) {
+                        UmiraySmartEngine.appendLog(
+                            context,
+                            "dns",
+                            "Proxy DNS: probe_sel изменился во время замера — результат отброшен"
+                        )
+                    }
+                } finally {
+                    batchCancel.cancel()
+                    detachCancel?.invoke()
+                    val restored = UmiraySmartEngine.selectProbeOutbound(prevSel, creds) &&
+                        UmiraySmartEngine.getSelectedClashOutbound("probe_sel", creds) == prevSel
+                    selectorVerified = selectorVerified && restored && UmiraySessionAuth.current()?.generation == creds.generation
+                }
+            }
+
+            val netKindStr = inferNetworkKind(networkKey).ifEmpty { "unknown" }
+            if (!selectorVerified || UmiraySessionAuth.current()?.generation != creds.generation || cancelToken?.isCancelled() == true) {
+                SmartDevDiagnostics.recordDnsEvent(
+                    context, creds.generation, UmiraySmartEngine.currentNetworkGeneration(),
+                    "proxy", netKindStr, networkKey, effectiveNodeId,
+                    outcome = "cancelled",
+                    elapsedMs = ((System.nanoTime() - proxyStartNs) / 1_000_000L).toInt().coerceAtLeast(0),
+                    count = results.size,
+                )
+                val cur = loadState(context)
+                newFuture.complete(cur)
+                return cur
+            }
+            if (isStillValid != null && !isStillValid()) {
+                UmiraySmartEngine.appendLog(
+                    context,
+                    "dns",
+                    "Proxy DNS: сеть/узел/сессия изменились во время замера — поздний результат отброшен"
+                )
+                SmartDevDiagnostics.recordDnsEvent(
+                    context, creds.generation, UmiraySmartEngine.currentNetworkGeneration(),
+                    "proxy", netKindStr, networkKey, effectiveNodeId,
+                    outcome = "stale",
+                    elapsedMs = ((System.nanoTime() - proxyStartNs) / 1_000_000L).toInt().coerceAtLeast(0),
+                    count = results.size,
+                )
+                val cur = loadState(context)
+                newFuture.complete(cur)
+                return cur
+            }
+
+            // Пустой замер НИКОГДА не продлевает старый 7-дневный кэш!
+            if (results.isEmpty()) {
+                UmiraySmartEngine.appendLog(
+                    context,
+                    "dns",
+                    "Proxy DNS: ни один DoH-кандидат не ответил через текущий выход (кэш не продлён)"
+                )
+                val updatedFail = synchronized(stateLock) {
+                    val latest = loadState(context)
+                    if (cancelToken?.isCancelled() == true || isStillValid?.invoke() == false ||
+                        UmiraySessionAuth.current()?.generation != creds.generation) latest
+                    else applyProxyProbeFailure(latest, networkKey, effectiveNodeId, clockMs())
+                        .also { saveState(context, it) }
+                }
+                SmartDevDiagnostics.recordDnsEvent(
+                    context, creds.generation, UmiraySmartEngine.currentNetworkGeneration(),
+                    "proxy", netKindStr, networkKey, effectiveNodeId,
+                    outcome = "empty",
+                    elapsedMs = ((System.nanoTime() - proxyStartNs) / 1_000_000L).toInt().coerceAtLeast(0),
+                    count = 0,
+                )
+                newFuture.complete(updatedFail)
+                return updatedFail
+            }
+
+            val next = synchronized(stateLock) {
+                val latest = loadState(context)
+                val stillValid = cancelToken?.isCancelled() != true &&
+                    isStillValid?.invoke() != false &&
+                    UmiraySessionAuth.current()?.generation == creds.generation
+                if (!stillValid) latest
+                else applyProxyProbeSuccess(latest, networkKey, effectiveNodeId, results, clockMs(), stillValid)
+                    .also { saveState(context, it) }
+            }
+
             UmiraySmartEngine.appendLog(
                 context,
                 "dns",
-                "Proxy DNS: сеть/узел/сессия изменились во время замера — поздний результат отброшен"
+                "Proxy DNS выбран: основной=${next.proxyBest?.candidate?.label ?: "нет"}, резерв=${next.proxyFallback?.candidate?.label ?: "нет"}, adblock=${next.proxyAdblockBest?.candidate?.label ?: "нет"} (резерв=${next.proxyAdblockFallback?.candidate?.label ?: "нет"})"
             )
             SmartDevDiagnostics.recordDnsEvent(
                 context, creds.generation, UmiraySmartEngine.currentNetworkGeneration(),
-                "proxy", inferDiagNetKind(networkKey), networkKey, effectiveNodeId,
-                outcome = "stale",
+                "proxy", netKindStr, networkKey, effectiveNodeId,
+                outcome = "ok",
                 elapsedMs = ((System.nanoTime() - proxyStartNs) / 1_000_000L).toInt().coerceAtLeast(0),
                 count = results.size,
             )
-            return prev
+            newFuture.complete(next)
+            return next
+        } catch (_: Exception) {
+            val fallback = loadState(context)
+            newFuture.complete(fallback)
+            return fallback
+        } finally {
+            inflightProxyProbes.remove(coalesceKey, newFuture)
         }
-
-        // Пустой замер НИКОГДА не продлевает старый 7-дневный кэш!
-        if (results.isEmpty()) {
-            UmiraySmartEngine.appendLog(
-                context,
-                "dns",
-                "Proxy DNS: ни один DoH-кандидат не ответил через текущий выход (кэш не продлён)"
-            )
-            SmartDevDiagnostics.recordDnsEvent(
-                context, creds.generation, UmiraySmartEngine.currentNetworkGeneration(),
-                "proxy", inferDiagNetKind(networkKey), networkKey, effectiveNodeId,
-                outcome = "empty",
-                elapsedMs = ((System.nanoTime() - proxyStartNs) / 1_000_000L).toInt().coerceAtLeast(0),
-                count = 0,
-            )
-            return prev
-        }
-
-        results.sortWith(
-            compareByDescending<DnsProbeResult> { it.resolvedCount }
-                .thenBy { it.latencyMs }
-        )
-
-        val generalRanked = results.filter { !it.candidate.isAdblock }
-        val adblockRanked = results.filter { it.candidate.isAdblock }
-
-        // КРИТИЧНО (P1): НИКОГДА не переносим устаревшего победителя (prev.*) под новый ключ/срок
-        // при частичном замере (например, когда на новой сети ответил только обычный DoH, а AdGuard — нет)!
-        val bestGeneral = generalRanked.getOrNull(0)
-        val fallbackGeneral = generalRanked.getOrNull(1)
-        val bestAdblock = adblockRanked.getOrNull(0)
-        val fallbackAdblock = adblockRanked.getOrNull(1)
-
-        // Параллельная проверка Direct могла обновить свою часть состояния.
-        val next = synchronized(stateLock) {
-            val latest = loadState(context)
-            if (cancelToken?.isCancelled() == true || isStillValid?.invoke() == false ||
-                UmiraySessionAuth.current()?.generation != creds.generation) return latest
-            latest.copy(
-                proxyRanked = results.take(7),
-                proxyBest = bestGeneral,
-                proxyFallback = fallbackGeneral,
-                proxyAdblockBest = bestAdblock,
-                proxyAdblockFallback = fallbackAdblock,
-                proxyTestedAtMs = System.currentTimeMillis(),
-                proxyNetworkKey = networkKey,
-                proxyNodeId = effectiveNodeId,
-            ).also { saveState(context, it) }
-        }
-
-        UmiraySmartEngine.appendLog(
-            context,
-            "dns",
-            "Proxy DNS выбран: основной=${next.proxyBest?.candidate?.label ?: "нет"}, резерв=${next.proxyFallback?.candidate?.label ?: "нет"}, adblock=${next.proxyAdblockBest?.candidate?.label ?: "нет"} (резерв=${next.proxyAdblockFallback?.candidate?.label ?: "нет"})"
-        )
-        SmartDevDiagnostics.recordDnsEvent(
-            context, creds.generation, UmiraySmartEngine.currentNetworkGeneration(),
-            "proxy", inferDiagNetKind(networkKey), networkKey, effectiveNodeId,
-            outcome = "ok",
-            elapsedMs = ((System.nanoTime() - proxyStartNs) / 1_000_000L).toInt().coerceAtLeast(0),
-            count = results.size,
-        )
-        return next
-    }
-
-    private fun inferDiagNetKind(networkKey: String): String = when {
-        networkKey.startsWith("wifi") -> "wifi"
-        networkKey.startsWith("cell") -> "cellular"
-        networkKey.startsWith("eth") -> "ethernet"
-        else -> "unknown"
     }
 }

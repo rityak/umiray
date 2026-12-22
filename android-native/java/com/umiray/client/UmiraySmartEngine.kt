@@ -203,6 +203,8 @@ object UmiraySmartEngine {
 
     fun currentNetworkGeneration(): Long = networkGenCounter.get()
 
+    fun isSmartRunActive(): Boolean = activeSmartRun.get()
+
     /** Немедленно отменяет любые активные пробы Smart (вызывается при остановке/отзыве VPN). */
     fun cancelAllActiveProbes() {
         cancelledRunId.set(Long.MAX_VALUE / 2)

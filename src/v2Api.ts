@@ -1297,20 +1297,36 @@ export interface MobileDnsEntry {
   total: number;
 }
 
+export interface MobileDirectDnsProfile {
+  ranked: MobileDnsEntry[];
+  tested_at_ms: number;
+  network_key: string;
+  last_attempt_at_ms?: number;
+  last_attempt_network_key?: string;
+  consecutive_failures?: number;
+}
+
 export interface MobileDnsState {
   direct_ranked: MobileDnsEntry[];
   direct_tested_at_ms: number;
   direct_network_key: string;
+  direct_profiles?: Record<string, MobileDirectDnsProfile>;
   proxy_ranked: MobileDnsEntry[];
   proxy_best: MobileDnsEntry | null;
   proxy_adblock_best: MobileDnsEntry | null;
   proxy_tested_at_ms: number;
+  proxy_last_attempt_at_ms?: number;
+  proxy_consecutive_failures?: number;
 }
 
 export const EMPTY_MOBILE_DNS_STATE: MobileDnsState = {
   direct_ranked: [],
   direct_tested_at_ms: 0,
   direct_network_key: "",
+  direct_profiles: {
+    wifi: { ranked: [], tested_at_ms: 0, network_key: "" },
+    cellular: { ranked: [], tested_at_ms: 0, network_key: "" },
+  },
   proxy_ranked: [],
   proxy_best: null,
   proxy_adblock_best: null,

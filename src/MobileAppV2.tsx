@@ -2808,19 +2808,28 @@ export default function MobileAppV2() {
 
                   <div className="umm-dns-race-section">
                     <div className="umm-dns-race-head">
-                      <span>Direct DNS (напрямую)</span>
+                      <span>Direct DNS · Wi-Fi</span>
                       <span className="umm-mono-muted">
-                        {dnsState.direct_network_key || "авто"}
+                        {(dnsState.direct_profiles?.wifi?.tested_at_ms ?? 0) > 0
+                          ? new Date(dnsState.direct_profiles!.wifi.tested_at_ms).toLocaleDateString("ru-RU")
+                          : dnsState.direct_network_key.startsWith("wifi:")
+                            ? dnsState.direct_network_key
+                            : "авто"}
                       </span>
                     </div>
-                    {dnsState.direct_ranked.length === 0 ? (
-                      <div className="umm-dns-race-empty">
-                        Нажмите «Подобрать» или подключите VPN
-                      </div>
-                    ) : (
-                      dnsState.direct_ranked.map((item, idx) => (
+                    {(() => {
+                      const list = dnsState.direct_profiles?.wifi?.ranked
+                        ?? (dnsState.direct_network_key.startsWith("wifi:") ? dnsState.direct_ranked : []);
+                      if (list.length === 0) {
+                        return (
+                          <div className="umm-dns-race-empty">
+                            Подберите на Wi-Fi или подключите VPN — профиль сохранится отдельно
+                          </div>
+                        );
+                      }
+                      return list.map((item, idx) => (
                         <div
-                          key={`d-${item.id}`}
+                          key={`dw-${item.id}`}
                           className={`umm-dns-race-row ${idx === 0 ? "is-winner" : ""}`}
                         >
                           <span className="umm-dns-rank">{idx + 1}</span>
@@ -2834,8 +2843,49 @@ export default function MobileAppV2() {
                             </span>
                           </span>
                         </div>
-                      ))
-                    )}
+                      ));
+                    })()}
+                  </div>
+
+                  <div className="umm-dns-race-section">
+                    <div className="umm-dns-race-head">
+                      <span>Direct DNS · Мобильная сеть</span>
+                      <span className="umm-mono-muted">
+                        {(dnsState.direct_profiles?.cellular?.tested_at_ms ?? 0) > 0
+                          ? new Date(dnsState.direct_profiles!.cellular.tested_at_ms).toLocaleDateString("ru-RU")
+                          : dnsState.direct_network_key.startsWith("cell:")
+                            ? dnsState.direct_network_key
+                            : "авто"}
+                      </span>
+                    </div>
+                    {(() => {
+                      const list = dnsState.direct_profiles?.cellular?.ranked
+                        ?? (dnsState.direct_network_key.startsWith("cell:") ? dnsState.direct_ranked : []);
+                      if (list.length === 0) {
+                        return (
+                          <div className="umm-dns-race-empty">
+                            Подберите в мобильной сети или подключите VPN — профиль сохранится отдельно
+                          </div>
+                        );
+                      }
+                      return list.map((item, idx) => (
+                        <div
+                          key={`dc-${item.id}`}
+                          className={`umm-dns-race-row ${idx === 0 ? "is-winner" : ""}`}
+                        >
+                          <span className="umm-dns-rank">{idx + 1}</span>
+                          <span className="umm-dns-label">{item.label}</span>
+                          <span className="umm-dns-stats">
+                            <span className="umm-muted">
+                              {item.resolved}/{item.total}
+                            </span>
+                            <span className={item.latency_ms < 80 ? "umm-ping-good" : "umm-ping-warn"}>
+                              {item.latency_ms} мс
+                            </span>
+                          </span>
+                        </div>
+                      ));
+                    })()}
                   </div>
                 </div>
               )}

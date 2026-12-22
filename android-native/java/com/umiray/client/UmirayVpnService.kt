@@ -187,6 +187,9 @@ class UmirayVpnService : VpnService(), PlatformInterface, CommandServerHandler {
     private var bgTask: ScheduledFuture<*>? = null
     private var progressWatchTask: ScheduledFuture<*>? = null
     private var netDebounceTask: ScheduledFuture<*>? = null
+    private var dnsMaintenanceTask: ScheduledFuture<*>? = null
+    @Volatile private var lastNetworkKind: String = ""
+    @Volatile private var lastDirectFallbackRefreshMs: Long = 0L
     private var commandServer: CommandServer? = null
     private var tunPfd: ParcelFileDescriptor? = null
     @Volatile private var defaultNetworkCallback: ConnectivityManager.NetworkCallback? = null
@@ -242,6 +245,26 @@ class UmirayVpnService : VpnService(), PlatformInterface, CommandServerHandler {
                 handleLiveActiveNodeChanged(newId, newName, reason = "smart_switch")
             }
         }
+        UmirayDnsEngine.onDirectFallbackOccurred = { netKey, netKind ->
+            val nowMono = android.os.SystemClock.elapsedRealtime()
+            if (activeServiceInstance === this && isRunning.get() && !destroyed.get() &&
+                netKey.isNotBlank() && netKey == lastNetworkKey &&
+                nowMono - lastDirectFallbackRefreshMs >= 60_000L
+            ) {
+                lastDirectFallbackRefreshMs = nowMono
+                val phys = defaultNetwork
+                if (phys != null) {
+                    scheduleDirectDnsRefresh(
+                        gen = sessionGen.get(),
+                        network = phys,
+                        netKey = netKey,
+                        netKind = netKind,
+                        reason = "fallback",
+                        force = true,
+                    )
+                }
+            }
+        }
     }
 
     /** Мгновенно отменяет все текущие сетевые операции (DNS/Smart/таймеры) без блокировки главного потока. */
@@ -252,6 +275,7 @@ class UmirayVpnService : VpnService(), PlatformInterface, CommandServerHandler {
         cancelBackgroundSmartMonitor()
         cancelProgressWatcher()
         cancelNetDebounce()
+        cancelDnsMaintenance()
         return nextGen
     }
 
@@ -354,7 +378,7 @@ class UmirayVpnService : VpnService(), PlatformInterface, CommandServerHandler {
                 }
                 if (lastNetworkKey != netKey || currentActiveNodeId != nodeId) return@execute
                 val cur = UmirayDnsEngine.loadState(applicationContext)
-                if (UmirayDnsEngine.isProxyFresh(cur, netKey, nodeId)) {
+                if (!UmirayDnsEngine.needsProxyRefresh(cur, netKey, nodeId)) {
                     refreshRelayFromSavedDnsState()
                     return@execute
                 }
@@ -639,6 +663,91 @@ class UmirayVpnService : VpnService(), PlatformInterface, CommandServerHandler {
         bgTask = null
     }
 
+    private fun scheduleDirectDnsRefresh(
+        gen: Long,
+        network: Network,
+        netKey: String,
+        netKind: String,
+        reason: String,
+        force: Boolean = false,
+    ) {
+        if (netKey.isBlank()) return
+        val cancelTok = activeCancelToken.get()
+        dnsExecutor.execute {
+            try {
+                if (sessionGen.get() != gen || !isRunning.get() || destroyed.get() || cancelTok.isCancelled()) {
+                    return@execute
+                }
+                if (lastNetworkKey != netKey) return@execute
+                val beforeState = UmirayDnsEngine.loadState(applicationContext)
+                if (!force && !UmirayDnsEngine.needsDirectRefresh(beforeState, netKey, netKind)) {
+                    return@execute
+                }
+                val beforeWinner = UmirayDnsEngine.validDirectWinner(beforeState, netKey, netKind)?.id
+                val updated = UmirayDnsEngine.probeDirectDns(
+                    context = applicationContext,
+                    network = network,
+                    networkKey = netKey,
+                    reason = reason,
+                    cancelToken = cancelTok,
+                    networkKind = netKind,
+                    isStillCurrentNetwork = {
+                        sessionGen.get() == gen &&
+                            lastNetworkKey == netKey &&
+                            !destroyed.get()
+                    },
+                )
+                val afterWinner = UmirayDnsEngine.validDirectWinner(updated, netKey, netKind)?.id
+                if (sessionGen.get() == gen && lastNetworkKey == netKey && isRunning.get() && !destroyed.get()) {
+                    if (afterWinner != null && afterWinner != beforeWinner) {
+                        val reloadIntent = Intent(applicationContext, UmirayVpnService::class.java)
+                            .setAction(ACTION_APPLY_DNS)
+                        startService(reloadIntent)
+                    } else if (reason == "network_change") {
+                        val curNode = currentActiveNodeId
+                        if (curNode.isNotBlank()) {
+                            scheduleProxyDnsRefresh(gen, netKey, curNode, "network_change")
+                        }
+                    }
+                }
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    private fun scheduleDnsMaintenance(gen: Long) {
+        cancelDnsMaintenance()
+        dnsMaintenanceTask = bgScheduler.scheduleWithFixedDelay(
+            {
+                if (sessionGen.get() != gen || !isRunning.get() || destroyed.get()) return@scheduleWithFixedDelay
+                if (UmiraySmartEngine.isSmartRunActive()) return@scheduleWithFixedDelay
+                val phys = UmirayNetworkHelper.findValidatedPhysicalNetwork(applicationContext) ?: return@scheduleWithFixedDelay
+                val curNetKey = phys.networkKey
+                val curNetKind = phys.networkKind
+                if (curNetKey.isBlank() || !phys.isValidated) return@scheduleWithFixedDelay
+                val state = UmirayDnsEngine.loadState(applicationContext)
+                if (UmirayDnsEngine.needsDirectRefresh(state, curNetKey, curNetKind)) {
+                    scheduleDirectDnsRefresh(gen, phys.network, curNetKey, curNetKind, "periodic_maintenance")
+                }
+                val curNode = currentActiveNodeId
+                if (curNode.isNotBlank() && UmirayDnsEngine.needsProxyRefresh(state, curNetKey, curNode)) {
+                    scheduleProxyDnsRefresh(gen, curNetKey, curNode, "periodic_maintenance")
+                }
+            },
+            30L,
+            30L,
+            TimeUnit.MINUTES,
+        )
+    }
+
+    private fun cancelDnsMaintenance() {
+        try {
+            dnsMaintenanceTask?.cancel(false)
+        } catch (_: Exception) {
+        }
+        dnsMaintenanceTask = null
+    }
+
     private fun cancelNetDebounce() {
         try {
             netDebounceTask?.cancel(false)
@@ -847,6 +956,7 @@ class UmirayVpnService : VpnService(), PlatformInterface, CommandServerHandler {
         }
         cancelProgressWatcher()
         cancelBackgroundSmartMonitor()
+        cancelDnsMaintenance()
         val cancelTok = DnsCancelToken()
         activeCancelToken.getAndSet(cancelTok).cancel()
         UmiraySmartEngine.resetCancelBarrier()
@@ -894,25 +1004,14 @@ class UmirayVpnService : VpnService(), PlatformInterface, CommandServerHandler {
             val physInfo = UmirayNetworkHelper.findValidatedPhysicalNetwork(applicationContext)
             defaultNetwork = physInfo?.network
             val curNetKey = physInfo?.networkKey ?: ""
+            val curNetKind = physInfo?.networkKind ?: ""
             lastNetworkKey = curNetKey
+            lastNetworkKind = curNetKind
             UmiraySmartEngine.syncNetworkState(applicationContext, physInfo)
 
-            val curDnsState = UmirayDnsEngine.loadState(applicationContext)
-            val dnsState = if (physInfo != null && !UmirayDnsEngine.isDirectFresh(curDnsState, curNetKey)) {
-                UmirayDnsEngine.probeDirectDns(
-                    context = applicationContext,
-                    network = physInfo.network,
-                    networkKey = curNetKey,
-                    reason = if (isReload) "reload" else "connect",
-                    isStillCurrentNetwork = {
-                        sessionGen.get() == gen && !destroyed.get() && lastNetworkKey == curNetKey &&
-                            UmirayNetworkHelper.findValidatedPhysicalNetwork(applicationContext)?.networkKey == curNetKey
-                    },
-                    cancelToken = cancelTok,
-                )
-            } else {
-                curDnsState
-            }
+            // Не блокируем подключение на гонке Direct DNS: сразу используем свежий профиль либо local bootstrap,
+            // а обновление выполняем асинхронно после поднятия туннеля.
+            val dnsState = UmirayDnsEngine.loadState(applicationContext)
 
             if (sessionGen.get() != gen || destroyed.get() || cancelTok.isCancelled()) return
 
@@ -926,7 +1025,7 @@ class UmirayVpnService : VpnService(), PlatformInterface, CommandServerHandler {
                 adblockEnabled = adblockEnabled,
             )
             val relayPort = ensureProxyDnsRelay(relayChain)
-            val validDirect = UmirayDnsEngine.validDirectWinner(dnsState, curNetKey)
+            val validDirect = UmirayDnsEngine.validDirectWinner(dnsState, curNetKey, curNetKind)
             val proxyFresh = UmirayDnsEngine.isProxyFresh(dnsState, curNetKey, targetNodeId)
 
             // 3) Собираем итоговую конфигурацию в одном месте (UmirayConfigPatcher) БЕЗ глотания ошибок!
@@ -1153,8 +1252,18 @@ class UmirayVpnService : VpnService(), PlatformInterface, CommandServerHandler {
             )
             Log.i(TAG, "VPN verified & started via libbox (node=$activeNodeLabel, port=$mixedPort, relay=$relayPort)")
 
-            // 9) Подбираем актуальный Proxy DNS для пары (сеть, активный узел) и обновляем релей без reload!
+            // 9) Фоново обновляем Direct/Proxy DNS без блокировки запуска и включаем 30-мин обслуживание.
+            if (physInfo != null && UmirayDnsEngine.needsDirectRefresh(dnsState, curNetKey, curNetKind)) {
+                scheduleDirectDnsRefresh(
+                    gen = gen,
+                    network = physInfo.network,
+                    netKey = curNetKey,
+                    netKind = curNetKind,
+                    reason = if (isReload) "reload" else "connect",
+                )
+            }
             scheduleProxyDnsRefresh(gen, curNetKey, effectiveNodeId, reason = "connect")
+            scheduleDnsMaintenance(gen)
         } catch (e: Exception) {
             isInvertedDirectMode = prevInverted
             isInvertedDirectActive = prevInverted
@@ -1185,6 +1294,7 @@ class UmirayVpnService : VpnService(), PlatformInterface, CommandServerHandler {
         cancelBackgroundSmartMonitor()
         cancelProgressWatcher()
         cancelNetDebounce()
+        cancelDnsMaintenance()
         activeCancelToken.getAndSet(DnsCancelToken()).cancel()
         UmiraySmartEngine.cancelAllActiveProbes()
         runCatching { UmiraySmartEngine.notifyVpnDisconnected(applicationContext) }
@@ -1409,6 +1519,7 @@ class UmirayVpnService : VpnService(), PlatformInterface, CommandServerHandler {
                     network = network,
                     cancelToken = reqToken,
                     networkKey = lastNetworkKey,
+                    networkKind = lastNetworkKind,
                 )
             } finally {
                 unlinkSession()
@@ -1605,44 +1716,24 @@ class UmirayVpnService : VpnService(), PlatformInterface, CommandServerHandler {
             // Даже если победитель Direct DNS остался прежним (например, Wi-Fi -> LTE с тем же 77.88.8.8),
             // обязательно переподбираем Proxy DNS для новой сети и обновляем релей!
             val newKey = chosen.networkKey
+            val newKind = chosen.networkKind
             if (newKey.isNotEmpty() && newKey != lastNetworkKey && chosen.isValidated) {
                 lastNetworkKey = newKey
+                lastNetworkKind = newKind
                 refreshRelayFromSavedDnsState()
                 cancelNetDebounce()
                 netDebounceTask = bgScheduler.schedule({
                     if (sessionGen.get() != monitorGen || lastNetworkKey != newKey || destroyed.get()) return@schedule
-                    dnsExecutor.execute {
-                        try {
-                            val beforeDirect = UmirayDnsEngine.loadState(applicationContext).directRanked.firstOrNull()?.candidate?.id
-                            val updated = UmirayDnsEngine.probeDirectDns(
-                                context = applicationContext,
-                                network = chosen.network,
-                                networkKey = newKey,
-                                reason = "network_change",
-                                cancelToken = activeCancelToken.get(),
-                                isStillCurrentNetwork = {
-                                    sessionGen.get() == monitorGen &&
-                                        lastNetworkKey == newKey &&
-                                        !destroyed.get()
-                                },
-                            )
-                            val afterDirect = updated.directRanked.firstOrNull()?.candidate?.id
-                            if (sessionGen.get() == monitorGen && lastNetworkKey == newKey && isRunning.get() && !destroyed.get()) {
-                                if (afterDirect != null && afterDirect != beforeDirect) {
-                                    val reloadIntent = Intent(applicationContext, UmirayVpnService::class.java)
-                                        .setAction(ACTION_APPLY_DNS)
-                                    startService(reloadIntent)
-                                } else {
-                                    // Direct DNS не изменился — всё равно обновляем Proxy DNS для новой сети!
-                                    val curNode = currentActiveNodeId
-                                    if (curNode.isNotBlank()) {
-                                        scheduleProxyDnsRefresh(monitorGen, newKey, curNode, "network_change")
-                                    }
-                                }
-                            }
-                        } catch (_: Exception) {
+                    val savedDns = UmirayDnsEngine.loadState(applicationContext)
+                    if (!UmirayDnsEngine.needsDirectRefresh(savedDns, newKey, newKind)) {
+                        // Wi-Fi -> LTE -> Wi-Fi: профиль свежий, переподбор Direct не нужен.
+                        val curNode = currentActiveNodeId
+                        if (curNode.isNotBlank() && isRunning.get() && !destroyed.get()) {
+                            scheduleProxyDnsRefresh(monitorGen, newKey, curNode, "network_change")
                         }
+                        return@schedule
                     }
+                    scheduleDirectDnsRefresh(monitorGen, chosen.network, newKey, newKind, "network_change")
                 }, 600L, TimeUnit.MILLISECONDS)
             }
         }
