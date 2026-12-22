@@ -600,6 +600,26 @@ try {
         );
       }
       const connBase = await checkConnectionBlock(page, { width, scale }, CONNECTION_CASES[0]);
+      const brandCheck = await page.evaluate(() => {
+        const header = document.querySelector(".umm-header");
+        const brand = document.querySelector(".umm-brand");
+        const wm = brand?.querySelector("svg.umm-brand-wordmark");
+        const actions = document.querySelector(".umm-header-actions");
+        if (!header || !brand || !wm || !actions) return { ok: false, reason: "missing header brand nodes" };
+        const wr = wm.getBoundingClientRect();
+        const hr = header.getBoundingClientRect();
+        const ar = actions.getBoundingClientRect();
+        return {
+          ok: wm.getAttribute("role") === "img" && wm.getAttribute("aria-label") === "Umiray" &&
+            !brand.querySelector(".umm-brand-title") &&
+            wr.width > 50 && wr.height > 14 &&
+            wr.left >= hr.left - 0.5 && wr.right <= ar.left + 1 &&
+            wr.top >= hr.top - 0.5 && wr.bottom <= hr.bottom + 0.5,
+          wr: wr.toJSON(),
+          ar: ar.toJSON(),
+        };
+      });
+      assert.equal(brandCheck.ok, true, `${JSON.stringify({ field: "brand-wordmark", width, lang: "ru", scale })} ${JSON.stringify(brandCheck)}`);
       for (const item of CONNECTION_CASES) {
         const res = await checkConnectionBlock(page, { width, scale }, item);
         for (const k of ["left", "top", "width", "height"]) {

@@ -651,18 +651,15 @@
   .umm-brand {
     display: flex;
     align-items: center;
-    gap: 11px;
+    min-width: 0;
   }
-  .umm-brand-logo {
-    filter: drop-shadow(0 3px 10px rgba(132, 134, 242, 0.28));
+  .umm-brand-wordmark {
+    display: block;
+    height: 28px;
+    width: auto;
+    max-width: 100%;
     flex-shrink: 0;
-  }
-  .umm-brand-title {
-    font-size: 22px;
-    font-weight: 600;
-    letter-spacing: -0.03em;
-    line-height: 1;
-    color: #f0f3f8;
+    zoom: var(--umm-row-zoom, 1);
   }
   .umm-header-actions {
     display: flex;

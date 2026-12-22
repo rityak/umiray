@@ -1648,21 +1648,47 @@ export default function MobileAppV2() {
         {/* Frameless top area seamlessly floating over the aurora wash */}
         <div className="umm-mast">
           <div className="umm-mast-inner">
-            {/* Seamless Brand Header: expressive Umiray logo + clean frameless Refresh & Plus */}
+            {/* Seamless Brand Header: unified Umiray wordmark + clean frameless Refresh & Plus */}
             <header className="umm-header">
               <div className="umm-brand">
-                <svg className="umm-brand-logo" width="27" height="27" viewBox="0 0 256 256" fill="none" aria-hidden="true">
+                <svg
+                  className="umm-brand-wordmark"
+                  role="img"
+                  aria-label="Umiray"
+                  viewBox="0 0 96 28"
+                  fill="none"
+                >
                   <defs>
-                    <linearGradient id="ummLogoGrad" x1="0" y1="0" x2="1" y2="1">
+                    <linearGradient id="ummLogoGrad" x1="48" y1="48" x2="208" y2="218" gradientUnits="userSpaceOnUse">
                       <stop offset="0%" stopColor="#9d97ff" />
                       <stop offset="60%" stopColor="#7b96f6" />
                       <stop offset="100%" stopColor="#7bc2e8" />
                     </linearGradient>
                   </defs>
-                  <path fill="url(#ummLogoGrad)" d="M48 104a20 20 0 0 1 40 0v34a40 40 0 0 0 80 0v-18l40-34v52a80 80 0 0 1-160 0Z" />
-                  <path fill="url(#ummLogoGrad)" d="m168 82 40-34v24l-40 34Z" />
+                  <g
+                    transform="translate(-4.7 -1.2) scale(0.108)"
+                    style={{ filter: "drop-shadow(0 2px 8px rgba(132, 134, 242, 0.30))" }}
+                    aria-hidden="true"
+                  >
+                    <path
+                      fill="url(#ummLogoGrad)"
+                      d="M48 104a20 20 0 0 1 40 0v34a40 40 0 0 0 80 0v-18l40-34v52a80 80 0 0 1-160 0Z"
+                    />
+                    <path fill="url(#ummLogoGrad)" d="m168 82 40-34v24l-40 34Z" />
+                  </g>
+                  <text
+                    x="19.0"
+                    y="22.1"
+                    fill="#f0f3f8"
+                    fontFamily='var(--rk-font-sans, "Golos Text", system-ui, sans-serif)'
+                    fontSize="22"
+                    fontWeight="600"
+                    letterSpacing="-0.03em"
+                    aria-hidden="true"
+                  >
+                    miray
+                  </text>
                 </svg>
-                <span className="umm-brand-title">umiray</span>
               </div>
               <div className="umm-header-actions">
                 {tab === "network" && (

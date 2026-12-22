@@ -377,6 +377,14 @@ describe("MobileAppV2 cache restore & inline stats", () => {
         await Promise.resolve();
       });
 
+      // 0) В шапке один доступный знак Umiray (без отдельного слова "miray").
+      const brand = el.querySelector<HTMLElement>(".umm-brand")!;
+      const wordmark = brand.querySelector("svg.umm-brand-wordmark");
+      expect(wordmark?.getAttribute("role")).toBe("img");
+      expect(wordmark?.getAttribute("aria-label")).toBe("Umiray");
+      expect(brand.querySelector(".umm-brand-title")).toBeNull();
+      expect(wordmark?.querySelector("text")?.getAttribute("aria-hidden")).toBe("true");
+
       // 1) Никакого «Готов к подбору» при активном VPN — видны кэшированные серверы!
       expect(el.textContent).toContain("Подключено");
       expect(el.textContent).not.toContain("Готов к подбору");
