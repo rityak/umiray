@@ -15,7 +15,8 @@
     "release:check": "node tools/release-check.mjs",
     "updater:setup": "node tools/setup-updater.mjs",
     "test:toasts": "node acceptance/toasts.mjs",
-    "test:paint": "node acceptance/paint.mjs"
+    "test:paint": "node acceptance/paint.mjs",
+    "test:android-ui": "node acceptance/android-overflow.mjs && node acceptance/android-glow.mjs && node acceptance/android-smart-layout.mjs && node acceptance/server-geometry.mjs"
   },
   "dependencies": {
     "@codemirror/lang-json": "^6.0.2",

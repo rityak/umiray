@@ -254,12 +254,12 @@ describe("MobileAppV2 cache restore & inline stats", () => {
     try {
       await act(async () => { root.render(<ToastProvider><MobileAppV2 /></ToastProvider>); });
       const marker = el.querySelector<HTMLElement>(".umm-scale-marker")!;
-      const list = el.querySelector<HTMLElement>(".umm-canvas-vp")!;
+      const shell = el.querySelector<HTMLElement>(".umm-shell")!;
       expect(resize).toBeDefined();
       for (const height of [150, 100, 90]) {
         Object.defineProperty(marker, "offsetHeight", { configurable: true, value: height });
         resize!();
-        expect(Number(list.style.getPropertyValue("--umm-row-zoom"))).toBeCloseTo(Math.min(1, 100 / height));
+        expect(Number(shell.style.getPropertyValue("--umm-row-zoom"))).toBeCloseTo(Math.min(1, 100 / height));
       }
     } finally {
       await act(async () => root.unmount());

@@ -1627,6 +1627,7 @@ export default function MobileAppV2() {
 
   return (
     <div className="umm-shell" data-state={visualState} data-mode={mode} data-tab={tab}>
+      <ServerTextScale />
       {/* Seamless full-bleed aurora wash from under status bar all the way down to the speed chart */}
       <div className="umm-wash" aria-hidden="true">
         <div className="umm-wash-layer umm-wash-idle" />
@@ -2022,7 +2023,6 @@ export default function MobileAppV2() {
                     }
                   }}
                 >
-                  <ServerTextScale />
                   <div
                     className="umm-canvas-track"
                     style={{ transform: `translateX(${mode === "smart" ? "0%" : "-50%"})` }}
@@ -2035,7 +2035,9 @@ export default function MobileAppV2() {
                             <span className="umm-spd-main" ref={spdDownRef}>↓ 0 Б/с</span>
                             <span className="umm-spd-sub" ref={spdUpRef}>↑ 0 Б/с</span>
                             {smartPhase ? (
-                              <span className="umm-phase-inline">{smartPhase}</span>
+                              <span className="umm-phase-inline" title={smartPhase} aria-label={smartPhase}>
+                                {smartPhase}
+                              </span>
                             ) : (
                               <span className="umm-session-bytes" ref={sessionBytesRef} />
                             )}

@@ -1,0 +1,421 @@
+// Из client после npm run build запустить node acceptance/android-overflow.mjs.
+// Общая проверка переполнения текста и стабильности геометрии Android WebView UI.
+import assert from "node:assert/strict";
+import path from "node:path";
+import { chromium } from "playwright";
+
+const VIEWPORTS = [
+  [320, 640],
+  [360, 740],
+  [411, 911],
+];
+const SCALES = [1, 1.5];
+
+const SMART_STATUS_CASES = [
+  {
+    lang: "ru",
+    label: "repro-64k",
+    down: "↓ 4,5 Мбит/с",
+    up: "↑ 2,6 Мбит/с",
+    phase: "проверка передачи 64 КиБ…",
+    sessionBytes: "",
+  },
+  {
+    lang: "ru",
+    label: "long-ru",
+    down: "↓ 12,8 Мбит/с",
+    up: "↑ 6,4 Мбит/с",
+    phase: "проверка выбранных сервисов и резервных маршрутов…",
+    sessionBytes: "",
+  },
+  {
+    lang: "en",
+    label: "long-en",
+    down: "↓ 48,2 Мбит/с",
+    up: "↑ 19,7 Мбит/с",
+    phase: "checking transfer throughput across candidate exits…",
+    sessionBytes: "",
+  },
+  {
+    lang: "de",
+    label: "long-de",
+    down: "↓ 31,4 Мбит/с",
+    up: "↑ 11,9 Мбит/с",
+    phase: "Geschwindigkeitsüberprüfung läuft für ausgewählte Server…",
+    sessionBytes: "",
+  },
+  {
+    lang: "xx",
+    label: "spaceless",
+    down: "↓ 4,5 Мбит/с",
+    up: "↑ 2,6 Мбит/с",
+    phase: "CheckingThroughputWithoutSpaces256KiBForFallbackExitCandidate",
+    sessionBytes: "",
+  },
+  {
+    lang: "ru",
+    label: "huge-numbers",
+    down: "↓ 999,9 Мбит/с",
+    up: "↑ 888,8 Мбит/с",
+    phase: "",
+    sessionBytes: "999.99 ГБ",
+  },
+  {
+    lang: "ru",
+    label: "session-bytes",
+    down: "↓ 4,5 Мбит/с",
+    up: "↑ 2,6 Мбит/с",
+    phase: "",
+    sessionBytes: "148.6 МБ",
+  },
+];
+
+function createMockInit({ smartPhase = "проверка передачи 64 КиБ…" } = {}) {
+  const now = Date.now();
+  const nodes = [
+    { id: "n-fi", source_id: "src", name: "Finland #1", display_name: "Finland #1", protocol: "vless" },
+    { id: "n-de", source_id: "src", name: "Germany #2", display_name: "Germany #2", protocol: "trojan" },
+  ];
+  const smartState = {
+    phase: smartPhase ? "probing" : "idle",
+    phase_label: smartPhase,
+    check_depth_setting: "auto",
+    effective_depth: "basic",
+    network_kind: "wifi",
+    network_key: "wifi:wlan0:home",
+    network_generation: 1,
+    session_generation: 1,
+    run_id: 1,
+    connected: true,
+    manual_mode: false,
+    progress_watch_enabled: false,
+    active_node_id: "n-fi",
+    consecutive_active_failures: 0,
+    cooling_down: false,
+    backoff_active: false,
+    bytes_spent_hour: 0,
+    bytes_budget_hour: 4_000_000,
+    budget_limited: false,
+    last_decision: { kind: "idle" },
+    ranked_nodes: [
+      {
+        node_id: "n-fi",
+        ping_ms: 42,
+        speed_kbps: 4_500,
+        winner_speed_kbps: 47_600,
+        transfer_64k_ms: 410,
+        transfer_256k_ms: null,
+        ready_count: 2,
+        sample_count: 2,
+        services_passed: 2,
+        services_total: 2,
+        last_outcome: "ready",
+        tg_ok: true,
+        yt_ok: true,
+        ig_ok: null,
+        openai_ok: null,
+        cf_ok: null,
+        admitted: true,
+        finalist: true,
+      },
+      {
+        node_id: "n-de",
+        ping_ms: 68,
+        speed_kbps: 2_600,
+        winner_speed_kbps: null,
+        transfer_64k_ms: 530,
+        transfer_256k_ms: null,
+        ready_count: 2,
+        sample_count: 2,
+        services_passed: 1,
+        services_total: 2,
+        last_outcome: "ready",
+        tg_ok: true,
+        yt_ok: false,
+        ig_ok: null,
+        openai_ok: null,
+        cf_ok: null,
+        admitted: true,
+        finalist: true,
+      },
+    ],
+  };
+  const snap = {
+    revision: 5,
+    active_connection_id: "default",
+    active_engine: "sing-box",
+    active_route_profile_id: "preset-smart-ru",
+    active_target: { kind: "node", node_id: "n-fi" },
+    sources_count: 1,
+    nodes_count: 2,
+    groups_count: 0,
+    rules_count: 0,
+    mcp_enabled: false,
+    protection: {
+      kill_switch_enabled: false,
+      mode: "single-owner",
+      allow_service_network: true,
+      allow_bootstrap_dns: true,
+      allow_lan: true,
+    },
+    connection: {
+      state: "connected",
+      engine: "sing-box",
+      pid: 1234,
+      mixed_port: 2080,
+      config_sha256: "abc",
+      rulesets_materialized: true,
+    },
+  };
+  const mock = {
+    app_meta: { is_dev: true, app_name: "umiray-dev", version: "2.0.0", service_socket: "android://umiray", service_connected: true },
+    initial_snapshot: snap,
+    list_nodes: nodes,
+    list_sources: [{ id: "src", name: "Main", kind: "subscription-url", has_url: true, nodes_count: 2, enabled: true }],
+    get_mobile_routing: { adblock: true, ru_direct: true, lan_direct: true, default_direct: false, categories: {} },
+    get_excluded_apps: [],
+    get_smart_settings: {
+      auto_check_enabled: true,
+      interval_min: 5,
+      auto_switch_enabled: true,
+      check_depth: "auto",
+      check_telegram: true,
+      check_youtube: true,
+      check_instagram: false,
+      check_openai: true,
+      check_cloudflare: true,
+      keep_high_ping: true,
+      sub_auto_update_enabled: false,
+      sub_auto_update_hours: 24,
+    },
+    get_dns_state: { proxy_ranked: [], direct_ranked: [], proxy_tested_at_ms: 0, direct_network_key: "" },
+    get_device_identity: null,
+    get_smart_state: smartState,
+    get_smart_pool_cache: {
+      version: 1,
+      service_session: 1,
+      service_network: 1,
+      service_run: 1,
+      updated_at_ms: now,
+      network_key: "wifi:wlan0:home",
+      network_kind: "wifi",
+      active_node_id: "n-fi",
+      nodes: [],
+      manual_pings: {},
+      manual_pings_updated_at_ms: 0,
+    },
+    get_vpn_stats: {
+      is_connected: true,
+      session_started_at_ms: now - 2000,
+      session_duration_ms: 2000,
+      session_rx_bytes: 1_500_000,
+      session_tx_bytes: 500_000,
+      session_switches: 0,
+      current_node_id: "n-fi",
+      current_node_label: "Finland #1",
+      total_connected_ms: 2000,
+      total_rx_bytes: 1_500_000,
+      total_tx_bytes: 500_000,
+      total_sessions: 1,
+      total_auto_switches: 0,
+      last_session_duration_ms: 0,
+      last_session_rx_bytes: 0,
+      last_session_tx_bytes: 0,
+      last_session_ended_at_ms: 0,
+      recent_servers: [],
+    },
+    get_traffic_stats: {
+      rx_bytes: 1_500_000,
+      tx_bytes: 500_000,
+      connected_since_ms: now - 2000,
+      is_running: true,
+      session_rx_bytes: 1_500_000,
+      session_tx_bytes: 500_000,
+      session_duration_ms: 2000,
+      total_connected_ms: 2000,
+    },
+    run_smart_selection: { snapshot: snap, state: smartState },
+    gpu_ready: null,
+  };
+  window.__UMIRAY_MOCK__ = mock;
+  window.__TAURI_INTERNALS__ = {
+    invoke: async (key) => {
+      if (key in window.__UMIRAY_MOCK__) return window.__UMIRAY_MOCK__[key];
+      throw new Error(`Unexpected invoke: ${key}`);
+    },
+  };
+}
+
+async function applyFontScale(page, scale) {
+  await page.evaluate(async (s) => {
+    document.querySelectorAll("style[data-overflow-scaled]").forEach((el) => el.remove());
+    if (s === 1) {
+      document.querySelectorAll('link[rel="stylesheet"]').forEach((l) => { l.disabled = false; });
+      await document.fonts.ready;
+      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      return;
+    }
+    const links = [...document.querySelectorAll('link[rel="stylesheet"]')];
+    for (const link of links) {
+      const resp = await fetch(link.href);
+      const css = await resp.text();
+      const scaled = css.replace(/font-size\s*:\s*([^;{}]+)/g, (_, value) =>
+        "font-size:" + value.replace(/([\d.]+)(px|vw|rem)/g, (__, n, unit) => `${Number(n) * s}${unit}`));
+      const style = document.createElement("style");
+      style.dataset.overflowScaled = "1";
+      style.textContent = scaled;
+      document.head.append(style);
+      link.disabled = true;
+    }
+    await document.fonts.ready;
+    await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+  }, scale);
+}
+
+async function checkSmartStatusRow(page, ctx, item) {
+  const result = await page.evaluate(({ item: c }) => {
+    const speeds = document.querySelector(".umm-speeds");
+    const svg = document.querySelector(".umm-spark-svg");
+    const downEl = speeds?.querySelector(".umm-spd-main");
+    const upEl = speeds?.querySelector(".umm-spd-sub");
+    if (!speeds || !svg || !downEl || !upEl) {
+      return { ok: false, field: "smart-status", reason: "missing .umm-speeds or .umm-spark-svg" };
+    }
+    downEl.textContent = c.down;
+    upEl.textContent = c.up;
+    let statusEl = speeds.querySelector(".umm-phase-inline");
+    let bytesEl = speeds.querySelector(".umm-session-bytes");
+    if (c.phase) {
+      if (!statusEl) {
+        statusEl = document.createElement("span");
+        statusEl.className = "umm-phase-inline";
+        speeds.append(statusEl);
+      }
+      if (bytesEl) bytesEl.remove();
+      statusEl.textContent = c.phase;
+      statusEl.setAttribute("title", c.phase);
+      statusEl.setAttribute("aria-label", c.phase);
+    } else {
+      if (statusEl) statusEl.remove();
+      if (!bytesEl) {
+        bytesEl = document.createElement("span");
+        bytesEl.className = "umm-session-bytes";
+        speeds.append(bytesEl);
+      }
+      bytesEl.textContent = c.sessionBytes;
+    }
+    const rightEl = c.phase ? statusEl : bytesEl;
+    const speedsRect = speeds.getBoundingClientRect();
+    const downRect = downEl.getBoundingClientRect();
+    const upRect = upEl.getBoundingClientRect();
+    const rightRect = rightEl.getBoundingClientRect();
+    const svgRect = svg.getBoundingClientRect();
+    const csRight = getComputedStyle(rightEl);
+    const rangeLines = (el) => {
+      if (!el.firstChild || !el.textContent) return 1;
+      const r = document.createRange();
+      r.selectNodeContents(el);
+      const ys = new Set([...r.getClientRects()].filter((b) => b.width > 0.5 && b.height > 0.5).map((b) => Math.round(b.top)));
+      return ys.size;
+    };
+    const isWrapped =
+      rightEl.textContent.length > 0 &&
+      (rightRect.top >= downRect.bottom - 1 ||
+        rightRect.top >= upRect.bottom - 1 ||
+        rangeLines(rightEl) > 1 ||
+        rangeLines(downEl) > 1 ||
+        rangeLines(upEl) > 1);
+    const isOverlapping =
+      rightEl.textContent.length > 0 &&
+      (downRect.right > upRect.left + 0.5 ||
+        upRect.right > rightRect.left + 0.5);
+    const outOfBounds =
+      downRect.left < speedsRect.left - 1 ||
+      (rightEl.textContent.length > 0 && rightRect.right > speedsRect.right + 1) ||
+      speeds.scrollWidth > speeds.clientWidth + 1;
+    const clipped = rightEl.scrollWidth > rightEl.clientWidth + 1;
+    const hasEllipsis = !clipped || csRight.textOverflow === "ellipsis";
+    const ariaPreserved = !c.phase || rightEl.getAttribute("aria-label") === c.phase;
+    return {
+      ok: !isWrapped && !isOverlapping && !outOfBounds && hasEllipsis && ariaPreserved,
+      field: "smart-status",
+      isWrapped,
+      isOverlapping,
+      outOfBounds,
+      clipped,
+      hasEllipsis,
+      ariaPreserved,
+      speedsHeight: speedsRect.height,
+      svgTop: svgRect.top,
+      downRect: downRect.toJSON(),
+      upRect: upRect.toJSON(),
+      rightRect: rightRect.toJSON(),
+      speedsRect: speedsRect.toJSON(),
+      lines: { down: rangeLines(downEl), up: rangeLines(upEl), right: rangeLines(rightEl) },
+    };
+  }, { item });
+
+  const tag = JSON.stringify({ field: result.field, width: ctx.width, lang: item.lang, scale: ctx.scale, case: item.label });
+  assert.equal(result.ok, true, `${tag} ${JSON.stringify(result)}`);
+  return result;
+}
+
+const browser = await chromium.launch({ executablePath: process.env.CHROME_PATH });
+try {
+  // 1) Негативный самотест: проверяем, что тест ловит прежний перенос статуса при flex-wrap: wrap
+  {
+    const page = await browser.newPage({ viewport: { width: 320, height: 640 } });
+    await page.route("**/*", (route) => {
+      const url = new URL(route.request().url());
+      if (url.origin !== "http://umi.test") return route.abort();
+      return route.fulfill({ path: path.join("dist", url.pathname === "/" ? "index.html" : url.pathname) });
+    });
+    await page.addInitScript(createMockInit, { smartPhase: "проверка передачи 64 КиБ…" });
+    await page.goto("http://umi.test/?mobile=1");
+    await page.locator(".umm-speeds").waitFor();
+    await page.addStyleTag({ content: ".umm-speeds { flex-wrap: wrap !important; }" });
+    let caught = null;
+    try {
+      await checkSmartStatusRow(page, { width: 320, scale: 1 }, SMART_STATUS_CASES[0]);
+    } catch (e) {
+      caught = String(e.message);
+    }
+    assert.ok(caught && caught.includes('"field":"smart-status"') && caught.includes('"width":320') && caught.includes('"lang":"ru"') && caught.includes('"scale":1'),
+      `Negative self-check failed to catch wrap: ${caught}`);
+    console.log("negative self-check (smart-status wrap caught) OK");
+    await page.close();
+  }
+
+  // 2) Основная матрица: 320, 360, 411 x 100%, 150%
+  for (const [width, height] of VIEWPORTS) {
+    for (const scale of SCALES) {
+      const page = await browser.newPage({ viewport: { width, height }, deviceScaleFactor: 2 });
+      await page.route("**/*", (route) => {
+        const url = new URL(route.request().url());
+        if (url.origin !== "http://umi.test") return route.abort();
+        return route.fulfill({ path: path.join("dist", url.pathname === "/" ? "index.html" : url.pathname) });
+      });
+      await page.addInitScript(createMockInit, { smartPhase: "проверка передачи 64 КиБ…" });
+      await page.goto("http://umi.test/?mobile=1");
+      await page.locator(".umm-speeds").waitFor();
+      await applyFontScale(page, scale);
+
+      const markerHeight = await page.locator(".umm-scale-marker").evaluate((el) => el.offsetHeight);
+      assert.equal(markerHeight, 100 * scale, JSON.stringify({ field: "scale-marker", width, lang: "ru", scale }));
+
+      const baseline = await checkSmartStatusRow(page, { width, scale }, SMART_STATUS_CASES[0]);
+      for (const item of SMART_STATUS_CASES) {
+        const res = await checkSmartStatusRow(page, { width, scale }, item);
+        const shift = Math.abs(res.svgTop - baseline.svgTop);
+        assert.ok(
+          shift <= 0.5,
+          `${JSON.stringify({ field: "smart-status-graph-shift", width, lang: item.lang, scale, case: item.label })} shift=${shift.toFixed(2)}`,
+        );
+      }
+      console.log(`overflow matrix ${width}x${height} @ ${scale * 100}% OK (${SMART_STATUS_CASES.length} smart-status cases)`);
+      await page.close();
+    }
+  }
+} finally {
+  await browser?.close();
+}
