@@ -289,8 +289,10 @@ describe("MobileAppV2 cache restore & inline stats", () => {
       expect(el.querySelectorAll(".umm-anim-row")).toHaveLength(2);
       expect(el.querySelector(".umm-svc-icons")).toBeNull();
       for (const row of el.querySelectorAll(".umm-anim-row")) {
-        expect(row.querySelector(".umm-sr-proto")).toBeNull();
-        expect(row.querySelector(".umm-sr-meta")?.textContent?.trim()).toBeTruthy();
+        expect(row.classList.contains("is-single-line")).toBe(true);
+        expect(row.querySelector(".umm-sr-sub")).toBeNull();
+        expect(row.querySelector(".umm-speed")).toBeNull();
+        expect(row.textContent).not.toMatch(/vless|trojan|64 КиБ/i);
       }
     } finally {
       await act(async () => root.unmount());
@@ -298,7 +300,7 @@ describe("MobileAppV2 cache restore & inline stats", () => {
     }
   });
 
-  it("оставляет в строке замеры и выбранные значки, включая неопределённый результат", async () => {
+  it("оставляет в строке только свежие успешные значки под флагом и скорость активного без протокола и 64 КиБ", async () => {
     vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
     const { cache, connectedSnap, smartState } = setupConnectedMocks();
     cache.updated_at_ms = Date.now();
@@ -306,6 +308,7 @@ describe("MobileAppV2 cache restore & inline stats", () => {
     cache.nodes[0].winner_speed_kbps = 34_248;
     cache.nodes[0].ig_ok = true;
     cache.nodes[1].tg_ok = null;
+    cache.nodes[1].yt_ok = false;
     const el = document.createElement("div");
     const root = createRoot(el);
     try {
@@ -316,18 +319,30 @@ describe("MobileAppV2 cache restore & inline stats", () => {
       expect(rows).toHaveLength(2);
       expect(rows[0].textContent).toContain("HTTPS 42 мс");
       expect(rows[0].textContent).toContain("≈ 34,2 Мбит/с · 4 МиБ");
-      expect(rows[1].textContent).toContain("64 КиБ · 520 мс");
+      expect(rows[0].textContent).not.toMatch(/vless|trojan|64 КиБ/i);
+      expect(rows[1].textContent).toContain("HTTPS 58 мс");
+      expect(rows[1].textContent).not.toMatch(/vless|trojan|64 КиБ/i);
+      expect(rows[0].classList.contains("has-bottom")).toBe(true);
       expect(rows[0].querySelectorAll(".umm-svc-ic.is-ok")).toHaveLength(2);
-      for (const row of rows) {
-        expect(row.querySelector(".umm-sr-heading .umm-sr-name + .umm-sr-proto")).not.toBeNull();
-        expect(row.querySelector(".umm-sr-meta > :first-child.umm-svc-icons")).not.toBeNull();
-      }
       expect(rows[0].querySelector('[title^="Instagram"]')).toBeNull();
-      expect(rows[1].querySelector('.is-unknown[aria-label="Telegram · доступность неизвестна"]')).not.toBeNull();
-      expect(rows[1].querySelectorAll(".umm-svc-ic")).toHaveLength(2);
-      expect(rows[1].querySelector('.is-fail[aria-label^="YouTube"]')).not.toBeNull();
+      // У Germany #2 нет ни успешных проб, ни скорости — нижний ряд полностью убран.
+      expect(rows[1].classList.contains("is-single-line")).toBe(true);
+      expect(rows[1].querySelector(".umm-sr-sub")).toBeNull();
+      expect(rows[1].querySelector(".umm-svc-ic")).toBeNull();
+      expect(el.querySelector(".is-unknown")).toBeNull();
+      expect(el.querySelector(".is-fail")).toBeNull();
       expect(el.textContent).not.toContain("Проверено 2 из 2");
       expect(el.textContent).not.toContain("HTTPS — время ответа");
+      // В ручном списке также нет протокола и 64 КиБ.
+      const manualRows = el.querySelectorAll(".umm-srv-row");
+      expect(manualRows).toHaveLength(2);
+      for (const mr of manualRows) {
+        expect(mr.textContent).not.toMatch(/vless|trojan|64 КиБ/i);
+      }
+      expect(manualRows[0].querySelectorAll(".umm-svc-ic.is-ok")).toHaveLength(2);
+      expect(manualRows[1].classList.contains("is-single-line")).toBe(true);
+      expect(manualRows[1].querySelector(".umm-sr-sub")).toBeNull();
+
       vi.mocked(api.selectTarget).mockResolvedValue({
         ...connectedSnap, revision: 6, active_target: { kind: "node", node_id: "n-de" },
       });

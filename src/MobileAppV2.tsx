@@ -202,81 +202,81 @@ function PowerUMark() {
   );
 }
 
-function serviceBadge(name: string, result: boolean | null) {
-  const state = result == null ? "is-unknown" : result ? "is-ok" : "is-fail";
-  const label = name + (result == null ? " · доступность неизвестна" : result ? " · проба успешна" : " · доступ ограничен (HTTP 451)");
-  return { className: `umm-svc-ic ${state}`, title: label, role: "img", "aria-label": label };
+type OkServiceId = "telegram" | "youtube" | "instagram" | "openai" | "cloudflare";
+
+const OK_SERVICE_LABELS: Record<OkServiceId, string> = {
+  telegram: "Telegram",
+  youtube: "YouTube",
+  instagram: "Instagram",
+  openai: "OpenAI",
+  cloudflare: "Cloudflare",
+};
+
+function getFreshOkServices(
+  settings: MobileSmartSettings,
+  checks: {
+    tgOk: boolean | null;
+    ytOk: boolean | null;
+    igOk: boolean | null;
+    openaiOk: boolean | null;
+    cfOk: boolean | null;
+  },
+): OkServiceId[] {
+  const out: OkServiceId[] = [];
+  if (settings.check_telegram && checks.tgOk === true) out.push("telegram");
+  if (settings.check_youtube && checks.ytOk === true) out.push("youtube");
+  if (settings.check_instagram && checks.igOk === true) out.push("instagram");
+  if (settings.check_openai && checks.openaiOk === true) out.push("openai");
+  if (settings.check_cloudflare && checks.cfOk === true) out.push("cloudflare");
+  return out;
 }
 
-function ServerHeading({ name, protocol }: { name: string; protocol?: string }) {
+function ServiceMiniBadges({ services }: { services: OkServiceId[] }) {
+  if (services.length === 0) return null;
   return (
-    <div className="umm-sr-heading" title={protocol ? name + " · " + protocol : name}>
-      <span className="umm-sr-name">{name}</span>
-      {protocol && <span className="umm-sr-proto">{protocol}</span>}
-    </div>
-  );
-}
-
-function ServiceMiniBadges({
-  settings,
-  tgOk,
-  ytOk,
-  igOk,
-  openaiOk,
-  cfOk,
-}: {
-  settings: MobileSmartSettings;
-  tgOk: boolean | null;
-  ytOk: boolean | null;
-  igOk: boolean | null;
-  openaiOk: boolean | null;
-  cfOk: boolean | null;
-}) {
-  return (
-    <span className="umm-svc-icons" aria-label="Доступность сервисов">
-      {settings.check_telegram && (
-        <span {...serviceBadge("Telegram", tgOk)}>
-          <svg width="13.5" height="13.5" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
-            <path d="M21.9 4.6 18.6 20c-.25 1.1-.9 1.38-1.83.86l-5.05-3.72-2.44 2.35c-.27.27-.5.5-1.02.5l.36-5.15 9.38-8.48c.4-.36-.09-.56-.63-.2L5.78 13.45.8 11.9c-1.08-.34-1.1-1.08.23-1.6L20.5 2.8c.9-.34 1.7.2 1.4 1.8Z" />
-          </svg>
-        </span>
-      )}
-      {settings.check_youtube && (
-        <span {...serviceBadge("YouTube", ytOk)}>
-          <svg width="14.5" height="14.5" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
-            <path d="M23.5 6.2a3 3 0 0 0-2.1-2.1C19.5 3.6 12 3.6 12 3.6s-7.5 0-9.4.5A3 3 0 0 0 .5 6.2 31.4 31.4 0 0 0 0 12a31.4 31.4 0 0 0 .5 5.8 3 3 0 0 0 2.1 2.1c1.9.5 9.4.5 9.4.5s7.5 0 9.4-.5a3 3 0 0 0 2.1-2.1c.5-1.9.5-5.8.5-5.8s0-3.9-.5-5.8ZM9.6 15.6V8.4l6.3 3.6-6.3 3.6Z" />
-          </svg>
-        </span>
-      )}
-      {settings.check_instagram && (
-        <span {...serviceBadge("Instagram", igOk)}>
-          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-            <rect width="20" height="20" x="2" y="2" rx="5" ry="5" />
-            <path d="M16 11.37A4 4 0 1 1 12.63 8 4 4 0 0 1 16 11.37z" />
-            <line x1="17.5" x2="17.51" y1="6.5" y2="6.5" />
-          </svg>
-        </span>
-      )}
-      {settings.check_openai && (
-        <span {...serviceBadge("OpenAI", openaiOk)}>
-          <svg width="13.5" height="13.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.1" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-            <path d="M12 3a4.5 4.5 0 0 1 3.9 2.25l3.1 5.37a4.5 4.5 0 0 1 0 4.5L15.9 20.5A4.5 4.5 0 0 1 12 22.75a4.5 4.5 0 0 1-3.9-2.25L5 15.12a4.5 4.5 0 0 1 0-4.5L8.1 5.25A4.5 4.5 0 0 1 12 3Z" />
-            <circle cx="12" cy="12.8" r="2.6" />
-          </svg>
-        </span>
-      )}
-      {settings.check_cloudflare && (
-        <span {...serviceBadge("Cloudflare", cfOk)}>
-          <svg width="14.5" height="14.5" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
-            <path d="M19.35 10.04A7.49 7.49 0 0 0 12 4C9.11 4 6.6 5.64 5.35 8.04A5.994 5.994 0 0 0 0 14c0 3.31 2.69 6 6 6h13c2.76 0 5-2.24 5-5 0-2.64-2.05-4.78-4.65-4.96Z" />
-          </svg>
-        </span>
-      )}
+    <span className="umm-svc-icons" aria-label="Доступные сервисы">
+      {services.map((id) => {
+        const label = `${OK_SERVICE_LABELS[id]} · проба успешна`;
+        return (
+          <span key={id} className="umm-svc-ic is-ok" title={label} role="img" aria-label={label}>
+            {id === "telegram" && (
+              <svg width="13.5" height="13.5" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                <path d="M21.9 4.6 18.6 20c-.25 1.1-.9 1.38-1.83.86l-5.05-3.72-2.44 2.35c-.27.27-.5.5-1.02.5l.36-5.15 9.38-8.48c.4-.36-.09-.56-.63-.2L5.78 13.45.8 11.9c-1.08-.34-1.1-1.08.23-1.6L20.5 2.8c.9-.34 1.7.2 1.4 1.8Z" />
+              </svg>
+            )}
+            {id === "youtube" && (
+              <svg width="14.5" height="14.5" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                <path d="M23.5 6.2a3 3 0 0 0-2.1-2.1C19.5 3.6 12 3.6 12 3.6s-7.5 0-9.4.5A3 3 0 0 0 .5 6.2 31.4 31.4 0 0 0 0 12a31.4 31.4 0 0 0 .5 5.8 3 3 0 0 0 2.1 2.1c1.9.5 9.4.5 9.4.5s7.5 0 9.4-.5a3 3 0 0 0 2.1-2.1c.5-1.9.5-5.8.5-5.8s0-3.9-.5-5.8ZM9.6 15.6V8.4l6.3 3.6-6.3 3.6Z" />
+              </svg>
+            )}
+            {id === "instagram" && (
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                <rect width="20" height="20" x="2" y="2" rx="5" ry="5" />
+                <path d="M16 11.37A4 4 0 1 1 12.63 8 4 4 0 0 1 16 11.37z" />
+                <line x1="17.5" x2="17.51" y1="6.5" y2="6.5" />
+              </svg>
+            )}
+            {id === "openai" && (
+              <svg width="13.5" height="13.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.1" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                <path d="M12 3a4.5 4.5 0 0 1 3.9 2.25l3.1 5.37a4.5 4.5 0 0 1 0 4.5L15.9 20.5A4.5 4.5 0 0 1 12 22.75a4.5 4.5 0 0 1-3.9-2.25L5 15.12a4.5 4.5 0 0 1 0-4.5L8.1 5.25A4.5 4.5 0 0 1 12 3Z" />
+                <circle cx="12" cy="12.8" r="2.6" />
+              </svg>
+            )}
+            {id === "cloudflare" && (
+              <svg width="14.5" height="14.5" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                <path d="M19.35 10.04A7.49 7.49 0 0 0 12 4C9.11 4 6.6 5.64 5.35 8.04A5.994 5.994 0 0 0 0 14c0 3.31 2.69 6 6 6h13c2.76 0 5-2.24 5-5 0-2.64-2.05-4.78-4.65-4.96Z" />
+              </svg>
+            )}
+          </span>
+        );
+      })}
     </span>
   );
 }
 
-const ROW_H = 4.25; // em, 68 px при базовом размере 16 px
+const ROW_H_ONE = 3.25; // em
+const ROW_H_TWO = 4.125; // em
+const ROW_GAP = 0.375; // em
 
 type RouteCatIcon =
   | "ai"
@@ -2126,98 +2126,109 @@ export default function MobileAppV2() {
                                 : "Нажмите, чтобы подключиться и подобрать сервер"}
                             </div>
                           </button>
-                        ) : (
-                          <div
-                            className="umm-anim-list"
-                            style={{ height: `${smartPool.length * ROW_H}em` }}
-                          >
-                            {smartPool.map((item, slot) => {
-                              const badges = showServices && !item.dead && item.stage === "done" && !item.activeFallback;
-                              const isActive = connected && activeNode?.id === item.id && item.stage === "done";
-                              return (
-                                <button
-                                  type="button"
-                                  disabled={!connected || isActive || connecting || disconnecting || !!smartPhase || smartState?.phase !== "idle" || item.dead ||
-                                    item.stage !== "done" || item.activeFallback || poolMeta.stale || poolMeta.networkChanged}
-                                  aria-pressed={isActive}
-                                  onClick={() => void handleSelectNode(item.id, "smart")}
-                                  key={item.id}
-                                  className={`umm-anim-row ${isActive ? "is-winner" : ""} ${item.stage === "probing" ? "is-testing" : ""} ${item.dead ? "is-dead" : ""}`}
-                                  style={{ transform: `translate3d(0, ${slot * ROW_H}em, 0)` }}
-                                >
-                                  <div className="umm-sr-left">
-                                    {item.flag ? (
-                                      <FlagSvg code={item.flag} className="umm-flag" />
-                                    ) : (
-                                      <Globe size={15} className="umm-muted" />
-                                    )}
-                                    <div className="umm-sr-copy">
-                                      <ServerHeading name={item.name} protocol={badges ? item.proto : undefined} />
-                                      <div className="umm-sr-meta">
-                                        {item.dead ? (
-                                          <span>
-                                            {item.outcome === "stalled"
-                                              ? "зависание передачи"
-                                              : item.outcome === "incomplete"
-                                                ? "неполная передача"
-                                                : "нет ответа"}
-                                          </span>
-                                        ) : item.stage === "probing" ? (
-                                          <span>{smartPhase ?? "проверка передачи…"}</span>
-                                        ) : item.activeFallback ? (
-                                          <span>{item.proto} · активный сервер</span>
+                        ) : (() => {
+                          let cursorY = 0;
+                          const layouts = smartPool.map((item) => {
+                            const okServices =
+                              showServices && !item.dead && item.stage === "done" && !item.activeFallback
+                                ? getFreshOkServices(smartSettings, item)
+                                : [];
+                            const deadText = item.dead
+                              ? item.outcome === "stalled"
+                                ? "зависание передачи"
+                                : item.outcome === "incomplete"
+                                  ? "неполная передача"
+                                  : "нет ответа"
+                              : null;
+                            const probingText =
+                              !item.dead && item.stage === "probing"
+                                ? smartPhase ?? "проверка передачи…"
+                                : null;
+                            const hasLeftSub = okServices.length > 0 || deadText !== null || probingText !== null;
+                            const hasRightSub =
+                              (!item.dead && item.stage === "probing") ||
+                              (!item.dead && item.stage === "done" && typeof item.kbps === "number");
+                            const hasBottom = hasLeftSub || hasRightSub;
+                            const h = hasBottom ? ROW_H_TWO : ROW_H_ONE;
+                            const y = cursorY;
+                            cursorY += h + ROW_GAP;
+                            return { item, okServices, deadText, probingText, hasLeftSub, hasBottom, y };
+                          });
+                          const totalH = Math.max(0, cursorY - ROW_GAP);
+                          return (
+                            <div
+                              className="umm-anim-list"
+                              style={{ height: `${totalH}em` }}
+                            >
+                              {layouts.map(({ item, okServices, deadText, probingText, hasLeftSub, hasBottom, y }) => {
+                                const isActive = connected && activeNode?.id === item.id && item.stage === "done";
+                                return (
+                                  <button
+                                    type="button"
+                                    disabled={!connected || isActive || connecting || disconnecting || !!smartPhase || smartState?.phase !== "idle" || item.dead ||
+                                      item.stage !== "done" || item.activeFallback || poolMeta.stale || poolMeta.networkChanged}
+                                    aria-pressed={isActive}
+                                    onClick={() => void handleSelectNode(item.id, "smart")}
+                                    key={item.id}
+                                    className={`umm-anim-row ${hasBottom ? "has-bottom" : "is-single-line"} ${isActive ? "is-winner" : ""} ${item.stage === "probing" ? "is-testing" : ""} ${item.dead ? "is-dead" : ""}`}
+                                    style={{ transform: `translate3d(0, ${y}em, 0)` }}
+                                  >
+                                    <div className="umm-sr-left-col">
+                                      <div className="umm-sr-head">
+                                        {item.flag ? (
+                                          <FlagSvg code={item.flag} className="umm-flag" />
                                         ) : (
-                                          <>
-                                            {badges ? (
-                                              <ServiceMiniBadges
-                                                settings={smartSettings}
-                                                tgOk={item.tgOk}
-                                                ytOk={item.ytOk}
-                                                igOk={item.igOk}
-                                                openaiOk={item.openaiOk}
-                                                cfOk={item.cfOk}
-                                              />
-                                            ) : <span>{item.proto}</span>}
-                                            {item.outcome === "slow" && <span className="umm-sr-slow">медленный</span>}
-                                          </>
+                                          <Globe size={15} className="umm-muted" />
                                         )}
+                                        <span className="umm-sr-name" title={item.name} aria-label={item.name}>
+                                          {item.name}
+                                        </span>
                                       </div>
+                                      {hasLeftSub && (
+                                        <div className="umm-sr-sub">
+                                          {deadText ? (
+                                            <span>{deadText}</span>
+                                          ) : probingText ? (
+                                            <span>{probingText}</span>
+                                          ) : (
+                                            <ServiceMiniBadges services={okServices} />
+                                          )}
+                                        </div>
+                                      )}
                                     </div>
-                                  </div>
-                                  <div className="umm-sr-right">
-                                    {item.dead ? (
-                                      <span className="umm-ping-bad">
-                                        {item.outcome === "stalled" ? "обрыв" : "сбой"}
-                                      </span>
-                                    ) : item.stage === "probing" ? (
-                                      <>
-                                        {typeof item.ping === "number" && (
-                                          <span className={item.ping < 120 ? "umm-ping-good" : "umm-ping-warn"}>
-                                            HTTPS {item.ping} мс
-                                          </span>
-                                        )}
-                                        <span className="umm-stage">тест…</span>
-                                      </>
-                                    ) : (
-                                      <>
-                                        {typeof item.ping === "number" && (
-                                          <span className={item.ping < 85 ? "umm-ping-good" : "umm-ping-warn"}>
-                                            HTTPS {item.ping} мс
-                                          </span>
-                                        )}
-                                        {typeof item.kbps === "number" ? (
-                                          <span className="umm-speed">{formatProbeRate(item.kbps)} · 4 МиБ</span>
-                                        ) : item.transferMs !== null && (
-                                          <span className="umm-speed">64 КиБ · {item.transferMs} мс</span>
-                                        )}
-                                      </>
-                                    )}
-                                  </div>
-                                </button>
-                              );
-                            })}
-                          </div>
-                        )}
+                                    <div className="umm-sr-right">
+                                      {item.dead ? (
+                                        <span className="umm-ping-bad">
+                                          {item.outcome === "stalled" ? "обрыв" : "сбой"}
+                                        </span>
+                                      ) : item.stage === "probing" ? (
+                                        <>
+                                          {typeof item.ping === "number" && (
+                                            <span className={item.ping < 120 ? "umm-ping-good" : "umm-ping-warn"}>
+                                              HTTPS {item.ping} мс
+                                            </span>
+                                          )}
+                                          <span className="umm-stage">тест…</span>
+                                        </>
+                                      ) : (
+                                        <>
+                                          {typeof item.ping === "number" && (
+                                            <span className={item.ping < 85 ? "umm-ping-good" : "umm-ping-warn"}>
+                                              HTTPS {item.ping} мс
+                                            </span>
+                                          )}
+                                          {typeof item.kbps === "number" && (
+                                            <span className="umm-speed">{formatProbeRate(item.kbps)} · 4 МиБ</span>
+                                          )}
+                                        </>
+                                      )}
+                                    </div>
+                                  </button>
+                                );
+                              })}
+                            </div>
+                          );
+                        })()}
                       </div>
                     </div>
 
@@ -2265,56 +2276,48 @@ export default function MobileAppV2() {
                                   const spd = speeds[n.id];
                                   const svc = showServices && !bad && smartPool.some((item) => item.id === n.id)
                                     ? serviceChecks[n.id] : undefined;
-                                  const protocol = getNodeProtocol(n);
+                                  const okServices = svc ? getFreshOkServices(smartSettings, svc) : [];
+                                  const hasLeftSub = Boolean(bad) || okServices.length > 0;
+                                  const hasBottom = hasLeftSub || typeof spd === "number";
                                   return (
                                     <button
                                       key={n.id}
                                       type="button"
                                       disabled={Boolean(bad)}
                                       onClick={() => void handleSelectNode(n.id, "manual")}
-                                      className={`umm-srv-row ${isSel ? "is-selected" : ""} ${bad ? "is-disabled" : ""}`}
+                                      className={`umm-srv-row ${hasBottom ? "has-bottom" : "is-single-line"} ${isSel ? "is-selected" : ""} ${bad ? "is-disabled" : ""}`}
                                     >
-                                      <div className="umm-sr-left">
-                                        {flag ? (
-                                          <FlagSvg code={flag} className="umm-flag" />
-                                        ) : (
-                                          <Globe size={15} className="umm-muted" />
-                                        )}
-                                        <div className="umm-sr-copy">
-                                          <ServerHeading name={name} protocol={svc ? protocol : undefined} />
-                                          <div className="umm-sr-meta">
-                                            {bad ? (
-                                              <span>{bad}</span>
-                                            ) : (
-                                              <>
-                                                {!svc && <span>{protocol}</span>}
-                                                {svc && (
-                                                  <ServiceMiniBadges
-                                                    settings={smartSettings}
-                                                    tgOk={svc.tgOk}
-                                                    ytOk={svc.ytOk}
-                                                    igOk={svc.igOk}
-                                                    openaiOk={svc.openaiOk}
-                                                    cfOk={svc.cfOk}
-                                                  />
-                                                )}
-                                              </>
-                                            )}
-                                          </div>
+                                      <div className="umm-sr-left-col">
+                                        <div className="umm-sr-head">
+                                          {flag ? (
+                                            <FlagSvg code={flag} className="umm-flag" />
+                                          ) : (
+                                            <Globe size={15} className="umm-muted" />
+                                          )}
+                                          <span className="umm-sr-name" title={name} aria-label={name}>
+                                            {name}
+                                          </span>
                                         </div>
+                                        {hasLeftSub && (
+                                          <div className="umm-sr-sub">
+                                            {bad ? <span>{bad}</span> : <ServiceMiniBadges services={okServices} />}
+                                          </div>
+                                        )}
                                       </div>
                                       <div className="umm-sr-right">
-                                        {isSel && <Check size={15} className="umm-check" />}
-                                        <span
-                                          className={
-                                            typeof lat !== "number"
-                                              ? "umm-muted"
-                                              : lat < 85
-                                                ? "umm-ping-good"
-                                                : "umm-ping-warn"
-                                          }
-                                        >
-                                          {typeof lat === "number" ? `${lat} мс` : "—"}
+                                        <span className="umm-sr-ping-row">
+                                          {isSel && <Check size={15} className="umm-check" />}
+                                          <span
+                                            className={
+                                              typeof lat !== "number"
+                                                ? "umm-muted"
+                                                : lat < 85
+                                                  ? "umm-ping-good"
+                                                  : "umm-ping-warn"
+                                            }
+                                          >
+                                            {typeof lat === "number" ? `HTTPS ${lat} мс` : "—"}
+                                          </span>
                                         </span>
                                         {typeof spd === "number" && (
                                           <span className="umm-speed">{formatProbeRate(spd)} · 4 МиБ</span>

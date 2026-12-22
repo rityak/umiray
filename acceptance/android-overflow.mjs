@@ -435,6 +435,118 @@ async function checkConnectionBlock(page, ctx, item) {
   return result;
 }
 
+async function checkServerRows(page, ctx, scenario) {
+  const result = await page.evaluate((sc) => {
+    const mock = window.__UMIRAY_MOCK__;
+    return { ready: Boolean(mock && document.querySelector(".umm-anim-list")), sc };
+  }, scenario);
+  assert.equal(result.ready, true);
+
+  const check = await page.evaluate((sc) => {
+    const smartRows = [...document.querySelectorAll(".umm-anim-row")];
+    const manualRows = [...document.querySelectorAll(".umm-srv-row")];
+    const all = [...smartRows.map((el) => ({ kind: "smart", el })), ...manualRows.map((el) => ({ kind: "manual", el }))];
+    const issues = [];
+    for (const { kind, el } of all) {
+      const box = el.getBoundingClientRect();
+      const flag = el.querySelector(".umm-sr-head > :first-child");
+      const name = el.querySelector(".umm-sr-name");
+      const sub = el.querySelector(".umm-sr-sub");
+      const icons = [...el.querySelectorAll(".umm-svc-ic")];
+      const badIcons = el.querySelectorAll(".umm-svc-ic.is-unknown, .umm-svc-ic.is-fail").length;
+      const speed = el.querySelector(".umm-speed");
+      const ping = el.querySelector(".umm-sr-ping-row, .umm-sr-right > span:first-child");
+      if (/vless|trojan|vmess|socks|hysteria|64 КиБ/i.test(el.textContent || "")) {
+        issues.push(`${kind}: forbidden protocol or 64 KiB text`);
+      }
+      if (badIcons > 0) issues.push(`${kind}: unexpected grey/red icons=${badIcons}`);
+      if (icons.length === 0 && !speed && !el.querySelector(".umm-stage") && sub) {
+        issues.push(`${kind}: empty bottom row should be removed`);
+      }
+      if (flag && name) {
+        const flagR = flag.getBoundingClientRect();
+        const nameR = name.getBoundingClientRect();
+        if (icons.length > 0 && Math.abs(icons[0].getBoundingClientRect().left - flagR.left) > 1.5) {
+          issues.push(`${kind}: icons not aligned flush with flag left edge`);
+        }
+        if (icons.length === 0 && Math.abs((flagR.top + flagR.height / 2) - (nameR.top + nameR.height / 2)) > 2.5) {
+          issues.push(`${kind}: name not centered on flag height`);
+        }
+        const clipped = name.scrollWidth > name.clientWidth + 1;
+        if (clipped && getComputedStyle(name).textOverflow !== "ellipsis") {
+          issues.push(`${kind}: name missing ellipsis`);
+        }
+        if (icons.length > 0 && ping) {
+          for (const ic of icons) {
+            const a = ic.getBoundingClientRect();
+            const targets = [ping.getBoundingClientRect(), ...(speed ? [speed.getBoundingClientRect()] : [])];
+            for (const b of targets) {
+              if (!(a.right <= b.left + 0.5 || a.left >= b.right - 0.5 || a.bottom <= b.top + 0.5 || a.top >= b.bottom - 0.5)) {
+                issues.push(`${kind}: icon overlaps right metrics`);
+              }
+            }
+          }
+        }
+      }
+      if (kind === "smart" && (box.width <= 0 || box.height <= 0)) {
+        issues.push("smart: collapsed box");
+      }
+    }
+    for (let i = 1; i < smartRows.length; i++) {
+      if (smartRows[i - 1].getBoundingClientRect().bottom > smartRows[i].getBoundingClientRect().top + 0.5) {
+        issues.push(`smart: row collision at index ${i}`);
+      }
+    }
+    return {
+      ok: issues.length === 0 && smartRows.length === sc.expectedSmartRows,
+      field: "server-rows",
+      issues,
+      smartCount: smartRows.length,
+      manualCount: manualRows.length,
+      iconsFirstRow: smartRows[0]?.querySelectorAll(".umm-svc-ic").length ?? -1,
+    };
+  }, scenario);
+
+  const tag = JSON.stringify({ field: check.field, width: ctx.width, lang: scenario.lang, scale: ctx.scale, case: scenario.label });
+  assert.equal(check.ok, true, `${tag} ${JSON.stringify(check)}`);
+}
+
+const SERVER_SCENARIOS = [
+  {
+    lang: "ru",
+    label: "five-ok-and-zero-ok-mixed",
+    expectedSmartRows: 2,
+    ranked: [
+      { node_id: "n-fi", ping_ms: 42, speed_kbps: 4500, winner_speed_kbps: 47600, transfer_64k_ms: 410, last_outcome: "ready", tg_ok: true, yt_ok: true, ig_ok: true, openai_ok: true, cf_ok: true, admitted: true, finalist: true },
+      { node_id: "n-de", ping_ms: 68, speed_kbps: 2600, winner_speed_kbps: null, transfer_64k_ms: 530, last_outcome: "ready", tg_ok: false, yt_ok: null, ig_ok: false, openai_ok: null, cf_ok: false, admitted: true, finalist: true },
+    ],
+    name0: "VeryLongFinlandServerNameWithoutSpacesForEllipsisCheck",
+    checkInstagram: true,
+    stale: false,
+  },
+  {
+    lang: "ru",
+    label: "active-no-speed-one-ok",
+    expectedSmartRows: 2,
+    ranked: [
+      { node_id: "n-fi", ping_ms: 42, speed_kbps: 4500, winner_speed_kbps: null, transfer_64k_ms: 410, last_outcome: "ready", tg_ok: true, yt_ok: false, ig_ok: null, openai_ok: false, cf_ok: null, admitted: true, finalist: true },
+      { node_id: "n-de", ping_ms: 68, speed_kbps: 2600, winner_speed_kbps: null, transfer_64k_ms: 530, last_outcome: "ready", tg_ok: true, yt_ok: true, ig_ok: null, openai_ok: true, cf_ok: false, admitted: true, finalist: true },
+    ],
+    name0: "Finland #1",
+    checkInstagram: false,
+    stale: false,
+  },
+  {
+    lang: "en",
+    label: "stale-cache-zero-icons",
+    expectedSmartRows: 1,
+    ranked: [],
+    name0: "Finland #1",
+    checkInstagram: true,
+    stale: true,
+  },
+];
+
 const browser = await chromium.launch({ executablePath: process.env.CHROME_PATH });
 try {
   // 1) Негативный самотест: проверяем, что тест ловит прежний перенос статуса при flex-wrap: wrap
@@ -500,6 +612,37 @@ try {
       }
       console.log(`overflow matrix ${width}x${height} @ ${scale * 100}% OK (${SMART_STATUS_CASES.length} status, ${CONNECTION_CASES.length} conn cases)`);
       await page.close();
+
+      for (const sc of SERVER_SCENARIOS) {
+        const sp = await browser.newPage({ viewport: { width, height }, deviceScaleFactor: 2 });
+        await sp.route("**/*", (route) => {
+          const url = new URL(route.request().url());
+          if (url.origin !== "http://umi.test") return route.abort();
+          return route.fulfill({ path: path.join("dist", url.pathname === "/" ? "index.html" : url.pathname) });
+        });
+        await sp.addInitScript(createMockInit, { smartPhase: "" });
+        await sp.addInitScript((s) => {
+          const now = Date.now();
+          const m = window.__UMIRAY_MOCK__;
+          m.list_nodes[0].name = s.name0;
+          m.list_nodes[0].display_name = s.name0;
+          m.get_smart_settings.check_instagram = s.checkInstagram;
+          m.get_smart_state.phase = "idle";
+          m.get_smart_state.phase_label = "";
+          m.get_smart_state.ranked_nodes = s.ranked;
+          if (s.stale) {
+            m.get_smart_pool_cache.updated_at_ms = now - 3 * 3_600_000;
+            m.get_smart_pool_cache.nodes = [
+              { node_id: "n-fi", ping_ms: 42, speed_kbps: 4500, transfer_64k_ms: 410, last_outcome: "ready", tg_ok: true, yt_ok: true, ig_ok: true, openai_ok: true, cf_ok: true, admitted: true, checked_at_ms: now - 3 * 3_600_000 },
+            ];
+          }
+        }, sc);
+        await sp.goto("http://umi.test/?mobile=1");
+        await sp.locator(".umm-anim-list").waitFor();
+        await applyFontScale(sp, scale);
+        await checkServerRows(sp, { width, scale }, sc);
+        await sp.close();
+      }
     }
   }
 } finally {
