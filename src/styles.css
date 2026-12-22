@@ -844,6 +844,7 @@
 
   /* 3. Variant B: Generous full-width clickable Power Row + 84x84 glowing Power-U Orb */
   .umm-power-row {
+    --umm-power-side: clamp(12px, 4.4vw, 18px);
     position: relative;
     /* Свечение круга выходит за край строки. Ограничиваем только волну нажатия. */
     overflow: visible;
@@ -851,10 +852,10 @@
     border: 0;
     background: transparent;
     color: var(--umm-fg);
-    padding: 18px 0 22px 20px;
+    padding: 18px var(--umm-power-side) 22px clamp(20px, calc(18vw - 36px), 40px);
     display: flex;
     align-items: center;
-    gap: 0;
+    gap: var(--umm-power-side);
     text-align: left;
     font: inherit;
     cursor: pointer;
@@ -975,14 +976,11 @@
   .umm-split-copy {
     flex: 1 1 0%;
     min-width: 0;
-    padding-inline: 14px;
+    padding-inline: 0;
     display: flex;
     flex-direction: column;
     align-items: center;
     text-align: center;
-  }
-  @media (max-width: 359px) {
-    .umm-split-copy { padding-inline: 10px; }
   }
   .umm-split-title-row {
     display: flex;
@@ -1622,7 +1620,7 @@
   @media (max-height: 740px) {
     .umm-header { padding: 12px 18px 11px; }
     .umm-hl-cell { min-height: 58px; padding: 11px 16px; }
-    .umm-power-row { padding: 18px 0 20px 18px; }
+    .umm-power-row { padding-block: 18px 20px; }
     .umm-pwr-orb-wrap, .umm-pwr-orb { width: 74px; height: 74px; }
     .umm-mode-bar { padding: 13px 18px 4px; }
     .umm-spark-svg { height: 38px; }

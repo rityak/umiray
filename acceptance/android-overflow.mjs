@@ -365,6 +365,9 @@ const CONNECTION_CASES = [
   { lang: "ru", label: "sec-59", name: "Finland #1", timer: "59 с" },
   { lang: "ru", label: "min-59", name: "Finland #1", timer: "59 мин 59 с" },
   { lang: "ru", label: "hours-700", name: "Finland #1", timer: "700 ч 12 мин" },
+  { lang: "en", label: "three-word-ny", name: "New York Prime", timer: "4 мин 37 с" },
+  { lang: "en", label: "three-word-uk", name: "United Kingdom London", timer: "4 мин 37 с" },
+  { lang: "ru", label: "three-word-ru", name: "Франкфурт Быстрый Узел", timer: "12 мин 34 с" },
   { lang: "en", label: "long-profile", name: "Stockholm Ultra Fast Residential Exit Node #42", timer: "12 мин 34 с" },
   { lang: "xx", label: "spaceless-profile", name: "HelsinkiDedicatedTunnelExitNodeWithoutSpaces42", timer: "700 ч 12 мин" },
 ];
@@ -411,13 +414,20 @@ async function checkConnectionBlock(page, ctx, item) {
     const ellipsisOk = !clippedMain || getComputedStyle(main).textOverflow === "ellipsis";
     const ariaOk = main.getAttribute("aria-label") === c.name;
     const noOverlap = mainR.right <= protoR.left + 0.5 && protoR.right <= timeR.left + 0.5;
+    const orbInsetOk = vw !== 411 || (orbR.left >= 34 && orbR.left <= 44);
+    const sidePaddingOk = srvR.left - orbR.right >= 11 && vw - srvR.right >= 11;
     const inBounds = srvR.left >= orbR.right - 0.5 && timeR.right <= vw + 0.5 && srv.scrollWidth <= srv.clientWidth + 1;
     return {
-      ok: centerDiff <= 3 && !hasTimerInTitle && timerCount === 1 && !hasPing && singleLine && ellipsisOk && ariaOk && noOverlap && inBounds,
+      ok: centerDiff <= 3 && !hasTimerInTitle && timerCount === 1 && !hasPing && singleLine && ellipsisOk && ariaOk && noOverlap && inBounds && orbInsetOk && sidePaddingOk,
       field: "connection-block",
       centerDiff,
       leftGap,
       rightGap,
+      orbLeft: orbR.left,
+      srvLeftGap: srvR.left - orbR.right,
+      srvRightGap: vw - srvR.right,
+      orbInsetOk,
+      sidePaddingOk,
       hasTimerInTitle,
       timerCount,
       hasPing,
