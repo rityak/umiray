@@ -935,10 +935,10 @@
     min-height: 0;
     min-width: 0;
     width: 100%;
-    display: grid;
-    grid-template-columns: minmax(0, 1fr);
-    grid-template-rows: 0.88fr auto 1.12fr auto 0fr;
-    transition: grid-template-rows 540ms cubic-bezier(0.22, 1, 0.36, 1);
+    display: flex;
+    flex-direction: column;
+    --hero-motion: 800ms cubic-bezier(0.34, 0.06, 0.26, 1) 30ms;
+    --tray-motion: 740ms cubic-bezier(0.32, 0.08, 0.28, 1);
   }
   .umm-shell[data-view-mode="expanded"] .umm-network-stage {
     --umm-orb-d: 96;
@@ -946,11 +946,24 @@
     --umm-sat-cy: var(--umm-orb-cy);
     --const-h: 126px;
 
-    grid-template-rows: 0fr auto 0fr auto 1fr;
+    --hero-motion: 760ms cubic-bezier(0.32, 0.08, 0.24, 1);
+    --tray-motion: 800ms cubic-bezier(0.34, 0, 0.24, 1) 60ms;
   }
+  /* The first spacer leads the lift. The second gives its space to the
+     tray on a separate curve, keeping the mode bar attached to the tray. */
   .umm-stage-spacer {
+    flex: 56 0 0;
+    transition: flex-grow var(--tray-motion);
     min-height: 0;
     pointer-events: none;
+  }
+
+  .umm-stage-spacer:first-child {
+    flex-grow: 44;
+    transition: flex-grow var(--hero-motion);
+  }
+  .umm-shell[data-view-mode="expanded"] .umm-stage-spacer {
+    flex-grow: 0;
   }
 
   /* Hero Stage: Constellation + status directly underneath */
@@ -972,7 +985,7 @@
     height: var(--const-h);
     margin-inline: auto;
     overflow: visible;
-    transition: height 540ms cubic-bezier(0.22, 1, 0.36, 1);
+    transition: height var(--hero-motion);
   }
 
   /* Connector endpoints follow the circle edges throughout the transition. */
@@ -984,9 +997,9 @@
     --line-orb-cy: var(--umm-orb-cy);
     --line-sat-cy: var(--umm-sat-cy);
     transition:
-      --line-orb-d 540ms cubic-bezier(0.22, 1, 0.36, 1),
-      --line-orb-cy 540ms cubic-bezier(0.22, 1, 0.36, 1),
-      --line-sat-cy 540ms cubic-bezier(0.22, 1, 0.36, 1);
+      --line-orb-d var(--hero-motion),
+      --line-orb-cy var(--hero-motion),
+      --line-sat-cy var(--hero-motion);
     --rise: calc(var(--line-orb-cy) - var(--line-sat-cy));
     --angle: atan2(var(--rise), var(--sat-dx));
     --sat-radius: calc(var(--sat-d) / 2);
@@ -1038,7 +1051,7 @@
     color: var(--umm-muted);
     transform: translateX(-50%);
     transition: color 240ms ease, transform 140ms cubic-bezier(0.22, 1, 0.36, 1),
-      translate 540ms cubic-bezier(0.22, 1, 0.36, 1);
+      translate var(--hero-motion);
     -webkit-tap-highlight-color: transparent;
   }
   .umm-sat:active {
@@ -1109,7 +1122,7 @@
     --orb-base: 120;
     width: calc(var(--orb-base) * 1px);
     height: calc(var(--orb-base) * 1px);
-    transition: transform 540ms cubic-bezier(0.22, 1, 0.36, 1);
+    transition: transform var(--hero-motion);
     border-radius: 999px;
     padding: 0;
     border: 0;
@@ -1269,7 +1282,7 @@
     z-index: 3;
     width: 44%;
     height: 44%;
-    transition: transform 540ms cubic-bezier(0.22, 1, 0.36, 1);
+    transition: transform var(--hero-motion);
   }
   .umm-power-u-svg .umm-pu-u,
   .umm-power-u-svg .umm-pu-stem {
@@ -1288,7 +1301,7 @@
   /* Status text directly underneath the hero orb */
   .umm-hero-status {
     margin-top: 8px;
-    transition: margin-top 540ms cubic-bezier(0.22, 1, 0.36, 1);
+    transition: margin-top var(--hero-motion);
     width: 100%;
     max-width: 100%;
     min-height: 46px;
@@ -1394,7 +1407,7 @@
   /* 4. Mode switcher bar (bottom in hero-center, glides smoothly up above tray in expanded) */
   .umm-mode-bar {
     padding: 12px var(--umm-side) 6px;
-    transition: padding-bottom 540ms cubic-bezier(0.22, 1, 0.36, 1);
+    transition: padding-bottom var(--tray-motion);
     display: flex;
     align-items: center;
     justify-content: space-between;
@@ -1480,6 +1493,7 @@
 
   /* Sliding server/graph tray */
   .umm-tray {
+    flex: 0 0 0;
     min-height: 0;
     min-width: 0;
     max-width: 100%;
@@ -1490,16 +1504,19 @@
     transform: translate3d(0, 18px, 0);
     pointer-events: none;
     transition:
-      opacity 320ms cubic-bezier(0.22, 1, 0.36, 1),
-      transform 460ms cubic-bezier(0.22, 1, 0.36, 1);
+      flex-grow var(--tray-motion),
+      opacity 460ms ease-in,
+      transform var(--tray-motion);
   }
   .umm-shell[data-view-mode="expanded"] .umm-tray {
+    flex-grow: 100;
     opacity: 1;
     transform: translate3d(0, 0, 0);
     pointer-events: auto;
     transition:
-      opacity 420ms cubic-bezier(0.22, 1, 0.36, 1) 90ms,
-      transform 520ms cubic-bezier(0.22, 1, 0.36, 1);
+      flex-grow var(--tray-motion),
+      opacity 520ms ease-out 160ms,
+      transform var(--tray-motion);
   }
 
   .umm-canvas-vp {

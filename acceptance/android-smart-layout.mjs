@@ -20,6 +20,7 @@ function mockMobile(state) {
     get_smart_state: {
       phase: "idle", connected, network_key: "wifi1", network_kind: "wifi",
       active_node_id: "a", ranked_nodes: [], manual_mode: false,
+      last_decision: { kind: "idle" },
     },
     get_smart_pool_cache: {
       updated_at_ms: Date.now(), active_node_id: "a", network_key: "cellular",
@@ -140,14 +141,16 @@ try {
         console.log(state, width, height, "OK");
       }
       const orb = page.locator(".umm-power-row");
+      await orb.evaluate((button) => Promise.all(button.getAnimations().map((a) => a.finished)));
       const before = await orb.boundingBox();
       const layoutWidth = await orb.evaluate((button) => button.offsetWidth);
       await orb.evaluate((button) => {
+        const bar = document.querySelector(".umm-mode-bar");
         const samples = [];
         window.powerButtonFrames = samples;
         const start = performance.now();
         function sample(now) {
-          samples.push(button.getBoundingClientRect().top);
+          samples.push({ orb: button.getBoundingClientRect().top, bar: bar.getBoundingClientRect().top });
           if (now - start < 1100) requestAnimationFrame(sample);
         }
         requestAnimationFrame(sample);
@@ -155,10 +158,19 @@ try {
       await orb.click();
       await page.locator('.umm-shell[data-state="connecting"][data-view-mode="expanded"]').waitFor();
       await page.locator('.umm-shell[data-state="connected"] .umm-anim-list').waitFor();
-      await page.waitForFunction(() => window.powerButtonFrames.at(-1) < window.powerButtonFrames[0] - 40);
+      await page.waitForFunction(() =>
+        window.powerButtonFrames.at(-1).orb < window.powerButtonFrames[0].orb - 40 &&
+        !document.querySelector(".umm-tray").getAnimations().some((a) => a.transitionProperty === "flex-grow"),
+      );
       const positions = await page.evaluate(() => window.powerButtonFrames);
-      const maxReverse = Math.max(...positions.slice(1).map((position, i) => position - positions[i]));
-      assert.ok(maxReverse < 1.5, `Кнопка сместилась вниз перед подъёмом: ${maxReverse.toFixed(2)} px`);
+      assert.equal(await page.locator(".umm-error-line").count(), 0);
+      for (const key of ["orb", "bar"]) {
+        const maxReverse = Math.max(...positions.slice(1).map((p, i) => p[key] - positions[i][key]));
+        assert.ok(maxReverse < 1.5, `${key} сместился вниз при подъёме на ${maxReverse.toFixed(2)} px`);
+      }
+      const progress = (p, key) => (positions[0][key] - p[key]) / (positions[0][key] - positions.at(-1)[key]);
+      assert.ok(positions.some((p) => progress(p, "orb") - progress(p, "bar") > 0.08),
+        "Кнопка должна опережать нижнюю панель при подъёме");
       const after = await orb.boundingBox();
       assert.ok(before.y - after.y > 40, "Кнопка не поднялась после подключения");
       assert.ok(after.width < before.width, "Кнопка должна зрительно уменьшиться");
