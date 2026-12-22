@@ -427,4 +427,48 @@ describe("MobileAppV2 cache restore & inline stats", () => {
       vi.unstubAllGlobals();
     }
   });
+
+  it("переводит фон сразу в disconnected при отключении без вспышки connecting и откатывает при ошибке", async () => {
+    vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+    const { connectedSnap } = setupConnectedMocks();
+    let resolveDisconnect!: (snap: api.ServiceSnapshot) => void;
+    let rejectDisconnect!: (err: Error) => void;
+    vi.mocked(api.disconnectVpn)
+      .mockImplementationOnce(() => new Promise((res) => { resolveDisconnect = res; }))
+      .mockImplementationOnce(() => new Promise((_, rej) => { rejectDisconnect = rej; }));
+    const el = document.createElement("div");
+    const root = createRoot(el);
+    try {
+      await act(async () => {
+        root.render(<ToastProvider><MobileAppV2 /></ToastProvider>);
+      });
+      const shell = el.querySelector<HTMLElement>(".umm-shell")!;
+      const powerBtn = el.querySelector<HTMLButtonElement>(".umm-power-row")!;
+      expect(shell.dataset.state).toBe("connected");
+
+      await act(async () => { powerBtn.click(); });
+      expect(shell.dataset.state).toBe("disconnected");
+      expect(shell.querySelector(".umm-split-title")?.textContent).toBe("Отключение…");
+      expect(shell.querySelector(".umm-split-srv")?.textContent).not.toContain("запуск туннеля");
+      expect(shell.querySelector(".umm-split-time")?.textContent).toBe("");
+
+      await act(async () => {
+        resolveDisconnect({ ...connectedSnap, connection: { state: "disconnected" } });
+      });
+      expect(shell.dataset.state).toBe("disconnected");
+      expect(shell.querySelector(".umm-split-title")?.textContent).toBe("Отключено");
+
+      // Ошибка disconnectVpn возвращает визуальное состояние connected.
+      vi.mocked(api.connectVpn).mockResolvedValueOnce(connectedSnap);
+      await act(async () => { powerBtn.click(); });
+      expect(shell.dataset.state).toBe("connected");
+      await act(async () => { powerBtn.click(); });
+      expect(shell.dataset.state).toBe("disconnected");
+      await act(async () => { rejectDisconnect(new Error("stop failed")); });
+      expect(shell.dataset.state).toBe("connected");
+    } finally {
+      await act(async () => root.unmount());
+      vi.unstubAllGlobals();
+    }
+  });
 });

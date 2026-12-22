@@ -528,6 +528,7 @@ export default function MobileAppV2() {
   const [confirmResetStats, setConfirmResetStats] = useState(false);
   const [smartPhase, setSmartPhase] = useState<string | null>(null);
   const [connecting, setConnecting] = useState(false);
+  const [disconnecting, setDisconnecting] = useState(false);
   const [manualProbing, setManualProbing] = useState(false);
   const [powerWave, setPowerWave] = useState<{ id: number; x: number; y: number } | null>(null);
   const [busyRefreshSubs, setBusyRefreshSubs] = useState(false);
@@ -734,11 +735,13 @@ export default function MobileAppV2() {
     connectedRef.current = connected;
   }, [connected]);
   const rev = snapshot ? extractRevision(snapshot.revision) : 1;
-  const visualState: "disconnected" | "connecting" | "connected" = connecting
-    ? "connecting"
-    : connected
-      ? "connected"
-      : "disconnected";
+  const visualState: "disconnected" | "connecting" | "connected" = disconnecting
+    ? "disconnected"
+    : connecting
+      ? "connecting"
+      : connected
+        ? "connected"
+        : "disconnected";
 
   // Live traffic & timer ticker via direct DOM refs (0 React re-renders per second!)
   useEffect(() => {
@@ -748,7 +751,7 @@ export default function MobileAppV2() {
       waveAreaRef.current?.setAttribute("d", area);
     };
 
-    if (!connected && !connecting) {
+    if ((!connected && !connecting) || disconnecting) {
       waveHistoryRef.current = new Array(24).fill(0);
       lastStatsRef.current = null;
       connectedSinceRef.current = 0;
@@ -811,7 +814,7 @@ export default function MobileAppV2() {
       active = false;
       window.clearInterval(id);
     };
-  }, [connected, connecting]);
+  }, [connected, connecting, disconnecting]);
 
   // Live refresh of stats panel only while it is visible on screen
   useEffect(() => {
@@ -988,7 +991,7 @@ export default function MobileAppV2() {
         notifyErr("Сначала добавьте подписку кнопкой +");
         return;
       }
-      if (smartPhase || modePending.current) return;
+      if (smartPhase || modePending.current || disconnecting) return;
       setShowStatsPanel(false);
       setConfirmResetStats(false);
       const request = ++smartRequest.current;
@@ -1080,12 +1083,12 @@ export default function MobileAppV2() {
         }
       }
     },
-    [compatNodes, connected, smartPhase, refreshSubsAndReloadNodes, notifyErr],
+    [compatNodes, connected, smartPhase, disconnecting, refreshSubsAndReloadNodes, notifyErr],
   );
 
   // В Ручном режиме ↻ обновляет подписки + список серверов + пинги (без замера скорости!)
   const runManualProbe = useCallback(async () => {
-    if (compatNodes.length === 0 || manualProbing || connecting) return;
+    if (compatNodes.length === 0 || manualProbing || connecting || disconnecting) return;
     setShowStatsPanel(false);
     setConfirmResetStats(false);
     setManualProbing(true);
@@ -1103,7 +1106,7 @@ export default function MobileAppV2() {
     } finally {
       setManualProbing(false);
     }
-  }, [compatNodes, manualProbing, connecting, refreshSubsAndReloadNodes, notifyOk, notifyErr, smartState?.network_generation]);
+  }, [compatNodes, manualProbing, connecting, disconnecting, refreshSubsAndReloadNodes, notifyOk, notifyErr, smartState?.network_generation]);
 
   const handleHeaderRefresh = () => {
     setShowStatsPanel(false);
@@ -1194,7 +1197,7 @@ export default function MobileAppV2() {
         setPowerWave((prev) => (prev?.id === waveId ? null : prev));
       }, 560);
     }
-    if (connecting || modePending.current) return;
+    if (connecting || disconnecting || modePending.current) return;
     setShowStatsPanel(false);
     setConfirmResetStats(false);
     if (!connected && compatNodes.length === 0) {
@@ -1204,7 +1207,7 @@ export default function MobileAppV2() {
     if (connected) {
       ++smartRequest.current;
       setSmartPhase(null);
-      setConnecting(true);
+      setDisconnecting(true);
       try {
         const next = await disconnectVpn();
         setSnapshot(next);
@@ -1212,7 +1215,7 @@ export default function MobileAppV2() {
       } catch (e) {
         notifyErr(String(e));
       } finally {
-        setConnecting(false);
+        setDisconnecting(false);
       }
       return;
     }
@@ -1244,7 +1247,7 @@ export default function MobileAppV2() {
   };
 
   const handleSelectNode = async (nodeId: string, from: ConnectMode) => {
-    if (modePending.current || mode !== from || connecting || smartPhase) return;
+    if (modePending.current || mode !== from || connecting || disconnecting || smartPhase) return;
     if (from === "smart" && (!connected || smartState?.phase !== "idle" || nodeId === activeNode?.id || poolMeta.stale ||
         poolMeta.networkChanged || !smartPool.some((n) => n.id === nodeId && !n.dead && !n.activeFallback))) return;
     // Выбор в списке Smart меняет выход без перехода в ручной режим.
@@ -1280,7 +1283,7 @@ export default function MobileAppV2() {
   };
 
   const handleSetConnectMode = useCallback(async (nextMode: ConnectMode) => {
-    if (modePending.current || connecting) return;
+    if (modePending.current || connecting || disconnecting) return;
     setShowStatsPanel(false);
     setConfirmResetStats(false);
     modePending.current = true;
@@ -1297,7 +1300,7 @@ export default function MobileAppV2() {
     } finally {
       modePending.current = false;
     }
-  }, [connecting, notifyErr]);
+  }, [connecting, disconnecting, notifyErr]);
 
   const handleUpdateSmartSettings = async (patch: Partial<MobileSmartSettings>) => {
     const next: MobileSmartSettings = { ...smartSettings, ...patch };
@@ -1633,8 +1636,12 @@ export default function MobileAppV2() {
       {/* Seamless full-bleed aurora wash from under status bar all the way down to the speed chart */}
       <div className="umm-wash" aria-hidden="true">
         <div className="umm-wash-layer umm-wash-idle" />
-        <div className="umm-wash-layer umm-wash-connecting" />
-        <div className="umm-wash-layer umm-wash-connected" />
+        <div className="umm-wash-layer umm-wash-connecting-wrap">
+          <div className="umm-wash-fill umm-wash-connecting" />
+        </div>
+        <div className="umm-wash-layer umm-wash-connected-wrap">
+          <div className="umm-wash-fill umm-wash-connected" />
+        </div>
       </div>
 
       <div className="umm-layer">
@@ -1672,7 +1679,7 @@ export default function MobileAppV2() {
                 {tab === "network" && compatNodes.length > 0 && (
                   <button
                     type="button"
-                    disabled={connecting || manualProbing || !!smartPhase}
+                    disabled={connecting || disconnecting || manualProbing || !!smartPhase}
                     className={`umm-icon-btn is-refresh ${connecting || manualProbing || smartPhase ? "is-spinning" : ""}`}
                     onClick={handleHeaderRefresh}
                     aria-label="Обновить серверы"
@@ -1768,7 +1775,7 @@ export default function MobileAppV2() {
                   <div className="umm-split-copy">
                     <div className="umm-split-title-row">
                       <span className="umm-split-title">
-                        {connecting ? "Подключение…" : connected ? "Подключено" : "Отключено"}
+                        {connecting ? "Подключение…" : disconnecting ? "Отключение…" : connected ? "Подключено" : "Отключено"}
                       </span>
                     </div>
                     <div className="umm-split-srv">
@@ -2070,7 +2077,7 @@ export default function MobileAppV2() {
                               </span>
                               <button
                                 type="button"
-                                disabled={connecting || !!smartPhase}
+                                disabled={connecting || disconnecting || !!smartPhase}
                                 className="umm-cache-action"
                                 aria-label={poolMeta.source === "active-only" ? "Подобрать серверы" : "Обновить подбор"}
                                 onClick={() => void runSmartSelection(connected, "none")}
@@ -2099,7 +2106,7 @@ export default function MobileAppV2() {
                         ) : smartPool.length === 0 ? (
                           <button
                             type="button"
-                            disabled={connecting || !!smartPhase}
+                            disabled={connecting || disconnecting || !!smartPhase}
                             className="umm-placeholder"
                             onClick={() => void runSmartSelection(true)}
                           >
@@ -2130,7 +2137,7 @@ export default function MobileAppV2() {
                               return (
                                 <button
                                   type="button"
-                                  disabled={!connected || isActive || connecting || !!smartPhase || smartState?.phase !== "idle" || item.dead ||
+                                  disabled={!connected || isActive || connecting || disconnecting || !!smartPhase || smartState?.phase !== "idle" || item.dead ||
                                     item.stage !== "done" || item.activeFallback || poolMeta.stale || poolMeta.networkChanged}
                                   aria-pressed={isActive}
                                   onClick={() => void handleSelectNode(item.id, "smart")}

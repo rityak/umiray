@@ -575,22 +575,36 @@
     position: absolute;
     inset: -24px -18px 0 -18px;
     opacity: 0;
+    will-change: opacity;
+    transition: opacity 900ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+  .umm-wash-fill {
+    position: absolute;
+    inset: 0;
     will-change: opacity, transform;
-    transition:
-      opacity 900ms cubic-bezier(0.22, 1, 0.36, 1),
-      transform 1100ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+  .umm-wash-connecting {
+    animation: ummCalmBreath 2.8s ease-in-out 0.55s infinite;
+    animation-play-state: paused;
+  }
+  .umm-wash-connected {
+    animation: ummConnectedShimmer 7.5s ease-in-out 0.8s infinite;
+    animation-play-state: paused;
   }
   .umm-shell[data-state="disconnected"] .umm-wash-idle {
     opacity: 1;
-    transform: translate3d(0, 0, 0) scale(1);
+  }
+  .umm-shell[data-state="connecting"] .umm-wash-connecting-wrap {
+    opacity: 1;
   }
   .umm-shell[data-state="connecting"] .umm-wash-connecting {
+    animation-play-state: running;
+  }
+  .umm-shell[data-state="connected"] .umm-wash-connected-wrap {
     opacity: 1;
-    animation: ummCalmBreath 2.8s ease-in-out 0.55s infinite;
   }
   .umm-shell[data-state="connected"] .umm-wash-connected {
-    opacity: 1;
-    animation: ummConnectedShimmer 7.5s ease-in-out 0.8s infinite;
+    animation-play-state: running;
   }
 
   .umm-wash-idle {
