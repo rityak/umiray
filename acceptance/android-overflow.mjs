@@ -246,6 +246,17 @@ function createMockInit({ smartPhase = "проверка передачи 64 К�
   };
 }
 
+async function waitForFiniteAnimations(page) {
+  await page.evaluate(async () => {
+    const finite = document.getAnimations({ subtree: true }).filter((a) => {
+      const end = a.effect?.getComputedTiming().endTime;
+      return typeof end === "number" && Number.isFinite(end);
+    });
+    await Promise.all(finite.map((a) => a.finished.catch(() => {})));
+    await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+  });
+}
+
 async function applyFontScale(page, scale) {
   await page.evaluate(async (s) => {
     document.querySelectorAll("style[data-overflow-scaled]").forEach((el) => el.remove());
@@ -380,9 +391,10 @@ async function checkConnectionBlock(page, ctx, item) {
     const title = titleRow?.querySelector(".umm-split-title");
     const srv = row?.querySelector(".umm-split-srv");
     const main = srv?.querySelector(".umm-srv-main");
-    const proto = srv?.querySelector(".umm-srv-proto");
-    const time = srv?.querySelector(".umm-split-time");
-    if (!row || !orb || !titleRow || !title || !srv || !main || !proto || !time) {
+    const meta = row?.querySelector(".umm-split-meta");
+    const proto = meta?.querySelector(".umm-srv-proto");
+    const time = meta?.querySelector(".umm-split-time");
+    if (!row || !orb || !titleRow || !title || !srv || !main || !meta || !proto || !time) {
       return { ok: false, field: "connection-block", reason: "missing connection block nodes" };
     }
     main.textContent = c.name;
@@ -390,15 +402,29 @@ async function checkConnectionBlock(page, ctx, item) {
     main.setAttribute("aria-label", c.name);
     time.textContent = c.timer;
 
+    const rowR = row.getBoundingClientRect();
     const orbR = orb.getBoundingClientRect();
     const titleR = title.getBoundingClientRect();
     const srvR = srv.getBoundingClientRect();
     const mainR = main.getBoundingClientRect();
+    const metaR = meta.getBoundingClientRect();
     const protoR = proto.getBoundingClientRect();
     const timeR = time.getBoundingClientRect();
-    const leftGap = titleR.left - orbR.right;
-    const rightGap = vw - titleR.right;
-    const centerDiff = Math.abs(leftGap - rightGap);
+    const rowCenter = rowR.left + rowR.width / 2;
+    const centerOf = (r) => r.left + r.width / 2;
+    const titleCenterDiff = Math.abs(centerOf(titleR) - rowCenter);
+    const srvCenterDiff = Math.abs(centerOf(srvR) - rowCenter);
+    const metaCenterDiff = Math.abs(centerOf(metaR) - rowCenter);
+    const railSymmetric = Math.abs(rowR.left - (vw - rowR.right)) <= 1.5;
+    const orbFlushRight = Math.abs(orbR.right - (rowR.right - 1.75)) <= 2.5;
+    const noOrbCollision =
+      titleR.right <= orbR.left - 1.5 &&
+      srvR.right <= orbR.left - 1.5 &&
+      metaR.right <= orbR.left - 1.5;
+    const leftClearance =
+      titleR.left >= rowR.left + orbR.width + 1.5 &&
+      srvR.left >= rowR.left + orbR.width + 1.5 &&
+      metaR.left >= rowR.left + orbR.width + 1.5;
     const hasTimerInTitle = Boolean(titleRow.querySelector(".umm-split-time"));
     const timerCount = row.querySelectorAll(".umm-split-time").length;
     const hasPing = Boolean(row.querySelector(".umm-srv-ping"));
@@ -413,21 +439,37 @@ async function checkConnectionBlock(page, ctx, item) {
     const clippedMain = main.scrollWidth > main.clientWidth + 1;
     const ellipsisOk = !clippedMain || getComputedStyle(main).textOverflow === "ellipsis";
     const ariaOk = main.getAttribute("aria-label") === c.name;
-    const noOverlap = mainR.right <= protoR.left + 0.5 && protoR.right <= timeR.left + 0.5;
-    const orbInsetOk = vw !== 411 || (orbR.left >= 34 && orbR.left <= 44);
-    const sidePaddingOk = srvR.left - orbR.right >= 11 && vw - srvR.right >= 11;
-    const inBounds = srvR.left >= orbR.right - 0.5 && timeR.right <= vw + 0.5 && srv.scrollWidth <= srv.clientWidth + 1;
+    const noOverlap = protoR.right <= timeR.left + 1 && mainR.right <= orbR.left - 1.5;
+    const inBounds = srv.scrollWidth <= srv.clientWidth + 1 && meta.scrollWidth <= meta.clientWidth + 1 && timeR.right <= orbR.left - 1.5;
     return {
-      ok: centerDiff <= 3 && !hasTimerInTitle && timerCount === 1 && !hasPing && singleLine && ellipsisOk && ariaOk && noOverlap && inBounds && orbInsetOk && sidePaddingOk,
+      ok:
+        railSymmetric &&
+        orbFlushRight &&
+        titleCenterDiff <= 2.5 &&
+        srvCenterDiff <= 2.5 &&
+        metaCenterDiff <= 2.5 &&
+        noOrbCollision &&
+        leftClearance &&
+        !hasTimerInTitle &&
+        timerCount === 1 &&
+        !hasPing &&
+        singleLine &&
+        ellipsisOk &&
+        ariaOk &&
+        noOverlap &&
+        inBounds,
       field: "connection-block",
-      centerDiff,
-      leftGap,
-      rightGap,
+      railSymmetric,
+      orbFlushRight,
+      titleCenterDiff,
+      srvCenterDiff,
+      metaCenterDiff,
+      noOrbCollision,
+      leftClearance,
+      rowLeft: rowR.left,
+      rowRight: rowR.right,
       orbLeft: orbR.left,
-      srvLeftGap: srvR.left - orbR.right,
-      srvRightGap: vw - srvR.right,
-      orbInsetOk,
-      sidePaddingOk,
+      orbRight: orbR.right,
       hasTimerInTitle,
       timerCount,
       hasPing,
@@ -441,6 +483,45 @@ async function checkConnectionBlock(page, ctx, item) {
     };
   }, { item, vw: ctx.width });
   const tag = JSON.stringify({ field: result.field, width: ctx.width, lang: item.lang, scale: ctx.scale, case: item.label });
+  assert.equal(result.ok, true, `${tag} ${JSON.stringify(result)}`);
+  return result;
+}
+
+async function checkDisconnectedCapsule(page, ctx, connectedTitleHeight) {
+  const result = await page.evaluate((connH) => {
+    const row = document.querySelector(".umm-power-row");
+    const orb = row?.querySelector(".umm-pwr-orb");
+    const title = row?.querySelector(".umm-split-title");
+    if (!row || !orb || !title) {
+      return { ok: false, field: "disconnected-capsule", reason: "missing capsule nodes" };
+    }
+    const rowR = row.getBoundingClientRect();
+    const orbR = orb.getBoundingClientRect();
+    const titleR = title.getBoundingClientRect();
+    const rowCenter = rowR.left + rowR.width / 2;
+    const titleCenterDiff = Math.abs((titleR.left + titleR.width / 2) - rowCenter);
+    const orbFlushLeft = Math.abs(orbR.left - (rowR.left + 1.75)) <= 2.5;
+    const textExact = row.textContent?.trim() === "Отключено";
+    const noOrbCollision = titleR.left >= orbR.right + 1.5;
+    const tallerThanConnected = titleR.height > connH + 1.5;
+    return {
+      ok: orbFlushLeft && textExact && titleCenterDiff <= 2.5 && noOrbCollision && tallerThanConnected,
+      field: "disconnected-capsule",
+      orbFlushLeft,
+      textExact,
+      text: row.textContent?.trim(),
+      titleCenterDiff,
+      noOrbCollision,
+      tallerThanConnected,
+      titleHeight: titleR.height,
+      connectedTitleHeight: connH,
+      orbLeft: orbR.left,
+      orbRight: orbR.right,
+      rowLeft: rowR.left,
+      titleLeft: titleR.left,
+    };
+  }, connectedTitleHeight);
+  const tag = JSON.stringify({ field: result.field, width: ctx.width, scale: ctx.scale });
   assert.equal(result.ok, true, `${tag} ${JSON.stringify(result)}`);
   return result;
 }
@@ -596,6 +677,7 @@ try {
       await page.goto("http://umi.test/?mobile=1");
       await page.locator(".umm-speeds").waitFor();
       await applyFontScale(page, scale);
+      await waitForFiniteAnimations(page);
 
       const markerHeight = await page.locator(".umm-scale-marker").evaluate((el) => el.offsetHeight);
       assert.equal(markerHeight, 100 * scale, JSON.stringify({ field: "scale-marker", width, lang: "ru", scale }));
@@ -610,6 +692,16 @@ try {
         );
       }
       const connBase = await checkConnectionBlock(page, { width, scale }, CONNECTION_CASES[0]);
+      for (const item of CONNECTION_CASES) {
+        const res = await checkConnectionBlock(page, { width, scale }, item);
+        for (const k of ["left", "top", "width", "height"]) {
+          const shift = Math.abs(res.titleRect[k] - connBase.titleRect[k]);
+          assert.ok(
+            shift <= 0.5,
+            `${JSON.stringify({ field: "connection-title-shift", width, lang: item.lang, scale, case: item.label, prop: k })} shift=${shift.toFixed(2)}`,
+          );
+        }
+      }
       const brandCheck = await page.evaluate(() => {
         const header = document.querySelector(".umm-header");
         const brand = document.querySelector(".umm-brand");
@@ -643,18 +735,32 @@ try {
         return { order, monotonic, ok: order.join(",") === "quick,apps,categories,default-traffic" && monotonic };
       });
       assert.equal(routesCheck.ok, true, `${JSON.stringify({ field: "routes-order", width, lang: "ru", scale })} ${JSON.stringify(routesCheck)}`);
-      for (const item of CONNECTION_CASES) {
-        const res = await checkConnectionBlock(page, { width, scale }, item);
-        for (const k of ["left", "top", "width", "height"]) {
-          const shift = Math.abs(res.titleRect[k] - connBase.titleRect[k]);
-          assert.ok(
-            shift <= 0.5,
-            `${JSON.stringify({ field: "connection-title-shift", width, lang: item.lang, scale, case: item.label, prop: k })} shift=${shift.toFixed(2)}`,
-          );
-        }
-      }
       console.log(`overflow matrix ${width}x${height} @ ${scale * 100}% OK (${SMART_STATUS_CASES.length} status, ${CONNECTION_CASES.length} conn cases)`);
       await page.close();
+
+      // Проверка отключённой капсулы: орб слева, только «Отключено», крупнее подключённого заголовка, по центру от края до края
+      {
+        const dp = await browser.newPage({ viewport: { width, height }, deviceScaleFactor: 2 });
+        await dp.route("**/*", (route) => {
+          const url = new URL(route.request().url());
+          if (url.origin !== "http://umi.test") return route.abort();
+          return route.fulfill({ path: path.join("dist", url.pathname === "/" ? "index.html" : url.pathname) });
+        });
+        await dp.addInitScript(createMockInit, { smartPhase: "" });
+        await dp.addInitScript(() => {
+          const m = window.__UMIRAY_MOCK__;
+          m.initial_snapshot.connection.state = "disconnected";
+          m.get_smart_state.connected = false;
+          m.get_smart_state.phase = "idle";
+          m.get_smart_state.phase_label = "";
+        });
+        await dp.goto("http://umi.test/?mobile=1");
+        await dp.locator('.umm-shell[data-state="disconnected"] .umm-power-row[data-has-details="0"]').waitFor();
+        await applyFontScale(dp, scale);
+        await waitForFiniteAnimations(dp);
+        await checkDisconnectedCapsule(dp, { width, scale }, connBase.titleRect.height);
+        await dp.close();
+      }
 
       for (const sc of SERVER_SCENARIOS) {
         const sp = await browser.newPage({ viewport: { width, height }, deviceScaleFactor: 2 });

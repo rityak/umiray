@@ -743,6 +743,18 @@ export default function MobileAppV2() {
         ? "connected"
         : "disconnected";
 
+  const showPowerDetails = connecting || connected || (!disconnecting && snapshot !== null && nodes.length === 0);
+  const [powerDetailsKeeping, setPowerDetailsKeeping] = useState(false);
+  useEffect(() => {
+    if (showPowerDetails) {
+      setPowerDetailsKeeping(true);
+      return;
+    }
+    const timer = window.setTimeout(() => setPowerDetailsKeeping(false), 420);
+    return () => window.clearTimeout(timer);
+  }, [showPowerDetails]);
+  const renderPowerDetails = showPowerDetails || powerDetailsKeeping;
+
   // Live traffic & timer ticker via direct DOM refs (0 React re-renders per second!)
   useEffect(() => {
     const paintWave = (pts: number[]) => {
@@ -781,9 +793,7 @@ export default function MobileAppV2() {
               : connectedSinceRef.current > 0
                 ? Math.max(0, now - connectedSinceRef.current)
                 : 0;
-          if (durMs > 0 || connectedSinceRef.current > 0) {
-            timerRef.current.textContent = formatDurationCompact(durMs);
-          }
+          timerRef.current.textContent = formatDurationCompact(durMs);
         }
         if (sessionBytesRef.current) {
           const totalSess = (st.session_rx_bytes ?? 0) + (st.session_tx_bytes ?? 0);
@@ -1762,7 +1772,7 @@ export default function MobileAppV2() {
 
             {tab === "network" && (
               <>
-                {/* Airy frameless quick toggles: centered single-line AdBlock | RU напрямую (or Direct) */}
+                {/* Frameless edge-aligned quick toggles: AdBlock / RU напрямую (or Direct) */}
                 <div className="umm-quick-bar">
                   <button
                     type="button"
@@ -1776,8 +1786,6 @@ export default function MobileAppV2() {
                     )}
                     <span>AdBlock</span>
                   </button>
-
-                  <span className="umm-quick-sep" aria-hidden="true" />
 
                   {routing.default_direct ? (
                     <button
@@ -1804,63 +1812,110 @@ export default function MobileAppV2() {
                   )}
                 </div>
 
-                {/* Variant B: Open row with Round Gradient-Ring Power-U Orb, WHOLE ROW CLICKABLE */}
-                <button
-                  type="button"
-                  className="umm-power-row"
-                  onClick={(e) => void handleTogglePower(e)}
-                  aria-label={connected ? "Отключить VPN" : "Подключить VPN"}
-                >
-                  {powerWave && (
-                    <span className="umm-power-wave-clip" aria-hidden="true">
-                      <span
-                        key={powerWave.id}
-                        className="umm-power-wave"
-                        style={{ left: powerWave.x, top: powerWave.y }}
-                      />
+                {/* Full-width horizontal Power-U toggle-slider capsule */}
+                <div className="umm-power-wrap">
+                  <button
+                    type="button"
+                    className="umm-power-row"
+                    data-has-details={showPowerDetails ? "1" : "0"}
+                    onClick={(e) => void handleTogglePower(e)}
+                    aria-label={connected ? "Отключить VPN" : "Подключить VPN"}
+                  >
+                    <span className="umm-cap-border-clip" aria-hidden="true">
+                      <span className="umm-cap-border-layer umm-cap-b-idle" />
+                      <span className="umm-cap-border-layer umm-cap-b-conn" />
+                      <span className="umm-cap-border-layer umm-cap-b-on" />
+                      <span className="umm-cap-beam" />
                     </span>
-                  )}
-                  <div className="umm-pwr-orb-wrap">
-                    <div className="umm-pwr-ripple" aria-hidden="true" />
-                    <div className="umm-pwr-orb">
-                      <div className="umm-pwr-ring-bg" aria-hidden="true" />
-                      <div className="umm-pwr-core">
-                        <PowerUMark />
-                      </div>
-                    </div>
-                  </div>
 
-                  <div className="umm-split-copy">
-                    <div className="umm-split-title-row">
-                      <span className="umm-split-title">
-                        {connecting ? "Подключение…" : disconnecting ? "Отключение…" : connected ? "Подключено" : "Отключено"}
+                    {powerWave && (
+                      <span className="umm-power-wave-clip" aria-hidden="true">
+                        <span
+                          key={powerWave.id}
+                          className="umm-power-wave"
+                          style={{ left: powerWave.x, top: powerWave.y }}
+                        />
                       </span>
-                    </div>
-                    <div className="umm-split-srv">
-                      {connecting ? (
-                        <span className="umm-muted">{smartPhase ?? "запуск туннеля…"}</span>
-                      ) : activeNode ? (
-                        <>
-                          {activeFlag ? (
-                            <FlagSvg code={activeFlag} className="umm-flag" />
-                          ) : (
-                            <Globe size={14} className="umm-muted" />
-                          )}
-                          <span className="umm-srv-main" title={activeNodeName} aria-label={activeNodeName}>
-                            {activeNodeName}
+                    )}
+
+                    <span className="umm-cap-body">
+                      <span className="umm-cap-bg-layer umm-cap-bg-idle" aria-hidden="true" />
+                      <span className="umm-cap-bg-layer umm-cap-bg-conn" aria-hidden="true" />
+                      <span className="umm-cap-bg-layer umm-cap-bg-on" aria-hidden="true" />
+                      <span className="umm-cap-pulse" aria-hidden="true" />
+                      <span className="umm-cap-sweep" aria-hidden="true" />
+
+                      <span className="umm-cap-orb-track" aria-hidden="true">
+                        <span className="umm-pwr-orb">
+                          <span className="umm-pwr-ring-bg">
+                            <span className="umm-orb-ring-layer umm-orb-ring-idle" />
+                            <span className="umm-orb-ring-layer umm-orb-ring-conn" />
+                            <span className="umm-orb-ring-layer umm-orb-ring-on" />
                           </span>
-                          <span className="umm-srv-proto">{getNodeProtocol(activeNode)}</span>
-                          <span className="umm-split-time" ref={timerRef} />
-                        </>
-                      ) : nodes.length > 0 ? (
-                        <span className="umm-muted">Нажмите, чтобы подключить</span>
-                      ) : (
-                        <span className="umm-hero-add-hint">Добавить подписку или ключ →</span>
-                      )}
-                    </div>
-                    {lastError && <div className="umm-error-line">{lastError}</div>}
-                  </div>
-                </button>
+                          <span className="umm-pwr-core">
+                            <span className="umm-orb-core-layer umm-orb-core-idle" />
+                            <span className="umm-orb-core-layer umm-orb-core-conn" />
+                            <span className="umm-orb-core-layer umm-orb-core-on" />
+                            <span className="umm-orb-pulse" />
+                            <PowerUMark />
+                          </span>
+                        </span>
+                      </span>
+
+                      <span className="umm-split-copy">
+                        <span className="umm-split-title-row">
+                          <span className="umm-split-title">
+                            {connecting ? "Подключение…" : disconnecting ? "Отключение…" : connected ? "Подключено" : "Отключено"}
+                          </span>
+                        </span>
+                        {renderPowerDetails && (
+                          <span
+                            className={`umm-cap-details ${showPowerDetails ? "is-open" : ""}`}
+                            aria-hidden={!showPowerDetails}
+                          >
+                            <span className="umm-cap-details-inner">
+                              {connecting ? (
+                                <>
+                                  <span className="umm-split-srv">
+                                    <span className="umm-muted">{smartPhase ?? "запуск туннеля…"}</span>
+                                  </span>
+                                  <span className="umm-split-meta">
+                                    {activeNode && (
+                                      <span className="umm-srv-proto umm-cap-conn-node">{activeNodeName}</span>
+                                    )}
+                                    <span className="umm-split-time" ref={timerRef} />
+                                  </span>
+                                </>
+                              ) : activeNode ? (
+                                <>
+                                  <span className="umm-split-srv">
+                                    {activeFlag ? (
+                                      <FlagSvg code={activeFlag} className="umm-flag" />
+                                    ) : (
+                                      <Globe size={14} className="umm-muted" />
+                                    )}
+                                    <span className="umm-srv-main" title={activeNodeName} aria-label={activeNodeName}>
+                                      {activeNodeName}
+                                    </span>
+                                  </span>
+                                  <span className="umm-split-meta">
+                                    <span className="umm-srv-proto">{getNodeProtocol(activeNode)}</span>
+                                    <span className="umm-split-time" ref={timerRef} />
+                                  </span>
+                                </>
+                              ) : nodes.length === 0 ? (
+                                <span className="umm-split-srv">
+                                  <span className="umm-hero-add-hint">Добавить подписку →</span>
+                                </span>
+                              ) : null}
+                            </span>
+                          </span>
+                        )}
+                      </span>
+                    </span>
+                  </button>
+                  {lastError && <div className="umm-error-line">{lastError}</div>}
+                </div>
               </>
             )}
           </div>

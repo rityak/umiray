@@ -59,12 +59,13 @@ try {
     await page.addStyleTag({ content: "* { animation: none !important; transition: none !important }" });
 
     // Измеряем зелёную составляющую вдоль вертикали через центр круга.
-    // Разрыв заметен на фоне тени, когда её обрезает нижний край кнопки.
+    // Разрыв заметен на фоне тени, когда её обрезает нижний край обёртки капсулы.
+    const wrap = page.locator(".umm-power-wrap");
     for (const state of ["connected", "connecting", "disconnected"]) {
       await page.locator(".umm-shell").evaluate((el, value) => { el.dataset.state = value; }, state);
-      const box = await button.boundingBox();
+      const wrapBox = await wrap.boundingBox();
       const orb = await page.locator(".umm-pwr-orb").boundingBox();
-      const seam = box.y + box.height;
+      const seam = wrapBox.y + wrapBox.height;
       const x = Math.round(orb.x + orb.width / 2);
       const png = await page.screenshot({ clip: { x: x - 5, y: Math.round(seam) - 3, width: 10, height: 6 } });
       const step = await page.evaluate(async (data) => {

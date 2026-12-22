@@ -231,8 +231,9 @@ describe("MobileAppV2 cache restore & inline stats", () => {
       expect(api.runSmartSelection).toHaveBeenCalledWith("startup");
       expect(el.querySelector(".umm-power-row")?.textContent).toContain("Подключено");
       expect(el.querySelector(".umm-split-title-row .umm-split-time")).toBeNull();
-      expect(el.querySelector(".umm-split-srv .umm-split-time")).not.toBeNull();
-      expect(el.querySelector(".umm-split-srv .umm-srv-proto")?.textContent).toBe("vless");
+      expect(el.querySelector(".umm-split-srv .umm-srv-main")?.textContent).toBe("Finland #1");
+      expect(el.querySelector(".umm-split-meta .umm-split-time")).not.toBeNull();
+      expect(el.querySelector(".umm-split-meta .umm-srv-proto")?.textContent).toBe("vless");
       expect(el.querySelector(".umm-power-row .umm-srv-ping")).toBeNull();
       expect(el.querySelector(".umm-smart-scroll .umm-traffic")).toBeNull();
       expect(el.querySelector(".umm-smart-page > .umm-traffic")).not.toBeNull();
@@ -638,6 +639,33 @@ describe("MobileAppV2 cache restore & inline stats", () => {
     } finally {
       await act(async () => root.unmount());
       vi.useRealTimers();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("показывает в отключённом состоянии только «Отключено» без узла, протокола и подсказки старта", async () => {
+    vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+    const { connectedSnap } = setupConnectedMocks();
+    vi.mocked(api.initialSnapshot).mockResolvedValueOnce({ ...connectedSnap, connection: { state: "disconnected" } });
+    vi.mocked(api.connectVpn).mockResolvedValue(connectedSnap);
+    vi.mocked(api.refreshAllSubscriptions).mockImplementation(() => new Promise(() => {}));
+    const el = document.createElement("div");
+    const root = createRoot(el);
+    try {
+      await act(async () => { root.render(<ToastProvider><MobileAppV2 /></ToastProvider>); });
+      const powerBtn = el.querySelector<HTMLButtonElement>(".umm-power-row")!;
+      expect(powerBtn.dataset.hasDetails).toBe("0");
+      expect(powerBtn.textContent?.trim()).toBe("Отключено");
+      expect(powerBtn.textContent).not.toMatch(/Finland|vless|нажмите/i);
+
+      await act(async () => { powerBtn.click(); });
+      expect(powerBtn.dataset.hasDetails).toBe("1");
+      expect(powerBtn.querySelector(".umm-cap-details.is-open")).not.toBeNull();
+      expect(powerBtn.querySelector(".umm-split-srv .umm-srv-main")?.textContent).toBe("Finland #1");
+      expect(powerBtn.querySelector(".umm-split-meta .umm-srv-proto")?.textContent).toBe("vless");
+      expect(powerBtn.querySelector(".umm-split-meta .umm-split-time")).not.toBeNull();
+    } finally {
+      await act(async () => root.unmount());
       vi.unstubAllGlobals();
     }
   });
