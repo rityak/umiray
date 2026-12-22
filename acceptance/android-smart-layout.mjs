@@ -45,6 +45,37 @@ function mockMobile(state) {
   };
 }
 
+async function checkConnectors(page, aligned) {
+  const geometry = await page.locator(".umm-constellation").evaluate((hero) => {
+    const circle = (el) => {
+      const { x, y, width, height } = el.getBoundingClientRect();
+      return { x: x + width / 2, y: y + height / 2, radius: width / 2 };
+    };
+    const orb = circle(hero.querySelector(".umm-power-row"));
+    return ["left", "right"].map((side) => {
+      const sat = circle(hero.querySelector(`.umm-sat.is-${side} .umm-sat-ring`));
+      const dx = orb.x - sat.x;
+      const dy = orb.y - sat.y;
+      const distance = Math.hypot(dx, dy);
+      const satEdge = sat.x + dx / distance * sat.radius;
+      const orbEdge = orb.x - dx / distance * orb.radius;
+      const line = hero.querySelector(`.umm-link-line.is-${side}`).getBoundingClientRect();
+      return {
+        offset: dy,
+        edgeError: Math.max(
+          Math.abs(line.left - Math.min(satEdge, orbEdge)),
+          Math.abs(line.right - Math.max(satEdge, orbEdge)),
+          Math.abs(line.height - (Math.abs(dy) * (distance - sat.radius - orb.radius) + Math.abs(dx)) / distance),
+        ),
+      };
+    });
+  });
+  for (const { offset, edgeError } of geometry) {
+    assert.ok(aligned ? Math.abs(offset) < 1 : offset >= 70, `Смещение центра боковой кнопки: ${offset}`);
+    assert.ok(edgeError < 1, `Линия выходит за край круга на ${edgeError.toFixed(2)} px`);
+  }
+}
+
 const browser = await chromium.launch({ executablePath: process.env.CHROME_PATH });
 try {
   for (const state of ["add", "empty", "cache"]) {
@@ -105,15 +136,31 @@ try {
           };
         });
         assert.deepEqual(check, { modePinnedBottom: true, orbCenteredX: true, orbInMiddleZone: true, trayCollapsed: true }, `${width}x${height} ${JSON.stringify(check)}`);
+        await checkConnectors(page, false);
         console.log(state, width, height, "OK");
       }
       const orb = page.locator(".umm-power-row");
       const before = await orb.boundingBox();
+      await orb.evaluate((button) => {
+        const samples = [];
+        window.powerButtonFrames = samples;
+        const start = performance.now();
+        function sample(now) {
+          samples.push(button.getBoundingClientRect().top);
+          if (now - start < 1100) requestAnimationFrame(sample);
+        }
+        requestAnimationFrame(sample);
+      });
       await orb.click();
       await page.locator('.umm-shell[data-state="connecting"][data-view-mode="expanded"]').waitFor();
       await page.locator('.umm-shell[data-state="connected"] .umm-anim-list').waitFor();
+      await page.waitForFunction(() => window.powerButtonFrames.at(-1) < window.powerButtonFrames[0] - 40);
+      const positions = await page.evaluate(() => window.powerButtonFrames);
+      const maxReverse = Math.max(...positions.slice(1).map((position, i) => position - positions[i]));
+      assert.ok(maxReverse < 1.5, `Кнопка сместилась вниз перед подъёмом: ${maxReverse.toFixed(2)} px`);
       const after = await orb.boundingBox();
       assert.ok(before.y - after.y > 40, "Кнопка не поднялась после подключения");
+      await checkConnectors(page, true);
       await page.locator(".umm-icon-btn.is-stats").click();
       await page.locator(".umm-stats-view").waitFor();
       console.log("connect → expanded → stats OK");

@@ -924,13 +924,11 @@
    * SCREENS 3 & 4: Unified Network Stage (seamless center <-> top transit)
    * ======================================================================== */
   .umm-network-stage {
-    --orb-d: 120px;
+    --umm-orb-d: 120px;
     --sat-d: 54px;
     --sat-dx: 108px;
-    --sat-cy: 34px;
-    --orb-cy: 112px;
-    --link-len: 133.2px;
-    --link-ang: 35.8deg;
+    --umm-sat-cy: 27px;
+    --umm-orb-cy: 112px;
     --const-h: 178px;
 
     flex: 1 1 0%;
@@ -940,13 +938,16 @@
     display: grid;
     grid-template-columns: minmax(0, 1fr);
     grid-template-rows: 0.88fr auto 1.12fr auto 0fr;
-    transition: grid-template-rows 540ms cubic-bezier(0.22, 1, 0.36, 1);
+    transition:
+      grid-template-rows 540ms cubic-bezier(0.22, 1, 0.36, 1),
+      --umm-orb-d 540ms cubic-bezier(0.22, 1, 0.36, 1),
+      --umm-orb-cy 540ms cubic-bezier(0.22, 1, 0.36, 1),
+      --umm-sat-cy 540ms cubic-bezier(0.22, 1, 0.36, 1);
   }
   .umm-shell[data-view-mode="expanded"] .umm-network-stage {
-    --orb-d: 96px;
-    --orb-cy: 72px;
-    --link-len: 114.5px;
-    --link-ang: 19.4deg;
+    --umm-orb-d: 96px;
+    --umm-orb-cy: 72px;
+    --umm-sat-cy: var(--umm-orb-cy);
     --const-h: 126px;
 
     grid-template-rows: 0fr auto 0fr auto 1fr;
@@ -978,24 +979,23 @@
     transition: height 540ms cubic-bezier(0.22, 1, 0.36, 1);
   }
 
-  /* Diagonal fading connector lines accurately anchored to satellite centers */
+  /* Connector endpoints follow the circle edges throughout the transition. */
   .umm-link-line {
     position: absolute;
-    top: var(--sat-cy);
+    --rise: calc(var(--umm-orb-cy) - var(--umm-sat-cy));
+    --angle: atan2(var(--rise), var(--sat-dx));
+    --sat-radius: calc(var(--sat-d) / 2);
+    --orb-radius: calc(var(--umm-orb-d) / 2);
+    top: calc(var(--umm-sat-cy) - 0.5px);
     height: 1px;
-    width: var(--link-len);
+    width: calc(hypot(var(--sat-dx), var(--rise)) - var(--sat-radius) - var(--orb-radius));
     z-index: 0;
     pointer-events: none;
-    transition:
-      transform 540ms cubic-bezier(0.22, 1, 0.36, 1),
-      width 540ms cubic-bezier(0.22, 1, 0.36, 1),
-      opacity 420ms ease;
-    will-change: transform, width;
   }
   .umm-link-line.is-left {
     left: calc(50% - var(--sat-dx));
     transform-origin: 0% 50%;
-    transform: translateY(-0.5px) rotate(var(--link-ang));
+    transform: rotate(var(--angle)) translateX(var(--sat-radius));
     background: linear-gradient(90deg, rgba(160, 178, 208, 0.22) 0%, rgba(160, 178, 208, 0.08) 100%);
   }
   .umm-link-line.is-left.is-on {
@@ -1004,7 +1004,7 @@
   .umm-link-line.is-right {
     right: calc(50% - var(--sat-dx));
     transform-origin: 100% 50%;
-    transform: translateY(-0.5px) rotate(calc(-1 * var(--link-ang)));
+    transform: rotate(calc(-1 * var(--angle))) translateX(calc(-1 * var(--sat-radius)));
     background: linear-gradient(270deg, rgba(160, 178, 208, 0.22) 0%, rgba(160, 178, 208, 0.08) 100%);
   }
   .umm-link-line.is-right.is-on {
@@ -1017,7 +1017,7 @@
   /* Satellite round quick buttons (AdBlock / RU напрямую / Direct) */
   .umm-sat {
     position: absolute;
-    top: calc(var(--sat-cy) - var(--sat-d) / 2);
+    top: calc(var(--umm-sat-cy) - var(--sat-d) / 2);
     width: 96px;
     border: 0;
     background: transparent;
@@ -1098,9 +1098,9 @@
   .umm-power-row {
     position: absolute;
     left: 50%;
-    top: calc(var(--orb-cy) - var(--orb-d) / 2);
-    width: var(--orb-d);
-    height: var(--orb-d);
+    top: calc(var(--umm-orb-cy) - var(--umm-orb-d) / 2);
+    width: var(--umm-orb-d);
+    height: var(--umm-orb-d);
     border-radius: 999px;
     padding: 0;
     border: 0;
@@ -1112,15 +1112,7 @@
     z-index: 2;
     overflow: visible;
     transform: translateX(-50%);
-    transition:
-      top 540ms cubic-bezier(0.22, 1, 0.36, 1),
-      width 540ms cubic-bezier(0.22, 1, 0.36, 1),
-      height 540ms cubic-bezier(0.22, 1, 0.36, 1),
-      transform 140ms cubic-bezier(0.22, 1, 0.36, 1);
     -webkit-tap-highlight-color: transparent;
-  }
-  .umm-power-row:active {
-    transform: translateX(-50%) scale(0.94);
   }
 
   /* Soft outer radial aura layers (crossfade strictly via opacity -> zero clipping) */
@@ -1273,6 +1265,7 @@
   /* Status text directly underneath the hero orb */
   .umm-hero-status {
     margin-top: 8px;
+    transition: margin-top 540ms cubic-bezier(0.22, 1, 0.36, 1);
     width: 100%;
     max-width: 100%;
     min-height: 46px;
@@ -1378,6 +1371,7 @@
   /* 4. Mode switcher bar (bottom in hero-center, glides smoothly up above tray in expanded) */
   .umm-mode-bar {
     padding: 12px var(--umm-side) 6px;
+    transition: padding-bottom 540ms cubic-bezier(0.22, 1, 0.36, 1);
     display: flex;
     align-items: center;
     justify-content: space-between;
@@ -2167,19 +2161,15 @@
   @media (max-height: 700px) {
     .umm-header { min-height: 54px; padding: 10px var(--umm-side) 4px; }
     .umm-network-stage {
-      --orb-d: 108px;
+      --umm-orb-d: 108px;
       --sat-d: 48px;
-      --sat-cy: 30px;
-      --orb-cy: 100px;
-      --link-len: 128.6px;
-      --link-ang: 32.9deg;
+      --umm-sat-cy: 24px;
+      --umm-orb-cy: 100px;
       --const-h: 158px;
     }
     .umm-shell[data-view-mode="expanded"] .umm-network-stage {
-      --orb-d: 86px;
-      --orb-cy: 64px;
-      --link-len: 113.2px;
-      --link-ang: 17.5deg;
+      --umm-orb-d: 86px;
+      --umm-orb-cy: 64px;
       --const-h: 114px;
     }
     .umm-empty-orb { width: 108px; height: 108px; }
@@ -2190,20 +2180,16 @@
     .umm-shell { --umm-side: 16px; }
     .umm-header-actions { gap: 2px; }
     .umm-network-stage {
-      --orb-d: 106px;
+      --umm-orb-d: 106px;
       --sat-d: 46px;
       --sat-dx: 92px;
-      --sat-cy: 28px;
-      --orb-cy: 98px;
-      --link-len: 115.6px;
-      --link-ang: 37.3deg;
+      --umm-sat-cy: 23px;
+      --umm-orb-cy: 98px;
       --const-h: 156px;
     }
     .umm-shell[data-view-mode="expanded"] .umm-network-stage {
-      --orb-d: 84px;
-      --orb-cy: 62px;
-      --link-len: 98.1px;
-      --link-ang: 20.3deg;
+      --umm-orb-d: 84px;
+      --umm-orb-cy: 62px;
       --const-h: 112px;
     }
     .umm-sat { width: 82px; }
@@ -3259,6 +3245,24 @@
   }
 }
 
+
+@property --umm-orb-d {
+  syntax: "<length>";
+  inherits: true;
+  initial-value: 0px;
+}
+
+@property --umm-orb-cy {
+  syntax: "<length>";
+  inherits: true;
+  initial-value: 0px;
+}
+
+@property --umm-sat-cy {
+  syntax: "<length>";
+  inherits: true;
+  initial-value: 0px;
+}
 
 @media (prefers-reduced-motion: reduce) {
   .umm-shell,
