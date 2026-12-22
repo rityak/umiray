@@ -30,6 +30,10 @@ pub struct RuleSetSpec {
     pub mihomo_behavior: MihomoRuleBehavior,
     pub mihomo_path: String,
     pub singbox_path: String,
+    /// Отдельный доменный `.srs` (без `ip_cidr`) для `dns.rules` sing-box 1.14+,
+    /// чтобы не вызывать Legacy Address Filter Fields warning.
+    #[serde(default)]
+    pub singbox_dns_path: Option<String>,
     #[serde(default)]
     pub inline_domains: Vec<String>,
     #[serde(default)]
@@ -54,6 +58,7 @@ impl Default for RuleSetCatalog {
                 mihomo_behavior: MihomoRuleBehavior::Domain,
                 mihomo_path: "./rulesets/geosite-ru.mrs".to_string(),
                 singbox_path: "./rulesets/geosite-ru.srs".to_string(),
+                singbox_dns_path: None,
                 inline_domains: vec!["ru".to_string(), "xn--p1ai".to_string()],
                 inline_cidrs: Vec::new(),
             },
@@ -63,8 +68,14 @@ impl Default for RuleSetCatalog {
                 mihomo_behavior: MihomoRuleBehavior::Ipcidr,
                 mihomo_path: "./rulesets/geoip-ru.mrs".to_string(),
                 singbox_path: "./rulesets/geoip-ru.srs".to_string(),
+                singbox_dns_path: None,
                 inline_domains: Vec::new(),
-                inline_cidrs: vec!["77.88.0.0/18".to_string()],
+                // MetaCubeX/meta-rules-dat, geo/geoip/ru.list, 21.12.2026
+                // 35c897fd08a7e79cdc5b75a8a7a8057baa52284f
+                inline_cidrs: include_str!("../../data/geoip-ru.txt")
+                    .lines()
+                    .map(str::to_owned)
+                    .collect(),
             },
             RuleSetSpec {
                 id: "geosite:openai".to_string(),
@@ -72,6 +83,7 @@ impl Default for RuleSetCatalog {
                 mihomo_behavior: MihomoRuleBehavior::Domain,
                 mihomo_path: "./rulesets/geosite-openai.mrs".to_string(),
                 singbox_path: "./rulesets/geosite-openai.srs".to_string(),
+                singbox_dns_path: None,
                 inline_domains: vec!["openai.com".to_string(), "chatgpt.com".to_string()],
                 inline_cidrs: Vec::new(),
             },
@@ -81,6 +93,7 @@ impl Default for RuleSetCatalog {
                 mihomo_behavior: MihomoRuleBehavior::Domain,
                 mihomo_path: "./rulesets/geosite-ads.mrs".to_string(),
                 singbox_path: "./rulesets/geosite-ads.srs".to_string(),
+                singbox_dns_path: None,
                 inline_domains: vec!["doubleclick.net".to_string()],
                 inline_cidrs: Vec::new(),
             },
@@ -90,11 +103,39 @@ impl Default for RuleSetCatalog {
                 mihomo_behavior: MihomoRuleBehavior::Domain,
                 mihomo_path: "./rulesets/geosite-youtube.mrs".to_string(),
                 singbox_path: "./rulesets/geosite-youtube.srs".to_string(),
+                singbox_dns_path: None,
                 inline_domains: vec!["youtube.com".to_string(), "googlevideo.com".to_string()],
                 inline_cidrs: Vec::new(),
             },
         ] {
             catalog.insert(spec);
+        }
+        // 12 готовых категорий из каталога QD (client/crates/umiray-core/data/rules/*.yaml)
+        for (slug, desc, has_mixed_cidrs) in [
+            ("ai", "Нейросети (OpenAI, Claude, Gemini, Copilot)", false),
+            ("streaming", "Стриминг (YouTube, Twitch, Netflix, Spotify)", false),
+            ("messengers", "Мессенджеры (Telegram, Discord, WhatsApp, Signal)", true),
+            ("social", "Соцсети (Instagram, Facebook, X, TikTok, Reddit)", false),
+            ("games", "Игры (Steam, Epic Games, Battle.net, EA, Riot)", true),
+            ("geoblock", "Закрытое для России (Notion, Canva, JetBrains, Adobe)", false),
+            ("dev", "Разработка (npm, GitHub, GitLab, Cursor, Windsurf)", false),
+            ("work", "Работа (Notion, Slack, Zoom, Google Meet, Figma)", true),
+            ("finance", "Финансы (PayPal, Wise, Revolut, Stripe, Payoneer)", false),
+            ("shopping", "Покупки (Amazon, eBay, Etsy, IKEA, Nike)", false),
+            ("travel", "Путешествия (Booking, Airbnb, Expedia, Tripadvisor)", false),
+            ("direct-ru", "Россия — напрямую (.ru, .рф, .su, локальные сервисы)", false),
+        ] {
+            let tag = format!("rs_qd_{}", slug.replace('-', "_"));
+            catalog.insert(RuleSetSpec {
+                id: format!("qd:{slug}"),
+                description: desc.to_string(),
+                mihomo_behavior: MihomoRuleBehavior::Classical,
+                mihomo_path: format!("./rulesets/{tag}.mrs"),
+                singbox_path: format!("./rulesets/{tag}.srs"),
+                singbox_dns_path: has_mixed_cidrs.then(|| format!("./rulesets/{tag}_domain.srs")),
+                inline_domains: Vec::new(),
+                inline_cidrs: Vec::new(),
+            });
         }
         catalog
     }
@@ -121,9 +162,19 @@ impl RuleSetCatalog {
             let mut next = spec.clone();
             next.mihomo_path = dir.join(format!("{tag}.mrs")).display().to_string();
             next.singbox_path = dir.join(format!("{tag}.srs")).display().to_string();
+            if spec.singbox_dns_path.is_some() {
+                next.singbox_dns_path = Some(
+                    dir.join(format!("{tag}_domain.srs")).display().to_string(),
+                );
+            }
             entries.insert(k.clone(), next);
         }
         Self { entries }
+    }
+
+    /// Безопасный тег доменного набора правил для `dns.rules` sing-box (без IP-CIDR).
+    pub fn safe_dns_tag(id: &str) -> String {
+        format!("{}_domain", Self::safe_tag(id))
     }
 
     /// Преобразует идентификатор (`geosite:ru`) в безопасный тег (`rs_geosite_ru`).

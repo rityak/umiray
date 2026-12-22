@@ -22,7 +22,7 @@ impl Revision {
 }
 
 /// Поддерживаемые семейства сетевых движков.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum EngineKind {
     Mihomo,
@@ -109,6 +109,17 @@ pub enum SourceKind {
     ImportedFile,
 }
 
+/// Ключ в `ProtocolConfig.extra` для явного режима транспортной защиты (`none` | `tls` | `reality` | `ambiguous:*`).
+pub const PROTOCOL_EXTRA_SECURITY_KEY: &str = "security";
+
+/// Итоговый разрешённый режим TLS/REALITY для генераторов ядер (P0, T-025).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResolvedTls {
+    None,
+    Tls,
+    Reality,
+}
+
 /// Параметры протокола узла с разделением технических и секретных полей (D-016).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProtocolConfig {
@@ -122,11 +133,119 @@ pub struct ProtocolConfig {
     pub flow: Option<String>,
     pub mux_enabled: bool,
     pub mtu: Option<u16>,
-    /// Несекретные протокол-специфичные поля (`address` для WG, `ws_path`, `grpc_service_name`, `congestion_control`).
+    /// Несекретные протокол-специфичные поля (`security`, `address` для WG, `ws_path`, `ws_host`, `grpc_service_name`, `congestion_control`).
     #[serde(default)]
     pub extra: BTreeMap<String, String>,
     /// Чувствительные поля (UUID, password, privateKey, shortId, token) — никогда не выдаются в MCP.
     pub secrets: BTreeMap<String, String>,
+}
+
+impl ProtocolConfig {
+    /// Безопасно разрешает режим транспортной защиты узла.
+    ///
+    /// Гарантии (P0, T-025):
+    /// - явный `security=tls` всегда включает TLS даже без `sni`, `fp`, `alpn` и `public_key`;
+    /// - обязательные TLS-протоколы (`trojan`, `hysteria2`, `tuic`) не допускают отката на открытое соединение;
+    /// - для `vless`/`vmess` при отсутствии явного `security` и отсутствии TLS-признаков (включая ранее
+    ///   сохранённые профили до T-025) или при противоречивом значении возвращается ошибка вместо
+    ///   тихого перехода на открытое соединение;
+    /// - открытый контрольный профиль работает только при явном `security=none`.
+    pub fn resolve_tls_security(&self) -> Result<ResolvedTls, String> {
+        let proto = self.protocol.to_ascii_lowercase();
+        if matches!(proto.as_str(), "shadowsocks" | "wireguard") {
+            return Ok(ResolvedTls::None);
+        }
+
+        let has_pbk = self
+            .secrets
+            .get("public_key")
+            .is_some_and(|s| !s.trim().is_empty());
+        let has_tls_hints = self.sni.as_deref().is_some_and(|s| !s.trim().is_empty())
+            || self
+                .utls_fingerprint
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+            || !self.alpn.is_empty()
+            || self.flow.as_deref().is_some_and(|s| !s.trim().is_empty());
+        let explicit = self
+            .extra
+            .get(PROTOCOL_EXTRA_SECURITY_KEY)
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
+
+        if matches!(proto.as_str(), "trojan" | "hysteria2" | "tuic") {
+            return match explicit.as_deref() {
+                Some("none") | Some("plain") => Err(format!(
+                    "протокол {proto} требует TLS, отключение защиты (security=none) запрещено"
+                )),
+                Some("reality") => {
+                    if has_pbk {
+                        Ok(ResolvedTls::Reality)
+                    } else {
+                        Err("указан security=reality, но отсутствует ключ public_key".to_string())
+                    }
+                }
+                Some("tls") | None => {
+                    if has_pbk {
+                        Ok(ResolvedTls::Reality)
+                    } else {
+                        Ok(ResolvedTls::Tls)
+                    }
+                }
+                Some(other) => Err(format!(
+                    "неоднозначный режим защиты «{other}» для {proto} — тихий переход без TLS запрещён"
+                )),
+            };
+        }
+
+        if matches!(proto.as_str(), "vless" | "vmess") {
+            return match explicit.as_deref() {
+                Some("tls") => {
+                    if has_pbk {
+                        Ok(ResolvedTls::Reality)
+                    } else {
+                        Ok(ResolvedTls::Tls)
+                    }
+                }
+                Some("reality") => {
+                    if has_pbk {
+                        Ok(ResolvedTls::Reality)
+                    } else {
+                        Err("указан security=reality, но отсутствует ключ public_key".to_string())
+                    }
+                }
+                Some("none") | Some("plain") => {
+                    if has_pbk || has_tls_hints {
+                        Err("противоречивая защита: security=none при наличии TLS/REALITY-полей".to_string())
+                    } else {
+                        Ok(ResolvedTls::None)
+                    }
+                }
+                Some(other) => Err(format!(
+                    "неоднозначный режим защиты «{other}» — тихий переход на открытое соединение запрещён"
+                )),
+                None => {
+                    if has_pbk {
+                        Ok(ResolvedTls::Reality)
+                    } else if has_tls_hints {
+                        Ok(ResolvedTls::Tls)
+                    } else {
+                        Err(format!(
+                            "для {proto} не указан явный режим защиты (TLS/REALITY/none); возможен ранее сохранённый профиль — тихий переход на открытое соединение запрещён"
+                        ))
+                    }
+                }
+            };
+        }
+
+        if has_pbk {
+            Ok(ResolvedTls::Reality)
+        } else if has_tls_hints || explicit.as_deref() == Some("tls") {
+            Ok(ResolvedTls::Tls)
+        } else {
+            Ok(ResolvedTls::None)
+        }
+    }
 }
 
 /// Локальные правки узла, переживающие обновление подписки (T-005).
@@ -370,6 +489,8 @@ pub struct ConnectionProfile {
     /// Устаревшее поле совместимости с v1 (сливается с `raw_overrides` активного движка).
     #[serde(default)]
     pub engine_settings: BTreeMap<String, serde_json::Value>,
+    #[serde(default)]
+    pub manual: BTreeMap<EngineKind, BTreeMap<String, serde_json::Value>>,
 }
 
 impl Default for ConnectionProfile {
@@ -383,9 +504,13 @@ impl Default for ConnectionProfile {
             vpn_settings: VpnSettings::default(),
             advanced: AdvancedEngineSettings::default(),
             engine_settings: BTreeMap::new(),
+            manual: BTreeMap::new(),
         }
     }
 }
+
+/// Метка исходящих сокетов ядра для Linux Kill Switch (D-014).
+pub const LINUX_CORE_FWMARK: u32 = 0x1010;
 
 /// Режим взаимодействия Kill Switch со встроенным `strict-route`/`auto_redirect` ядра (D-014).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -522,9 +647,17 @@ pub struct IncomingReference {
 pub fn validate_profile(doc: &ProfileDocument) -> Result<(), Vec<ValidationError>> {
     let mut errors = Vec::new();
 
-    let source_ids = collect_unique_ids("source", doc.sources.iter().map(|s| s.id.as_str()), &mut errors);
+    let source_ids = collect_unique_ids(
+        "source",
+        doc.sources.iter().map(|s| s.id.as_str()),
+        &mut errors,
+    );
     let node_ids = collect_unique_ids("node", doc.nodes.iter().map(|n| n.id.as_str()), &mut errors);
-    let group_ids = collect_unique_ids("group", doc.groups.iter().map(|g| g.id.as_str()), &mut errors);
+    let group_ids = collect_unique_ids(
+        "group",
+        doc.groups.iter().map(|g| g.id.as_str()),
+        &mut errors,
+    );
     let route_ids = collect_unique_ids(
         "route_profile",
         doc.route_profiles.iter().map(|r| r.id.as_str()),
@@ -603,6 +736,14 @@ pub fn validate_profile(doc: &ProfileDocument) -> Result<(), Vec<ValidationError
     }
 
     for conn in &doc.connection_profiles {
+        for (&engine, changes) in &conn.manual {
+            if let Err(reason) = crate::manual::validate(engine, changes, false) {
+                errors.push(ValidationError::InvalidSettings {
+                    scope: format!("manual/{engine:?}"),
+                    reason,
+                });
+            }
+        }
         if !route_ids.contains(conn.route_profile_id.as_str()) {
             errors.push(ValidationError::MissingRouteProfile {
                 connection_id: conn.id.clone(),
@@ -661,14 +802,20 @@ pub fn validate_profile(doc: &ProfileDocument) -> Result<(), Vec<ValidationError
 }
 
 /// Возвращает все входящие ссылки на узел (для проверки перед удалением).
-pub fn incoming_references_for_node(doc: &ProfileDocument, node_id: &str) -> Vec<IncomingReference> {
+pub fn incoming_references_for_node(
+    doc: &ProfileDocument,
+    node_id: &str,
+) -> Vec<IncomingReference> {
     let mut refs = Vec::new();
     for other in &doc.nodes {
         if other.dialer_node_id.as_deref() == Some(node_id) {
             refs.push(IncomingReference {
                 owner_kind: "node".to_string(),
                 owner_id: other.id.clone(),
-                detail: format!("узел «{}» использует узел как dialer-proxy/detour", other.display_name),
+                detail: format!(
+                    "узел «{}» использует узел как dialer-proxy/detour",
+                    other.display_name
+                ),
             });
         }
     }
@@ -745,7 +892,8 @@ pub fn incoming_references_for_group(
         }
     }
     for conn in &doc.connection_profiles {
-        if matches!(&conn.active_target, Some(RuleAction::Group { group_id: id }) if id == group_id) {
+        if matches!(&conn.active_target, Some(RuleAction::Group { group_id: id }) if id == group_id)
+        {
             refs.push(IncomingReference {
                 owner_kind: "connection_profile".to_string(),
                 owner_id: conn.id.clone(),
@@ -1075,11 +1223,13 @@ mod tests {
         assert!(errs
             .iter()
             .any(|e| matches!(e, ValidationError::DialerCycle { .. })));
-        assert!(errs
-            .iter()
-            .any(|e| matches!(e, ValidationError::MissingNode { node_id, .. } if node_id == "ghost-hop")));
+        assert!(errs.iter().any(
+            |e| matches!(e, ValidationError::MissingNode { node_id, .. } if node_id == "ghost-hop")
+        ));
 
         let refs = incoming_references_for_node(&doc, "hop-a");
-        assert!(refs.iter().any(|r| r.owner_kind == "node" && r.owner_id == "hop-b"));
+        assert!(refs
+            .iter()
+            .any(|r| r.owner_kind == "node" && r.owner_id == "hop-b"));
     }
 }

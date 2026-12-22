@@ -1,0 +1,301 @@
+import { describe, expect, it } from "vitest";
+import {
+  formatBytes,
+  formatDurationCompact,
+  formatRelativeAge,
+  restoreSmartPoolView,
+} from "./mobileSmartRestore";
+import type { RedactedNodeView, SmartPoolCache, SmartStateView } from "./v2Api";
+
+const helpers = {
+  stripFlag: (t: string) => t.replace(/^[\s\u{1F1E6}-\u{1F1FF}]+/u, "").trim() || t,
+  extractFlag: (name: string) => (name.includes("Finland") ? "FI" : name.includes("Germany") ? "DE" : null),
+  getProto: (n: RedactedNodeView) => String(n.protocol ?? "vless"),
+};
+
+const nodes: RedactedNodeView[] = [
+  { id: "n-fi", name: "Finland #1", display_name: "Finland #1", protocol: "vless" },
+  { id: "n-de", name: "Germany #2", display_name: "Germany #2", protocol: "trojan" },
+  { id: "n-nl", name: "Netherlands #3", display_name: "Netherlands #3", protocol: "vless" },
+];
+
+function makeSmartState(overrides: Partial<SmartStateView> = {}): SmartStateView {
+  return {
+    phase: "idle",
+    phase_label: "",
+    check_depth_setting: "auto",
+    effective_depth: "basic",
+    network_kind: "wifi",
+    network_key: "wifi:wlan0:home",
+    network_generation: 1,
+    session_generation: 1,
+    run_id: 1,
+    connected: true,
+    manual_mode: false,
+    progress_watch_enabled: false,
+    active_node_id: "n-fi",
+    consecutive_active_failures: 0,
+    cooling_down: false,
+    backoff_active: false,
+    bytes_spent_hour: 0,
+    bytes_budget_hour: 4_000_000,
+    budget_limited: false,
+    last_decision: { kind: "idle" },
+    ranked_nodes: [],
+    ...overrides,
+  };
+}
+
+describe("restoreSmartPoolView", () => {
+  it("оставляет активный выход и четыре актуальных резерва в снимке и кэше", () => {
+    const compatNodes = Array.from({ length: 10 }, (_, i) => ({ ...nodes[0], id: String(i) }));
+    const ranked_nodes = compatNodes.map(({ id }) => ({
+      node_id: id, ping_ms: 50, speed_kbps: null, transfer_64k_ms: 480,
+      transfer_256k_ms: null, ready_count: 2, sample_count: 2, services_passed: 0, services_total: 0,
+      last_outcome: "ready" as const, tg_ok: null, yt_ok: null, ig_ok: null, openai_ok: null,
+      cf_ok: null, admitted: true, finalist: Number(id) >= 5,
+    }));
+    const nowMs = 10_000;
+    const cache: SmartPoolCache = {
+      version: 1, updated_at_ms: nowMs, network_key: "wifi:wlan0:home", network_kind: "wifi",
+      active_node_id: "9", nodes: ranked_nodes.map(n => ({ ...n, checked_at_ms: nowMs })),
+      manual_pings: {}, manual_pings_updated_at_ms: 0,
+    };
+    const restore = (live: boolean) => restoreSmartPoolView({
+      smartState: makeSmartState({ active_node_id: "9", ranked_nodes: live ? ranked_nodes : [] }),
+      cache, compatNodes, activeNodeId: "9", connected: true, nowMs, helpers,
+    });
+    for (const live of [true, false]) {
+      const pool = restore(live);
+      expect(pool.rows.map(n => n.id)).toEqual(["9", "5", "6", "7", "8"]);
+      expect(pool.summary).toEqual({ checked: 10, total: 10, admitted: 10 });
+    }
+    // У старой версии кэша ещё нет отметки финалистов.
+    cache.nodes.forEach(n => { delete n.finalist; });
+    expect(restore(false).rows.map(n => n.id)).toEqual(["9", "0", "1", "2", "3"]);
+  });
+
+  it("показывает скорость только у активного проверенного выхода Wi-Fi", () => {
+    const smartState = makeSmartState({
+      ranked_nodes: nodes.map(({ id }) => ({
+        node_id: id, ping_ms: 300, speed_kbps: 700, transfer_64k_ms: 750,
+        winner_speed_kbps: id === "n-nl" ? null : 34_120,
+        transfer_256k_ms: null, ready_count: 1, sample_count: 1, services_passed: 0, services_total: 0,
+        last_outcome: "ready", tg_ok: null, yt_ok: null, ig_ok: null, openai_ok: null,
+        cf_ok: null, admitted: true,
+      })),
+    });
+    const restore = () => restoreSmartPoolView({
+      smartState, cache: null, compatNodes: nodes, activeNodeId: "n-fi", connected: true, helpers,
+    });
+    expect(restore().speeds).toEqual({ "n-fi": 34_120 });
+    expect(restore().rows.map((n) => n.kbps)).toEqual([34_120, null, null]);
+    smartState.network_kind = "cellular";
+    expect(restore().speeds).toEqual({});
+    smartState.network_kind = "wifi";
+    smartState.ranked_nodes[0].winner_speed_kbps = null;
+    expect(restore().speeds).toEqual({});
+    expect(restore().rows[0].transferMs).toBe(750);
+  });
+
+  it("после истечения TTL показывает только активный узел и скрывает старую скорость", () => {
+    const now = 1_700_007_200_000; // +2 часа после замера
+    const cache: SmartPoolCache = {
+      version: 1,
+      updated_at_ms: now - 2 * 3_600_000,
+      network_key: "wifi:wlan0:home",
+      network_kind: "wifi",
+      active_node_id: "n-de",
+      nodes: [
+        {
+          node_id: "n-fi",
+          ping_ms: 35,
+          speed_kbps: 22_000,
+          transfer_64k_ms: 420,
+          last_outcome: "ready",
+          tg_ok: true,
+          yt_ok: true,
+          ig_ok: null,
+          openai_ok: null,
+          cf_ok: null,
+          admitted: true,
+          checked_at_ms: now - 2 * 3_600_000,
+        },
+        {
+          node_id: "n-de",
+          ping_ms: 48,
+          speed_kbps: 19_500,
+          winner_speed_kbps: 64_000,
+          transfer_64k_ms: 510,
+          last_outcome: "ready",
+          tg_ok: true,
+          yt_ok: false,
+          ig_ok: null,
+          openai_ok: null,
+          cf_ok: null,
+          admitted: true,
+          checked_at_ms: now - 2 * 3_600_000,
+        },
+      ],
+      manual_pings: { "n-nl": 72 },
+      manual_pings_updated_at_ms: now - 2 * 3_600_000,
+    };
+
+    const res = restoreSmartPoolView({
+      smartState: makeSmartState({ active_node_id: "n-de", ranked_nodes: [] }),
+      cache,
+      compatNodes: nodes,
+      activeNodeId: "n-de",
+      connected: true,
+      nowMs: now,
+      helpers,
+    });
+
+    expect(res.meta.source).toBe("cache");
+    expect(res.summary).toEqual({ checked: 2, total: nodes.length, admitted: 2 });
+    expect(res.meta.stale).toBe(true);
+    expect(res.meta.networkChanged).toBe(false);
+    expect(res.rows.map((r) => r.id)).toEqual(["n-de"]);
+    expect(res.latencies["n-nl"]).toBe(72);
+    expect(res.latencies["n-de"]).toBe(48);
+    expect(res.speeds).toEqual({});
+    expect(res.rows[0].kbps).toBeNull();
+    cache.updated_at_ms = now;
+    const restoreRate = (network_key: string, activeNodeId: string) => restoreSmartPoolView({
+      smartState: makeSmartState({ network_key, active_node_id: activeNodeId }),
+      cache, compatNodes: nodes, activeNodeId, connected: true, nowMs: now, helpers,
+    });
+    const current = restoreRate(cache.network_key, "n-de");
+    expect(current.rows[0].kbps).toBe(64_000);
+    expect(current.speeds).toEqual({ "n-de": 64_000 });
+    expect(restoreRate("wifi:other", "n-de").speeds).toEqual({});
+    expect(restoreRate(cache.network_key, "n-fi").speeds).toEqual({});
+    expect(res.rows[0].transferMs).toBeNull();
+    expect(current.rows[0].transferMs).toBe(510);
+    expect(res.serviceChecks["n-de"]?.tgOk).toBeNull();
+    expect(current.serviceChecks["n-de"]?.tgOk).toBeNull();
+    Object.assign(cache, { service_session: 1, service_network: 1, service_run: 1 });
+    cache.nodes.forEach(row => row.checked_at_ms = now);
+    expect(restoreRate(cache.network_key, "n-de").serviceChecks["n-de"].tgOk).toBe(true);
+    expect(restoreRate("wifi:other", "n-de").serviceChecks["n-de"].tgOk).toBeNull();
+    cache.service_session = 2;
+    expect(restoreRate(cache.network_key, "n-de").serviceChecks["n-de"].tgOk).toBeNull();
+  });
+
+  it("никогда не возвращает пустой список при активном VPN даже без кэша (fallback на активный сервер)", () => {
+    const res = restoreSmartPoolView({
+      smartState: makeSmartState({ ranked_nodes: [] }),
+      cache: null,
+      compatNodes: nodes,
+      activeNodeId: "n-fi",
+      connected: true,
+      helpers,
+    });
+
+    expect(res.meta.source).toBe("active-only");
+    expect(res.summary).toEqual({ checked: 0, total: nodes.length, admitted: 0 });
+    expect(res.rows).toHaveLength(1);
+    expect(res.rows[0].id).toBe("n-fi");
+    expect(res.rows[0].activeFallback).toBe(true);
+  });
+
+  it("отмечает networkChanged, если кэш собран на другой физической сети", () => {
+    const now = 1_700_000_600_000;
+    const cache: SmartPoolCache = {
+      version: 1,
+      updated_at_ms: now - 120_000,
+      network_key: "wifi:wlan0:home",
+      network_kind: "wifi",
+      active_node_id: "n-fi",
+      nodes: [
+        {
+          node_id: "n-fi",
+          ping_ms: 40,
+          speed_kbps: 15_000,
+          last_outcome: "ready",
+          tg_ok: true,
+          yt_ok: true,
+          ig_ok: null,
+          openai_ok: null,
+          cf_ok: null,
+          admitted: true,
+          checked_at_ms: now - 120_000,
+        },
+      ],
+      manual_pings: {},
+      manual_pings_updated_at_ms: 0,
+    };
+
+    const res = restoreSmartPoolView({
+      smartState: makeSmartState({ network_kind: "cellular", network_key: "cell:rmnet0:lte" }),
+      cache,
+      compatNodes: nodes,
+      activeNodeId: "n-fi",
+      connected: true,
+      nowMs: now,
+      helpers,
+    });
+
+    expect(res.meta.source).toBe("cache");
+    expect(res.meta.networkChanged).toBe(true);
+    expect(res.meta.stale).toBe(false);
+  });
+
+  it("не подменяет свежий idle-отказ старым успешным кэшем", () => {
+    const cache: SmartPoolCache = {
+      version: 1, updated_at_ms: 1000, network_key: "wifi:wlan0:home", network_kind: "wifi",
+      active_node_id: "n-fi", nodes: [{ node_id: "n-fi", ping_ms: 30, speed_kbps: 1000,
+        last_outcome: "ready", tg_ok: null, yt_ok: null, ig_ok: null, openai_ok: null,
+        cf_ok: null, admitted: true, checked_at_ms: 1000 }], manual_pings: {}, manual_pings_updated_at_ms: 0,
+    };
+    cache.manual_pings = { "n-fi": 30 };
+    const smartState = makeSmartState({
+      ranked_nodes: [{
+        node_id: "n-fi", ping_ms: 80, speed_kbps: null, transfer_64k_ms: null,
+        transfer_256k_ms: null, ready_count: 0, sample_count: 1, services_passed: 0, services_total: 0,
+        last_outcome: "stalled", tg_ok: null, yt_ok: null, ig_ok: null, openai_ok: null,
+        cf_ok: null, admitted: false,
+      }],
+    });
+    const restore = (connected: boolean) => restoreSmartPoolView({
+      smartState, cache, compatNodes: nodes, activeNodeId: "n-fi", connected, helpers,
+    });
+    const res = restore(false);
+    expect(res.meta.source).toBe("live");
+    expect(res.rows).toHaveLength(0);
+    expect(res.summary).toEqual({ checked: 1, total: nodes.length, admitted: 0 });
+    expect(restore(true).rows[0]).toMatchObject({ activeFallback: true, ping: 80, kbps: null });
+    smartState.ranked_nodes[0].ping_ms = null;
+    expect(restore(true).rows[0].ping).toBeNull();
+    expect(restore(true).latencies["n-fi"]).toBeNull();
+    smartState.ranked_nodes = [];
+    cache.nodes[0] = { ...cache.nodes[0], admitted: false, last_outcome: null, speed_kbps: null };
+    expect(restore(false).rows).toHaveLength(0);
+  });
+
+  it("возвращает empty только при отключённом VPN без кэша", () => {
+    const res = restoreSmartPoolView({
+      smartState: makeSmartState({ connected: false, ranked_nodes: [] }),
+      cache: null,
+      compatNodes: nodes,
+      activeNodeId: "n-fi",
+      connected: false,
+      helpers,
+    });
+
+    expect(res.meta.source).toBe("empty");
+    expect(res.rows).toHaveLength(0);
+  });
+});
+
+describe("format helpers", () => {
+  it("форматирует длительные сессии (700 часов), байты и относительную давность", () => {
+    expect(formatDurationCompact(45_000)).toBe("45 с");
+    expect(formatDurationCompact(700 * 3_600_000 + 12 * 60_000)).toBe("700 ч 12 мин");
+    expect(formatBytes(0)).toBe("0 Б");
+    expect(formatBytes(1_536)).toBe("1.5 КБ");
+    expect(formatBytes(42 * 1024 * 1024)).toBe("42.0 МБ");
+    expect(formatBytes(2.5 * 1024 * 1024 * 1024)).toBe("2.50 ГБ");
+    expect(formatRelativeAge(1_000_000, 1_000_000 + 3 * 3_600_000)).toBe("3 ч назад");
+  });
+});

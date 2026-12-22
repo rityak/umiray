@@ -8,7 +8,7 @@ use std::path::Path;
 use std::process::Command;
 use umiray_core::deps::{
     install_verified_archive, load_verified_installed_core, pinned_core_for_current_platform,
-    InstalledCoreRecord, MAX_CORE_ARCHIVE_BYTES, PINNED_LINUX_X64_CORES,
+    pinned_cores_for_current_platform, InstalledCoreRecord, MAX_CORE_ARCHIVE_BYTES,
 };
 use umiray_core::domain::EngineKind;
 
@@ -68,5 +68,5 @@ pub fn probe_binary_version(engine: EngineKind, binary_path: &Path) -> Result<St
 }
 
 pub fn list_pinned_manifest_json() -> String {
-    serde_json::to_string_pretty(PINNED_LINUX_X64_CORES).unwrap_or_default()
+    serde_json::to_string_pretty(pinned_cores_for_current_platform()).unwrap_or_default()
 }

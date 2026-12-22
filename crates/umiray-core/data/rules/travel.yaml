@@ -1,0 +1,26 @@
+# Готовый набор маршрутизации «Путешествия» — адаптирован для mihomo/miray из каталога QD
+# (v2fly/domain-list-community MIT, ipverse/asn-ip CC0, Telegram CIDR).
+# Можно править как обычный YAML; сменить выход или отключить — в разделе «Маршруты».
+title: Путешествия
+title_en: Travel
+description: Booking, Airbnb, Expedia, Tripadvisor, Skyscanner и ещё 1
+description_en: Booking, Airbnb, Expedia, Tripadvisor, Skyscanner +1
+rules:
+  - 'DOMAIN-REGEX,^(.+\.)?airbnb\.(ae|al|am|at|az|ba|be|ca|cat|ch|cl|cn|co\.cr|co\.id|co\.il|co\.in|co\.kr|co\.nz|co\.uk|co\.ve|co\.za|com|com\.ar|com\.au|com\.bo|com\.br|com\.bz|com\.co|com\.ec|com\.ee|com\.gt|com\.hk|com\.hn|com\.hr|com\.kh|com\.mt|com\.my|com\.ni|com\.pa|com\.pe|com\.ph|com\.py|com\.ro|com\.sg|com\.sv|com\.tr|com\.tw|com\.ua|com\.vn|cz|de|dk|es|fi|fr|gr|gy|hu|ie|is|it|jp|la|lt|lu|lv|me|mx|nl|no|org|pl|pt|rs|ru|se|si|tools|travel)$,AUTO'
+  - DOMAIN-SUFFIX,abb.travel,AUTO
+  - DOMAIN-SUFFIX,accomable.com,AUTO
+  - DOMAIN-SUFFIX,booking.cn,AUTO
+  - DOMAIN-SUFFIX,booking.com,AUTO
+  - DOMAIN-SUFFIX,bstatic.com,AUTO
+  - DOMAIN-SUFFIX,expedia.com,AUTO
+  - DOMAIN-SUFFIX,hotels.com,AUTO
+  - DOMAIN-SUFFIX,muscache.com,AUTO
+  - DOMAIN-SUFFIX,skyscanner.com,AUTO
+  - DOMAIN-SUFFIX,skyscanner.net,AUTO
+  - DOMAIN-SUFFIX,tacdn.com,AUTO
+  - DOMAIN-SUFFIX,tripadvisor.com,AUTO
+  - DOMAIN-SUFFIX,uber-assets.com,AUTO
+  - DOMAIN-SUFFIX,uber.com,AUTO
+  - DOMAIN-SUFFIX,ubereats.com,AUTO
+  - DOMAIN-SUFFIX,vamo.com,AUTO
+  - DOMAIN-SUFFIX,vrbo.com,AUTO

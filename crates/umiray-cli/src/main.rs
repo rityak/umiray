@@ -45,7 +45,7 @@ fn main() -> ExitCode {
         CliCommand::Nodes { json, socket } => {
             let endpoint = socket
                 .as_deref()
-                .map(ServiceEndpoint::unix)
+                .map(ServiceEndpoint::from_platform_path)
                 .unwrap_or_else(ServiceEndpoint::default_platform);
             let client = ServiceClient::new(endpoint, ClientActor::Cli);
             match client.send(ServiceOp::ListNodes, None) {
@@ -66,7 +66,7 @@ fn main() -> ExitCode {
         CliCommand::HelperStatus { json, socket } => {
             let endpoint = socket
                 .as_deref()
-                .map(ServiceEndpoint::unix)
+                .map(ServiceEndpoint::from_platform_path)
                 .unwrap_or_else(ServiceEndpoint::default_platform);
             let client = ServiceClient::new(endpoint, ClientActor::Cli);
             match client.send(ServiceOp::CheckHelper, None) {
@@ -91,7 +91,7 @@ fn main() -> ExitCode {
         } => {
             let endpoint = socket
                 .as_deref()
-                .map(ServiceEndpoint::unix)
+                .map(ServiceEndpoint::from_platform_path)
                 .unwrap_or_else(ServiceEndpoint::default_platform);
             let client = ServiceClient::new(endpoint, ClientActor::Cli);
             match client.send(ServiceOp::PreviewConfig { engine }, None) {
@@ -119,7 +119,7 @@ fn main() -> ExitCode {
         } => {
             let endpoint = socket
                 .as_deref()
-                .map(ServiceEndpoint::unix)
+                .map(ServiceEndpoint::from_platform_path)
                 .unwrap_or_else(ServiceEndpoint::default_platform);
             let client = ServiceClient::new(endpoint, ClientActor::Cli);
             let query = JournalQuery {
@@ -188,7 +188,7 @@ fn main() -> ExitCode {
         } => {
             let endpoint = socket
                 .as_deref()
-                .map(ServiceEndpoint::unix)
+                .map(ServiceEndpoint::from_platform_path)
                 .unwrap_or_else(ServiceEndpoint::default_platform);
             let client = ServiceClient::new(endpoint, ClientActor::Cli);
             match client.send(
@@ -225,7 +225,7 @@ fn main() -> ExitCode {
         CliCommand::SettingsGet { json, socket } => {
             let endpoint = socket
                 .as_deref()
-                .map(ServiceEndpoint::unix)
+                .map(ServiceEndpoint::from_platform_path)
                 .unwrap_or_else(ServiceEndpoint::default_platform);
             let client = ServiceClient::new(endpoint, ClientActor::Cli);
             match client.send(ServiceOp::GetSettings, None) {
@@ -251,7 +251,7 @@ fn main() -> ExitCode {
         } => {
             let endpoint = socket
                 .as_deref()
-                .map(ServiceEndpoint::unix)
+                .map(ServiceEndpoint::from_platform_path)
                 .unwrap_or_else(ServiceEndpoint::default_platform);
             let client = ServiceClient::new(endpoint, ClientActor::Cli);
             let op = ServiceOp::Connect {
@@ -265,7 +265,11 @@ fn main() -> ExitCode {
                     } else {
                         println!("{resp:?}");
                     }
-                    ExitCode::SUCCESS
+                    if matches!(resp, ServiceResponseEnvelope::Connected { .. }) {
+                        ExitCode::SUCCESS
+                    } else {
+                        ExitCode::FAILURE
+                    }
                 }
                 Err(e) => {
                     eprintln!("ошибка подключения через службу: {e}");
@@ -276,7 +280,7 @@ fn main() -> ExitCode {
         CliCommand::Disconnect { json, socket } => {
             let endpoint = socket
                 .as_deref()
-                .map(ServiceEndpoint::unix)
+                .map(ServiceEndpoint::from_platform_path)
                 .unwrap_or_else(ServiceEndpoint::default_platform);
             let client = ServiceClient::new(endpoint, ClientActor::Cli);
             match client.send(ServiceOp::Disconnect, None) {
@@ -319,7 +323,7 @@ fn main() -> ExitCode {
         } => {
             let endpoint = socket
                 .as_deref()
-                .map(ServiceEndpoint::unix)
+                .map(ServiceEndpoint::from_platform_path)
                 .unwrap_or_else(ServiceEndpoint::default_platform);
             let client = ServiceClient::new(endpoint, ClientActor::Cli);
             match client.send(ServiceOp::InspectLegacyV1 { db_path }, None) {
@@ -344,7 +348,7 @@ fn main() -> ExitCode {
         } => {
             let endpoint = socket
                 .as_deref()
-                .map(ServiceEndpoint::unix)
+                .map(ServiceEndpoint::from_platform_path)
                 .unwrap_or_else(ServiceEndpoint::default_platform);
             let client = ServiceClient::new(endpoint, ClientActor::Cli);
             let rev = match client.send(ServiceOp::GetSnapshot, None) {
@@ -376,34 +380,30 @@ fn main() -> ExitCode {
         CliCommand::Mcp {
             socket,
             mcp_guard,
-            stdio,
         } => {
             if let Some(guard_path) = mcp_guard.as_deref() {
                 if let Err(refusal) = guard_mcp_file(guard_path) {
                     eprintln!("{}", serde_json::to_string(&refusal).unwrap_or_default());
                     return ExitCode::from(2);
                 }
-            } else {
-                let snapshot = fetch_service_snapshot(socket.as_deref())
-                    .unwrap_or_else(|_| ServiceSnapshot::default());
-                if let Err(refusal) = guard_mcp_launch(&snapshot) {
-                    eprintln!("{}", serde_json::to_string(&refusal).unwrap_or_default());
-                    return ExitCode::from(2);
-                }
+            }
+            let snapshot = fetch_service_snapshot(socket.as_deref())
+                .unwrap_or_else(|_| ServiceSnapshot::default());
+            if let Err(refusal) = guard_mcp_launch(&snapshot) {
+                eprintln!("{}", serde_json::to_string(&refusal).unwrap_or_default());
+                return ExitCode::from(2);
             }
 
-            if stdio {
-                let endpoint = socket
-                    .as_deref()
-                    .map(ServiceEndpoint::unix)
-                    .unwrap_or_else(ServiceEndpoint::default_platform);
-                let client = ServiceClient::new(endpoint, ClientActor::Mcp);
-                let stdin = io::stdin();
-                let stdout = io::stdout();
-                if let Err(e) = serve_mcp_stdio(stdin.lock(), stdout.lock(), &client) {
-                    eprintln!("ошибка MCP stdio: {e}");
-                    return ExitCode::FAILURE;
-                }
+            let endpoint = socket
+                .as_deref()
+                .map(ServiceEndpoint::from_platform_path)
+                .unwrap_or_else(ServiceEndpoint::default_platform);
+            let client = ServiceClient::new(endpoint, ClientActor::Mcp);
+            let stdin = io::stdin();
+            let stdout = io::stdout();
+            if let Err(e) = serve_mcp_stdio(stdin.lock(), stdout.lock(), &client) {
+                eprintln!("ошибка MCP stdio: {e}");
+                return ExitCode::FAILURE;
             }
             ExitCode::SUCCESS
         }

@@ -6,8 +6,8 @@ use crate::compiler::{
     validate_native_override_keys, CompileError, CompileOptions, CompileWarning, CompiledConfig,
 };
 use crate::domain::{
-    validate_profile, DnsTarget, EngineKind, GroupStrategy, Node, ProfileDocument, RuleAction,
-    RuleMatcher,
+    validate_profile, DnsTarget, EngineKind, GroupStrategy, Node, ProfileDocument, ResolvedTls,
+    RuleAction, RuleMatcher,
 };
 use crate::redaction::scrub_secrets;
 use crate::settings::{
@@ -53,7 +53,7 @@ pub fn compile_singbox(
     let effective_mixed_port = opts.mixed_port_override.unwrap_or(vpn.mixed_port);
     let enable_tun = opts
         .enable_tun_override
-        .unwrap_or(matches!(vpn.intercept_mode, InterceptMode::Tun));
+        .unwrap_or(opts.android_libbox || matches!(vpn.intercept_mode, InterceptMode::Tun));
 
     let dns_target = route_profile
         .dns_authority
@@ -87,6 +87,8 @@ pub fn compile_singbox(
             unsupported_reason_for_singbox(&effective.protocol, effective.transport.as_deref())
         {
             incompatible_nodes.insert(node.id.clone(), reason);
+        } else if let Err(reason) = effective.resolve_tls_security() {
+            incompatible_nodes.insert(node.id.clone(), reason);
         } else {
             node_tag_by_id.insert(node.id.clone(), singbox_node_tag(node));
         }
@@ -106,7 +108,9 @@ pub fn compile_singbox(
             .map(String::as_str);
 
         if effective.protocol == "wireguard" {
-            endpoints.push(build_singbox_wireguard_endpoint(tag, &effective, detour_tag));
+            endpoints.push(build_singbox_wireguard_endpoint(
+                tag, &effective, detour_tag,
+            ));
         } else {
             outbounds.push(build_singbox_outbound(tag, &effective, detour_tag));
         }
@@ -210,6 +214,7 @@ pub fn compile_singbox(
 
     let mut dns_rules: Vec<Value> = Vec::new();
     let mut used_rulesets: BTreeSet<String> = BTreeSet::new();
+    let mut used_dns_rulesets: BTreeSet<String> = BTreeSet::new();
 
     for rule in &route_profile.rules {
         if let Some(only) = &rule.only_engines {
@@ -248,13 +253,27 @@ pub fn compile_singbox(
                 r_obj.insert("ip_cidr".to_string(), json!([value]));
             }
             RuleMatcher::RuleSet { id } => {
-                if opts.ruleset_catalog.get(id).is_none() {
+                let Some(spec) = opts.ruleset_catalog.get(id) else {
                     return Err(CompileError::MissingRuleSet { id: id.clone() });
-                }
+                };
                 used_rulesets.insert(id.clone());
                 let tag = RuleSetCatalog::safe_tag(id);
                 r_obj.insert("rule_set".to_string(), json!([tag]));
-                push_sync_dns_rule(&mut dns_rules, "rule_set", json!([tag]), &rule.action);
+                // В dns.rules добавляем только чисто доменные наборы (для смешанных QD-наборов
+                // используем отдельный *_domain.srs без ip_cidr, чтобы убрать Legacy Address Filter warning).
+                if spec.mihomo_behavior != crate::compiler::ruleset::MihomoRuleBehavior::Ipcidr {
+                    let use_split_dns = spec.singbox_dns_path.as_deref().is_some_and(|dns_p| {
+                        std::path::Path::new(dns_p).is_file()
+                            || !std::path::Path::new(&spec.singbox_path).is_file()
+                    });
+                    let dns_tag = if use_split_dns {
+                        used_dns_rulesets.insert(id.clone());
+                        RuleSetCatalog::safe_dns_tag(id)
+                    } else {
+                        tag
+                    };
+                    push_sync_dns_rule(&mut dns_rules, "rule_set", json!([dns_tag]), &rule.action);
+                }
             }
             RuleMatcher::Process { name } => {
                 r_obj.insert("process_name".to_string(), json!([name]));
@@ -278,6 +297,7 @@ pub fn compile_singbox(
 
     let effective_default_action = if matches!(route_profile.default_action, RuleAction::Direct)
         && route_profile.id != "preset-direct-only"
+        && route_profile.id != "mobile-routing-direct"
     {
         conn.active_target
             .as_ref()
@@ -286,7 +306,7 @@ pub fn compile_singbox(
         &route_profile.default_action
     };
 
-    let default_final = match resolve_singbox_action(
+    let default_final_raw = match resolve_singbox_action(
         effective_default_action,
         &node_tag_by_id,
         &group_tag_by_id,
@@ -295,6 +315,126 @@ pub fn compile_singbox(
     )? {
         SingBoxRouteTarget::Reject => "direct".to_string(),
         SingBoxRouteTarget::Outbound(tag) => tag,
+    };
+
+    // На Android (libbox) добавляем два selector-а (smart_auto + probe_sel), локальный probe-in
+    // и loopback clash_api: это позволяет тестировать любые узлы (cold/warm ping, Telegram/YouTube,
+    // реальная скорость 256 КиБ) и мгновенно переключать активный сервер без пересоздания tun0.
+    // Важно: выбранная цель (conn.active_target) отделена от маршрута по умолчанию (`direct`),
+    // поэтому в режиме «По умолчанию Direct» smart_auto и probe_sel сохраняют выбранный узел.
+    let mut android_has_selectors = false;
+    let default_final = if opts.android_libbox {
+        // Если пользователь выбрал конкретный узел, который несовместим или имеет неоднозначный TLS,
+        // запрещаем молчаливый запуск даже в режиме Direct по умолчанию (P0).
+        if let Some(RuleAction::Node { node_id }) = &conn.active_target {
+            if let Some(reason) = incompatible_nodes.get(node_id) {
+                return Err(CompileError::UnsupportedTransport {
+                    engine,
+                    group: format!("node:{node_id}"),
+                    transport: reason.clone(),
+                });
+            }
+        }
+        let all_node_tags: Vec<String> = doc
+            .nodes
+            .iter()
+            .filter_map(|n| node_tag_by_id.get(&n.id).cloned())
+            .collect();
+        if all_node_tags.is_empty() && !doc.nodes.is_empty() {
+            let reasons: Vec<String> = incompatible_nodes
+                .iter()
+                .map(|(id, r)| format!("{id}: {r}"))
+                .collect();
+            return Err(CompileError::InvalidProfile {
+                details: if reasons.is_empty() {
+                    vec!["нет совместимых узлов для sing-box".to_string()]
+                } else {
+                    reasons
+                },
+            });
+        }
+        if !all_node_tags.is_empty() {
+            let selected_target_tag = conn.active_target.as_ref().and_then(|target| {
+                match resolve_singbox_action(
+                    target,
+                    &node_tag_by_id,
+                    &group_tag_by_id,
+                    &incompatible_nodes,
+                    &empty_groups,
+                ) {
+                    Ok(SingBoxRouteTarget::Outbound(tag)) if all_node_tags.contains(&tag) => {
+                        Some(tag)
+                    }
+                    _ => None,
+                }
+            });
+            let initial_sel = selected_target_tag
+                .or_else(|| {
+                    all_node_tags
+                        .contains(&default_final_raw)
+                        .then(|| default_final_raw.clone())
+                })
+                .unwrap_or_else(|| all_node_tags[0].clone());
+            outbounds.push(json!({
+                "type": "selector",
+                "tag": "smart_auto",
+                "outbounds": all_node_tags,
+                "default": initial_sel,
+            }));
+            outbounds.push(json!({
+                "type": "selector",
+                "tag": "probe_sel",
+                "outbounds": all_node_tags,
+                "default": initial_sel,
+            }));
+            // Изолированный маршрут для замера реальной скорости конкретного кандидата через probe-in
+            let insert_at = route_rules
+                .iter()
+                .position(|r| r.get("action").and_then(Value::as_str) == Some("route")
+                    || r.get("action").and_then(Value::as_str) == Some("reject"))
+                .unwrap_or(route_rules.len());
+            route_rules.insert(
+                insert_at,
+                json!({
+                    "inbound": ["probe-in"],
+                    "action": "route",
+                    "outbound": "probe_sel",
+                }),
+            );
+            android_has_selectors = true;
+            // Привязываем мобильные «умные» категории к selector-у smart_auto,
+            // чтобы смена узла в Умном режиме сразу обновляла и категории без пересборки конфига.
+            for (idx, rule) in route_profile.rules.iter().enumerate() {
+                if rule.id.starts_with("mob-cat-smart-") {
+                    // Обновляем соответствующее правило в route_rules по tag/правилу
+                    let target_rs = match &rule.matcher {
+                        RuleMatcher::RuleSet { id } => Some(RuleSetCatalog::safe_tag(id)),
+                        _ => None,
+                    };
+                    if let Some(rs_tag) = target_rs {
+                        let _ = idx;
+                        for rr in &mut route_rules {
+                            let matches_rs = rr
+                                .get("rule_set")
+                                .and_then(Value::as_array)
+                                .is_some_and(|arr| arr.iter().any(|v| v.as_str() == Some(rs_tag.as_str())));
+                            if matches_rs && rr.get("action").and_then(Value::as_str) == Some("route") {
+                                rr["outbound"] = json!("smart_auto");
+                            }
+                        }
+                    }
+                }
+            }
+            if default_final_raw == "direct" {
+                "direct".to_string()
+            } else {
+                "smart_auto".to_string()
+            }
+        } else {
+            default_final_raw
+        }
+    } else {
+        default_final_raw
     };
 
     // 4. Rule sets (.srs)
@@ -311,18 +451,57 @@ pub fn compile_singbox(
             "path": spec.singbox_path,
         }));
     }
+    for id in &used_dns_rulesets {
+        let spec = opts
+            .ruleset_catalog
+            .get(id)
+            .ok_or_else(|| CompileError::MissingRuleSet { id: id.clone() })?;
+        if let Some(dns_path) = &spec.singbox_dns_path {
+            rule_sets.push(json!({
+                "type": "local",
+                "tag": RuleSetCatalog::safe_dns_tag(id),
+                "format": "binary",
+                "path": dns_path,
+            }));
+        }
+    }
 
     // 5. DNS-секция (`EngineManaged` или заготовка `ClientManaged` / LocalUpstream)
-    let dns_obj = build_singbox_dns(&dns_target, dns_rules, &default_final, vpn, adv, dns_mode);
+    let dns_obj = build_singbox_dns(
+        &dns_target,
+        dns_rules,
+        &default_final,
+        if opts.android_libbox && android_has_selectors {
+            Some("smart_auto")
+        } else {
+            None
+        },
+        vpn,
+        adv,
+        dns_mode,
+        opts.android_libbox,
+    );
 
     // 6. Inbounds (`mixed` + опциональный `tun` с учётом VpnSettings, SingBoxAdvanced и D-014)
-    let mixed_listen = if vpn.allow_lan { "0.0.0.0" } else { "127.0.0.1" };
+    let mixed_listen = if !opts.android_libbox && vpn.allow_lan {
+        "0.0.0.0"
+    } else {
+        "127.0.0.1"
+    };
     let mut inbounds: Vec<Value> = vec![json!({
         "type": "mixed",
         "tag": "mixed-in",
         "listen": mixed_listen,
         "listen_port": effective_mixed_port,
     })];
+    if opts.android_libbox && android_has_selectors {
+        inbounds.push(json!({
+            "type": "http",
+            "tag": "probe-in",
+            "listen": "127.0.0.1",
+            "listen_port": 17899,
+        }));
+    }
     if enable_tun {
         let mut tun = Map::new();
         tun.insert("type".to_string(), json!("tun"));
@@ -335,15 +514,23 @@ pub fn compile_singbox(
         tun.insert("address".to_string(), json!(addresses));
         if let Some(mtu) = vpn.tun_mtu {
             tun.insert("mtu".to_string(), json!(mtu));
+        } else if opts.android_libbox {
+            tun.insert("mtu".to_string(), json!(1500));
         }
-        if let Some(name) = adv
-            .interface_name
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
-        {
-            tun.insert("interface_name".to_string(), json!(name));
+        if !opts.android_libbox {
+            if let Some(name) = adv
+                .interface_name
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+            {
+                tun.insert("interface_name".to_string(), json!(name));
+            }
         }
-        if let Some(stack) = adv.stack.as_opt_str() {
+        if opts.android_libbox {
+            // На Android без root системный TCP-стек (system/mixed) на tun0 не принимает TCP-соединения:
+            // обязателен userspace-стек gVisor для полного TCP+UDP трафика.
+            tun.insert("stack".to_string(), json!("gvisor"));
+        } else if let Some(stack) = adv.stack.as_opt_str() {
             tun.insert("stack".to_string(), json!(stack));
         }
         tun.insert("auto_route".to_string(), json!(true));
@@ -353,7 +540,7 @@ pub fn compile_singbox(
         );
         tun.insert(
             "auto_redirect".to_string(),
-            json!(adv.auto_redirect && !plan.disable_engine_firewall),
+            json!(!opts.android_libbox && adv.auto_redirect && !plan.disable_engine_firewall),
         );
         if adv.endpoint_independent_nat {
             tun.insert("endpoint_independent_nat".to_string(), json!(true));
@@ -377,7 +564,14 @@ pub fn compile_singbox(
         CoreLogLevel::Silent => json!({"disabled": true}),
         CoreLogLevel::Error => json!({"level": "error"}),
         CoreLogLevel::Warn => json!({"level": "warn"}),
-        CoreLogLevel::Info => json!({"level": "info"}),
+        CoreLogLevel::Info => {
+            if opts.android_libbox {
+                // На Android по умолчанию пишем warn, чтобы не логировать домены каждого запроса.
+                json!({"level": "warn"})
+            } else {
+                json!({"level": "info"})
+            }
+        }
         CoreLogLevel::Debug => json!({"level": "debug"}),
     };
 
@@ -390,6 +584,16 @@ pub fn compile_singbox(
     }
     root.insert("outbounds".to_string(), Value::Array(outbounds));
     root.insert("route".to_string(), Value::Object(route_obj));
+    if opts.android_libbox {
+        root.insert(
+            "experimental".to_string(),
+            json!({
+                "clash_api": {
+                    "external_controller": "127.0.0.1:9097"
+                }
+            }),
+        );
+    }
 
     for (k, v) in &conn.engine_settings {
         root.insert(k.clone(), v.clone());
@@ -398,6 +602,21 @@ pub fn compile_singbox(
         root.insert(k.clone(), v.clone());
     }
 
+    crate::manual::apply(&mut root, doc, EngineKind::SingBox)
+        .map_err(CompileError::RenderFailed)?;
+
+    if cfg!(target_os = "linux") && enable_tun && doc.protection.kill_switch_enabled {
+        let route = root
+            .get_mut("route")
+            .and_then(Value::as_object_mut)
+            .ok_or_else(|| CompileError::ProtectedNativeKey {
+                key: "route".into(),
+            })?;
+        route.insert(
+            "default_mark".into(),
+            json!(crate::domain::LINUX_CORE_FWMARK),
+        );
+    }
     let json_val = Value::Object(root);
     let rendered = serde_json::to_string_pretty(&json_val)
         .map_err(|e| CompileError::RenderFailed(e.to_string()))?;
@@ -408,6 +627,7 @@ pub fn compile_singbox(
 
     plan.warnings = warnings;
     Ok(CompiledConfig {
+        enable_tun,
         plan,
         format: "json".to_string(),
         rendered,
@@ -557,11 +777,28 @@ fn build_singbox_outbound(
             let mut tr_obj = Map::new();
             tr_obj.insert("type".to_string(), json!(tr));
             if tr == "ws" {
-                if let Some(path) = cfg.extra.get("ws_path") {
+                if let Some(path) = cfg.extra.get("ws_path").filter(|s| !s.is_empty()) {
                     tr_obj.insert("path".to_string(), json!(path));
                 }
+                if let Some(host) = cfg.extra.get("ws_host").filter(|s| !s.is_empty()) {
+                    tr_obj.insert("headers".to_string(), json!({"Host": host}));
+                }
+            } else if tr == "httpupgrade" {
+                if let Some(path) = cfg.extra.get("ws_path").filter(|s| !s.is_empty()) {
+                    tr_obj.insert("path".to_string(), json!(path));
+                }
+                if let Some(host) = cfg.extra.get("ws_host").filter(|s| !s.is_empty()) {
+                    tr_obj.insert("host".to_string(), json!(host));
+                }
+            } else if tr == "http" {
+                if let Some(path) = cfg.extra.get("ws_path").filter(|s| !s.is_empty()) {
+                    tr_obj.insert("path".to_string(), json!(path));
+                }
+                if let Some(host) = cfg.extra.get("ws_host").filter(|s| !s.is_empty()) {
+                    tr_obj.insert("host".to_string(), json!([host]));
+                }
             } else if tr == "grpc" {
-                if let Some(svc) = cfg.extra.get("grpc_service_name") {
+                if let Some(svc) = cfg.extra.get("grpc_service_name").filter(|s| !s.is_empty()) {
                     tr_obj.insert("service_name".to_string(), json!(svc));
                 }
             }
@@ -569,32 +806,42 @@ fn build_singbox_outbound(
         }
     }
 
-    if cfg.sni.is_some()
-        || cfg.utls_fingerprint.is_some()
-        || !cfg.alpn.is_empty()
-        || cfg.secrets.contains_key("public_key")
-    {
-        let mut tls = Map::new();
-        tls.insert("enabled".to_string(), json!(true));
-        if let Some(sni) = &cfg.sni {
-            tls.insert("server_name".to_string(), json!(sni));
-        }
-        if !cfg.alpn.is_empty() {
-            tls.insert("alpn".to_string(), json!(cfg.alpn));
-        }
-        if let Some(fp) = &cfg.utls_fingerprint {
-            tls.insert("utls".to_string(), json!({"enabled": true, "fingerprint": fp}));
-        }
-        if let Some(pbk) = cfg.secrets.get("public_key") {
-            let mut reality = Map::new();
-            reality.insert("enabled".to_string(), json!(true));
-            reality.insert("public_key".to_string(), json!(pbk));
-            if let Some(sid) = cfg.secrets.get("short_id") {
-                reality.insert("short_id".to_string(), json!(sid));
+    match cfg.resolve_tls_security() {
+        Ok(ResolvedTls::Tls | ResolvedTls::Reality) => {
+            let mut tls = Map::new();
+            tls.insert("enabled".to_string(), json!(true));
+            if let Some(sni) = cfg.sni.as_deref().filter(|s| !s.trim().is_empty()) {
+                tls.insert("server_name".to_string(), json!(sni));
             }
-            tls.insert("reality".to_string(), Value::Object(reality));
+            if !cfg.alpn.is_empty() {
+                tls.insert("alpn".to_string(), json!(cfg.alpn));
+            }
+            if let Some(fp) = cfg
+                .utls_fingerprint
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+            {
+                tls.insert(
+                    "utls".to_string(),
+                    json!({"enabled": true, "fingerprint": fp}),
+                );
+            }
+            if let Some(pbk) = cfg
+                .secrets
+                .get("public_key")
+                .filter(|s| !s.trim().is_empty())
+            {
+                let mut reality = Map::new();
+                reality.insert("enabled".to_string(), json!(true));
+                reality.insert("public_key".to_string(), json!(pbk));
+                if let Some(sid) = cfg.secrets.get("short_id") {
+                    reality.insert("short_id".to_string(), json!(sid));
+                }
+                tls.insert("reality".to_string(), Value::Object(reality));
+            }
+            o.insert("tls".to_string(), Value::Object(tls));
         }
-        o.insert("tls".to_string(), Value::Object(tls));
+        Ok(ResolvedTls::None) | Err(_) => {}
     }
 
     Value::Object(o)
@@ -637,7 +884,11 @@ fn parse_singbox_dns_server(
             "https" | "h3" => {
                 obj.insert(
                     "type".to_string(),
-                    json!(if parsed.scheme() == "h3" { "h3" } else { "https" }),
+                    json!(if parsed.scheme() == "h3" {
+                        "h3"
+                    } else {
+                        "https"
+                    }),
                 );
                 if let Some(host) = parsed.host_str() {
                     obj.insert("server".to_string(), json!(host));
@@ -707,14 +958,19 @@ fn build_singbox_dns(
     target: &DnsTarget,
     sync_rules: Vec<Value>,
     default_outbound: &str,
+    proxy_dns_detour_override: Option<&str>,
     vpn: &VpnSettings,
     adv: &SingBoxAdvancedSettings,
     dns_mode: DnsMode,
+    android_libbox: bool,
 ) -> Value {
-    let strategy = adv
-        .dns_strategy
-        .map(|s| s.as_str())
-        .or_else(|| if !vpn.ipv6 { Some("ipv4_only") } else { None });
+    let strategy = adv.dns_strategy.map(|s| s.as_str()).or_else(|| {
+        if !vpn.ipv6 {
+            Some("ipv4_only")
+        } else {
+            None
+        }
+    });
 
     match target {
         DnsTarget::Native(policy) => {
@@ -734,18 +990,42 @@ fn build_singbox_dns(
                 .cloned()
                 .unwrap_or_else(|| "https://cloudflare-dns.com/dns-query".to_string());
 
-            let proxy_detour = if default_outbound == "block" {
+            let proxy_detour = if let Some(ov) = proxy_dns_detour_override {
+                Some(ov)
+            } else if default_outbound == "block" {
                 None
             } else {
                 Some(default_outbound)
             };
 
-            let mut servers = vec![
-                parse_singbox_dns_server("bootstrap", &bootstrap, None, None),
-                parse_singbox_dns_server("direct-dns", &direct, Some("bootstrap"), None),
-                parse_singbox_dns_server("proxy-dns", &proxy, Some("bootstrap"), proxy_detour),
-            ];
+            let mut servers = if android_libbox {
+                // На Android 13+ используем нативный системный DnsResolver (PlatformInterface.localDNSTransport)
+                // для bootstrap и direct-dns (работает у всех провайдеров/LTE без блокировки 1.1.1.1:53),
+                // а proxy-dns пускаем по DoH на IP 1.1.1.1 внутри активного VPN-туннеля.
+                let mut proxy_srv = Map::new();
+                proxy_srv.insert("tag".to_string(), json!("proxy-dns"));
+                proxy_srv.insert("type".to_string(), json!("https"));
+                proxy_srv.insert("server".to_string(), json!("1.1.1.1"));
+                proxy_srv.insert("path".to_string(), json!("/dns-query"));
+                if let Some(d) = proxy_detour {
+                    if d != "direct" {
+                        proxy_srv.insert("detour".to_string(), json!(d));
+                    }
+                }
+                vec![
+                    json!({"tag": "bootstrap", "type": "local"}),
+                    json!({"tag": "direct-dns", "type": "local"}),
+                    Value::Object(proxy_srv),
+                ]
+            } else {
+                vec![
+                    parse_singbox_dns_server("bootstrap", &bootstrap, None, None),
+                    parse_singbox_dns_server("direct-dns", &direct, Some("bootstrap"), None),
+                    parse_singbox_dns_server("proxy-dns", &proxy, Some("bootstrap"), proxy_detour),
+                ]
+            };
             let use_fake_ip = matches!(dns_mode, DnsMode::FakeIp) && policy.fake_ip_enabled;
+            let mut final_rules = Vec::with_capacity(sync_rules.len() * 2 + 1);
             if use_fake_ip {
                 let mut fip = Map::new();
                 fip.insert("type".to_string(), json!("fakeip"));
@@ -755,11 +1035,43 @@ fn build_singbox_dns(
                     fip.insert("inet6_range".to_string(), json!("fc00::/18"));
                 }
                 servers.push(Value::Object(fip));
+
+                let fakeip_qtypes = if vpn.ipv6 {
+                    json!(["A", "AAAA"])
+                } else {
+                    json!(["A"])
+                };
+                // В режиме Fake-IP:
+                // - reject (AdBlock) и direct-dns (RU/Direct) сохраняют реальную обработку;
+                // - проксируемые A(/AAAA) возвращают Fake-IP, а прочие типы (TXT/HTTPS/SRV)
+                //   продолжают идти в proxy-dns.
+                for rule in sync_rules {
+                    let is_proxy_rule = rule.get("server").and_then(Value::as_str) == Some("proxy-dns");
+                    if is_proxy_rule {
+                        if let Some(obj) = rule.as_object() {
+                            let mut fip_rule = obj.clone();
+                            fip_rule.insert("query_type".to_string(), fakeip_qtypes.clone());
+                            fip_rule.insert("server".to_string(), json!("fakeip"));
+                            fip_rule.insert("rewrite_ttl".to_string(), json!(1));
+                            final_rules.push(Value::Object(fip_rule));
+                        }
+                    }
+                    final_rules.push(rule);
+                }
+                if default_outbound != "direct" {
+                    final_rules.push(json!({
+                        "query_type": fakeip_qtypes,
+                        "server": "fakeip",
+                        "rewrite_ttl": 1,
+                    }));
+                }
+            } else {
+                final_rules = sync_rules;
             }
 
             let mut dns = Map::new();
             dns.insert("servers".to_string(), Value::Array(servers));
-            dns.insert("rules".to_string(), Value::Array(sync_rules));
+            dns.insert("rules".to_string(), Value::Array(final_rules));
             dns.insert(
                 "final".to_string(),
                 json!(if default_outbound == "direct" {

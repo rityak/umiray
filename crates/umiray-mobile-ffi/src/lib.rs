@@ -1,11 +1,235 @@
-//! Независимый от WebView/Tauri FFI-мост для Android `VpnService` (D-013, D-016).
+//! Независимый от WebView/Tauri FFI-мост для Android `VpnService` (D-013, D-016, T-018).
 //!
 //! Вызывается напрямую из Kotlin `VpnService` (при закрытом окне, из Quick Settings Tile
-//! и Always-on VPN) и опирается на общий крейт `umiray-core` + единственное мобильное ядро
-//! `sing-box` (`libbox`).
+//! и Always-on VPN) и из Tauri Android-плагина `UmirayAndroidPlugin` — оба используют один
+//! потокобезопасный экземпляр `MobileRuntime` поверх `umiray-core` и локальной SQLite.
 
+#[cfg(target_os = "android")]
+mod jni_bridge;
+pub mod runtime;
+
+use crate::runtime::MobileRuntime;
+use serde::Deserialize;
+use serde_json::{json, Value};
 use std::ffi::{c_char, CString};
+use std::path::Path;
+use std::sync::{Mutex, OnceLock};
 use umiray_core::domain::{DnsAuthority, DnsPolicy, EngineKind};
+use umiray_core::subscription::fetch_subscription_auto_with_options;
+
+static GLOBAL_RUNTIME: OnceLock<Mutex<Option<MobileRuntime>>> = OnceLock::new();
+
+fn runtime_slot() -> &'static Mutex<Option<MobileRuntime>> {
+    GLOBAL_RUNTIME.get_or_init(|| Mutex::new(None))
+}
+
+fn ok_envelope(data: Value) -> String {
+    serde_json::to_string(&json!({ "ok": true, "data": data }))
+        .unwrap_or_else(|e| err_envelope(format!("ошибка сериализации ответа: {e}")))
+}
+
+fn err_envelope(msg: impl Into<String>) -> String {
+    serde_json::to_string(&json!({ "ok": false, "error": msg.into() }))
+        .unwrap_or_else(|_| r#"{"ok":false,"error":"internal serialization error"}"#.to_string())
+}
+
+/// Инициализирует единый мобильный runtime для процесса Android (идемпотентно).
+pub fn global_init(data_dir: &str, rulesets_dir: &str) -> String {
+    let mut guard = match runtime_slot().lock() {
+        Ok(g) => g,
+        Err(e) => return format!(r#"{{"ok":false,"error":"runtime lock poisoned: {e}"}}"#),
+    };
+    if guard.is_none() {
+        match MobileRuntime::open(Path::new(data_dir), Path::new(rulesets_dir)) {
+            Ok(rt) => *guard = Some(rt),
+            Err(e) => {
+                return serde_json::json!({ "ok": false, "error": e }).to_string();
+            }
+        }
+    }
+    let snap = guard.as_ref().unwrap().snapshot();
+    serde_json::json!({ "ok": true, "data": snap }).to_string()
+}
+
+/// Выполняет операцию `op` с JSON-аргументами `args_json` в едином `MobileRuntime`.
+///
+/// Сетевые операции (`fetch_subscription_url`, `refresh_subscription`, `refresh_all_subscriptions`,
+/// `ping_nodes`, `internal_ping_cold_warm`, `measure_nodes_speed`) выполняют I/O строго ВНЕ
+/// блокировки `GLOBAL_RUNTIME`, чтобы отзыв разрешения (`onRevoke`) и UI-запросы не зависали.
+pub fn global_invoke(op: &str, args_json: &str) -> String {
+    dispatch_on_slot(runtime_slot(), op, args_json)
+}
+
+pub(crate) fn dispatch_on_slot(
+    slot: &Mutex<Option<MobileRuntime>>,
+    op: &str,
+    args_json: &str,
+) -> String {
+    let args: Value = if args_json.trim().is_empty() {
+        json!({})
+    } else {
+        match serde_json::from_str(args_json) {
+            Ok(v) => v,
+            Err(e) => return err_envelope(format!("некорректный JSON аргументов для {op}: {e}")),
+        }
+    };
+
+    match op {
+        "fetch_subscription_url" | "refresh_subscription" => {
+            let prep = {
+                let guard = match slot.lock() {
+                    Ok(g) => g,
+                    Err(e) => return err_envelope(format!("runtime lock poisoned: {e}")),
+                };
+                let Some(rt) = guard.as_ref() else {
+                    return err_envelope("Umiray mobile runtime не инициализирован");
+                };
+                if op == "fetch_subscription_url" {
+                    rt.prepare_fetch_subscription_url(&args)
+                } else {
+                    rt.prepare_refresh_subscription(&args)
+                }
+            };
+            let prep = match prep {
+                Ok(p) => p,
+                Err(e) => return err_envelope(e),
+            };
+
+            // Фаза 2: сетевая загрузка ВНЕ mutex (с заголовками X-Hwid / User-Agent umiray/<ver>)
+            let auth_ref = prep
+                .proxy_auth
+                .as_ref()
+                .map(|(u, p)| (u.as_str(), p.as_str()));
+            let outcome = match fetch_subscription_auto_with_options(
+                &prep.url,
+                prep.etag.as_deref(),
+                prep.active_proxy_port,
+                auth_ref,
+                Some(&prep.device_headers),
+            ) {
+                Ok(o) => o,
+                Err(e) => return err_envelope(e.to_string()),
+            };
+
+            // Фаза 3: повторная сверка ревизии и запись в SQLite под короткой блокировкой
+            let mut guard = match slot.lock() {
+                Ok(g) => g,
+                Err(e) => return err_envelope(format!("runtime lock poisoned: {e}")),
+            };
+            let Some(rt) = guard.as_mut() else {
+                return err_envelope("Umiray mobile runtime не инициализирован");
+            };
+            match rt.commit_subscription_fetch(prep, outcome) {
+                Ok(v) => ok_envelope(v),
+                Err(e) => err_envelope(e),
+            }
+        }
+        "refresh_all_subscriptions" => {
+            let prep = {
+                let guard = match slot.lock() {
+                    Ok(g) => g,
+                    Err(e) => return err_envelope(format!("runtime lock poisoned: {e}")),
+                };
+                let Some(rt) = guard.as_ref() else {
+                    return err_envelope("Umiray mobile runtime не инициализирован");
+                };
+                rt.prepare_refresh_all(&args)
+            };
+            let prep = match prep {
+                Ok(p) => p,
+                Err(e) => return err_envelope(e),
+            };
+
+            let auth_ref = prep
+                .proxy_auth
+                .as_ref()
+                .map(|(u, p)| (u.as_str(), p.as_str()));
+            let mut fetched = Vec::with_capacity(prep.sources.len());
+            for (id, name, url, etag) in prep.sources {
+                let res = fetch_subscription_auto_with_options(
+                    &url,
+                    etag.as_deref(),
+                    prep.active_proxy_port,
+                    auth_ref,
+                    Some(&prep.device_headers),
+                )
+                .map_err(|e| e.to_string());
+                fetched.push((id, name, url, res));
+            }
+
+            let mut guard = match slot.lock() {
+                Ok(g) => g,
+                Err(e) => return err_envelope(format!("runtime lock poisoned: {e}")),
+            };
+            let Some(rt) = guard.as_mut() else {
+                return err_envelope("Umiray mobile runtime не инициализирован");
+            };
+            match rt.commit_refresh_all(prep.expected_revision, fetched) {
+                Ok(v) => ok_envelope(v),
+                Err(e) => err_envelope(e),
+            }
+        }
+        "ping_nodes" | "internal_ping_cold_warm" => {
+            #[derive(Deserialize)]
+            struct Args {
+                #[serde(default)]
+                node_ids: Vec<String>,
+            }
+            let a: Args = match serde_json::from_value(args) {
+                Ok(a) => a,
+                Err(e) => return err_envelope(e.to_string()),
+            };
+            let (batch, throttled) = {
+                let guard = match slot.lock() {
+                    Ok(g) => g,
+                    Err(e) => return err_envelope(format!("runtime lock poisoned: {e}")),
+                };
+                let Some(rt) = guard.as_ref() else {
+                    return err_envelope("Umiray mobile runtime не инициализирован");
+                };
+                rt.prepare_ping_targets(&a.node_ids)
+            };
+            let val = if op == "ping_nodes" {
+                MobileRuntime::run_ping_targets_io(batch, throttled)
+            } else {
+                MobileRuntime::run_ping_cold_warm_io(batch)
+            };
+            ok_envelope(val)
+        }
+        "measure_nodes_speed" => {
+            #[derive(Deserialize)]
+            struct Args {
+                #[serde(default)]
+                node_ids: Vec<String>,
+            }
+            let a: Args = match serde_json::from_value(args) {
+                Ok(a) => a,
+                Err(e) => return err_envelope(e.to_string()),
+            };
+            let targets = {
+                let guard = match slot.lock() {
+                    Ok(g) => g,
+                    Err(e) => return err_envelope(format!("runtime lock poisoned: {e}")),
+                };
+                let Some(rt) = guard.as_ref() else {
+                    return err_envelope("Umiray mobile runtime не инициализирован");
+                };
+                rt.prepare_speed_targets(&a.node_ids)
+            };
+            ok_envelope(MobileRuntime::run_speed_targets_io(targets))
+        }
+        _ => {
+            let mut guard = match slot.lock() {
+                Ok(g) => g,
+                Err(e) => return err_envelope(format!("runtime lock poisoned: {e}")),
+            };
+            let Some(rt) = guard.as_mut() else {
+                return err_envelope("Umiray mobile runtime не инициализирован");
+            };
+            rt.dispatch_json(op, args_json)
+        }
+    }
+}
 
 /// Базовое состояние мобильной сессии, отдаваемое в Kotlin-слой.
 pub fn mobile_runtime_summary_json() -> String {
@@ -57,5 +281,243 @@ mod tests {
         let parsed: serde_json::Value = serde_json::from_str(&text).expect("valid json");
         assert_eq!(parsed["engine"], "sing-box");
         assert_eq!(parsed["qd_enabled"], false);
+    }
+
+    #[test]
+    fn slow_subscription_fetch_does_not_block_concurrent_state_updates_and_checks_revision() {
+        use std::io::Write;
+        use std::net::TcpListener;
+        use std::path::PathBuf;
+        use std::sync::{Arc, Condvar};
+        use std::time::{Duration, Instant};
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock sub server");
+        let port = listener.local_addr().unwrap().port();
+        let release = Arc::new((Mutex::new(false), Condvar::new()));
+        let release_srv = release.clone();
+
+        let srv_handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            // Ждём сигнала, имитируя медленный сервер подписки
+            let (lock, cv) = &*release_srv;
+            let mut ready = lock.lock().unwrap();
+            while !*ready {
+                ready = cv.wait(ready).unwrap();
+            }
+            let body = "vless://11111111-2222-3333-4444-555555555555@example.com:443?security=tls&type=tcp#SubNode\n";
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(resp.as_bytes());
+        });
+
+        let slot = Arc::new(Mutex::new(Some(
+            MobileRuntime::open_in_memory(PathBuf::from("/tmp/nonexistent-rulesets")).unwrap(),
+        )));
+        let init_rev: u64 = {
+            let raw = dispatch_on_slot(&slot, "initial_snapshot", "{}");
+            let v: Value = serde_json::from_str(&raw).unwrap();
+            v["data"]["revision"].as_u64().unwrap()
+        };
+
+        // Запускаем медленную загрузку подписки в фоновом потоке
+        let slot_bg = slot.clone();
+        let fetch_handle = std::thread::spawn(move || {
+            dispatch_on_slot(
+                &slot_bg,
+                "fetch_subscription_url",
+                &json!({
+                    "expected_revision": init_rev,
+                    "source_id": "s-slow",
+                    "source_name": "Slow",
+                    "url": format!("http://127.0.0.1:{port}/sub"),
+                })
+                .to_string(),
+            )
+        });
+
+        // Даём фоновому потоку войти в HTTP-запрос
+        std::thread::sleep(Duration::from_millis(80));
+
+        // Пока подписка «висит», onRevoke/set_connection_state и select_target не блокируются!
+        let t0 = Instant::now();
+        let state_raw = dispatch_on_slot(
+            &slot,
+            "set_connection_state",
+            &json!({"connection": {"state": "disconnected"}}).to_string(),
+        );
+        let elapsed = t0.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(200),
+            "set_connection_state blocked on slow fetch: {elapsed:?}"
+        );
+        let state_v: Value = serde_json::from_str(&state_raw).unwrap();
+        assert_eq!(state_v["ok"], true);
+
+        // Меняем ревизию параллельно, чтобы проверить повторную сверку перед записью
+        let bump_raw = dispatch_on_slot(
+            &slot,
+            "select_target",
+            &json!({"expected_revision": init_rev, "target": null}).to_string(),
+        );
+        assert_eq!(
+            serde_json::from_str::<Value>(&bump_raw).unwrap()["ok"],
+            true
+        );
+
+        // Отпускаем медленный HTTP-сервер — запись должна отклониться по конфликту ревизий
+        {
+            let (lock, cv) = &*release;
+            *lock.lock().unwrap() = true;
+            cv.notify_all();
+        }
+        let fetch_raw = fetch_handle.join().unwrap();
+        let fetch_v: Value = serde_json::from_str(&fetch_raw).unwrap();
+        assert_eq!(fetch_v["ok"], false);
+        assert!(
+            fetch_v["error"]
+                .as_str()
+                .unwrap_or("")
+                .contains("конфликт ревизий"),
+            "expected revision conflict, got: {fetch_v}"
+        );
+        srv_handle.join().unwrap();
+    }
+
+    #[test]
+    fn mobile_ffi_subscription_preserves_device_limit_without_direct_retry_and_supports_bg_refresh() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::path::PathBuf;
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+        use std::time::Duration;
+
+        // Заглушка 1 (активный прокси): отвечает HTTP 200 с x-hwid-max-devices-reached: true
+        let proxy_srv = TcpListener::bind("127.0.0.1:0").expect("bind proxy");
+        let proxy_port = proxy_srv.local_addr().unwrap().port();
+        // Заглушка 2 (прямой источник): при ошибке провайдера НЕ должна получить ни одного запроса;
+        // при последующем прямом фоновом обновлении отдаёт валидный узел без X-Hwid.
+        let direct_srv = TcpListener::bind("127.0.0.1:0").expect("bind direct");
+        let direct_port = direct_srv.local_addr().unwrap().port();
+        let direct_hits = Arc::new(AtomicUsize::new(0));
+        let direct_hits_srv = direct_hits.clone();
+
+        let p_handle = std::thread::spawn(move || {
+            let (mut s, _) = proxy_srv.accept().expect("accept proxy");
+            let mut buf = [0u8; 2048];
+            let _ = s.read(&mut buf);
+            let resp = "HTTP/1.1 200 OK\r\nx-hwid-max-devices-reached: true\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            let _ = s.write_all(resp.as_bytes());
+        });
+
+        let d_handle = std::thread::spawn(move || {
+            // 2 запроса после отключения прокси: импорт + refresh_all_subscriptions (фоновое обновление без WebView)
+            for _ in 0..2 {
+                let (mut s, _) = direct_srv.accept().expect("accept direct");
+                direct_hits_srv.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 2048];
+                let n = s.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+                assert!(!req.contains("x-hwid:"), "non-identifying source got X-Hwid: {req}");
+                let body = "vless://11111111-2222-3333-4444-555555555555@n.invalid:443?security=tls#BgNode\n";
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = s.write_all(resp.as_bytes());
+            }
+        });
+
+        let slot = Arc::new(Mutex::new(Some(
+            MobileRuntime::open_in_memory(PathBuf::from("/tmp/nonexistent-rulesets")).unwrap(),
+        )));
+
+        // Эмулируем активный подключённый VPN на proxy_port
+        let _ = dispatch_on_slot(
+            &slot,
+            "set_connection_state",
+            &json!({
+                "connection": {
+                    "state": "connected",
+                    "engine": "sing-box",
+                    "pid": 123,
+                    "mixed_port": proxy_port,
+                    "config_sha256": "abc",
+                    "rulesets_materialized": true
+                }
+            })
+            .to_string(),
+        );
+
+        let rev1: u64 = serde_json::from_str::<Value>(&dispatch_on_slot(&slot, "initial_snapshot", "{}"))
+            .unwrap()["data"]["revision"]
+            .as_u64()
+            .unwrap();
+
+        let limit_raw = dispatch_on_slot(
+            &slot,
+            "fetch_subscription_url",
+            &json!({
+                "expected_revision": rev1,
+                "source_id": "s-limit",
+                "source_name": "Limit",
+                "url": format!("http://127.0.0.1:{direct_port}/sub"),
+            })
+            .to_string(),
+        );
+        let limit_v: Value = serde_json::from_str(&limit_raw).unwrap();
+        assert_eq!(limit_v["ok"], false);
+        assert!(
+            limit_v["error"]
+                .as_str()
+                .unwrap_or("")
+                .contains("лимит устройств"),
+            "must preserve device limit error, got: {limit_v}"
+        );
+        p_handle.join().unwrap();
+        std::thread::sleep(Duration::from_millis(40));
+        assert_eq!(
+            direct_hits.load(Ordering::SeqCst),
+            0,
+            "direct source must NOT be hit after provider DeviceLimitReached"
+        );
+
+        // Отключаем VPN и проверяем импорт + фоновое refresh_all_subscriptions без WebView
+        let _ = dispatch_on_slot(
+            &slot,
+            "set_connection_state",
+            &json!({"connection": {"state": "disconnected"}}).to_string(),
+        );
+        let imp_raw = dispatch_on_slot(
+            &slot,
+            "fetch_subscription_url",
+            &json!({
+                "expected_revision": rev1,
+                "source_id": "s-bg",
+                "source_name": "BgSub",
+                "url": format!("http://127.0.0.1:{direct_port}/sub"),
+            })
+            .to_string(),
+        );
+        let imp_v: Value = serde_json::from_str(&imp_raw).unwrap();
+        assert_eq!(imp_v["ok"], true, "import failed: {imp_v}");
+        let rev2 = imp_v["data"]["snapshot"]["revision"].as_u64().unwrap();
+
+        let bg_raw = dispatch_on_slot(
+            &slot,
+            "refresh_all_subscriptions",
+            &json!({"expected_revision": rev2}).to_string(),
+        );
+        let bg_v: Value = serde_json::from_str(&bg_raw).unwrap();
+        assert_eq!(bg_v["ok"], true, "bg refresh failed: {bg_v}");
+        assert_eq!(bg_v["data"]["refreshed"], 1);
+        d_handle.join().unwrap();
+        assert_eq!(direct_hits.load(Ordering::SeqCst), 2);
     }
 }

@@ -23,7 +23,7 @@ pub fn builtin_presets() -> Vec<BuiltinPresetInfo> {
         BuiltinPresetInfo {
             id: "preset-smart-ru".to_string(),
             name: "Умный режим (РФ и LAN напрямую)".to_string(),
-            description: "Домены .ru/.рф и локальная сеть идут напрямую, остальное — через VPN."
+            description: "Домены .ru/.рф, IP-адреса РФ и локальная сеть идут напрямую, остальное — через VPN."
                 .to_string(),
         },
         BuiltinPresetInfo {
@@ -86,6 +86,22 @@ pub fn build_builtin_route_profile(preset_id: &str, adblock_enabled: bool) -> Op
                 id: "preset-smart-ru-suffix".to_string(),
                 matcher: RuleMatcher::DomainSuffix {
                     value: "ru".to_string(),
+                },
+                action: RuleAction::Direct,
+                only_engines: None,
+            });
+            rules.push(Rule {
+                id: "preset-smart-ru-rf".to_string(),
+                matcher: RuleMatcher::DomainSuffix {
+                    value: "xn--p1ai".to_string(),
+                },
+                action: RuleAction::Direct,
+                only_engines: None,
+            });
+            rules.push(Rule {
+                id: "preset-smart-ru-ip".to_string(),
+                matcher: RuleMatcher::RuleSet {
+                    id: "geoip:ru".to_string(),
                 },
                 action: RuleAction::Direct,
                 only_engines: None,

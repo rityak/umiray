@@ -12,28 +12,39 @@ import {
   Loader2,
   Lock,
   Minus,
+  Moon,
+  Sun,
   Network,
   Plus,
-  Power,
+  Gauge,
+  ArrowUpRight,
   RefreshCw,
   Route,
   Search,
-  Settings,
   Shield,
   ShieldAlert,
   ShieldCheck,
-  ShieldOff,
+  Unplug,
   SlidersHorizontal,
-  Square,
   Terminal,
+  Square,
   X,
 } from "lucide-react";
-import { type CSSProperties, type ReactNode, useCallback, useEffect, useMemo, useState } from "react";
+import { type CSSProperties, type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Checkbox, Popover, PowerButton, SegmentedControl, Select, Switch, useToast } from "rootik";
+import { useAppearance } from "./settings/AppearanceProvider";
+import "./desktop.css";
+import { type Drafts, ManualEditor, ManualSummary, manualEngines, useManualConfigs } from "./ManualEditor";
+import type { Changes, ManualConfig } from "./manualDiff";
 import { FlagSvg } from "./shell/Flag";
+import { diffSnapshots } from "./snapshotSync";
 import * as splash from "./splash";
 import {
   type AdvancedEngineSettings,
   type AppMeta,
+  type GpuMode,
+  gpuReady,
+  setGpuMode,
   analyzeEngineSwitch,
   appMeta,
   type BuiltinPresetInfo,
@@ -51,6 +62,7 @@ import {
   importLegacyV1,
   importSubscription,
   initialSnapshot,
+  pollSnapshot,
   inspectLegacyV1,
   installEngine,
   isSnapshotConnected,
@@ -63,6 +75,7 @@ import {
   listSources,
   normalizeEngine,
   pingNodes,
+  patchManual,
   previewConfig,
   type ProtectionPolicy,
   type QdSettings,
@@ -88,12 +101,14 @@ import {
 } from "./v2Api";
 
 type MainTab = "network" | "routes" | "monitor" | "settings";
-type SettingsSubTab = "general" | "protection" | "qd" | "advanced";
-type LogFilter = "ALL" | "INFO" | "WARN" | "ERROR";
+type SettingsSubTab = "appearance" | "client" | "general" | "protection" | "advanced";
+type AdvancedPage = "network" | "dns" | "qd" | "mihomo" | "miray" | "sing-box";
+type SaveGroup = "general" | "protection" | "network" | "dns" | "qd";
+type LogFilter = "ALL" | "DEBUG" | "INFO" | "WARN" | "ERROR";
 
 const ENGINES: { id: EngineKind; label: string }[] = [
-  { id: "mihomo", label: "mihomo" },
-  { id: "miray", label: "miray" },
+  { id: "mihomo", label: "Mihomo" },
+  { id: "miray", label: "Miray" },
   { id: "sing-box", label: "sing-box" },
 ];
 
@@ -135,16 +150,39 @@ const DEFAULT_ADVANCED: AdvancedEngineSettings = {
   singbox: {},
 };
 
+function extractFlagEmojiCode(text: string): string | null {
+  const chars = Array.from(text);
+  for (let i = 0; i + 1 < chars.length; i++) {
+    const a = chars[i].codePointAt(0) ?? 0;
+    const b = chars[i + 1].codePointAt(0) ?? 0;
+    if (a >= 0x1f1e6 && a <= 0x1f1ff && b >= 0x1f1e6 && b <= 0x1f1ff) {
+      return String.fromCharCode(65 + (a - 0x1f1e6), 65 + (b - 0x1f1e6));
+    }
+  }
+  return null;
+}
+
+function stripLeadingFlagEmoji(text: string): string {
+  return text.replace(/^[\s\u{1F1E6}-\u{1F1FF}]+/u, "").trim() || text;
+}
+
 function inferCountryCode(node: RedactedNodeView): string | null {
   if (node.country && /^[A-Za-z]{2}$/.test(node.country)) return node.country.toUpperCase();
-  const text = `${node.name ?? ""} ${node.display_name ?? ""}`.toLowerCase();
+  const rawName = `${node.name ?? ""} ${node.display_name ?? ""}`;
+  const fromEmoji = extractFlagEmojiCode(rawName);
+  if (fromEmoji) return fromEmoji;
+  const text = rawName.toLowerCase();
   const pairs: [string, string][] = [
     ["germany", "DE"], ["frankfurt", "DE"], ["finland", "FI"], ["helsinki", "FI"],
     ["poland", "PL"], ["estonia", "EE"], ["sweden", "SE"], ["netherlands", "NL"],
     ["amsterdam", "NL"], ["serbia", "RS"], ["turkey", "TR"], ["norway", "NO"],
     ["denmark", "DK"], ["russia", "RU"], ["msk", "RU"], ["lte", "RU"],
+    ["switzerland", "CH"], ["zurich", "CH"], ["canada", "CA"], ["toronto", "CA"],
+    ["austria", "AT"], ["vienna", "AT"], ["spain", "ES"], ["italy", "IT"],
+    ["czech", "CZ"], ["prague", "CZ"], ["ireland", "IE"], ["belgium", "BE"],
     ["france", "FR"], ["japan", "JP"], ["singapore", "SG"], ["united states", "US"],
     ["usa", "US"], ["london", "GB"], ["uk", "GB"], ["latvia", "LV"], ["lithuania", "LT"],
+    ["hong kong", "HK"], ["korea", "KR"], ["australia", "AU"], ["uae", "AE"], ["dubai", "AE"],
   ];
   for (const [needle, code] of pairs) {
     if (text.includes(needle)) return code;
@@ -170,14 +208,25 @@ function latencyTone(ms: number | null | undefined): string {
   return "var(--rk-danger)";
 }
 
-function logLevel(entry: JournalEntry): "INFO" | "WARN" | "ERROR" {
+const clockFormat = new Intl.DateTimeFormat("ru-RU", { timeStyle: "medium" });
+
+function journalTime(entry: JournalEntry) {
+  const raw = entry.timestamp ?? entry.ts;
+  const ms = entry.timestamp_ms ?? (typeof raw === "number" ? raw * 1000 : Date.parse(raw ?? ""));
+  const date = new Date(ms);
+  return Number.isFinite(date.getTime()) ? clockFormat.format(date) : String(raw ?? "—");
+}
+
+function logLevel(entry: JournalEntry): Exclude<LogFilter, "ALL"> {
   const raw = String(entry.level ?? entry.severity ?? "INFO").toUpperCase();
+  if (raw === "DEBUG") return "DEBUG";
   if (raw.includes("ERR") || raw.includes("CRIT") || raw.includes("FATAL")) return "ERROR";
   if (raw.includes("WARN")) return "WARN";
   return "INFO";
 }
 
-function logLevelColor(level: "INFO" | "WARN" | "ERROR"): string {
+function logLevelColor(level: Exclude<LogFilter, "ALL">): string {
+  if (level === "DEBUG") return "var(--rk-fg-muted)";
   if (level === "ERROR") return "var(--rk-danger)";
   if (level === "WARN") return "var(--rk-warning)";
   return "var(--rk-info)";
@@ -259,66 +308,8 @@ function ToggleRow({
   disabled?: boolean;
 }) {
   return (
-    <label
-      style={{
-        display: "flex",
-        alignItems: "center",
-        justifyContent: "space-between",
-        gap: 12,
-        padding: "9px 12px",
-        borderRadius: "var(--rk-radius-md)",
-        border: "1px solid var(--rk-hairline-subtle)",
-        background: "color-mix(in oklch, var(--rk-bg-recessed) 60%, transparent)",
-        cursor: disabled ? "not-allowed" : "pointer",
-        opacity: disabled ? 0.6 : 1,
-      }}
-    >
-      <div style={{ minWidth: 0 }}>
-        <div style={{ fontSize: "var(--rk-text-xs)", fontWeight: 500, color: "var(--rk-fg-primary)" }}>
-          {label}
-        </div>
-        {description ? (
-          <div style={{ fontSize: "11px", color: "var(--rk-fg-muted)", marginTop: 2 }}>
-            {description}
-          </div>
-        ) : null}
-      </div>
-      <button
-        type="button"
-        role="switch"
-        aria-checked={checked}
-        disabled={disabled}
-        onClick={(e) => {
-          e.preventDefault();
-          onChange(!checked);
-        }}
-        style={{
-          position: "relative",
-          width: 34,
-          height: 18,
-          borderRadius: 9999,
-          border: `1px solid ${checked ? "var(--rk-primary)" : "var(--rk-hairline-strong)"}`,
-          background: checked ? "var(--rk-primary)" : "var(--rk-bg-surface)",
-          cursor: disabled ? "not-allowed" : "pointer",
-          flexShrink: 0,
-          padding: 0,
-          transition: "background var(--rk-dur-fast) var(--rk-ease-out)",
-        }}
-      >
-        <span
-          style={{
-            position: "absolute",
-            top: 2,
-            left: checked ? 17 : 2,
-            width: 12,
-            height: 12,
-            borderRadius: "50%",
-            background: checked ? "#fff" : "var(--rk-fg-secondary)",
-            transition: "left var(--rk-dur-fast) var(--rk-ease-out)",
-          }}
-        />
-      </button>
-    </label>
+    <Switch className="um-setting" label={label} description={description}
+      checked={checked} disabled={disabled} onCheckedChange={onChange} />
   );
 }
 
@@ -391,14 +382,76 @@ function Modal({
   );
 }
 
+function NodeLatency({ name, ms, failed, pending, disabled, onMeasure }: {
+  name: string;
+  ms?: number | null;
+  failed: boolean;
+  pending: boolean;
+  disabled: boolean;
+  onMeasure: () => void;
+}) {
+  const measured = typeof ms === "number" && Number.isFinite(ms) && ms >= 0;
+  const label = pending ? "Проверка…" : measured ? `${ms} мс` : failed ? "Нет ответа" : "Замерить";
+  const level = !measured ? 0 : ms < 60 ? 4 : ms < 100 ? 3 : ms < 140 ? 2 : 1;
+  return (
+    <button
+      type="button"
+      className="um-latency um-num"
+      title={`Замерить задержку TCP • ${name}`}
+      aria-label={`Замерить задержку TCP • ${name}${measured || failed || pending ? ` • ${label}` : ""}`}
+      aria-busy={pending}
+      data-unmeasured={!measured && !failed}
+      disabled={disabled}
+      onClick={onMeasure}
+      style={{ color: pending ? "var(--rk-primary)" : latencyTone(measured ? ms : null) }}
+    >
+      {pending ? <Loader2 className="animate-spin" size={14} /> : (
+        <>
+          <span>{label}</span>
+          <span aria-hidden="true" className="um-signal">
+            {[1, 2, 3, 4].map((step) => <i key={step} data-lit={step <= level} />)}
+          </span>
+        </>
+      )}
+    </button>
+  );
+}
+
+function DesktopAppearance() {
+  const { value, change } = useAppearance();
+  return (
+    <div className="um-appearance">
+      <span>Оформление</span>
+      <SegmentedControl<"dark" | "light">
+        aria-label="Тема"
+        value={value.mode}
+        options={[
+          { value: "dark", label: "Тёмная", icon: <Moon /> },
+          { value: "light", label: "Светлая", icon: <Sun /> },
+        ]}
+        onValueChange={(mode) => change({ mode })}
+      />
+      <Checkbox
+        label="Минимализм"
+        checked={value.clarity === "minimal"}
+        onCheckedChange={(minimal) => change({ clarity: minimal ? "minimal" : "rich" })}
+      />
+    </div>
+  );
+}
+
 export default function AppV2() {
   const [tab, setTab] = useState<MainTab>("network");
-  const [settingsTab, setSettingsTab] = useState<SettingsSubTab>("general");
+  const [settingsTab, setSettingsTab] = useState<SettingsSubTab>("appearance");
+  const [advancedPage, setAdvancedPage] = useState<AdvancedPage>("network");
+  const [manualDrafts, setManualDrafts] = useState<Drafts>({});
 
+  const [savedGpu, setSavedGpu] = useState<GpuMode | null>(null);
+  const [savingGpu, setSavingGpu] = useState(false);
   const [meta, setMeta] = useState<AppMeta | null>(null);
   const [snapshot, setSnapshot] = useState<ServiceSnapshot | null>(null);
-  const [nodes, setNodes] = useState<RedactedNodeView[]>([]);
-  const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
+  const [nodes, setNodes] = useState<(RedactedNodeView & { pingFailed?: boolean })[]>([]);
+
   const [search, setSearch] = useState("");
   const [privacyHidden, setPrivacyHidden] = useState(true);
 
@@ -412,14 +465,17 @@ export default function AppV2() {
   const [logLimit, setLogLimit] = useState(100);
   const [logsLoading, setLogsLoading] = useState(false);
 
+  const [savedMode, setSavedMode] = useState(DEFAULT_VPN.intercept_mode);
+  const [serviceOffline, setServiceOffline] = useState(false);
   const [vpnDraft, setVpnDraft] = useState<VpnSettings>(DEFAULT_VPN);
   const [protectionDraft, setProtectionDraft] = useState<ProtectionPolicy>(DEFAULT_PROTECTION);
   const [qdDraft, setQdDraft] = useState<QdSettings>(DEFAULT_QD);
+  const [externalRevision, setExternalRevision] = useState<number>();
   const [advancedDraft, setAdvancedDraft] = useState<AdvancedEngineSettings>(DEFAULT_ADVANCED);
 
+  const [pinging, setPinging] = useState<string | null>(null);
   const [busyAction, setBusyAction] = useState<string | null>(null);
-  const [notice, setNotice] = useState<{ tone: "info" | "success" | "danger"; text: string } | null>(null);
-
+  const { toast } = useToast();
   // Import modal
   const [importOpen, setImportOpen] = useState(false);
   const [importName, setImportName] = useState("");
@@ -441,25 +497,23 @@ export default function AppV2() {
   const [backupPassword, setBackupPassword] = useState("");
 
   const showNotice = useCallback((tone: "info" | "success" | "danger", text: string) => {
-    setNotice({ tone, text });
-  }, []);
-
-  useEffect(() => {
-    if (!notice) return;
-    const timer = window.setTimeout(() => setNotice(null), 4200);
-    return () => window.clearTimeout(timer);
-  }, [notice]);
+    const Icon = tone === "danger" ? AlertTriangle : tone === "success" ? CheckCircle2 : Info;
+    toast({
+      id: tone === "danger" ? "desktop-error" : "desktop-notice",
+      tone,
+      duration: tone === "danger" ? 8500 : 4200,
+      title: (
+        <span className="um-toast">
+          <span className="um-toast-icon"><Icon size={18} aria-hidden="true" /></span>
+          <span className="um-toast-text um-scroll selectable" tabIndex={text.length > 120 ? 0 : undefined}>{text}</span>
+        </span>
+      ),
+    });
+  }, [toast]);
 
   const applySnapshot = useCallback((next: ServiceSnapshot) => {
     setSnapshot(next);
-    if (next.protection) {
-      setProtectionDraft({ ...DEFAULT_PROTECTION, ...next.protection });
-    }
-    if (next.active_target && next.active_target.kind === "node") {
-      setSelectedNodeId(next.active_target.node_id);
-    } else if (next.active_node_id) {
-      setSelectedNodeId(next.active_node_id);
-    }
+
     setPreviewEngine(normalizeEngine(next.active_engine));
   }, []);
 
@@ -470,32 +524,40 @@ export default function AppV2() {
     ]);
     setNodes(list);
     setSources(srcs);
-    setSelectedNodeId((prev) => prev ?? list[0]?.id ?? null);
   }, []);
 
   const refreshSettings = useCallback(async () => {
     const bundle = await getSettings();
-    if (bundle.vpn) setVpnDraft({ ...DEFAULT_VPN, ...bundle.vpn });
+    if (bundle.vpn) { setSavedMode(bundle.vpn.intercept_mode); setVpnDraft({ ...DEFAULT_VPN, ...bundle.vpn }); }
     if (bundle.qd) setQdDraft({ ...DEFAULT_QD, ...bundle.qd });
     if (bundle.advanced) setAdvancedDraft({ ...DEFAULT_ADVANCED, ...bundle.advanced });
     if (bundle.protection) setProtectionDraft({ ...DEFAULT_PROTECTION, ...bundle.protection });
   }, []);
 
+  const routeRequest = useRef(0);
+  const logRequest = useRef(0);
+  const [logQuery, setLogQuery] = useState("");
+  const [logTotal, setLogTotal] = useState(0);
   const refreshRoutes = useCallback(
     async (engineOverride?: EngineKind) => {
       const target = engineOverride ?? previewEngine;
+      const request = ++routeRequest.current;
       setRoutesLoading(true);
+      setRoutesCompat(null);
+      setConfigText("");
       try {
         const [cfg, report] = await Promise.all([
           previewConfig(target),
           analyzeEngineSwitch(target).catch(() => null),
         ]);
+        if (request !== routeRequest.current) return;
         setConfigText(cfg);
         setRoutesCompat(report);
       } catch (err) {
+        if (request !== routeRequest.current) return;
         showNotice("danger", `Ошибка предпросмотра: ${formatError(err)}`);
       } finally {
-        setRoutesLoading(false);
+        if (request === routeRequest.current) setRoutesLoading(false);
       }
     },
     [previewEngine, showNotice],
@@ -503,18 +565,31 @@ export default function AppV2() {
 
   const refreshLogs = useCallback(
     async (limitOverride?: number) => {
+      const request = ++logRequest.current;
       setLogsLoading(true);
       try {
         const page = await queryDiagnostics(limitOverride ?? logLimit);
-        setLogs(Array.isArray(page.entries) ? page.entries : []);
+        if (request !== logRequest.current) return;
+        const entries = page.entries ?? page.events ?? [];
+        setLogs(entries);
+        setLogTotal(page.total_matched ?? page.total ?? entries.length);
       } catch (err) {
+        if (request !== logRequest.current) return;
         showNotice("danger", `Ошибка журнала: ${formatError(err)}`);
       } finally {
-        setLogsLoading(false);
+        if (request === logRequest.current) setLogsLoading(false);
       }
     },
     [logLimit, showNotice],
   );
+
+  // Снимаем маркер запуска после первого кадра, независимо от доступности службы.
+  useEffect(() => {
+    let frame = requestAnimationFrame(() => {
+      frame = requestAnimationFrame(() => { void gpuReady().catch(console.error); });
+    });
+    return () => cancelAnimationFrame(frame);
+  }, []);
 
   // Initial load + splash.done()
   useEffect(() => {
@@ -533,7 +608,8 @@ export default function AppV2() {
       .then(([m, s, n, cfg, engs, leg, presetRes, srcs]) => {
         if (!active) return;
         if (m) setMeta(m);
-        if (s) applySnapshot(s);
+        setServiceOffline(isTauriRuntime() && (!s || m?.service_connected === false));
+        if (s) { applySnapshot(s); setProtectionDraft({ ...DEFAULT_PROTECTION, ...s.protection }); }
         setNodes(n);
         setSources(srcs);
         setEnginesStatus(engs);
@@ -542,11 +618,8 @@ export default function AppV2() {
           setPresets(presetRes.presets);
           setActivePresetId(presetRes.active_preset_id);
         }
-        if (n.length > 0 && !s?.active_node_id && s?.active_target?.kind !== "node") {
-          setSelectedNodeId(n[0].id);
-        }
         if (cfg) {
-          if (cfg.vpn) setVpnDraft({ ...DEFAULT_VPN, ...cfg.vpn });
+          if (cfg.vpn) { setSavedMode(cfg.vpn.intercept_mode); setVpnDraft({ ...DEFAULT_VPN, ...cfg.vpn }); }
           if (cfg.qd) setQdDraft({ ...DEFAULT_QD, ...cfg.qd });
           if (cfg.advanced) setAdvancedDraft({ ...DEFAULT_ADVANCED, ...cfg.advanced });
           if (cfg.protection) setProtectionDraft({ ...DEFAULT_PROTECTION, ...cfg.protection });
@@ -560,6 +633,65 @@ export default function AppV2() {
     };
   }, [applySnapshot]);
 
+  // Внешние изменения через CLI/MCP. При смене вкладки или начале записи
+  // игнорируем ответ предыдущего запроса. Черновики настроек остаются локальными.
+  useEffect(() => {
+    if (busyAction || !isTauriRuntime()) return;
+    let active = true;
+    let pending = false;
+    let warned = false;
+    const sync = async () => {
+      if (pending || document.hidden) return;
+      pending = true;
+      try {
+        const next = await pollSnapshot();
+        if (!active) return;
+        if (serviceOffline) setServiceOffline(false);
+        const diff = diffSnapshots(snapshot, next);
+        if (!diff.changed) return;
+        if (diff.revision) {
+          if (tab === "settings") {
+            // Старая ревизия защищает от перезаписи внешних изменений при сохранении.
+            if (warned) return;
+            warned = true;
+            setExternalRevision(extractRevision(next.revision));
+            showNotice("info", "Профиль изменён извне. Откройте вкладку «Сеть» для обновления настроек.");
+            return;
+          }
+          const [list, srcs, routes, cfg] = await Promise.all([
+            listNodes(), listSources(), listRoutePresets(), getSettings(),
+          ]);
+          if (!active) return;
+          setNodes(list);
+          setSources(srcs);
+          setPresets(routes.presets);
+          setActivePresetId(routes.active_preset_id);
+          setSavedMode(cfg.vpn.intercept_mode);
+          setVpnDraft({ ...DEFAULT_VPN, ...cfg.vpn });
+          setQdDraft({ ...DEFAULT_QD, ...cfg.qd });
+          setAdvancedDraft({ ...DEFAULT_ADVANCED, ...cfg.advanced });
+          setProtectionDraft({ ...DEFAULT_PROTECTION, ...next.protection });
+          if (tab === "routes") void refreshRoutes(next.active_engine);
+
+          applySnapshot(next);
+        } else {
+          setSnapshot(next);
+        }
+      } catch {
+        // При кратковременном сбое IPC сохраняем последний подтверждённый снимок.
+      } finally {
+        pending = false;
+      }
+    };
+    const timer = window.setInterval(sync, 2000);
+    document.addEventListener("visibilitychange", sync);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", sync);
+    };
+  }, [snapshot, serviceOffline, busyAction, tab, applySnapshot, refreshRoutes, showNotice]);
+
   // Lazy load tab data when switching
   useEffect(() => {
     if (tab === "routes") {
@@ -570,6 +702,12 @@ export default function AppV2() {
   }, [tab, previewEngine, logLimit, refreshRoutes, refreshLogs]);
 
   const revision = extractRevision(snapshot?.revision);
+  const outdated = externalRevision !== undefined && externalRevision > revision;
+  const manual = useManualConfigs(tab === "settings" && settingsTab === "advanced", revision);
+  const editorEngine = settingsTab === "advanced" ? manualEngines.find(id => id === advancedPage) : undefined;
+  const saveGroup: SaveGroup | undefined = settingsTab === "general" || settingsTab === "protection"
+    ? settingsTab : settingsTab === "advanced" && (advancedPage === "network" || advancedPage === "dns" || advancedPage === "qd")
+      ? advancedPage : undefined;
   const connected = isSnapshotConnected(snapshot);
   const activeEngine = normalizeEngine(snapshot?.active_engine);
   const killSwitchOn =
@@ -581,7 +719,7 @@ export default function AppV2() {
     const list = !q
       ? [...nodes]
       : nodes.filter((n) =>
-          [n.name, n.protocol, n.country, n.region, n.source_name, n.id]
+          [n.name, n.protocol, n.transport, n.country, n.region, n.source_name, n.id]
             .filter(Boolean)
             .some((field) => String(field).toLowerCase().includes(q)),
         );
@@ -595,10 +733,14 @@ export default function AppV2() {
   }, [nodes, search]);
 
   const filteredLogs = useMemo(() => {
-    if (logFilter === "ALL") return logs;
-    return logs.filter((entry) => logLevel(entry) === logFilter);
-  }, [logs, logFilter]);
+    const query = logQuery.trim().toLowerCase();
+    return logs.filter((entry) => (logFilter === "ALL" || logLevel(entry) === logFilter)
+      && (!query || [entry.source, entry.subsystem, entry.component, entry.message, entry.msg,
+        entry.route_action, entry.code, entry.domain].some(value => value?.toLowerCase().includes(query))));
+  }, [logs, logFilter, logQuery]);
 
+  const target = snapshot?.active_target;
+  const selectedNodeId = target ? (target.kind === "node" ? target.node_id : null) : snapshot?.active_node_id;
   const activeNode = useMemo(
     () => nodes.find((n) => n.id === selectedNodeId) ?? null,
     [nodes, selectedNodeId],
@@ -609,20 +751,6 @@ export default function AppV2() {
     try {
       const next = await selectTarget(revision, target);
       applySnapshot(next);
-      if (target?.kind === "node") {
-        setSelectedNodeId(target.node_id);
-      } else {
-        setSelectedNodeId(null);
-      }
-      const label =
-        target === null
-          ? "AUTO"
-          : target.kind === "direct"
-            ? "DIRECT"
-            : target.kind === "node"
-              ? nodes.find((n) => n.id === target.node_id)?.name ?? target.node_id
-              : target.kind;
-      showNotice("info", `Выход: ${label}`);
     } catch (err) {
       showNotice("danger", `Ошибка выбора выхода: ${formatError(err)}`);
     } finally {
@@ -652,12 +780,8 @@ export default function AppV2() {
     try {
       const next = connected
         ? await disconnectVpn()
-        : await connectVpn(vpnDraft.intercept_mode === "tun", false);
+        : await connectVpn(savedMode === "tun", false);
       applySnapshot(next);
-      showNotice(
-        "success",
-        isSnapshotConnected(next) ? "Туннель подключён" : "Туннель отключён",
-      );
     } catch (err) {
       showNotice("danger", `Ошибка переключения: ${formatError(err)}`);
     } finally {
@@ -667,18 +791,15 @@ export default function AppV2() {
 
   const handleToggleKillSwitch = async () => {
     const nextPolicy: ProtectionPolicy = {
-      ...protectionDraft,
+      ...DEFAULT_PROTECTION,
+      ...snapshot?.protection,
       kill_switch_enabled: !killSwitchOn,
     };
     setBusyAction("kill_switch");
     try {
       const next = await updateProtection(revision, nextPolicy);
       applySnapshot(next);
-      setProtectionDraft(nextPolicy);
-      showNotice(
-        "info",
-        nextPolicy.kill_switch_enabled ? "Kill Switch включён" : "Kill Switch выключен",
-      );
+      setProtectionDraft(draft => ({ ...draft, kill_switch_enabled: next.protection.kill_switch_enabled }));
     } catch (err) {
       showNotice("danger", `Не удалось изменить Kill Switch: ${formatError(err)}`);
     } finally {
@@ -691,7 +812,6 @@ export default function AppV2() {
     try {
       const next = await setMcpEnabled(revision, !mcpOn);
       applySnapshot(next);
-      showNotice("info", next.mcp_enabled ? "MCP активирован" : "MCP отключён");
     } catch (err) {
       showNotice("danger", `Ошибка MCP: ${formatError(err)}`);
     } finally {
@@ -720,7 +840,7 @@ export default function AppV2() {
   };
 
   const handleConfirmEngineSwitch = async () => {
-    if (!switchModal) return;
+    if (!switchModal?.report?.compatible) return;
     const target = switchModal.target;
     setBusyAction("engine");
     try {
@@ -736,14 +856,24 @@ export default function AppV2() {
     }
   };
 
-  const handlePingNodes = async () => {
-    setBusyAction("ping");
+  const handlePingNodes = async (nodeId?: string) => {
+    if (pinging !== null) return;
+    setPinging(nodeId ?? "*");
+    const requested = new Set(nodes);
     try {
-      const res = await pingNodes(null, 1500);
-      const map = new Map(res.results.map((r) => [r.node_id, r.latency_ms]));
-      setNodes((prev) =>
-        prev.map((n) => (map.has(n.id) ? { ...n, latency_ms: map.get(n.id) ?? null } : n)),
-      );
+      const res = await pingNodes(nodeId ? [nodeId] : null, 1500);
+      const results = new Map(res.results.map((r) => [r.node_id, r]));
+      if (nodeId && (res.throttled || !results.has(nodeId))) {
+        showNotice("info", "Замер не выполнен. Повторите попытку позже.");
+        return;
+      }
+      // A subscription refresh can replace a node while its TCP check is in flight.
+      setNodes((prev) => prev.map((node) => {
+        const result = results.get(node.id);
+        if (!result || !requested.has(node)) return node;
+        return { ...node, latency_ms: result.latency_ms, pingFailed: result.latency_ms === null };
+      }));
+      if (nodeId) return;
       const okCount = res.results.filter((r) => r.latency_ms !== null).length;
       showNotice(
         "info",
@@ -752,7 +882,7 @@ export default function AppV2() {
     } catch (err) {
       showNotice("danger", `Ошибка пинга: ${formatError(err)}`);
     } finally {
-      setBusyAction(null);
+      setPinging(null);
     }
   };
 
@@ -930,12 +1060,33 @@ export default function AppV2() {
     }
   };
 
-  const handleSaveSettings = async (section: SettingsSubTab) => {
+  const saveManual = async (config: ManualConfig, changes: Changes) => {
+    if (busyAction || config.revision !== revision) return;
+    setBusyAction("manual");
+    try {
+      const next = await patchManual(config, changes);
+      applySnapshot(next);
+      setManualDrafts(prev => ({ ...prev, [config.engine]: undefined }));
+      showNotice("success", "Ручные изменения сохранены");
+    } catch (error) {
+      showNotice("danger", formatError(error));
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleSaveSettings = async (section: SaveGroup) => {
     setBusyAction(`save-${section}`);
     try {
       let next: ServiceSnapshot;
-      if (section === "general") {
-        next = await updateVpnSettings(revision, vpnDraft);
+      if (section === "general" || section === "network") {
+        // Both views edit VpnSettings. Save only the fields visible on this page.
+        const { vpn } = await getSettings();
+        const fields = section === "general"
+          ? ["intercept_mode", "ipv6", "routing_enabled", "adblock_enabled"] as const
+          : ["strict_route", "sniffer_enabled", "dns_hijack", "mixed_port", "tun_mtu", "log_level"] as const;
+        const patch = Object.fromEntries(fields.map(key => [key, vpnDraft[key]]));
+        next = await updateVpnSettings(revision, { ...vpn, ...patch });
       } else if (section === "protection") {
         next = await updateProtection(revision, protectionDraft);
       } else if (section === "qd") {
@@ -944,7 +1095,8 @@ export default function AppV2() {
         next = await updateAdvancedSettings(revision, advancedDraft);
       }
       applySnapshot(next);
-      await refreshSettings().catch(() => undefined);
+      if (section === "general") setSavedMode(vpnDraft.intercept_mode);
+      if (section === "protection") setProtectionDraft(next.protection);
       showNotice("success", "Настройки сохранены");
     } catch (err) {
       showNotice("danger", `Ошибка сохранения: ${formatError(err)}`);
@@ -953,383 +1105,115 @@ export default function AppV2() {
     }
   };
 
-  const isPreviewMode = !isTauriRuntime();
+  const activeCountry = activeNode && inferCountryCode(activeNode);
+  const destination = activeNode?.name ?? (target?.kind === "direct" ? "DIRECT"
+    : target?.kind === "group" ? target.group_id : target?.kind === "block" ? "BLOCK"
+    : selectedNodeId ? "Узел недоступен" : "AUTO");
+  const navigation = [
+    { id: "network", label: "Сеть", icon: Globe },
+    { id: "routes", label: "Маршруты", icon: Route },
+    { id: "monitor", label: "Монитор", icon: Activity },
+    { id: "settings", label: "Настройки", icon: SlidersHorizontal },
+  ] as const;
 
   return (
     <div
+      className="um-desktop"
       style={{
         display: "flex",
         flexDirection: "column",
         height: "100%",
         width: "100%",
-        background: "var(--rk-bg-canvas, var(--rk-bg-recessed))",
         color: "var(--rk-fg-primary)",
         overflow: "hidden",
       }}
     >
-      {/* Frameless Topbar */}
-      <header
-        className="rk-top-bar"
-        data-tauri-drag-region
-        style={{
-          display: "flex",
-          alignItems: "center",
-          justifyContent: "space-between",
-          height: 40,
-          paddingInline: 12,
-          borderBottom: "1px solid var(--rk-hairline-subtle)",
-          background: "color-mix(in oklch, var(--rk-bg-surface) 90%, transparent)",
-          flexShrink: 0,
-          gap: 8,
-        }}
-      >
-        <div style={{ display: "inline-flex", alignItems: "center", gap: 8 }} data-tauri-drag-region>
-          <span
-            style={{
-              width: 8,
-              height: 8,
-              borderRadius: "50%",
-              background: connected
-                ? "var(--rk-success)"
-                : meta?.service_connected === false
-                  ? "var(--rk-danger)"
-                  : "var(--rk-fg-muted)",
-              boxShadow: connected ? "0 0 8px var(--rk-success)" : "none",
-            }}
-          />
-          <span style={{ fontWeight: 700, fontSize: 13, letterSpacing: "0.02em" }}>umiray</span>
-          {(meta?.is_dev ?? true) ? (
-            <span
-              style={{
-                fontSize: 10,
-                fontWeight: 700,
-                letterSpacing: "0.06em",
-                padding: "1px 5px",
-                borderRadius: "var(--rk-radius-sm)",
-                border: "1px solid color-mix(in oklch, var(--rk-warning) 55%, transparent)",
-                background: "color-mix(in oklch, var(--rk-warning) 14%, transparent)",
-                color: "var(--rk-warning)",
-              }}
-            >
-              DEV
-            </span>
-          ) : null}
-          {isPreviewMode ? (
-            <span style={{ fontSize: 10, color: "var(--rk-fg-muted)" }}>preview</span>
-          ) : null}
-        </div>
-
-        <div style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
-          <button
-            type="button"
-            onClick={() => void handleToggleKillSwitch()}
-            disabled={busyAction === "kill_switch"}
-            title={killSwitchOn ? "Kill Switch активен" : "Kill Switch выключен"}
-            aria-label="Kill Switch"
-            style={{
-              ...btnBase,
-              height: 26,
-              paddingInline: 8,
-              borderColor: killSwitchOn
-                ? "color-mix(in oklch, var(--rk-success) 48%, transparent)"
-                : "var(--rk-hairline)",
-              color: killSwitchOn ? "var(--rk-success)" : "var(--rk-fg-muted)",
-              background: killSwitchOn
-                ? "color-mix(in oklch, var(--rk-success) 10%, transparent)"
-                : "transparent",
-            }}
-          >
-            {killSwitchOn ? <ShieldCheck size={14} /> : <ShieldOff size={14} />}
-            <span style={{ fontSize: 11 }}>KS</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setImportOpen(true)}
-            title="Импорт подписки"
-            aria-label="Импорт подписки"
-            style={{ ...iconBtn, border: "1px solid var(--rk-hairline-subtle)" }}
-          >
-            <Plus size={14} />
-          </button>
-
-          <span style={{ width: 1, height: 16, background: "var(--rk-hairline-subtle)", marginInline: 4 }} />
-
-          <button
-            type="button"
-            onClick={() => void windowMinimize()}
-            title="Свернуть"
-            aria-label="Свернуть"
-            style={iconBtn}
-          >
-            <Minus size={14} />
-          </button>
-          <button
-            type="button"
-            onClick={() => void windowToggleMaximize()}
-            title="Развернуть"
-            aria-label="Развернуть"
-            style={iconBtn}
-          >
-            <Square size={12} />
-          </button>
-          <button
-            type="button"
-            onClick={() => void windowClose()}
-            title="Закрыть"
-            aria-label="Закрыть"
-            style={iconBtn}
-          >
-            <X size={14} />
-          </button>
-        </div>
-      </header>
-
-      {/* Hero Bar */}
-      <section
-        className="rk-hero-band"
-        style={{
-          display: "flex",
-          alignItems: "center",
-          justifyContent: "space-between",
-          flexWrap: "wrap",
-          gap: 12,
-          padding: "12px 16px",
-          borderBottom: "1px solid var(--rk-hairline-subtle)",
-          background: connected
-            ? "linear-gradient(120deg, color-mix(in oklch, var(--rk-success) 10%, transparent), var(--rk-bg-surface) 60%)"
-            : "var(--rk-bg-surface)",
-          flexShrink: 0,
-        }}
-      >
-        <div style={{ display: "flex", alignItems: "center", gap: 14, minWidth: 0 }}>
-          <button
-            type="button"
-            onClick={() => void handleTogglePower()}
-            disabled={busyAction === "power"}
-            aria-label={connected ? "Отключиться" : "Подключиться"}
-            style={{
-              width: 52,
-              height: 52,
-              borderRadius: "50%",
-              border: `2px solid ${connected ? "var(--rk-success)" : "var(--rk-hairline-strong)"}`,
-              background: connected
-                ? "color-mix(in oklch, var(--rk-success) 18%, var(--rk-bg-recessed))"
-                : "var(--rk-bg-recessed)",
-              color: connected ? "var(--rk-success)" : "var(--rk-fg-secondary)",
-              display: "grid",
-              placeItems: "center",
-              cursor: busyAction === "power" ? "wait" : "pointer",
-              boxShadow: connected
-                ? "0 0 0 4px color-mix(in oklch, var(--rk-success) 16%, transparent)"
-                : "none",
-              flexShrink: 0,
-              transition: "all var(--rk-dur-fast) var(--rk-ease-out)",
-            }}
-          >
-            {busyAction === "power" ? (
-              <Loader2 size={22} className="animate-spin" />
-            ) : (
-              <Power size={22} />
-            )}
-          </button>
-
-          <div style={{ minWidth: 0 }}>
-            <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-              <span style={{ fontSize: 15, fontWeight: 600, color: "var(--rk-fg-primary)" }}>
-                {busyAction === "power"
-                  ? connected
-                    ? "Отключение..."
-                    : "Подключение..."
-                  : connected
-                    ? "Защита активна"
-                    : "Отключено"}
-              </span>
-              <span className="um-num" style={{ fontSize: 11, color: "var(--rk-fg-muted)" }}>
-                rev {revision}
-              </span>
+      <div className="um-mast" data-connected={connected}>
+        <header className="um-title" data-tauri-drag-region>
+          <div className="um-brand" data-tauri-drag-region>
+            <img src="/ray-mark.svg" width="22" height="22" draggable={false} alt="" />
+            umiray
+          </div>
+          <span className="um-divider" />
+          <Popover side="bottom" align="start" offset={5} hasPopup="dialog" trigger={(props) => (
+            <button {...props} type="button" className="um-feature um-mcp" data-enabled={mcpOn}
+              title={mcpOn ? "Локальный MCP включён" : "Локальный MCP выключен"} aria-label={mcpOn ? "MCP включён" : "MCP выключен"}>
+              <Unplug size={15} />
+              <span aria-hidden="true">MCP</span>
+            </button>
+          )}>
+            <div className="um-access">
+              <Switch label="Локальный MCP" checked={mcpOn} disabled={!snapshot || !!busyAction} onCheckedChange={() => void handleToggleMcp()} />
+              <p>Разрешить AI-клиентам менять настройки и маршруты через локальную службу.</p>
+              <small>rev {revision}</small>
             </div>
-            <div
-              style={{
-                fontSize: "var(--rk-text-xs)",
-                color: "var(--rk-fg-secondary)",
-                marginTop: 2,
-                whiteSpace: "nowrap",
-                overflow: "hidden",
-                textOverflow: "ellipsis",
-                maxWidth: 280,
-              }}
-            >
-              {activeNode
-                ? `${activeNode.name} · ${activeNode.protocol}`
-                : `Узлов: ${nodes.length}`}
+          </Popover>
+          <button type="button" className="um-feature um-kill" data-enabled={killSwitchOn}
+            aria-label="Kill Switch" aria-pressed={killSwitchOn}
+            title={killSwitchOn ? "Выключить Kill Switch" : "Включить Kill Switch"}
+            disabled={!!busyAction || !snapshot?.protection} onClick={() => void handleToggleKillSwitch()}>
+            {killSwitchOn ? <ShieldCheck size={16} /> : <Shield size={16} />}
+            <span aria-hidden="true">Kill Switch</span>
+          </button>
+          <button type="button" onClick={() => setImportOpen(true)} title="Импорт подписки" aria-label="Импорт подписки"><Plus size={16} /></button>
+          <span className="um-divider" />
+          <button type="button" onClick={() => void windowMinimize()} title="Свернуть" aria-label="Свернуть"><Minus size={13} /></button>
+          <button type="button" onClick={() => void windowToggleMaximize()} title="Развернуть" aria-label="Развернуть"><Square size={11} /></button>
+          <button type="button" onClick={() => void windowClose()} title="Закрыть" aria-label="Закрыть окно"><X size={14} /></button>
+        </header>
+        <section className="um-connection" aria-label="Подключение">
+          <PowerButton variant="tile" state={busyAction === "power" ? "pending" : connected ? "on" : "off"}
+            disabled={!!busyAction} onClick={() => void handleTogglePower()}
+            aria-label={connected ? "Отключиться" : "Подключиться"} />
+          <div className="um-summary" role="status" title={`rev ${revision}`}>
+            <div className="um-state"><strong>{serviceOffline ? "Служба недоступна" :
+              busyAction === "power" ? connected ? "Отключение…" : "Подключение…" : connected ? "Подключено" : "Отключено"}</strong>
+              {!serviceOffline && <small>{{"tun":"TUN", "local-proxy":"Локальный прокси", "system-proxy":"Системный прокси"}[savedMode]}</small>}
+            </div>
+            <div>
+              {activeCountry ? <FlagSvg code={activeCountry} /> : <Globe size={13} />}
+              <span>{stripLeadingFlagEmoji(destination)}</span>
+              {activeNode && <small>{activeNode.protocol}</small>}
+              {typeof activeNode?.latency_ms === "number" && <small style={{color: latencyTone(activeNode.latency_ms)}}>{activeNode.latency_ms} мс</small>}
             </div>
           </div>
-        </div>
-
-        <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-          {/* Engine Switcher */}
-          <div
-            role="group"
-            aria-label="Выбор движка"
-            style={{
-              display: "inline-flex",
-              alignItems: "center",
-              padding: 2,
-              borderRadius: "var(--rk-radius-md)",
-              border: "1px solid var(--rk-hairline)",
-              background: "var(--rk-bg-recessed)",
-              gap: 2,
-            }}
-          >
-            {ENGINES.map((eng) => {
-              const active = activeEngine === eng.id;
-              return (
-                <button
-                  key={eng.id}
-                  type="button"
-                  onClick={() => void handleOpenEngineSwitch(eng.id)}
-                  style={{
-                    height: 24,
-                    paddingInline: 9,
-                    borderRadius: "calc(var(--rk-radius-md) - 2px)",
-                    border: "none",
-                    background: active ? "var(--rk-bg-surface-raised, var(--rk-bg-surface))" : "transparent",
-                    color: active ? "var(--rk-primary)" : "var(--rk-fg-secondary)",
-                    fontSize: 11,
-                    fontWeight: active ? 600 : 500,
-                    cursor: active ? "default" : "pointer",
-                  }}
-                >
-                  {eng.label}
-                </button>
-              );
-            })}
+          <div className="um-engine">
+            <Cpu size={15} />
+            <Select size="sm" variant="ghost" popup="custom" fitContent aria-label="Выбор ядра"
+              value={activeEngine} disabled={!!busyAction}
+              onChange={(event) => void handleOpenEngineSwitch(event.target.value as EngineKind)}>
+              {activeEngine === "qd" && <option value="qd">QD</option>}
+              {ENGINES.map((engine) => <option key={engine.id} value={engine.id}>{engine.label}</option>)}
+            </Select>
           </div>
-
-          {/* MCP Badge */}
-          <button
-            type="button"
-            onClick={() => void handleToggleMcp()}
-            disabled={busyAction === "mcp"}
-            title="Переключить локальный MCP"
-            style={{
-              ...btnBase,
-              height: 28,
-              paddingInline: 9,
-              borderColor: mcpOn
-                ? "color-mix(in oklch, var(--rk-primary) 55%, transparent)"
-                : "var(--rk-hairline)",
-              background: mcpOn
-                ? "color-mix(in oklch, var(--rk-primary) 14%, transparent)"
-                : "transparent",
-              color: mcpOn ? "var(--rk-primary)" : "var(--rk-fg-muted)",
-            }}
-          >
-            <Cpu size={13} />
-            <span style={{ fontSize: 11, fontWeight: 600 }}>MCP</span>
-            <span
-              style={{
-                width: 6,
-                height: 6,
-                borderRadius: "50%",
-                background: mcpOn ? "var(--rk-primary)" : "var(--rk-fg-muted)",
-              }}
-            />
-          </button>
-        </div>
-      </section>
-
-      {/* Inline status notice */}
-      {notice ? (
-        <div
-          role="status"
-          style={{
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "space-between",
-            gap: 8,
-            margin: "8px 14px 0",
-            padding: "7px 10px",
-            borderRadius: "var(--rk-radius-md)",
-            border: `1px solid color-mix(in oklch, ${
-              notice.tone === "danger"
-                ? "var(--rk-danger)"
-                : notice.tone === "success"
-                  ? "var(--rk-success)"
-                  : "var(--rk-info)"
-            } 35%, transparent)`,
-            background: `color-mix(in oklch, ${
-              notice.tone === "danger"
-                ? "var(--rk-danger)"
-                : notice.tone === "success"
-                  ? "var(--rk-success)"
-                  : "var(--rk-info)"
-            } 10%, var(--rk-bg-surface))`,
-            fontSize: "var(--rk-text-xs)",
-            flexShrink: 0,
-          }}
-        >
-          <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
-            {notice.tone === "danger" ? (
-              <AlertTriangle size={14} color="var(--rk-danger)" />
-            ) : notice.tone === "success" ? (
-              <CheckCircle2 size={14} color="var(--rk-success)" />
-            ) : (
-              <Info size={14} color="var(--rk-info)" />
-            )}
-            {notice.text}
-          </span>
-          <button
-            type="button"
-            onClick={() => setNotice(null)}
-            style={{ ...iconBtn, width: 20, height: 20 }}
-            aria-label="Скрыть уведомление"
-          >
-            <X size={12} />
-          </button>
-        </div>
-      ) : null}
+        </section>
+      </div>
 
       {/* Main Content */}
-      <main className="um-content" style={{ flex: 1, minHeight: 0, padding: "12px 14px", display: "flex", flexDirection: "column" }}>
+      <main className="um-content" key={tab} style={{ padding: "12px 20px", display: "flex", flexDirection: "column" }}>
         {tab === "network" ? (
-          <div className="um-directory-layout" style={{ gap: 10 }}>
-            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexShrink: 0 }}>
-              <div style={{ display: "flex", alignItems: "center", gap: 14 }}>
-                <button
-                  type="button"
-                  onClick={() => setNetworkSubTab("nodes")}
-                  style={{
-                    background: "transparent",
-                    border: "none",
-                    borderBottom: networkSubTab === "nodes" ? "2px solid var(--rk-primary)" : "2px solid transparent",
-                    padding: "4px 2px",
-                    fontSize: "var(--rk-text-xs)",
-                    fontWeight: 600,
-                    color: networkSubTab === "nodes" ? "var(--rk-fg-primary)" : "var(--rk-fg-muted)",
-                    cursor: "pointer",
-                  }}
-                >
-                  Узлы <span style={{ color: "var(--rk-fg-muted)", marginLeft: 3 }}>{nodes.length}</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setNetworkSubTab("sources")}
-                  style={{
-                    background: "transparent",
-                    border: "none",
-                    borderBottom: networkSubTab === "sources" ? "2px solid var(--rk-primary)" : "2px solid transparent",
-                    padding: "4px 2px",
-                    fontSize: "var(--rk-text-xs)",
-                    fontWeight: 600,
-                    color: networkSubTab === "sources" ? "var(--rk-fg-primary)" : "var(--rk-fg-muted)",
-                    cursor: "pointer",
-                  }}
-                >
-                  Источники <span style={{ color: "var(--rk-fg-muted)", marginLeft: 3 }}>{sources.length}</span>
-                </button>
+          <div className="um-directory-layout" style={{ gap: 12 }}>
+            <div className="um-tools">
+              <div className="um-views">
+                <button type="button" aria-pressed={networkSubTab === "nodes"} onClick={() => setNetworkSubTab("nodes")}>Узлы <span>{nodes.length}</span></button>
+                <button type="button" aria-pressed={networkSubTab === "sources"} onClick={() => setNetworkSubTab("sources")}>Источники <span>{sources.length}</span></button>
               </div>
+              {networkSubTab === "nodes" && <>
+                <label className="um-search">
+                  <Search size={14} />
+                  <input type="search" value={search} onChange={(e) => setSearch(e.target.value)}
+                    aria-label="Поиск узлов" placeholder="Поиск…" />
+                </label>
+                <button type="button" onClick={() => void handlePingNodes()} disabled={!!busyAction || pinging !== null || !nodes.length}
+                  title="Замерить задержку узлов" aria-label="Замерить задержку узлов">
+                  {pinging === "*" ? <Loader2 size={16} className="animate-spin" /> : <Gauge size={16} />}
+                </button>
+              </>}
+              <button type="button" onClick={() => setPrivacyHidden(!privacyHidden)}
+                title={privacyHidden ? "Показать адреса" : "Скрыть адреса"}
+                aria-label={privacyHidden ? "Показать адреса" : "Скрыть адреса"}>
+                {privacyHidden ? <EyeOff size={16} /> : <Eye size={16} />}
+              </button>
               {networkSubTab === "sources" ? (
                 <button
                   type="button"
@@ -1398,88 +1282,14 @@ export default function AppV2() {
               </div>
             ) : (
             <>
-            <div style={{ display: "flex", alignItems: "center", gap: 8, flexShrink: 0 }}>
-              <div style={{ position: "relative", flex: 1, minWidth: 0 }}>
-                <Search
-                  size={14}
-                  style={{
-                    position: "absolute",
-                    left: 9,
-                    top: "50%",
-                    transform: "translateY(-50%)",
-                    color: "var(--rk-fg-muted)",
-                    pointerEvents: "none",
-                  }}
-                />
-                <input
-                  type="search"
-                  value={search}
-                  onChange={(e) => setSearch(e.target.value)}
-                  placeholder="Поиск узлов, стран, протоколов..."
-                  style={{ ...inputStyle, paddingLeft: 30 }}
-                />
-              </div>
-              <button
-                type="button"
-                onClick={() => void handleSelectTarget(null)}
-                style={{
-                  ...btnBase,
-                  height: 32,
-                  color: !snapshot?.active_target ? "var(--rk-primary)" : "var(--rk-fg-secondary)",
-                  borderColor: !snapshot?.active_target ? "var(--rk-primary)" : "var(--rk-hairline-subtle)",
-                }}
-              >
-                AUTO
+            <div className="um-targets" role="group" aria-label="Выход">
+              <button type="button" aria-pressed={!target && !selectedNodeId} disabled={!!busyAction} onClick={() => void handleSelectTarget(null)}>
+                <Globe size={14} /> AUTO
               </button>
-              <button
-                type="button"
-                onClick={() => void handleSelectTarget({ kind: "direct" })}
-                style={{
-                  ...btnBase,
-                  height: 32,
-                  color: snapshot?.active_target?.kind === "direct" ? "var(--rk-primary)" : "var(--rk-fg-secondary)",
-                  borderColor: snapshot?.active_target?.kind === "direct" ? "var(--rk-primary)" : "var(--rk-hairline-subtle)",
-                }}
-              >
-                DIRECT
-              </button>
-              <button
-                type="button"
-                onClick={() => void handlePingNodes()}
-                disabled={busyAction === "ping" || nodes.length === 0}
-                title="Замерить задержку узлов (с лимитом параллельности)"
-                aria-label="Замерить задержку узлов"
-                style={{
-                  ...btnBase,
-                  height: 32,
-                  color: busyAction === "ping" ? "var(--rk-primary)" : "var(--rk-fg-secondary)",
-                }}
-              >
-                {busyAction === "ping" ? <Loader2 size={14} className="animate-spin" /> : <Activity size={14} />}
-              </button>
-              <button
-                type="button"
-                onClick={() => setPrivacyHidden((prev) => !prev)}
-                title={privacyHidden ? "Показать адреса" : "Скрыть адреса"}
-                aria-label={privacyHidden ? "Показать адреса" : "Скрыть адреса"}
-                style={{
-                  ...btnBase,
-                  height: 32,
-                  color: privacyHidden ? "var(--rk-primary)" : "var(--rk-fg-secondary)",
-                }}
-              >
-                {privacyHidden ? <EyeOff size={14} /> : <Eye size={14} />}
-              </button>
-              <button
-                type="button"
-                onClick={() => setImportOpen(true)}
-                style={{ ...btnPrimary, height: 32 }}
-              >
-                <Plus size={14} />
-                <span>Импорт</span>
+              <button type="button" aria-pressed={target?.kind === "direct"} disabled={!!busyAction} onClick={() => void handleSelectTarget({ kind: "direct" })}>
+                <ArrowUpRight size={15} /> DIRECT
               </button>
             </div>
-
             <div className="um-directory" style={{ paddingTop: 2 }}>
               {filteredNodes.length === 0 ? (
                 <div
@@ -1522,92 +1332,44 @@ export default function AppV2() {
                   ) : null}
                 </div>
               ) : (
-                <div className="um-node-grid" style={{ paddingInline: 0 }}>
+                <div className="um-servers">
                   {filteredNodes.map((node) => {
                     const selected = node.id === selectedNodeId;
                     const supported = node.supported !== false && node.compatible !== false;
+                    const country = inferCountryCode(node);
+                    const name = stripLeadingFlagEmoji(node.name || node.display_name || node.id);
+                    const details = [
+                      node.protocol.toUpperCase(),
+                      node.transport?.toUpperCase(),
+                      !privacyHidden && (node.endpoint || node.port),
+                    ].filter(Boolean).join(" · ");
                     return (
-                      <button
-                        key={node.id}
-                        type="button"
-                        className="um-node-card"
-                        data-selected={selected ? "true" : "false"}
-                        onClick={() => void handleSelectTarget({ kind: "node", node_id: node.id })}
-                        style={{
-                          textAlign: "left",
-                          padding: "10px 12px",
-                          display: "flex",
-                          flexDirection: "column",
-                          gap: 6,
-                          cursor: "pointer",
-                          color: "inherit",
-                          background: selected
-                            ? "color-mix(in oklch, var(--rk-primary) 10%, var(--rk-bg-surface))"
-                            : "color-mix(in oklch, var(--rk-bg-surface) 74%, transparent)",
-                        }}
-                      >
-                        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-                          <div style={{ display: "flex", alignItems: "center", gap: 7, minWidth: 0 }}>
-                            {(() => {
-                              const cc = inferCountryCode(node);
-                              return cc ? (
-                                <FlagSvg code={cc} />
-                              ) : (
-                                <span
-                                  style={{
-                                    fontSize: 10,
-                                    fontWeight: 700,
-                                    padding: "2px 5px",
-                                    borderRadius: "var(--rk-radius-sm)",
-                                    background: "var(--rk-bg-recessed)",
-                                    color: "var(--rk-fg-secondary)",
-                                    flexShrink: 0,
-                                  }}
-                                >
-                                  {node.country || node.region || "??"}
-                                </span>
-                              );
-                            })()}
-                            <span
-                              style={{
-                                fontSize: "var(--rk-text-xs)",
-                                fontWeight: 600,
-                                color: "var(--rk-fg-primary)",
-                                overflow: "hidden",
-                                textOverflow: "ellipsis",
-                                whiteSpace: "nowrap",
-                              }}
-                            >
-                              {node.name}
-                            </span>
-                          </div>
-                          {selected ? (
-                            <Check size={14} color="var(--rk-primary)" />
-                          ) : !supported ? (
-                            <AlertTriangle size={13} color="var(--rk-warning)" />
-                          ) : null}
-                        </div>
-
-                        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, fontSize: 11 }}>
-                          <span className="um-mono" style={{ color: "var(--rk-fg-muted)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                            {privacyHidden ? maskText(node.endpoint || node.id, true) : node.endpoint || node.id}
+                      <div key={node.id} className="um-server" data-selected={selected}>
+                        <button
+                          className="um-choose"
+                          type="button"
+                          aria-pressed={selected}
+                          disabled={!!busyAction || !supported}
+                          title={supported ? name : "Узел несовместим с текущим ядром"}
+                          onClick={() => void handleSelectTarget({ kind: "node", node_id: node.id })}
+                        >
+                          {country ? <FlagSvg code={country} className="um-flag" /> : <Globe size={20} />}
+                          <span className="um-host">
+                            <span>{name}</span>
+                            <small>{details}</small>
                           </span>
-                          <div className="um-node-meta" data-supported={supported ? "true" : "false"}>
-                            <span className="um-node-proto-label">{node.protocol}</span>
-                            <span
-                              className="um-num"
-                              style={{
-                                color: latencyTone(node.latency_ms),
-                                fontWeight: 500,
-                                minWidth: 42,
-                                textAlign: "right",
-                              }}
-                            >
-                              {typeof node.latency_ms === "number" ? `${node.latency_ms} мс` : "—"}
-                            </span>
-                          </div>
-                        </div>
-                      </button>
+                          {selected && <Check size={16} color="var(--rk-primary)" />}
+                          {!supported && <AlertTriangle size={14} color="var(--rk-warning)" />}
+                        </button>
+                        <NodeLatency
+                          name={name}
+                          ms={node.latency_ms}
+                          failed={node.pingFailed === true}
+                          pending={pinging === node.id}
+                          disabled={!!busyAction || pinging !== null}
+                          onMeasure={() => void handlePingNodes(node.id)}
+                        />
+                      </div>
                     );
                   })}
                 </div>
@@ -1619,54 +1381,28 @@ export default function AppV2() {
         ) : null}
 
         {tab === "routes" ? (
-          <div style={{ display: "flex", flexDirection: "column", gap: 10, height: "100%", minHeight: 0 }}>
-            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap", flexShrink: 0 }}>
-              <div style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
-                <span style={{ fontSize: "var(--rk-text-xs)", color: "var(--rk-fg-secondary)" }}>Профиль:</span>
+          <section className="um-page" aria-label="Маршруты">
+            <div className="um-page-tools">
+              <div className="um-views" role="group" aria-label="Ядро предпросмотра">
                 {ENGINES.map((eng) => (
-                  <button
-                    key={eng.id}
-                    type="button"
-                    onClick={() => setPreviewEngine(eng.id)}
-                    style={{
-                      ...btnBase,
-                      height: 26,
-                      paddingInline: 9,
-                      borderColor: previewEngine === eng.id ? "var(--rk-primary)" : "var(--rk-hairline-subtle)",
-                      color: previewEngine === eng.id ? "var(--rk-primary)" : "var(--rk-fg-secondary)",
-                    }}
-                  >
-                    {eng.label}
-                  </button>
+                  <button key={eng.id} type="button" aria-pressed={previewEngine === eng.id}
+                    onClick={() => setPreviewEngine(eng.id)}>{eng.label}</button>
                 ))}
               </div>
-              <button
-                type="button"
-                onClick={() => void refreshRoutes(previewEngine)}
-                disabled={routesLoading}
-                style={{ ...btnBase, height: 28 }}
-              >
-                <RefreshCw size={13} className={routesLoading ? "animate-spin" : ""} />
-                <span>Обновить</span>
+              <button type="button" className="um-refresh" disabled={routesLoading}
+                onClick={() => void refreshRoutes(previewEngine)}>
+                <RefreshCw size={14} className={routesLoading ? "animate-spin" : ""} /> Обновить
               </button>
             </div>
-
             {routesCompat ? (
-              <div style={{ ...cardStyle, padding: "10px 12px", display: "flex", flexDirection: "column", gap: 6, flexShrink: 0 }}>
-                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-                  <span style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: "var(--rk-text-xs)", fontWeight: 600 }}>
-                    {routesCompat.compatible === false ? (
-                      <AlertTriangle size={14} color="var(--rk-warning)" />
-                    ) : (
-                      <CheckCircle2 size={14} color="var(--rk-success)" />
-                    )}
-                    Совместимость с {String(routesCompat.target_engine ?? previewEngine)}
-                  </span>
-                  <div style={{ display: "inline-flex", gap: 10, fontSize: 11 }} className="um-num">
-                    <span style={{ color: "var(--rk-success)" }}>OK: {routesCompat.compatible_nodes ?? "—"}</span>
-                    <span style={{ color: "var(--rk-warning)" }}>Огр.: {routesCompat.degraded_nodes ?? 0}</span>
-                    <span style={{ color: "var(--rk-danger)" }}>Несовм.: {routesCompat.incompatible_nodes ?? 0}</span>
-                  </div>
+              <div className="um-compat um-scroll">
+                <div className="um-facts">
+                  {routesCompat.compatible ? <CheckCircle2 size={16} color="var(--rk-success)" />
+                    : <AlertTriangle size={16} color="var(--rk-warning)" />}
+                  <strong>{routesCompat.compatible ? "Совместимо" : "Есть ограничения"}</strong>
+                  <span>Подходящих узлов · {routesCompat.compatible_nodes ?? "—"}</span>
+                  {!!routesCompat.degraded_groups_count && <span>Изменено групп · {routesCompat.degraded_groups_count}</span>}
+                  {!!routesCompat.incompatible_nodes && <span>Несовместимо · {routesCompat.incompatible_nodes}</span>}
                 </div>
                 {routesCompat.summary ? (
                   <div style={{ fontSize: 11, color: "var(--rk-fg-secondary)" }}>{routesCompat.summary}</div>
@@ -1681,88 +1417,47 @@ export default function AppV2() {
               </div>
             ) : null}
 
-            <div style={{ ...recessedStyle, flex: 1, minHeight: 0, display: "flex", flexDirection: "column", overflow: "hidden" }}>
-              <div
-                style={{
-                  display: "flex",
-                  alignItems: "center",
-                  justifyContent: "space-between",
-                  padding: "6px 10px",
-                  borderBottom: "1px solid var(--rk-hairline-subtle)",
-                  fontSize: 11,
-                  color: "var(--rk-fg-muted)",
-                }}
-              >
-                <span style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
-                  <Lock size={12} />
-                  Редактированный предпросмотр конфигурации (секреты скрыты)
-                </span>
-                <span className="um-mono">{previewEngine}</span>
+            <div className="um-preview">
+              <div className="um-facts">
+                <Lock size={13} />
+                <strong>Предпросмотр конфигурации</strong>
+                <span>Секреты скрыты</span>
+                <span className="um-engine-name">{previewEngine}</span>
               </div>
-              <pre
-                className="um-mono um-scroll selectable"
-                style={{
-                  margin: 0,
-                  padding: 12,
-                  fontSize: 11.5,
-                  lineHeight: 1.5,
-                  color: "var(--rk-fg-primary)",
-                  overflow: "auto",
-                  flex: 1,
-                  whiteSpace: "pre",
-                }}
-              >
-                {routesLoading ? "Компиляция предпросмотра..." : configText || "Конфигурация недоступна."}
+              <pre className="um-mono um-scroll selectable">
+                {routesLoading ? "Подготовка…" : configText || "Конфигурация недоступна."}
               </pre>
             </div>
-          </div>
+          </section>
         ) : null}
 
         {tab === "monitor" ? (
-          <div style={{ display: "flex", flexDirection: "column", gap: 10, height: "100%", minHeight: 0 }}>
-            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap", flexShrink: 0 }}>
-              <div style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
-                {(["ALL", "INFO", "WARN", "ERROR"] as LogFilter[]).map((lvl) => (
-                  <button
-                    key={lvl}
-                    type="button"
-                    onClick={() => setLogFilter(lvl)}
-                    style={{
-                      ...btnBase,
-                      height: 26,
-                      paddingInline: 9,
-                      borderColor: logFilter === lvl ? "var(--rk-primary)" : "var(--rk-hairline-subtle)",
-                      color: logFilter === lvl ? "var(--rk-primary)" : "var(--rk-fg-secondary)",
-                    }}
-                  >
-                    {lvl === "ALL" ? "Все" : lvl}
-                  </button>
+          <section className="um-page" aria-label="Монитор">
+            <div className="um-page-tools">
+              <div className="um-views" role="group" aria-label="Уровень журнала">
+                {(["ALL", "DEBUG", "INFO", "WARN", "ERROR"] as const).map((lvl) => (
+                  <button key={lvl} type="button" aria-pressed={logFilter === lvl}
+                    onClick={() => setLogFilter(lvl)}>{lvl === "ALL" ? "Все" : lvl}</button>
                 ))}
               </div>
-              <div style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
-                <select
-                  value={logLimit}
-                  onChange={(e) => setLogLimit(Number(e.target.value))}
-                  aria-label="Лимит записей"
-                  style={{ ...inputStyle, width: 92, height: 28 }}
-                >
-                  <option value={50}>50 строк</option>
-                  <option value={100}>100 строк</option>
-                  <option value={250}>250 строк</option>
-                </select>
-                <button
-                  type="button"
-                  onClick={() => void refreshLogs(logLimit)}
-                  disabled={logsLoading}
-                  style={{ ...btnBase, height: 28 }}
-                >
-                  <RefreshCw size={13} className={logsLoading ? "animate-spin" : ""} />
-                  <span>Обновить</span>
-                </button>
-              </div>
+              <Select size="sm" variant="ghost" fitContent aria-label="Лимит записей"
+                value={logLimit} onChange={(e) => setLogLimit(Number(e.target.value))}>
+                {[50, 100, 200].map(limit => <option key={limit} value={limit}>{limit} строк</option>)}
+              </Select>
+              <button type="button" className="um-refresh" disabled={logsLoading}
+                onClick={() => void refreshLogs(logLimit)}>
+                <RefreshCw size={14} className={logsLoading ? "animate-spin" : ""} /> Обновить
+              </button>
             </div>
-
-            <div style={{ ...recessedStyle, flex: 1, minHeight: 0, overflow: "auto" }} className="um-scroll selectable">
+            <div className="um-page-tools">
+              <label className="um-search">
+                <Search size={14} />
+                <input type="search" value={logQuery} aria-label="Поиск по журналу"
+                  placeholder="Поиск по журналу…" onChange={event => setLogQuery(event.target.value)} />
+              </label>
+              <small role="status">Показано {filteredLogs.length} из {logs.length}{logTotal > logs.length && ` · всего ${logTotal}`}</small>
+            </div>
+            <div className="um-journal um-scroll selectable">
               {filteredLogs.length === 0 ? (
                 <div style={{ padding: 24, textAlign: "center", fontSize: "var(--rk-text-xs)", color: "var(--rk-fg-muted)" }}>
                   {logsLoading ? "Загрузка журнала..." : "Записей не найдено"}
@@ -1771,75 +1466,99 @@ export default function AppV2() {
                 <div className="um-mono" style={{ display: "flex", flexDirection: "column" }}>
                   {filteredLogs.map((entry, idx) => {
                     const lvl = logLevel(entry);
-                    const ts = String(entry.timestamp ?? entry.ts ?? "--:--:--");
-                    const sub = String(entry.subsystem ?? entry.component ?? entry.source ?? "core");
-                    const msg = String(entry.message ?? entry.msg ?? JSON.stringify(entry));
+                    const sub = entry.subsystem ?? entry.component ?? entry.source ?? "core";
                     return (
-                      <div
-                        key={String(entry.id ?? idx)}
-                        style={{
-                          display: "grid",
-                          gridTemplateColumns: "74px 48px 86px minmax(0, 1fr)",
-                          gap: 8,
-                          padding: "6px 10px",
-                          fontSize: 11,
-                          lineHeight: 1.45,
-                          borderBottom: "1px solid var(--rk-hairline-subtle)",
-                          alignItems: "baseline",
-                        }}
-                      >
-                        <span className="um-num" style={{ color: "var(--rk-fg-muted)" }}>{ts}</span>
-                        <span style={{ color: logLevelColor(lvl), fontWeight: 600 }}>{lvl}</span>
-                        <span style={{ color: "var(--rk-fg-secondary)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                          {sub}
-                        </span>
-                        <span style={{ color: "var(--rk-fg-primary)", wordBreak: "break-word" }}>{msg}</span>
+                      <div className="um-event" key={entry.id ?? idx}>
+                        <span className="um-num">{journalTime(entry)}</span>
+                        <strong style={{ color: logLevelColor(lvl) }}>{lvl}</strong>
+                        <div>
+                          <div>{entry.message ?? entry.msg ?? entry.code ?? "—"}</div>
+                          <small>{[sub, entry.route_action, entry.domain].filter(Boolean).join(" · ")}</small>
+                        </div>
                       </div>
                     );
                   })}
                 </div>
               )}
             </div>
-          </div>
+          </section>
         ) : null}
 
         {tab === "settings" ? (
           <div style={{ display: "flex", flexDirection: "column", gap: 10, height: "100%", minHeight: 0 }}>
-            {/* D-018 Sub-tabs */}
-            <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap", flexShrink: 0 }}>
-              {(
-                [
-                  { id: "general", label: "Обычные", icon: SlidersHorizontal },
-                  { id: "protection", label: "Защита", icon: Shield },
-                  { id: "qd", label: "QD", icon: Activity },
-                  { id: "advanced", label: "Расширенные", icon: Terminal },
-                ] as const
-              ).map(({ id, label, icon: Icon }) => {
-                const active = settingsTab === id;
-                return (
-                  <button
-                    key={id}
-                    type="button"
-                    onClick={() => setSettingsTab(id)}
-                    style={{
-                      ...btnBase,
-                      height: 30,
-                      borderColor: active ? "var(--rk-primary)" : "var(--rk-hairline-subtle)",
-                      background: active
-                        ? "color-mix(in oklch, var(--rk-primary) 12%, var(--rk-bg-surface))"
-                        : "transparent",
-                      color: active ? "var(--rk-primary)" : "var(--rk-fg-secondary)",
-                    }}
-                  >
-                    <Icon size={13} />
-                    <span>{label}</span>
-                  </button>
-                );
-              })}
+            <div className="um-page-tools">
+              <div className="um-views" role="group" aria-label="Раздел настроек">
+                {([
+                  ["appearance", "Оформление"], ["client", "Клиент"], ["general", "Подключение"],
+                  ["protection", "Защита"], ["advanced", "Расширенные"],
+                ] as const).map(([id, label]) => (
+                  <button key={id} type="button" aria-pressed={settingsTab === id}
+                    onClick={() => setSettingsTab(id)}>{label}</button>
+                ))}
+              </div>
+              {saveGroup && <button type="button" disabled={!!busyAction || !snapshot || outdated} style={btnPrimary}
+                onClick={() => void handleSaveSettings(saveGroup)}>
+                {busyAction === `save-${saveGroup}` ? <Loader2 size={14} className="animate-spin" /> : <Check size={14} />}
+                Сохранить
+              </button>}
             </div>
-
-            <div className="um-scroll" style={{ flex: 1, minHeight: 0, overflow: "auto", display: "flex", flexDirection: "column", gap: 10, paddingRight: 2 }}>
-              <div style={{ ...cardStyle, padding: 14, display: "flex", flexDirection: "column", gap: 10 }}>
+            {outdated && !editorEngine && <small className="um-hint">Профиль изменён извне. Перейдите в «Сеть» для обновления настроек.</small>}
+            {settingsTab === "advanced" && (
+              <div className="um-advanced-nav" role="group" aria-label="Расширенные настройки">
+                {([["network", "Сеть"], ["dns", "DNS"], ["qd", "QD"],
+                  ["mihomo", "Mihomo"], ["miray", "Miray"], ["sing-box", "sing-box"]] as const).map(([id, label], index) => (
+                  <button type="button" key={id} aria-pressed={advancedPage === id} disabled={busyAction === "manual"}
+                    onClick={() => setAdvancedPage(id)}>{index >= 3 && <Terminal size={13} />}{label}</button>
+                ))}
+              </div>
+            )}
+            {editorEngine ? (
+              <ManualEditor engine={editorEngine} loaded={manual} revision={outdated ? externalRevision : revision}
+                draft={manualDrafts[editorEngine]} live={connected ? activeEngine : null}
+                change={draft => setManualDrafts(prev => ({ ...prev, [editorEngine]: draft }))}
+                apply={saveManual} busy={!!busyAction} />
+            ) : (
+            <div key={settingsTab + advancedPage} className="um-preferences um-scroll">
+              {settingsTab !== "client" && <div className="um-fields">
+                {settingsTab === "appearance" ? (
+                  <>
+                    <DesktopAppearance />
+                    {meta?.gpu && (
+                      <label style={{ display: "grid", gap: 4, fontSize: 11, color: "var(--rk-fg-secondary)" }}>
+                        Аппаратное ускорение
+                        <select
+                          aria-label="Аппаратное ускорение"
+                          value={savedGpu ?? meta.gpu.mode}
+                          disabled={savingGpu}
+                          style={inputStyle}
+                          onChange={async (event) => {
+                            const mode = event.currentTarget.value as GpuMode;
+                            setSavingGpu(true);
+                            try {
+                              await setGpuMode(mode);
+                              setSavedGpu(mode);
+                            } catch (err) {
+                              showNotice("danger", `Не удалось сохранить режим ускорения: ${formatError(err)}`);
+                            } finally {
+                              setSavingGpu(false);
+                            }
+                          }}
+                        >
+                          <option value="auto">Авто</option>
+                          <option value="on">Включено</option>
+                          <option value="off">Выключено</option>
+                        </select>
+                        <span role="status">
+                          {meta.gpu.software && "Сейчас используется программная отрисовка. "}
+                          {savedGpu && savedGpu !== meta.gpu.mode
+                            ? "Сохранено. Перезапустите интерфейс, чтобы применить настройку."
+                            : "В режиме «Авто» после сбоя запуска следующий старт пройдёт без ускорения."}
+                        </span>
+                      </label>
+                    )}
+                    <small className="um-hint">Оформление применяется сразу на этом устройстве. Минимализм отключает градиенты и анимацию переходов.</small>
+                  </>
+                ) : null}
                 {settingsTab === "general" ? (
                   <>
                     <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 11, color: "var(--rk-fg-secondary)" }}>
@@ -1854,9 +1573,9 @@ export default function AppV2() {
                         }
                         style={inputStyle}
                       >
-                        <option value="local-proxy">Local Proxy (без прав)</option>
-                        <option value="system-proxy">System Proxy</option>
-                        <option value="tun">TUN (через System Helper)</option>
+                        <option value="local-proxy">Локальный прокси</option>
+                        <option value="system-proxy">Системный прокси</option>
+                        <option value="tun">Туннель TUN</option>
                       </select>
                     </label>
                     <ToggleRow
@@ -1873,7 +1592,7 @@ export default function AppV2() {
                     />
                     {presets.length > 0 ? (
                       <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 11, color: "var(--rk-fg-secondary)" }}>
-                        Готовый пресет маршрутов
+                        Маршруты · применяются сразу
                         <select
                           value={activePresetId}
                           disabled={busyAction === "preset"}
@@ -1894,32 +1613,36 @@ export default function AppV2() {
                       checked={vpnDraft.ipv6}
                       onChange={(v) => setVpnDraft((s) => ({ ...s, ipv6: v }))}
                     />
+                  </>
+                ) : null}
+                {settingsTab === "advanced" && advancedPage === "network" ? (
+                  <>
                     <ToggleRow
-                      label="Strict Route"
-                      description="Автоматически перекрывается в режиме Kill Switch SingleOwner"
+                      label="Строгая маршрутизация"
+                      description="Отключается, когда файрволом управляет Kill Switch в режиме SingleOwner"
                       checked={vpnDraft.strict_route}
                       onChange={(v) => setVpnDraft((s) => ({ ...s, strict_route: v }))}
                     />
                     <ToggleRow
-                      label="Sniffer доменов"
+                      label="Определять домены"
                       description="Распознавать целевые домены по SNI/HTTP"
                       checked={vpnDraft.sniffer_enabled}
                       onChange={(v) => setVpnDraft((s) => ({ ...s, sniffer_enabled: v }))}
                     />
                     <ToggleRow
-                      label="DNS Hijack"
+                      label="Перехватывать DNS"
                       description="Перехватывать DNS-запросы внутри туннеля"
                       checked={vpnDraft.dns_hijack}
                       onChange={(v) => setVpnDraft((s) => ({ ...s, dns_hijack: v }))}
                     />
                     <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: 10 }}>
                       <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 11, color: "var(--rk-fg-secondary)" }}>
-                        Mixed Port
+                        Порт прокси
                         <input
                           type="number"
                           value={vpnDraft.mixed_port}
                           onChange={(e) =>
-                            setVpnDraft((s) => ({ ...s, mixed_port: Number(e.target.value) || 7890 }))
+                            setVpnDraft((s) => ({ ...s, mixed_port: Number(e.target.value) || DEFAULT_VPN.mixed_port }))
                           }
                           style={inputStyle}
                         />
@@ -1940,7 +1663,7 @@ export default function AppV2() {
                         />
                       </label>
                       <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 11, color: "var(--rk-fg-secondary)" }}>
-                        Уровень логов
+                        Уровень журнала
                         <select
                           value={vpnDraft.log_level}
                           onChange={(e) =>
@@ -2011,7 +1734,7 @@ export default function AppV2() {
                   </>
                 ) : null}
 
-                {settingsTab === "qd" ? (
+                {settingsTab === "advanced" && advancedPage === "qd" ? (
                   <>
                     <ToggleRow
                       label="DNS на TUN (QD)"
@@ -2055,10 +1778,10 @@ export default function AppV2() {
                   </>
                 ) : null}
 
-                {settingsTab === "advanced" ? (
+                {settingsTab === "advanced" && advancedPage === "dns" ? (
                   <>
                     <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 11, color: "var(--rk-fg-secondary)" }}>
-                      Режим DNS ядра (общий расширенный)
+                      Режим DNS
                       <select
                         value={advancedDraft.dns_mode}
                         onChange={(e) =>
@@ -2073,26 +1796,14 @@ export default function AppV2() {
                         <option value="real-ip">Real-IP</option>
                       </select>
                     </label>
-                    <div style={{ fontSize: 11, color: "var(--rk-fg-muted)" }}>
-                      Настройки неактивного ядра (`Mihomo`/`Miray` и `sing-box`) сохраняются
-                      раздельно и не теряются при переключении движка (D-018).
-                    </div>
+                    <small className="um-hint">Общая настройка для Mihomo, Miray и sing-box. DNS для QD настраивается отдельно.</small>
                   </>
                 ) : null}
-
-                <div style={{ display: "flex", justifyContent: "flex-end", paddingTop: 4 }}>
-                  <button
-                    type="button"
-                    onClick={() => void handleSaveSettings(settingsTab)}
-                    disabled={busyAction === `save-${settingsTab}`}
-                    style={btnPrimary}
-                  >
-                    {busyAction === `save-${settingsTab}` ? <Loader2 size={13} className="animate-spin" /> : <Check size={13} />}
-                    <span>Сохранить</span>
-                  </button>
-                </div>
-              </div>
-
+              </div>}
+              {settingsTab === "advanced" && (
+                <ManualSummary loaded={manual} open={setAdvancedPage} drafts={manualDrafts} />
+              )}
+              {settingsTab === "client" && <>
               {/* MCP Card */}
               <div style={{ ...cardStyle, padding: 14, display: "flex", flexDirection: "column", gap: 8 }}>
                 <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
@@ -2108,7 +1819,7 @@ export default function AppV2() {
                   label="Разрешить управление через MCP"
                   description={meta?.service_socket ? `IPC: ${meta.service_socket}` : "Локальный сокет службы umiray-service"}
                   checked={mcpOn}
-                  disabled={busyAction === "mcp"}
+                  disabled={!snapshot || !!busyAction}
                   onChange={() => void handleToggleMcp()}
                 />
               </div>
@@ -2198,71 +1909,22 @@ export default function AppV2() {
                   </label>
                 </div>
               </div>
+              </>}
             </div>
+            )}
           </div>
         ) : null}
       </main>
 
-      {/* Bottom 4-Tab Bar */}
-      <nav
-        aria-label="Навигация"
-        style={{
-          display: "grid",
-          gridTemplateColumns: "repeat(4, minmax(0, 1fr))",
-          height: "var(--rk-bottombar-height, 56px)",
-          borderTop: "1px solid var(--rk-hairline-subtle)",
-          background: "color-mix(in oklch, var(--rk-bg-surface) 92%, transparent)",
-          flexShrink: 0,
-          paddingInline: 8,
-        }}
-      >
-        {(
-          [
-            { id: "network", label: "Сеть", icon: Network },
-            { id: "routes", label: "Маршруты", icon: Route },
-            { id: "monitor", label: "Монитор", icon: Activity },
-            { id: "settings", label: "Настройки", icon: Settings },
-          ] as const
-        ).map(({ id, label, icon: Icon }) => {
-          const active = tab === id;
-          return (
-            <button
-              key={id}
-              type="button"
-              onClick={() => setTab(id)}
-              aria-current={active ? "page" : undefined}
-              style={{
-                display: "flex",
-                flexDirection: "column",
-                alignItems: "center",
-                justifyContent: "center",
-                gap: 3,
-                border: "none",
-                background: "transparent",
-                color: active ? "var(--rk-primary)" : "var(--rk-fg-muted)",
-                fontSize: 11,
-                fontWeight: active ? 600 : 500,
-                cursor: "pointer",
-                position: "relative",
-              }}
-            >
-              {active ? (
-                <span
-                  style={{
-                    position: "absolute",
-                    top: 0,
-                    width: 28,
-                    height: 2,
-                    borderRadius: 2,
-                    background: "var(--rk-primary)",
-                  }}
-                />
-              ) : null}
-              <Icon size={17} />
-              <span>{label}</span>
+      <nav className="um-dock" aria-label="Навигация">
+        <div>
+          <span aria-hidden="true" style={{transform: `translateX(${navigation.findIndex(item => item.id === tab) * 100}%)`}} />
+          {navigation.map(({id, label, icon: Icon}) => (
+            <button key={id} type="button" onClick={() => setTab(id)} aria-current={tab === id ? "page" : undefined}>
+              <Icon size={16} />{label}
             </button>
-          );
-        })}
+          ))}
+        </div>
       </nav>
 
       {/* Import Subscription Modal */}
@@ -2357,9 +2019,9 @@ export default function AppV2() {
                   </div>
                   <div style={{ ...cardStyle, padding: 8, textAlign: "center" }}>
                     <div style={{ color: "var(--rk-warning)", fontWeight: 700, fontSize: 14 }}>
-                      {switchModal.report?.degraded_nodes ?? 0}
+                      {switchModal.report?.degraded_groups_count ?? 0}
                     </div>
-                    <div style={{ color: "var(--rk-fg-muted)" }}>Ограничены</div>
+                    <div style={{ color: "var(--rk-fg-muted)" }}>Изменено групп</div>
                   </div>
                   <div style={{ ...cardStyle, padding: 8, textAlign: "center" }}>
                     <div style={{ color: "var(--rk-danger)", fontWeight: 700, fontSize: 14 }}>
@@ -2385,7 +2047,7 @@ export default function AppV2() {
                 <button
                   type="button"
                   onClick={() => void handleConfirmEngineSwitch()}
-                  disabled={busyAction === "engine"}
+                  disabled={!switchModal.report?.compatible || busyAction === "engine"}
                   style={btnPrimary}
                 >
                   {busyAction === "engine" ? <Loader2 size={13} className="animate-spin" /> : <Check size={13} />}

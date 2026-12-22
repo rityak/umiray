@@ -56,6 +56,7 @@ pub fn handle_jsonrpc_message(req: &Value, client: &ServiceClient) -> Option<Val
     let req_id = id.unwrap_or(Value::Null);
 
     match method {
+        "ping" => Some(json!({"jsonrpc": "2.0", "id": req_id, "result": {}})),
         "initialize" => Some(json!({
             "jsonrpc": "2.0",
             "id": req_id,
@@ -102,6 +103,24 @@ fn mcp_tool_definitions() -> Value {
             "name": "umiray_status",
             "description": "Получить снимок состояния службы, активного ядра и ревизии (без секретов).",
             "inputSchema": {"type": "object", "properties": {}}
+        },
+        {
+            "name": "umiray_route_presets",
+            "description": "Активный и доступные пресеты маршрутизации.",
+            "inputSchema": {"type": "object", "properties": {}}
+        },
+        {
+            "name": "umiray_apply_smart_ru",
+            "description": "При отключённом соединении применить пресет РФ и LAN напрямую, остальное через указанный прокси-узел. Сохраняет выбор в профиле.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["expected_revision", "node_id"],
+                "properties": {
+                    "expected_revision": {"type": "integer", "minimum": 0},
+                    "node_id": {"type": "string", "minLength": 1},
+                    "request_id": {"type": "string"}
+                }
+            }
         },
         {
             "name": "umiray_nodes_list",
@@ -169,8 +188,18 @@ fn mcp_tool_definitions() -> Value {
         {
             "name": "umiray_diagnostics_query",
             "description": "Ограниченная фильтрованная выборка диагностического журнала (domain, node_id, levels, limit, cursor).",
-            "inputSchema": {"type": "object", "properties": {}}
+            "inputSchema": {"type": "object", "properties": {
+                "domain": {"type": "string"},
+                "node_id": {"type": "string"},
+                "engine": {"enum": ["mihomo", "sing-box"]},
+                "levels": {"type": "array", "items": {"enum": ["debug", "info", "warn", "error"]}},
+                "since_ts": {"type": "integer", "minimum": 0},
+                "limit": {"type": "integer", "minimum": 0},
+                "cursor": {"type": "integer", "minimum": 0}
+            }}
         },
+        { "name": "umiray_manual_get", "description": "Прочитать разрешённые скалярные ручные настройки ядра.", "inputSchema": {"type":"object","required":["engine"],"properties":{"engine":{"enum":["mihomo","miray","sing-box"]}}}},
+        { "name": "umiray_manual_patch", "description": "Изменить разрешённые настройки активного подключённого ядра с проверкой туннеля; null удаляет перекрытие.", "inputSchema": {"type":"object","required":["engine","expected_revision","changes"],"properties":{"engine":{"enum":["mihomo","miray","sing-box"]},"expected_revision":{"type":"integer"},"changes":{"type":"object"}}}},
         {
             "name": "umiray_settings_get",
             "description": "Получить текущие общие настройки VPN, настройки QD, расширенные настройки ядер и эффективные перекрытия Kill Switch.",
@@ -229,10 +258,23 @@ fn dispatch_tool_call(id: Value, name: &str, args: &Value, client: &ServiceClien
     let op = match name {
         "umiray_status" => ServiceOp::GetSnapshot,
         "umiray_nodes_list" => ServiceOp::ListNodes,
+        "umiray_route_presets" => ServiceOp::ListRoutePresets,
+        "umiray_apply_smart_ru" => {
+            let Some(rev) = args.get("expected_revision").and_then(Value::as_u64) else {
+                return jsonrpc_error(id, -32602, "отсутствует expected_revision");
+            };
+            let Some(node) = args.get("node_id").and_then(Value::as_str).filter(|n| !n.is_empty()) else {
+                return jsonrpc_error(id, -32602, "отсутствует node_id");
+            };
+            ServiceOp::ApplySmartRu {
+                expected_revision: Revision(rev),
+                node_id: node.to_owned(),
+            }
+        }
         "umiray_route_preview" => {
-            let engine = args
-                .get("engine")
-                .and_then(|v| serde_json::from_value::<EngineKind>(v.clone()).ok());
+            let Ok(engine) = args.get("engine").cloned().map(serde_json::from_value).transpose() else {
+                return jsonrpc_error(id, -32602, "некорректен engine");
+            };
             ServiceOp::PreviewConfig { engine }
         }
         "umiray_engine_analyze" => {
@@ -253,8 +295,18 @@ fn dispatch_tool_call(id: Value, name: &str, args: &Value, client: &ServiceClien
         },
         "umiray_disconnect" => ServiceOp::Disconnect,
         "umiray_diagnostics_query" => {
-            let query = serde_json::from_value::<JournalQuery>(args.clone()).unwrap_or_default();
+            let Ok(query) = serde_json::from_value::<JournalQuery>(args.clone()) else {
+                return jsonrpc_error(id, -32602, "некорректный фильтр диагностики");
+            };
             ServiceOp::QueryDiagnostics { query }
+        }
+        "umiray_manual_get" | "umiray_manual_patch" => {
+            let Some(engine) = args.get("engine").cloned().and_then(|v| serde_json::from_value::<EngineKind>(v).ok()) else { return jsonrpc_error(id, -32602, "некорректен engine"); };
+            if name == "umiray_manual_get" { ServiceOp::InspectManual { engine } } else {
+                let Some(rev) = args.get("expected_revision").and_then(|v| v.as_u64()) else { return jsonrpc_error(id, -32602, "отсутствует expected_revision"); };
+                let Some(changes) = args.get("changes").cloned().and_then(|v| serde_json::from_value(v).ok()) else { return jsonrpc_error(id, -32602, "некорректен changes"); };
+                ServiceOp::PatchManual { expected_revision: Revision(rev), engine, changes }
+            }
         }
         "umiray_settings_get" => ServiceOp::GetSettings,
         "umiray_vpn_settings_update" => {
@@ -359,6 +411,7 @@ fn dispatch_tool_call(id: Value, name: &str, args: &Value, client: &ServiceClien
             let is_error = matches!(
                 resp,
                 umiray_service::ipc::ServiceResponseEnvelope::Error { .. }
+                    | umiray_service::ipc::ServiceResponseEnvelope::ChangeRolledBack { .. }
             );
             json!({
                 "jsonrpc": "2.0",
@@ -440,6 +493,8 @@ mod tests {
             .map(|l| serde_json::from_str(l).expect("valid json line"))
             .collect();
         assert_eq!(lines.len(), 4);
+        assert!(out_str.contains("umiray_manual_get"));
+        assert!(out_str.contains("umiray_manual_patch"));
         assert_eq!(lines[0]["result"]["serverInfo"]["name"], "umiray-mcp");
         assert!(!out_str.contains("aaaa1111-2222-3333-4444-555566667777"));
         assert!(!out_str.contains("SECRET_URL"));

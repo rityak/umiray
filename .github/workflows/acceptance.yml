@@ -1,0 +1,37 @@
+name: Umiray Check
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+
+jobs:
+  package:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            platform: linux-x86_64
+            suffix: ""
+          - os: windows-latest
+            platform: windows-x86_64
+            suffix: ".exe"
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --locked -p umiray-check
+      - run: cargo build --locked --release -p umiray-check
+      - name: Подготовить переносимый тест
+        shell: bash
+        run: |
+          mkdir -p kit
+          cp acceptance/README.md "target/release/umiray-check${{ matrix.suffix }}" kit/
+          cd kit
+          sha256sum umiray-check* > SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: umiray-check-${{ matrix.platform }}
+          path: kit/
+          if-no-files-found: error

@@ -8,5 +8,10 @@ license.workspace = true
 crate-type = ["rlib", "cdylib"]
 
 [dependencies]
+base64.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 umiray-core.workspace = true
+
+[target.'cfg(target_os = "android")'.dependencies]
+jni = "0.21"

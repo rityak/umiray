@@ -1,0 +1,3550 @@
+import {
+  ArrowLeft,
+  ArrowLeftRight,
+  BarChart3,
+  Briefcase,
+  Check,
+  ChevronRight,
+  ClipboardPaste,
+  Code2,
+  Compass,
+  Copy,
+  Cpu,
+  CreditCard,
+  FileText,
+  Gamepad2,
+  Globe,
+  Layers,
+  Link2,
+  Lock,
+  MessageCircle,
+  Plane,
+  Plus,
+  QrCode,
+  RefreshCw,
+  Route,
+  RouteOff,
+  Search,
+  Share2,
+  ShieldCheck,
+  ShieldOff,
+  ShoppingBag,
+  SlidersHorizontal,
+  Smartphone,
+  Sparkles,
+  Trash2,
+  Tv,
+  X,
+  Zap,
+} from "lucide-react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useToast } from "rootik";
+import {
+  type AppCategoryId,
+  groupAppsForPicker,
+} from "./mobileAppCategories";
+import {
+  formatBytes,
+  formatDurationCompact,
+  formatRelativeAge,
+  restoreSmartPoolView,
+} from "./mobileSmartRestore";
+import { FlagSvg } from "./shell/Flag";
+import * as splash from "./splash";
+import {
+  type AdvancedEngineSettings,
+  appMeta,
+  clearAppLogs,
+  connectVpn,
+  copyToClipboard,
+  DEFAULT_MOBILE_SMART_SETTINGS,
+  deleteSource,
+  disconnectVpn,
+  EMPTY_MOBILE_DNS_STATE,
+  EMPTY_SMART_POOL_CACHE,
+  EMPTY_VPN_STATS,
+  extractRevision,
+  fetchSubscriptionUrl,
+  flushStatsCheckpoint,
+  getAppLogs,
+  getDeviceIdentity,
+  getDnsState,
+  getExcludedApps,
+  getMobileRouting,
+  getSettings,
+  getSmartPoolCache,
+  getSmartSettings,
+  getSmartState,
+  getTrafficStats,
+  getVpnStats,
+  importSubscription,
+  initialSnapshot,
+  type InstalledAppInfo,
+  isSnapshotConnected,
+  listInstalledApps,
+  listNodes,
+  listSources,
+  type MobileAppLogs,
+  type MobileDeviceIdentity,
+  type MobileDnsState,
+  type MobileRoutingState,
+  type MobileSmartSettings,
+  openVpnSettings,
+  probeDns,
+  readClipboard,
+  type RedactedNodeView,
+  type RedactedSourceView,
+  refreshAllSubscriptions,
+  resetVpnStats,
+  runSmartSelection as runNativeSmartSelection,
+  scanQrCode,
+  selectTarget,
+  type ServiceSnapshot,
+  setCustomHwid,
+  setExcludedApps,
+  setMobileRouting,
+  setSmartManualMode,
+  setSmartSettings,
+  type SmartCheckDepth,
+  type SmartPoolCache,
+  smartProbePing,
+  type SmartStateView,
+  switchActiveProxy,
+  updateAdvancedSettings,
+  updateVpnSettings,
+  type VpnSettings,
+  type VpnStatsSnapshot,
+} from "./v2Api";
+import { formatProbeRate } from "./smartSurvey";
+
+type BottomTab = "network" | "routes" | "settings";
+type ConnectMode = "smart" | "manual";
+
+const CHECK_DEPTH_META: Record<
+  SmartCheckDepth,
+  { label: string; hint: string }
+> = {
+  auto: {
+    label: "Авто",
+    hint: "На мобильной сети действует строгая проверка, на Wi-Fi и Ethernet — обычная.",
+  },
+  always: {
+    label: "Строгая",
+    hint: "Дополнительно проверяем выбранные сервисы и загружаем 256 КиБ через лучший сервер.",
+  },
+  off: {
+    label: "Обычная",
+    hint: "Выбираем по задержке и загрузке 64 КиБ. У лучших проверяем выбранные сервисы.",
+  },
+};
+
+function networkKindLabel(kind: SmartStateView["network_kind"]): string {
+  switch (kind) {
+    case "cellular":
+      return "Мобильная сеть";
+    case "wifi":
+      return "Wi-Fi";
+    case "ethernet":
+      return "Ethernet";
+    case "none":
+      return "Нет сети";
+    default:
+      return "Сеть";
+  }
+}
+
+function statsReasonLabel(reason: string): string {
+  switch (reason) {
+    case "auto":
+      return "Smart";
+    case "manual":
+      return "вручную";
+    default:
+      return "старт";
+  }
+}
+
+function renderAppCategoryIcon(id: AppCategoryId) {
+  switch (id) {
+    case "messengers":
+      return <MessageCircle size={14} />;
+    case "ai":
+      return <Sparkles size={14} />;
+    case "media":
+      return <Tv size={14} />;
+    case "banks":
+      return <CreditCard size={14} />;
+    case "ru_services":
+      return <ShoppingBag size={14} />;
+    case "google":
+      return <Globe size={14} />;
+    case "browsers":
+      return <Compass size={14} />;
+    case "games":
+      return <Gamepad2 size={14} />;
+    case "system":
+      return <Cpu size={14} />;
+    default:
+      return <Layers size={14} />;
+  }
+}
+
+function PowerUMark() {
+  return (
+    <svg className="umm-power-u-svg" width="43" height="43" viewBox="0 0 256 256" aria-hidden="true">
+      <rect className="umm-pu-stem" x="112" y="34" width="32" height="114" rx="16" />
+      <path
+        className="umm-pu-u"
+        d="M48 104a20 20 0 0 1 40 0v34a40 40 0 0 0 80 0v-18l40-34v52a80 80 0 0 1-160 0Z"
+      />
+      <path className="umm-pu-u" d="m168 82 40-34v24l-40 34Z" />
+    </svg>
+  );
+}
+
+function serviceBadge(name: string, result: boolean | null) {
+  const state = result == null ? "is-unknown" : result ? "is-ok" : "is-fail";
+  const label = name + (result == null ? " · доступность неизвестна" : result ? " · проба успешна" : " · доступ ограничен (HTTP 451)");
+  return { className: `umm-svc-ic ${state}`, title: label, role: "img", "aria-label": label };
+}
+
+function ServerHeading({ name, protocol }: { name: string; protocol?: string }) {
+  return (
+    <div className="umm-sr-heading" title={protocol ? name + " · " + protocol : name}>
+      <span className="umm-sr-name">{name}</span>
+      {protocol && <span className="umm-sr-proto">{protocol}</span>}
+    </div>
+  );
+}
+
+function ServiceMiniBadges({
+  settings,
+  tgOk,
+  ytOk,
+  igOk,
+  openaiOk,
+  cfOk,
+}: {
+  settings: MobileSmartSettings;
+  tgOk: boolean | null;
+  ytOk: boolean | null;
+  igOk: boolean | null;
+  openaiOk: boolean | null;
+  cfOk: boolean | null;
+}) {
+  return (
+    <span className="umm-svc-icons" aria-label="Доступность сервисов">
+      {settings.check_telegram && (
+        <span {...serviceBadge("Telegram", tgOk)}>
+          <svg width="13.5" height="13.5" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+            <path d="M21.9 4.6 18.6 20c-.25 1.1-.9 1.38-1.83.86l-5.05-3.72-2.44 2.35c-.27.27-.5.5-1.02.5l.36-5.15 9.38-8.48c.4-.36-.09-.56-.63-.2L5.78 13.45.8 11.9c-1.08-.34-1.1-1.08.23-1.6L20.5 2.8c.9-.34 1.7.2 1.4 1.8Z" />
+          </svg>
+        </span>
+      )}
+      {settings.check_youtube && (
+        <span {...serviceBadge("YouTube", ytOk)}>
+          <svg width="14.5" height="14.5" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+            <path d="M23.5 6.2a3 3 0 0 0-2.1-2.1C19.5 3.6 12 3.6 12 3.6s-7.5 0-9.4.5A3 3 0 0 0 .5 6.2 31.4 31.4 0 0 0 0 12a31.4 31.4 0 0 0 .5 5.8 3 3 0 0 0 2.1 2.1c1.9.5 9.4.5 9.4.5s7.5 0 9.4-.5a3 3 0 0 0 2.1-2.1c.5-1.9.5-5.8.5-5.8s0-3.9-.5-5.8ZM9.6 15.6V8.4l6.3 3.6-6.3 3.6Z" />
+          </svg>
+        </span>
+      )}
+      {settings.check_instagram && (
+        <span {...serviceBadge("Instagram", igOk)}>
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+            <rect width="20" height="20" x="2" y="2" rx="5" ry="5" />
+            <path d="M16 11.37A4 4 0 1 1 12.63 8 4 4 0 0 1 16 11.37z" />
+            <line x1="17.5" x2="17.51" y1="6.5" y2="6.5" />
+          </svg>
+        </span>
+      )}
+      {settings.check_openai && (
+        <span {...serviceBadge("OpenAI", openaiOk)}>
+          <svg width="13.5" height="13.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.1" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+            <path d="M12 3a4.5 4.5 0 0 1 3.9 2.25l3.1 5.37a4.5 4.5 0 0 1 0 4.5L15.9 20.5A4.5 4.5 0 0 1 12 22.75a4.5 4.5 0 0 1-3.9-2.25L5 15.12a4.5 4.5 0 0 1 0-4.5L8.1 5.25A4.5 4.5 0 0 1 12 3Z" />
+            <circle cx="12" cy="12.8" r="2.6" />
+          </svg>
+        </span>
+      )}
+      {settings.check_cloudflare && (
+        <span {...serviceBadge("Cloudflare", cfOk)}>
+          <svg width="14.5" height="14.5" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+            <path d="M19.35 10.04A7.49 7.49 0 0 0 12 4C9.11 4 6.6 5.64 5.35 8.04A5.994 5.994 0 0 0 0 14c0 3.31 2.69 6 6 6h13c2.76 0 5-2.24 5-5 0-2.64-2.05-4.78-4.65-4.96Z" />
+          </svg>
+        </span>
+      )}
+    </span>
+  );
+}
+
+const ROW_H = 4.25; // em, 68 px при базовом размере 16 px
+
+type RouteCatIcon =
+  | "ai"
+  | "streaming"
+  | "messengers"
+  | "social"
+  | "games"
+  | "geoblock"
+  | "dev"
+  | "work"
+  | "finance"
+  | "shopping"
+  | "travel";
+
+const ROUTE_CATEGORIES: ReadonlyArray<{
+  id: RouteCatIcon;
+  title: string;
+  desc: string;
+}> = [
+  { id: "ai", title: "Нейросети", desc: "OpenAI, Claude, Gemini, Copilot и ещё 22" },
+  { id: "streaming", title: "Стриминг", desc: "YouTube, Twitch, Netflix, Spotify, Kick и ещё 18" },
+  { id: "messengers", title: "Мессенджеры", desc: "Telegram, Discord, WhatsApp, Signal, Viber и ещё 2" },
+  { id: "social", title: "Соцсети", desc: "Instagram, Facebook, X, TikTok, Reddit, LinkedIn и ещё 11" },
+  { id: "games", title: "Игры", desc: "Steam, Epic Games, Battle.net, EA, Riot и ещё 22" },
+  { id: "geoblock", title: "Закрытое для России", desc: "Notion, Canva, JetBrains, Adobe, Netflix, Spotify" },
+  { id: "dev", title: "Разработка", desc: "npm, GitHub, GitLab, Cursor, Windsurf и ещё 27" },
+  { id: "work", title: "Работа", desc: "Notion, Slack, Zoom, Google Meet, Figma и ещё 23" },
+  { id: "finance", title: "Финансы", desc: "PayPal, Wise, Revolut, Stripe, Payoneer" },
+  { id: "shopping", title: "Покупки", desc: "Amazon, eBay, Etsy, IKEA, Nike и ещё 6" },
+  { id: "travel", title: "Путешествия", desc: "Booking, Airbnb, Expedia, Tripadvisor, Skyscanner" },
+];
+
+function renderCategoryIcon(id: RouteCatIcon) {
+  switch (id) {
+    case "ai":
+      return <Sparkles size={18} />;
+    case "streaming":
+      return <Tv size={18} />;
+    case "messengers":
+      return <MessageCircle size={18} />;
+    case "social":
+      return <Share2 size={18} />;
+    case "games":
+      return <Gamepad2 size={18} />;
+    case "geoblock":
+      return <Lock size={18} />;
+    case "dev":
+      return <Code2 size={18} />;
+    case "work":
+      return <Briefcase size={18} />;
+    case "finance":
+      return <CreditCard size={18} />;
+    case "shopping":
+      return <ShoppingBag size={18} />;
+    case "travel":
+      return <Plane size={18} />;
+  }
+}
+
+function stripLeadingFlag(text: string): string {
+  return text.replace(/^[\s\u{1F1E6}-\u{1F1FF}]+/u, "").trim() || text;
+}
+
+function extractFlagCode(name: string): string | null {
+  const chars = Array.from(name);
+  for (let i = 0; i + 1 < chars.length; i++) {
+    const a = chars[i].codePointAt(0) ?? 0;
+    const b = chars[i + 1].codePointAt(0) ?? 0;
+    if (a >= 0x1f1e6 && a <= 0x1f1ff && b >= 0x1f1e6 && b <= 0x1f1ff) {
+      return String.fromCharCode(65 + (a - 0x1f1e6), 65 + (b - 0x1f1e6));
+    }
+  }
+  const low = name.toLowerCase();
+  if (low.includes("finland") || low.includes("helsinki")) return "FI";
+  if (low.includes("germany") || low.includes("berlin") || low.includes("frankfurt")) return "DE";
+  if (low.includes("netherlands") || low.includes("amsterdam")) return "NL";
+  if (low.includes("poland") || low.includes("warsaw")) return "PL";
+  if (low.includes("sweden") || low.includes("stockholm")) return "SE";
+  if (low.includes("estonia") || low.includes("tallinn")) return "EE";
+  if (low.includes("norway") || low.includes("oslo")) return "NO";
+  if (low.includes("turkey") || low.includes("istanbul")) return "TR";
+  if (low.includes("serbia")) return "RS";
+  if (low.includes("denmark")) return "DK";
+  if (low.includes("lte") || low.includes("msk") || low.includes("russia") || low.includes("рф")) return "RU";
+  return null;
+}
+
+function getNodeProtocol(node: RedactedNodeView): string {
+  const p = node.protocol as unknown;
+  if (typeof p === "string") return p;
+  if (p && typeof p === "object" && "protocol" in p) {
+    return String((p as { protocol: string }).protocol);
+  }
+  return "proxy";
+}
+
+function getNodeTransport(node: RedactedNodeView): string | null {
+  if (typeof node.transport === "string") return node.transport;
+  const p = node.protocol as unknown;
+  if (p && typeof p === "object" && "transport" in p) {
+    const t = (p as { transport?: string | null }).transport;
+    return typeof t === "string" ? t : null;
+  }
+  return null;
+}
+
+function unsupportedSingBoxReason(node: RedactedNodeView): string | null {
+  const proto = getNodeProtocol(node).toLowerCase();
+  const tr = getNodeTransport(node)?.toLowerCase() ?? null;
+  if (tr === "xhttp") return "xhttp несовместим";
+  if (["amneziawg", "qd", "snell", "mieru", "ssr"].includes(proto)) {
+    return `${proto} несовместим`;
+  }
+  return null;
+}
+
+function formatRate(bytesPerSec: number): string {
+  if (bytesPerSec <= 10) return "0 Б/с";
+  const mbps = (bytesPerSec * 8) / 1_000_000;
+  if (mbps >= 1) return `${mbps.toFixed(1)} Мбит/с`;
+  const kbps = bytesPerSec / 1024;
+  if (kbps >= 1) return `${kbps.toFixed(0)} КБ/с`;
+  return `${Math.round(bytesPerSec)} Б/с`;
+}
+
+function buildWavePath(points: number[]): { line: string; area: string } {
+  const w = 336;
+  const h = 48;
+  const max = Math.max(0.5, ...points);
+  const dx = w / Math.max(1, points.length - 1);
+  const pts = points.map((v, i) => [i * dx, h - 4 - (v / max) * (h - 10)]);
+  let d = `M ${pts[0][0].toFixed(1)} ${pts[0][1].toFixed(1)}`;
+  for (let i = 1; i < pts.length; i++) {
+    const mx = ((pts[i - 1][0] + pts[i][0]) / 2).toFixed(1);
+    const my = ((pts[i - 1][1] + pts[i][1]) / 2).toFixed(1);
+    d += ` Q ${pts[i - 1][0].toFixed(1)} ${pts[i - 1][1].toFixed(1)}, ${mx} ${my}`;
+  }
+  const last = pts[pts.length - 1];
+  d += ` T ${last[0].toFixed(1)} ${last[1].toFixed(1)}`;
+  return { line: d, area: `${d} L ${w} ${h} L 0 ${h} Z` };
+}
+
+function detectSubscriptionInput(raw: string): {
+  kind: "empty" | "url" | "uri" | "uris" | "raw";
+  badge: string;
+  suggestedName: string;
+} {
+  const trimmed = raw.trim();
+  if (!trimmed) return { kind: "empty", badge: "", suggestedName: "" };
+  const lines = trimmed
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+  if (lines.length === 1 && /^https?:\/\//i.test(lines[0])) {
+    let host = "Подписка";
+    try {
+      host = new URL(lines[0]).hostname.replace(/^www\./, "") || "Подписка";
+    } catch {
+      host = "Подписка";
+    }
+    return { kind: "url", badge: "Подписка · URL", suggestedName: host };
+  }
+  const uriRe = /^(vless|vmess|trojan|ss|hysteria2|hy2|tuic|wg):\/\//i;
+  const uriLines = lines.filter((l) => uriRe.test(l));
+  if (uriLines.length > 0 && uriLines.length === lines.length) {
+    if (uriLines.length === 1) {
+      const m = uriLines[0].match(uriRe);
+      const proto = (m?.[1] ?? "VPN").toUpperCase().replace("HY2", "HYSTERIA2");
+      let suggested = proto;
+      const hashIdx = uriLines[0].lastIndexOf("#");
+      if (hashIdx > 0 && hashIdx + 1 < uriLines[0].length) {
+        try {
+          const decoded = stripLeadingFlag(decodeURIComponent(uriLines[0].slice(hashIdx + 1)).trim());
+          if (decoded) suggested = decoded;
+        } catch {
+          // keep proto fallback
+        }
+      }
+      return { kind: "uri", badge: `${proto} · ссылка`, suggestedName: suggested };
+    }
+    return { kind: "uris", badge: `Ссылок: ${uriLines.length}`, suggestedName: "Импорт ссылок" };
+  }
+  return { kind: "raw", badge: "Конфиг / список", suggestedName: "Подписка" };
+}
+
+// Android WebView увеличивает глифы независимо от размеров CSS-сетки.
+// Измеряем масштаб один раз на список, без опроса и измерений каждой строки.
+function ServerTextScale() {
+  const marker = useRef<HTMLSpanElement>(null);
+  useEffect(() => {
+    const el = marker.current;
+    if (!el || typeof ResizeObserver === "undefined") return;
+    const update = () => {
+      const scale = Math.min(1, 100 / (el.offsetHeight || 100));
+      el.parentElement?.style.setProperty("--umm-row-zoom", String(scale));
+    };
+    update();
+    const observer = new ResizeObserver(update);
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, []);
+  return <span aria-hidden="true" ref={marker} className="umm-scale-marker">0</span>;
+}
+
+export default function MobileAppV2() {
+  const { toast } = useToast();
+  const notifyOk = useCallback((title: string) => { toast({ title, tone: "success" }); }, [toast]);
+  const notifyErr = useCallback((title: string) => { toast({ title, tone: "danger" }); }, [toast]);
+
+  const [tab, setTab] = useState<BottomTab>("network");
+  const [mode, setMode] = useState<ConnectMode>("smart");
+  const modePending = useRef(false);
+  const smartRequest = useRef(0);
+  const [version, setVersion] = useState("2.0");
+
+  const [snapshot, setSnapshot] = useState<ServiceSnapshot | null>(null);
+  const [nodes, setNodes] = useState<RedactedNodeView[]>([]);
+  const [sources, setSources] = useState<RedactedSourceView[]>([]);
+  const [routing, setRouting] = useState<MobileRoutingState>({
+    adblock: false,
+    ru_direct: true,
+    lan_direct: true,
+    default_direct: false,
+    categories: { ai: null, streaming: null },
+  });
+  const [vpnSettings, setVpnSettings] = useState<VpnSettings | null>(null);
+  const [advancedSettings, setAdvancedSettings] = useState<AdvancedEngineSettings | null>(null);
+  const [excludedApps, setExcludedAppsState] = useState<string[]>([]);
+  const [vpnApps, setVpnAppsState] = useState<string[]>([]);
+  const [smartSettings, setSmartSettingsState] = useState<MobileSmartSettings>({
+    ...DEFAULT_MOBILE_SMART_SETTINGS,
+  });
+  const [dnsState, setDnsState] = useState<MobileDnsState>({ ...EMPTY_MOBILE_DNS_STATE });
+  const [busyProbeDirectDns, setBusyProbeDirectDns] = useState(false);
+  const [busyProbeProxyDns, setBusyProbeProxyDns] = useState(false);
+  const [dnsSpoilerOpen, setDnsSpoilerOpen] = useState(false);
+  const [deviceIdentity, setDeviceIdentity] = useState<MobileDeviceIdentity | null>(null);
+  const [hwidDraft, setHwidDraft] = useState("");
+  const [busySaveHwid, setBusySaveHwid] = useState(false);
+  const [highlightDefaultTraffic, setHighlightDefaultTraffic] = useState(false);
+  const defaultTrafficRef = useRef<HTMLDivElement | null>(null);
+  const autoUpdatedSubsOnceRef = useRef(false);
+
+  const [manualPing, setManualPing] = useState<{ generation: number; values: Record<string, number | null> } | null>(null);
+  const [smartState, setSmartState] = useState<SmartStateView | null>(null);
+  const [poolCache, setPoolCache] = useState<SmartPoolCache>({ ...EMPTY_SMART_POOL_CACHE });
+  const [showStatsPanel, setShowStatsPanel] = useState(false);
+  const [vpnStats, setVpnStats] = useState<VpnStatsSnapshot>({ ...EMPTY_VPN_STATS });
+  const [confirmResetStats, setConfirmResetStats] = useState(false);
+  const [smartPhase, setSmartPhase] = useState<string | null>(null);
+  const [connecting, setConnecting] = useState(false);
+  const [manualProbing, setManualProbing] = useState(false);
+  const [powerWave, setPowerWave] = useState<{ id: number; x: number; y: number } | null>(null);
+  const [busyRefreshSubs, setBusyRefreshSubs] = useState(false);
+  const [collapsedSubs, setCollapsedSubs] = useState<Record<string, boolean>>({});
+  const [lastError, setLastError] = useState<string | null>(null);
+
+  // Bottom sheets
+  const [sheetAddOpen, setSheetAddOpen] = useState(false);
+  const [subName, setSubName] = useState("");
+  const [subInput, setSubInput] = useState("");
+  const [busyImport, setBusyImport] = useState(false);
+
+  const [activeCatSheet, setActiveCatSheet] = useState<string | null>(null);
+  const [sheetAppsOpen, setSheetAppsOpen] = useState(false);
+  const [installedApps, setInstalledApps] = useState<InstalledAppInfo[]>([]);
+  const [appsSearch, setAppsSearch] = useState("");
+  const [appsLoading, setAppsLoading] = useState(false);
+  const [showSystemApps, setShowSystemApps] = useState(false);
+  const [systemAppsLoaded, setSystemAppsLoaded] = useState(false);
+  const [onlySelectedApps, setOnlySelectedApps] = useState(false);
+  const [collapsedAppGroups, setCollapsedAppGroups] = useState<Record<string, boolean>>({});
+
+  const [sheetLogsOpen, setSheetLogsOpen] = useState(false);
+  const [logsData, setLogsData] = useState<MobileAppLogs>({ app_logs: [], core_logs: [] });
+  const [logFilter, setLogFilter] = useState<"all" | "smart" | "core" | "error">("all");
+  const [logsLoading, setLogsLoading] = useState(false);
+
+  // Zero-rerender live telemetry refs (timer + sparkline + session traffic)
+  const timerRef = useRef<HTMLSpanElement | null>(null);
+  const spdDownRef = useRef<HTMLSpanElement | null>(null);
+  const spdUpRef = useRef<HTMLSpanElement | null>(null);
+  const sessionBytesRef = useRef<HTMLSpanElement | null>(null);
+  const waveLineRef = useRef<SVGPathElement | null>(null);
+  const waveAreaRef = useRef<SVGPathElement | null>(null);
+  const waveHistoryRef = useRef<number[]>(new Array(24).fill(0));
+  const lastStatsRef = useRef<{ rx: number; tx: number; ts: number } | null>(null);
+  const connectedSinceRef = useRef<number>(0);
+  const connectedRef = useRef<boolean>(false);
+  const showStatsPanelRef = useRef<boolean>(false);
+
+  // Swipe tracking
+  const swipeStartXRef = useRef<number | null>(null);
+  const swipeStartYRef = useRef<number | null>(null);
+
+  const nodeMetaHelpers = useMemo(
+    () => ({
+      stripFlag: stripLeadingFlag,
+      extractFlag: extractFlagCode,
+      getProto: getNodeProtocol,
+    }),
+    [],
+  );
+
+  const loadAll = useCallback(async () => {
+    try {
+      const [
+        meta,
+        snap,
+        nodeList,
+        srcList,
+        mobRouting,
+        settingsBundle,
+        excl,
+        vpnOnly,
+        smartCfg,
+        dnsCfg,
+        devId,
+        smartSt,
+        cachedPool,
+        statsSnap,
+      ] = await Promise.all([
+        appMeta(),
+        initialSnapshot(),
+        listNodes().catch(() => [] as RedactedNodeView[]),
+        listSources().catch(() => [] as RedactedSourceView[]),
+        getMobileRouting().catch(() => ({
+          adblock: false,
+          ru_direct: true,
+          lan_direct: true,
+          default_direct: false,
+          categories: {},
+        })),
+        getSettings().catch(() => null),
+        getExcludedApps("direct").catch(() => [] as string[]),
+        getExcludedApps("vpn").catch(() => [] as string[]),
+        getSmartSettings().catch(() => ({ ...DEFAULT_MOBILE_SMART_SETTINGS })),
+        getDnsState().catch(() => ({ ...EMPTY_MOBILE_DNS_STATE })),
+        getDeviceIdentity().catch(() => null),
+        getSmartState().catch(() => null),
+        getSmartPoolCache().catch(() => ({ ...EMPTY_SMART_POOL_CACHE })),
+        getVpnStats().catch(() => ({ ...EMPTY_VPN_STATS })),
+      ]);
+      setVersion(meta.version || "2.0");
+      setSnapshot(snap);
+      setNodes(nodeList);
+      setSources(srcList);
+      setRouting(mobRouting);
+      setExcludedAppsState(excl);
+      setVpnAppsState(vpnOnly);
+      setSmartSettingsState(smartCfg);
+      setDnsState(dnsCfg);
+      setPoolCache(cachedPool);
+      setVpnStats(statsSnap);
+      if (smartSt && !modePending.current) {
+        setSmartState(smartSt);
+        setMode(smartSt.manual_mode ? "manual" : "smart");
+      }
+      if (devId) {
+        setDeviceIdentity(devId);
+        setHwidDraft(devId.custom_hwid ?? "");
+      }
+      if (settingsBundle) {
+        setVpnSettings(settingsBundle.vpn);
+        setAdvancedSettings(settingsBundle.advanced);
+      }
+      setLastError(
+        snap.connection && snap.connection.state === "error" ? snap.connection.message : null,
+      );
+      // Если автообновление включено и подписки протухли (например, телефон был выключен > N часов) —
+      // тихо обновляем в фоне один раз при старте.
+      if (!autoUpdatedSubsOnceRef.current && smartCfg.sub_auto_update_enabled) {
+        autoUpdatedSubsOnceRef.current = true;
+        const maxAgeSec = Math.max(1, smartCfg.sub_auto_update_hours) * 3600;
+        const nowSec = Math.floor(Date.now() / 1000);
+        const hasStale = srcList.some(
+          (s) => s.has_url && s.enabled && (!s.updated_at || nowSec - s.updated_at >= maxAgeSec),
+        );
+        if (hasStale) {
+          void (async () => {
+            try {
+              const res = await refreshAllSubscriptions(extractRevision(snap.revision));
+              setSnapshot(res.snapshot);
+              if (res.failed.length > 0) {
+                const freshDns = await probeDns(true, false).catch(() => null);
+                if (freshDns) setDnsState(freshDns);
+                const latest = await initialSnapshot();
+                const retry = await refreshAllSubscriptions(extractRevision(latest.revision));
+                setSnapshot(retry.snapshot);
+              }
+              const [refNodes, refSrcs] = await Promise.all([listNodes(), listSources()]);
+              setNodes(refNodes);
+              setSources(refSrcs);
+            } catch {
+              // Фолбэк: ретест Direct DNS и повтор
+              try {
+                const freshDns = await probeDns(true, false);
+                setDnsState(freshDns);
+                const latest = await initialSnapshot();
+                const retry = await refreshAllSubscriptions(extractRevision(latest.revision));
+                setSnapshot(retry.snapshot);
+                const [refNodes, refSrcs] = await Promise.all([listNodes(), listSources()]);
+                setNodes(refNodes);
+                setSources(refSrcs);
+              } catch {
+                // Не шумим при фоновом запуске без сети
+              }
+            }
+          })();
+        }
+      }
+    } catch (e) {
+      setLastError(String(e));
+    } finally {
+      splash.done();
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadAll();
+  }, [loadAll]);
+
+  useEffect(() => {
+    showStatsPanelRef.current = showStatsPanel;
+  }, [showStatsPanel]);
+
+  // Sync when returning to foreground + lightweight checkpoint on hide (zero background polling)
+  useEffect(() => {
+    const onVis = () => {
+      if (document.visibilityState === "visible") {
+        void Promise.all([
+          initialSnapshot(),
+          getSmartState().catch(() => null),
+          getSmartPoolCache().catch(() => null),
+          showStatsPanelRef.current ? getVpnStats().catch(() => null) : Promise.resolve(null),
+        ])
+          .then(([snap, smartSt, cachedPool, stats]) => {
+            setSnapshot(snap);
+            if (snap.connection?.state === "error") setLastError(snap.connection.message);
+            if (smartSt && !modePending.current) setSmartState(smartSt);
+            if (cachedPool) setPoolCache(cachedPool);
+            if (stats) setVpnStats(stats);
+          })
+          .catch(() => {});
+      } else if (document.visibilityState === "hidden" && connectedRef.current) {
+        void flushStatsCheckpoint().catch(() => {});
+      }
+    };
+    document.addEventListener("visibilitychange", onVis);
+    return () => document.removeEventListener("visibilitychange", onVis);
+  }, []);
+
+  const connected = snapshot ? isSnapshotConnected(snapshot) : false;
+  useEffect(() => {
+    connectedRef.current = connected;
+  }, [connected]);
+  const rev = snapshot ? extractRevision(snapshot.revision) : 1;
+  const visualState: "disconnected" | "connecting" | "connected" = connecting
+    ? "connecting"
+    : connected
+      ? "connected"
+      : "disconnected";
+
+  // Live traffic & timer ticker via direct DOM refs (0 React re-renders per second!)
+  useEffect(() => {
+    const paintWave = (pts: number[]) => {
+      const { line, area } = buildWavePath(pts);
+      waveLineRef.current?.setAttribute("d", line);
+      waveAreaRef.current?.setAttribute("d", area);
+    };
+
+    if (!connected && !connecting) {
+      waveHistoryRef.current = new Array(24).fill(0);
+      lastStatsRef.current = null;
+      connectedSinceRef.current = 0;
+      paintWave(waveHistoryRef.current);
+      if (spdDownRef.current) spdDownRef.current.textContent = "↓ 0 Б/с";
+      if (spdUpRef.current) spdUpRef.current.textContent = "↑ 0 Б/с";
+      if (sessionBytesRef.current) sessionBytesRef.current.textContent = "";
+      if (timerRef.current) timerRef.current.textContent = "";
+      return;
+    }
+
+    paintWave(waveHistoryRef.current);
+    let active = true;
+    const pollOnce = async () => {
+      if (!active || document.visibilityState !== "visible") return;
+      try {
+        const st = await getTrafficStats();
+        if (!active) return;
+        const now = Date.now();
+        if (st.connected_since_ms > 0) {
+          connectedSinceRef.current = st.connected_since_ms;
+        }
+        if (connected && timerRef.current) {
+          const durMs =
+            typeof st.session_duration_ms === "number" && st.session_duration_ms > 0
+              ? st.session_duration_ms
+              : connectedSinceRef.current > 0
+                ? Math.max(0, now - connectedSinceRef.current)
+                : 0;
+          if (durMs > 0 || connectedSinceRef.current > 0) {
+            timerRef.current.textContent = formatDurationCompact(durMs);
+          }
+        }
+        if (sessionBytesRef.current) {
+          const totalSess = (st.session_rx_bytes ?? 0) + (st.session_tx_bytes ?? 0);
+          sessionBytesRef.current.textContent = connected && totalSess > 0 ? formatBytes(totalSess) : "";
+        }
+        const prev = lastStatsRef.current;
+        if (prev && now > prev.ts) {
+          const dt = (now - prev.ts) / 1000;
+          const drx = Math.max(0, st.rx_bytes - prev.rx) / dt;
+          const dtx = Math.max(0, st.tx_bytes - prev.tx) / dt;
+          if (spdDownRef.current) spdDownRef.current.textContent = `↓ ${formatRate(drx)}`;
+          if (spdUpRef.current) spdUpRef.current.textContent = `↑ ${formatRate(dtx)}`;
+          const mbpsVal = (drx * 8) / 1_000_000;
+          waveHistoryRef.current.shift();
+          waveHistoryRef.current.push(mbpsVal);
+          paintWave(waveHistoryRef.current);
+        }
+        lastStatsRef.current = { rx: st.rx_bytes, tx: st.tx_bytes, ts: now };
+      } catch {
+        // Ignore transient poll errors
+      }
+    };
+    void pollOnce();
+    const id = window.setInterval(() => {
+      void pollOnce();
+    }, 1000);
+    return () => {
+      active = false;
+      window.clearInterval(id);
+    };
+  }, [connected, connecting]);
+
+  // Live refresh of stats panel only while it is visible on screen
+  useEffect(() => {
+    if (!showStatsPanel || tab !== "network") return;
+    let active = true;
+    const refresh = () => {
+      if (!active || document.visibilityState !== "visible") return;
+      void getVpnStats()
+        .then((s) => {
+          if (active) setVpnStats(s);
+        })
+        .catch(() => {});
+    };
+    refresh();
+    if (!connected) {
+      return () => {
+        active = false;
+      };
+    }
+    const id = window.setInterval(refresh, 2000);
+    return () => {
+      active = false;
+      window.clearInterval(id);
+    };
+  }, [showStatsPanel, tab, connected]);
+
+  const activeNode = useMemo(() => {
+    const target = snapshot?.active_target;
+    if (!target || target.kind !== "node") return null;
+    return nodes.find((n) => n.id === target.node_id) ?? null;
+  }, [snapshot, nodes]);
+
+  const compatNodes = useMemo(
+    () => nodes.filter((n) => !unsupportedSingBoxReason(n)),
+    [nodes],
+  );
+
+  // Преобразование готового снимка модуля Smart (с fallback на персистентный кэш после
+  // перезапуска WebView или истечения 10-минутного TTL). В React нет собственной логики допуска.
+  const { smartPool, latencies, speeds, serviceChecks, summary, poolMeta } = useMemo(() => {
+    const manualOverride =
+      mode === "manual" && manualPing && manualPing.generation === smartState?.network_generation
+        ? manualPing.values
+        : null;
+    const restored = restoreSmartPoolView({
+      smartState,
+      cache: poolCache,
+      compatNodes,
+      activeNodeId: activeNode?.id ?? smartState?.active_node_id ?? null,
+      connected,
+      isRunningNow: !!smartPhase,
+      manualPingOverride: manualOverride,
+      helpers: nodeMetaHelpers,
+    });
+    return {
+      smartPool: restored.rows,
+      latencies: restored.latencies,
+      speeds: restored.speeds,
+      serviceChecks: restored.serviceChecks,
+      summary: restored.summary,
+      poolMeta: restored.meta,
+    };
+  }, [compatNodes, smartState, poolCache, activeNode?.id, connected, smartPhase, manualPing, mode, nodeMetaHelpers]);
+
+  const showServices = !poolMeta.stale && !poolMeta.networkChanged &&
+    (smartSettings.check_telegram || smartSettings.check_youtube || smartSettings.check_instagram ||
+      smartSettings.check_openai || smartSettings.check_cloudflare);
+
+  // Пока открыт экран, замечаем фоновые переключения Smart, смену сети и истечение срока наблюдений.
+  useEffect(() => {
+    if (!connected || smartPhase) return;
+    let active = true;
+    let sequence = 0;
+    const sync = async () => {
+      if (document.visibilityState !== "visible") return;
+      const current = ++sequence;
+      const request = smartRequest.current;
+      const [state, cached] = await Promise.all([
+        getSmartState().catch(() => null),
+        getSmartPoolCache().catch(() => null),
+      ]);
+      const changed = state?.connected && state.active_node_id && state.active_node_id !== activeNode?.id;
+      const updated = changed ? await initialSnapshot().catch(() => null) : null;
+      if (active && current === sequence && request === smartRequest.current && !modePending.current) {
+        if (updated) setSnapshot(updated);
+        setSmartState(state);
+        if (cached) setPoolCache(cached);
+      }
+    };
+    const timer = window.setInterval(sync, 5000);
+    document.addEventListener("visibilitychange", sync);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", sync);
+    };
+  }, [connected, smartPhase, activeNode?.id]);
+
+  const groupedBySource = useMemo(() => {
+    const byId = new Map<string, { id: string; name: string; nodes: RedactedNodeView[] }>();
+    for (const s of sources) {
+      byId.set(s.id, { id: s.id, name: s.name, nodes: [] });
+    }
+    for (const n of nodes) {
+      const sid = n.source_id ?? "local";
+      if (!byId.has(sid)) byId.set(sid, { id: sid, name: "Серверы", nodes: [] });
+      byId.get(sid)!.nodes.push(n);
+    }
+    for (const g of byId.values()) {
+      g.nodes.sort((a, b) => {
+        const ab = unsupportedSingBoxReason(a) ? 1 : 0;
+        const bb = unsupportedSingBoxReason(b) ? 1 : 0;
+        if (ab !== bb) return ab - bb;
+        const al = latencies[a.id] ?? 99999;
+        const bl = latencies[b.id] ?? 99999;
+        return al - bl;
+      });
+    }
+    return Array.from(byId.values()).filter((g) => g.nodes.length > 0);
+  }, [sources, nodes, latencies]);
+
+  // Обновление подписок с авто-перетестом Direct DNS при сбое резолва/доступа
+  const refreshSubsAndReloadNodes = useCallback(
+    async (onlyIfStale: boolean, request?: number): Promise<RedactedNodeView[]> => {
+      const cancelled = () => request !== undefined && request !== smartRequest.current;
+      const urlSources = sources.filter((s) => s.has_url && s.enabled);
+      if (urlSources.length === 0) return compatNodes;
+      if (onlyIfStale) {
+        if (!smartSettings.sub_auto_update_enabled) return compatNodes;
+        const maxAgeSec = Math.max(1, smartSettings.sub_auto_update_hours) * 3600;
+        const nowSec = Math.floor(Date.now() / 1000);
+        const stale = urlSources.some((s) => !s.updated_at || nowSec - s.updated_at >= maxAgeSec);
+        if (!stale) return compatNodes;
+      }
+      const attemptRefresh = async () => {
+        const curSnap = await initialSnapshot();
+        if (cancelled()) return null;
+        const res = await refreshAllSubscriptions(extractRevision(curSnap.revision));
+        if (cancelled()) return null;
+        setSnapshot(res.snapshot);
+        return res;
+      };
+      try {
+        const res = await attemptRefresh();
+        if (res && res.failed.length > 0) {
+          const freshDns = await probeDns(true, false).catch(() => null);
+          if (freshDns) setDnsState(freshDns);
+          await attemptRefresh().catch(() => {});
+        }
+      } catch {
+        if (cancelled()) return compatNodes;
+        const freshDns = await probeDns(true, false).catch(() => null);
+        if (freshDns) setDnsState(freshDns);
+        await attemptRefresh().catch(() => {});
+      }
+      if (cancelled()) return compatNodes;
+      const [freshNodes, freshSources] = await Promise.all([
+        listNodes().catch(() => nodes),
+        listSources().catch(() => sources),
+      ]);
+      if (cancelled()) return compatNodes;
+      setNodes(freshNodes);
+      setSources(freshSources);
+      return freshNodes.filter((n) => !unsupportedSingBoxReason(n));
+    },
+    [sources, nodes, compatNodes, smartSettings],
+  );
+
+  // Единый запуск модуля Smart (Rust `umiray-core::smart` через FFI/Kotlin):
+  // одни и те же правила допуска, глубины, проверки маршрута и отката в UI и фоне.
+  const runSmartSelection = useCallback(
+    async (connectWinner: boolean, refreshSubsMode: "none" | "stale" | "force" = "none") => {
+      if (compatNodes.length === 0) {
+        notifyErr("Сначала добавьте подписку кнопкой +");
+        return;
+      }
+      if (smartPhase || modePending.current) return;
+      setShowStatsPanel(false);
+      setConfirmResetStats(false);
+      const request = ++smartRequest.current;
+      if (!connected && connectWinner) setConnecting(true);
+      setLastError(null);
+      let pollId: number | null = null;
+
+      try {
+        if (refreshSubsMode === "force") {
+          setSmartPhase("обновление подписок…");
+          await refreshSubsAndReloadNodes(false);
+        }
+
+        if (request !== smartRequest.current) return;
+        let tunnelUp = connected;
+        if (connectWinner && !tunnelUp) {
+          setSmartPhase("запуск ядра…");
+          const bootSnap = await connectVpn(true, false);
+          if (request !== smartRequest.current) return;
+          setSnapshot(bootSnap);
+          if (bootSnap.connection?.state === "error") {
+            setLastError(bootSnap.connection.message);
+            notifyErr(bootSnap.connection.message);
+            return;
+          }
+          tunnelUp = isSnapshotConnected(bootSnap);
+          if (tunnelUp) {
+            connectedSinceRef.current = Date.now();
+            // После подтверждения туннеля подбор больше не блокирует отключение VPN.
+            setConnecting(false);
+          }
+        }
+
+        if (!tunnelUp) {
+          notifyErr("Включите VPN, чтобы выполнить проверку передачи через серверы");
+          return;
+        }
+
+        setSmartPhase("умный подбор…");
+        let polling = false;
+        pollId = window.setInterval(() => {
+          if (polling || document.visibilityState !== "visible") return;
+          polling = true;
+          void getSmartState()
+            .then((st) => {
+              if (!st || request !== smartRequest.current || pollId === null) return;
+              if (st.phase_label) setSmartPhase(st.phase_label);
+              setSmartState(st);
+            })
+            .catch(() => {})
+            .finally(() => { polling = false; });
+        }, 450);
+
+        const trigger = refreshSubsMode === "force" ? "manual-refresh" : "startup";
+        const result = await runNativeSmartSelection(trigger);
+        if (request !== smartRequest.current) return;
+        setSnapshot(result.snapshot);
+        setSmartState(result.state);
+        getSmartPoolCache().then(setPoolCache).catch(() => {});
+
+        const dec = result.state.last_decision;
+        if (dec.kind === "failed") {
+          setLastError(dec.message);
+          notifyErr(dec.message);
+        } else if (dec.kind === "backoff") {
+          notifyErr(dec.reason);
+        } else if (dec.kind === "rolled-back") {
+          notifyErr(`Откат к прежнему серверу: ${dec.reason}`);
+        } else if (dec.kind === "wait-for-network") {
+          notifyErr("Нет активной сети для проверки серверов");
+        }
+        getDnsState().then(setDnsState).catch(() => {});
+        // Смена ревизии подписок во время проверки отменила бы подбор.
+        if (refreshSubsMode === "stale") {
+          setSmartPhase(null);
+          await refreshSubsAndReloadNodes(true, request);
+        }
+      } catch (e) {
+        if (request !== smartRequest.current) return;
+        const msg = String(e);
+        setLastError(msg);
+        notifyErr(msg);
+      } finally {
+        if (pollId !== null) window.clearInterval(pollId);
+        pollId = null;
+        if (request === smartRequest.current) {
+          setSmartPhase(null);
+          setConnecting(false);
+        }
+      }
+    },
+    [compatNodes, connected, smartPhase, refreshSubsAndReloadNodes, notifyErr],
+  );
+
+  // В Ручном режиме ↻ обновляет подписки + список серверов + пинги (без замера скорости!)
+  const runManualProbe = useCallback(async () => {
+    if (compatNodes.length === 0 || manualProbing || connecting) return;
+    setShowStatsPanel(false);
+    setConfirmResetStats(false);
+    setManualProbing(true);
+    try {
+      const freshCompat = await refreshSubsAndReloadNodes(false);
+      const ids = freshCompat.map((n) => n.id);
+      const pingEntries = await smartProbePing(ids);
+      const pingMap: Record<string, number | null> = {};
+      for (const e of pingEntries) pingMap[e.node_id] = e.warm_ms;
+      setManualPing({ generation: smartState?.network_generation ?? 0, values: pingMap });
+      getSmartPoolCache().then(setPoolCache).catch(() => {});
+      notifyOk("Подписки и пинги обновлены");
+    } catch (e) {
+      notifyErr(String(e));
+    } finally {
+      setManualProbing(false);
+    }
+  }, [compatNodes, manualProbing, connecting, refreshSubsAndReloadNodes, notifyOk, notifyErr, smartState?.network_generation]);
+
+  const handleHeaderRefresh = () => {
+    setShowStatsPanel(false);
+    setConfirmResetStats(false);
+    if (mode === "smart") {
+      void runSmartSelection(connected, "force");
+    } else {
+      void runManualProbe();
+    }
+  };
+
+  const handleToggleStatsPanel = () => {
+    setConfirmResetStats(false);
+    setShowStatsPanel((prev) => !prev);
+  };
+
+  const handleResetVpnStats = async () => {
+    if (!confirmResetStats) {
+      setConfirmResetStats(true);
+      return;
+    }
+    setConfirmResetStats(false);
+    try {
+      const fresh = await resetVpnStats();
+      setVpnStats(fresh);
+      if (connected && fresh.session_started_at_ms > 0) {
+        connectedSinceRef.current = fresh.session_started_at_ms;
+      }
+      notifyOk("Статистика сброшена");
+    } catch (e) {
+      notifyErr(String(e));
+    }
+  };
+
+  const jumpToDefaultTraffic = () => {
+    setTab("routes");
+    setHighlightDefaultTraffic(true);
+    window.setTimeout(() => {
+      defaultTrafficRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
+    }, 40);
+    window.setTimeout(() => setHighlightDefaultTraffic(false), 1400);
+  };
+
+  const handleProbeDirectDns = async () => {
+    if (busyProbeDirectDns) return;
+    setBusyProbeDirectDns(true);
+    try {
+      const next = await probeDns(true, false, "direct");
+      setDnsState(next);
+      const best = next.direct_ranked[0];
+      notifyOk(best ? `Direct DNS: ${best.label} (${best.latency_ms} мс)` : "Direct DNS проверен");
+    } catch (e) {
+      notifyErr(String(e));
+    } finally {
+      setBusyProbeDirectDns(false);
+    }
+  };
+
+  const handleProbeProxyDns = async () => {
+    if (busyProbeProxyDns) return;
+    if (!connected) {
+      notifyErr("Сначала подключите VPN, чтобы подобрать Proxy DNS через туннель");
+      return;
+    }
+    setBusyProbeProxyDns(true);
+    try {
+      const next = await probeDns(true, true, "proxy");
+      setDnsState(next);
+      const best = next.proxy_best ?? next.proxy_ranked[0];
+      notifyOk(best ? `Proxy DNS: ${best.label} (${best.latency_ms} мс)` : "Proxy DNS проверен");
+    } catch (e) {
+      notifyErr(String(e));
+    } finally {
+      setBusyProbeProxyDns(false);
+    }
+  };
+
+  const handleTogglePower = async (e?: React.MouseEvent<HTMLElement>) => {
+    if (e) {
+      const rect = e.currentTarget.getBoundingClientRect();
+      const waveId = Date.now();
+      setPowerWave({
+        id: waveId,
+        x: e.clientX > 0 ? e.clientX - rect.left : rect.width * 0.25,
+        y: e.clientY > 0 ? e.clientY - rect.top : rect.height * 0.5,
+      });
+      window.setTimeout(() => {
+        setPowerWave((prev) => (prev?.id === waveId ? null : prev));
+      }, 560);
+    }
+    if (connecting || modePending.current) return;
+    setShowStatsPanel(false);
+    setConfirmResetStats(false);
+    if (!connected && compatNodes.length === 0) {
+      setSheetAddOpen(true);
+      return;
+    }
+    if (connected) {
+      ++smartRequest.current;
+      setSmartPhase(null);
+      setConnecting(true);
+      try {
+        const next = await disconnectVpn();
+        setSnapshot(next);
+        setLastError(null);
+      } catch (e) {
+        notifyErr(String(e));
+      } finally {
+        setConnecting(false);
+      }
+      return;
+    }
+
+    if (mode === "smart") {
+      await runSmartSelection(true, "stale");
+    } else {
+      setConnecting(true);
+      setLastError(null);
+      try {
+        await refreshSubsAndReloadNodes(true);
+        const next = await connectVpn(true, false);
+        setSnapshot(next);
+        getDnsState().then(setDnsState).catch(() => {});
+        if (next.connection?.state === "error") {
+          setLastError(next.connection.message);
+          notifyErr(next.connection.message);
+        } else {
+          connectedSinceRef.current = Date.now();
+        }
+      } catch (e) {
+        const msg = String(e);
+        setLastError(msg);
+        notifyErr(msg);
+      } finally {
+        setConnecting(false);
+      }
+    }
+  };
+
+  const handleSelectNode = async (nodeId: string, from: ConnectMode) => {
+    if (modePending.current || mode !== from || connecting || smartPhase) return;
+    if (from === "smart" && (!connected || smartState?.phase !== "idle" || nodeId === activeNode?.id || poolMeta.stale ||
+        poolMeta.networkChanged || !smartPool.some((n) => n.id === nodeId && !n.dead && !n.activeFallback))) return;
+    // Выбор в списке Smart меняет выход без перехода в ручной режим.
+    ++smartRequest.current;
+    modePending.current = true;
+    setConnecting(true);
+    setShowStatsPanel(false);
+    setConfirmResetStats(false);
+    try {
+      const targetNode = nodes.find((n) => n.id === nodeId);
+      const label = targetNode ? stripLeadingFlag(targetNode.display_name ?? targetNode.name ?? nodeId) : nodeId;
+      const next = await selectTarget(rev, { kind: "node", node_id: nodeId });
+      setSnapshot(next);
+      // Android синхронизирует выбор с автоматом под общей блокировкой select_target.
+      if (isSnapshotConnected(next) && !await switchActiveProxy(nodeId, label)) {
+        const reloaded = await connectVpn(true, false);
+        setSnapshot(reloaded);
+        if (reloaded.connection?.state === "error") {
+          setLastError(reloaded.connection.message);
+          notifyErr(reloaded.connection.message);
+        }
+      }
+      const state = await getSmartState();
+      if (state) setSmartState(state);
+      getSmartPoolCache().then(setPoolCache).catch(() => {});
+    } catch (e) {
+      notifyErr(String(e));
+      await loadAll();
+    } finally {
+      modePending.current = false;
+      setConnecting(false);
+    }
+  };
+
+  const handleSetConnectMode = useCallback(async (nextMode: ConnectMode) => {
+    if (modePending.current || connecting) return;
+    setShowStatsPanel(false);
+    setConfirmResetStats(false);
+    modePending.current = true;
+    try {
+      const st = await setSmartManualMode(nextMode === "manual");
+      if (st) setSmartState(st);
+      if (nextMode === "manual") {
+        ++smartRequest.current;
+        setSmartPhase(null);
+      }
+      setMode(nextMode);
+    } catch (e) {
+      notifyErr(String(e));
+    } finally {
+      modePending.current = false;
+    }
+  }, [connecting, notifyErr]);
+
+  const handleUpdateSmartSettings = async (patch: Partial<MobileSmartSettings>) => {
+    const next: MobileSmartSettings = { ...smartSettings, ...patch };
+    try {
+      const saved = await setSmartSettings(next);
+      setSmartSettingsState(saved);
+      const st = await getSmartState().catch(() => null);
+      if (st) setSmartState(st);
+    } catch (e) {
+      notifyErr(String(e));
+    }
+  };
+
+  const openLogsSheet = async () => {
+    setSheetLogsOpen(true);
+    setLogsLoading(true);
+    try {
+      const data = await getAppLogs();
+      setLogsData(data);
+    } catch (e) {
+      notifyErr(String(e));
+    } finally {
+      setLogsLoading(false);
+    }
+  };
+
+  const refreshLogs = async () => {
+    setLogsLoading(true);
+    try {
+      setLogsData(await getAppLogs());
+    } catch (e) {
+      notifyErr(String(e));
+    } finally {
+      setLogsLoading(false);
+    }
+  };
+
+  const handleClearLogs = async () => {
+    try {
+      await clearAppLogs();
+      setLogsData({ app_logs: [], core_logs: [] });
+      notifyOk("Логи очищены");
+    } catch (e) {
+      notifyErr(String(e));
+    }
+  };
+
+  const applyRoutingPatch = async (patch: Partial<MobileRoutingState>) => {
+    setShowStatsPanel(false);
+    setConfirmResetStats(false);
+    const nextRouting: MobileRoutingState = {
+      ...routing,
+      ...patch,
+      categories: patch.categories ? { ...routing.categories, ...patch.categories } : routing.categories,
+    };
+    setRouting(nextRouting);
+    try {
+      const res = await setMobileRouting(rev, nextRouting);
+      setSnapshot(res.snapshot);
+      setRouting(res.routing);
+      if (isSnapshotConnected(res.snapshot)) {
+        const reloaded = await connectVpn(true, false);
+        setSnapshot(reloaded);
+      }
+    } catch (e) {
+      notifyErr(String(e));
+      await loadAll();
+    }
+  };
+
+  const detectedInput = useMemo(() => detectSubscriptionInput(subInput), [subInput]);
+
+  const handlePasteClipboard = async () => {
+    try {
+      const txt = (await readClipboard()).trim();
+      if (!txt) {
+        notifyErr("Буфер обмена пуст");
+        return;
+      }
+      setSubInput(txt);
+      const det = detectSubscriptionInput(txt);
+      if (!subName.trim() && det.suggestedName) {
+        setSubName(det.suggestedName);
+      }
+      notifyOk(det.badge ? `Вставлено: ${det.badge}` : "Вставлено из буфера");
+    } catch (e) {
+      notifyErr(String(e));
+    }
+  };
+
+  const handleScanQr = async () => {
+    try {
+      const res = await scanQrCode();
+      if (res.cancelled || !res.text) return;
+      const txt = res.text.trim();
+      setSubInput(txt);
+      const det = detectSubscriptionInput(txt);
+      if (!subName.trim() && det.suggestedName) {
+        setSubName(det.suggestedName);
+      }
+      notifyOk(det.badge ? `QR распознан: ${det.badge}` : "QR-код распознан");
+    } catch (e) {
+      notifyErr(String(e));
+    }
+  };
+
+  const handleImportSource = async () => {
+    const raw = subInput.trim();
+    if (!raw) return;
+    setBusyImport(true);
+    try {
+      const srcId = `src-${Date.now()}`;
+      const det = detectSubscriptionInput(raw);
+      const name = subName.trim() || det.suggestedName || "Подписка";
+      if (det.kind === "url") {
+        const res = await fetchSubscriptionUrl(rev, srcId, name, raw);
+        setSnapshot(res.snapshot);
+        notifyOk(`Добавлено серверов: ${res.added}`);
+      } else {
+        const next = await importSubscription({
+          expectedRevision: rev,
+          sourceId: srcId,
+          sourceName: name,
+          sourceUrl: null,
+          rawPayload: raw,
+        });
+        setSnapshot(next);
+        notifyOk("Серверы добавлены");
+      }
+      setSubName("");
+      setSubInput("");
+      setSheetAddOpen(false);
+      setShowStatsPanel(false);
+      setConfirmResetStats(false);
+      setManualPing(null);
+      await loadAll();
+    } catch (e) {
+      notifyErr(String(e));
+    } finally {
+      setBusyImport(false);
+    }
+  };
+
+  const handleRefreshAllSubs = async () => {
+    setBusyRefreshSubs(true);
+    try {
+      let res = await refreshAllSubscriptions(rev);
+      setSnapshot(res.snapshot);
+      if (res.failed.length > 0) {
+        const freshDns = await probeDns(true, false).catch(() => null);
+        if (freshDns) setDnsState(freshDns);
+        const latest = await initialSnapshot();
+        res = await refreshAllSubscriptions(extractRevision(latest.revision));
+        setSnapshot(res.snapshot);
+      }
+      await loadAll();
+      if (res.failed.length > 0) {
+        notifyErr(`Ошибки: ${res.failed.join("; ")}`);
+      } else {
+        notifyOk(`Обновлено: ${res.refreshed}`);
+      }
+    } catch (e) {
+      try {
+        const freshDns = await probeDns(true, false);
+        setDnsState(freshDns);
+        const latest = await initialSnapshot();
+        const retry = await refreshAllSubscriptions(extractRevision(latest.revision));
+        setSnapshot(retry.snapshot);
+        await loadAll();
+        notifyOk(`Обновлено после ретеста DNS: ${retry.refreshed}`);
+      } catch {
+        notifyErr(String(e));
+      }
+    } finally {
+      setBusyRefreshSubs(false);
+    }
+  };
+
+  const handleDeleteSource = async (sourceId: string) => {
+    try {
+      const next = await deleteSource(rev, sourceId);
+      setSnapshot(next);
+      setShowStatsPanel(false);
+      setConfirmResetStats(false);
+      setManualPing(null);
+      await loadAll();
+      notifyOk("Подписка удалена");
+    } catch (e) {
+      notifyErr(String(e));
+    }
+  };
+
+  const appsMode: "direct" | "vpn" = routing.default_direct ? "vpn" : "direct";
+  const activeSelectedApps = routing.default_direct ? vpnApps : excludedApps;
+
+  const ensureSystemAppsLoaded = useCallback(async () => {
+    if (systemAppsLoaded) return;
+    setAppsLoading(true);
+    try {
+      const list = await listInstalledApps(true);
+      setInstalledApps(list);
+      setSystemAppsLoaded(true);
+    } catch (e) {
+      notifyErr(String(e));
+    } finally {
+      setAppsLoading(false);
+    }
+  }, [systemAppsLoaded, notifyErr]);
+
+  const openAppsSheet = async () => {
+    setSheetAppsOpen(true);
+    setOnlySelectedApps(false);
+    if (installedApps.length === 0) {
+      setAppsLoading(true);
+      try {
+        const list = await listInstalledApps(showSystemApps);
+        setInstalledApps(list);
+        if (showSystemApps) setSystemAppsLoaded(true);
+      } catch (e) {
+        notifyErr(String(e));
+      } finally {
+        setAppsLoading(false);
+      }
+    }
+  };
+
+  const handleToggleShowSystem = async () => {
+    const next = !showSystemApps;
+    setShowSystemApps(next);
+    if (next && !systemAppsLoaded) {
+      await ensureSystemAppsLoaded();
+    }
+  };
+
+  const saveAppsSelection = async (next: string[]) => {
+    if (routing.default_direct) {
+      setVpnAppsState(next);
+    } else {
+      setExcludedAppsState(next);
+    }
+    try {
+      const saved = await setExcludedApps(next, appsMode);
+      if (routing.default_direct) {
+        setVpnAppsState(saved);
+      } else {
+        setExcludedAppsState(saved);
+      }
+    } catch (e) {
+      notifyErr(String(e));
+    }
+  };
+
+  const toggleSelectedApp = async (pkg: string) => {
+    const next = activeSelectedApps.includes(pkg)
+      ? activeSelectedApps.filter((p) => p !== pkg)
+      : [...activeSelectedApps, pkg];
+    await saveAppsSelection(next);
+  };
+
+  const toggleGroupApps = async (pkgs: string[]) => {
+    const set = new Set(activeSelectedApps);
+    const allSelected = pkgs.length > 0 && pkgs.every((p) => set.has(p));
+    if (allSelected) {
+      for (const p of pkgs) set.delete(p);
+    } else {
+      for (const p of pkgs) set.add(p);
+    }
+    await saveAppsSelection(Array.from(set));
+  };
+
+  const handleUpdateVpn = async (patch: Partial<VpnSettings>) => {
+    if (!vpnSettings) return;
+    const updated = { ...vpnSettings, ...patch };
+    setVpnSettings(updated);
+    try {
+      const next = await updateVpnSettings(rev, updated);
+      setSnapshot(next);
+    } catch (e) {
+      notifyErr(String(e));
+    }
+  };
+
+  const handleUpdateAdvanced = async (patch: Partial<AdvancedEngineSettings>) => {
+    if (!advancedSettings) return;
+    const updated: AdvancedEngineSettings = {
+      ...advancedSettings,
+      ...patch,
+      singbox: { ...advancedSettings.singbox, ...(patch.singbox ?? {}) },
+    };
+    setAdvancedSettings(updated);
+    try {
+      const next = await updateAdvancedSettings(rev, updated);
+      setSnapshot(next);
+    } catch (e) {
+      notifyErr(String(e));
+    }
+  };
+
+  const categoryValueLabel = (val: string | null | undefined): string => {
+    if (!val) return routing.default_direct ? "Напрямую" : "Не задано";
+    if (val === "direct") return "Напрямую (Direct)";
+    if (val === "smart") return routing.default_direct ? "Через VPN (умный)" : "Умный (авто)";
+    if (val.startsWith("node:")) {
+      const nid = val.slice(5);
+      const found = nodes.find((n) => n.id === nid);
+      return found ? stripLeadingFlag(found.display_name ?? found.name ?? nid) : "Сервер";
+    }
+    return "Не задано";
+  };
+
+  const activeFlag = activeNode ? extractFlagCode(activeNode.display_name ?? activeNode.name ?? "") : null;
+  const activePing = activeNode ? latencies[activeNode.id] : null;
+
+  const activeSelectedSet = useMemo(() => new Set(activeSelectedApps), [activeSelectedApps]);
+
+  const groupedApps = useMemo(
+    () =>
+      groupAppsForPicker(
+        installedApps,
+        appsSearch,
+        showSystemApps,
+        onlySelectedApps,
+        activeSelectedSet,
+      ),
+    [installedApps, appsSearch, showSystemApps, onlySelectedApps, activeSelectedSet],
+  );
+
+  return (
+    <div className="umm-shell" data-state={visualState} data-mode={mode} data-tab={tab}>
+      {/* Seamless full-bleed aurora wash from under status bar all the way down to the speed chart */}
+      <div className="umm-wash" aria-hidden="true">
+        <div className="umm-wash-layer umm-wash-idle" />
+        <div className="umm-wash-layer umm-wash-connecting" />
+        <div className="umm-wash-layer umm-wash-connected" />
+      </div>
+
+      <div className="umm-layer">
+        {/* Frameless top area seamlessly floating over the aurora wash */}
+        <div className="umm-mast">
+          <div className="umm-mast-inner">
+            {/* Seamless Brand Header: expressive Umiray logo + clean frameless Refresh & Plus */}
+            <header className="umm-header">
+              <div className="umm-brand">
+                <svg className="umm-brand-logo" width="27" height="27" viewBox="0 0 256 256" fill="none" aria-hidden="true">
+                  <defs>
+                    <linearGradient id="ummLogoGrad" x1="0" y1="0" x2="1" y2="1">
+                      <stop offset="0%" stopColor="#9d97ff" />
+                      <stop offset="60%" stopColor="#7b96f6" />
+                      <stop offset="100%" stopColor="#7bc2e8" />
+                    </linearGradient>
+                  </defs>
+                  <path fill="url(#ummLogoGrad)" d="M48 104a20 20 0 0 1 40 0v34a40 40 0 0 0 80 0v-18l40-34v52a80 80 0 0 1-160 0Z" />
+                  <path fill="url(#ummLogoGrad)" d="m168 82 40-34v24l-40 34Z" />
+                </svg>
+                <span className="umm-brand-title">umiray</span>
+              </div>
+              <div className="umm-header-actions">
+                {tab === "network" && (
+                  <button
+                    type="button"
+                    className={`umm-icon-btn is-stats ${showStatsPanel ? "is-active" : ""}`}
+                    onClick={handleToggleStatsPanel}
+                    aria-label={showStatsPanel ? "Вернуться к серверам" : "Статистика подключений"}
+                    aria-pressed={showStatsPanel}
+                  >
+                    <BarChart3 size={22} strokeWidth={1.9} />
+                  </button>
+                )}
+                {tab === "network" && compatNodes.length > 0 && (
+                  <button
+                    type="button"
+                    disabled={connecting || manualProbing || !!smartPhase}
+                    className={`umm-icon-btn is-refresh ${connecting || manualProbing || smartPhase ? "is-spinning" : ""}`}
+                    onClick={handleHeaderRefresh}
+                    aria-label="Обновить серверы"
+                  >
+                    <RefreshCw size={22} strokeWidth={1.9} />
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="umm-icon-btn"
+                  onClick={() => {
+                    setShowStatsPanel(false);
+                    setConfirmResetStats(false);
+                    setSheetAddOpen(true);
+                  }}
+                  aria-label="Добавить подписку"
+                >
+                  <Plus size={25} strokeWidth={1.9} />
+                </button>
+              </div>
+            </header>
+
+            {tab === "network" && (
+              <>
+                {/* Airy frameless quick toggles: centered single-line AdBlock | RU напрямую (or Direct) */}
+                <div className="umm-quick-bar">
+                  <button
+                    type="button"
+                    className={`umm-quick-btn ${routing.adblock ? "is-sage" : ""}`}
+                    onClick={() => void applyRoutingPatch({ adblock: !routing.adblock })}
+                  >
+                    {routing.adblock ? (
+                      <ShieldCheck size={19} strokeWidth={1.9} />
+                    ) : (
+                      <ShieldOff size={19} strokeWidth={1.85} />
+                    )}
+                    <span>AdBlock</span>
+                  </button>
+
+                  <span className="umm-quick-sep" aria-hidden="true" />
+
+                  {routing.default_direct ? (
+                    <button
+                      type="button"
+                      className="umm-quick-btn is-indigo"
+                      onClick={jumpToDefaultTraffic}
+                    >
+                      <Route size={19} strokeWidth={1.9} />
+                      <span>Direct</span>
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      className={`umm-quick-btn ${routing.ru_direct ? "is-sky" : ""}`}
+                      onClick={() => void applyRoutingPatch({ ru_direct: !routing.ru_direct })}
+                    >
+                      {routing.ru_direct ? (
+                        <Route size={19} strokeWidth={1.9} />
+                      ) : (
+                        <RouteOff size={19} strokeWidth={1.85} />
+                      )}
+                      <span>RU напрямую</span>
+                    </button>
+                  )}
+                </div>
+
+                {/* Variant B: Open row with Round Gradient-Ring Power-U Orb, WHOLE ROW CLICKABLE */}
+                <button
+                  type="button"
+                  className="umm-power-row"
+                  onClick={(e) => void handleTogglePower(e)}
+                  aria-label={connected ? "Отключить VPN" : "Подключить VPN"}
+                >
+                  {powerWave && (
+                    <span className="umm-power-wave-clip" aria-hidden="true">
+                      <span
+                        key={powerWave.id}
+                        className="umm-power-wave"
+                        style={{ left: powerWave.x, top: powerWave.y }}
+                      />
+                    </span>
+                  )}
+                  <div className="umm-pwr-orb-wrap">
+                    <div className="umm-pwr-ripple" aria-hidden="true" />
+                    <div className="umm-pwr-orb">
+                      <div className="umm-pwr-ring-bg" aria-hidden="true" />
+                      <div className="umm-pwr-core">
+                        <PowerUMark />
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="umm-split-copy">
+                    <div className="umm-split-title-row">
+                      <span className="umm-split-title">
+                        {connecting ? "Подключение…" : connected ? "Подключено" : "Отключено"}
+                      </span>
+                      <span className="umm-split-time" ref={timerRef} />
+                    </div>
+                    <div className="umm-split-srv">
+                      {connecting ? (
+                        <span className="umm-muted">{smartPhase ?? "запуск туннеля…"}</span>
+                      ) : activeNode ? (
+                        <>
+                          {activeFlag ? (
+                            <FlagSvg code={activeFlag} className="umm-flag" />
+                          ) : (
+                            <Globe size={14} className="umm-muted" />
+                          )}
+                          <span className="umm-srv-main">
+                            {stripLeadingFlag(activeNode.display_name ?? activeNode.name ?? activeNode.id)}
+                          </span>
+                          <span className="umm-srv-proto">{getNodeProtocol(activeNode)}</span>
+                          {typeof activePing === "number" && (
+                            <span className="umm-srv-ping">{activePing} мс</span>
+                          )}
+                        </>
+                      ) : nodes.length > 0 ? (
+                        <span className="umm-muted">Нажмите, чтобы подключить</span>
+                      ) : (
+                        <span className="umm-hero-add-hint">Добавить подписку или ключ →</span>
+                      )}
+                    </div>
+                    {lastError && <div className="umm-error-line">{lastError}</div>}
+                  </div>
+                </button>
+              </>
+            )}
+          </div>
+        </div>
+
+        {/* TAB 1: NETWORK */}
+        {tab === "network" && (
+          <div className="umm-view">
+            {showStatsPanel ? (
+              <>
+                <div className="umm-mode-bar">
+                  <div className="umm-stats-head-title">
+                    <BarChart3 size={17} strokeWidth={2} className="umm-stats-head-ico" />
+                    <span className="umm-mode-title">Статистика</span>
+                  </div>
+                  <button
+                    type="button"
+                    className="umm-mode-flip"
+                    onClick={() => {
+                      setShowStatsPanel(false);
+                      setConfirmResetStats(false);
+                    }}
+                  >
+                    <ArrowLeft size={16} strokeWidth={2.1} />
+                    <span className="umm-flip-text">К серверам</span>
+                  </button>
+                </div>
+
+                <div className="umm-stats-scroll">
+                  <div className="umm-stat-card">
+                    <div className="umm-stat-card-head">
+                      <span className="umm-stat-card-label">
+                        {vpnStats.is_connected || connected ? "Текущая сессия" : "Последняя сессия"}
+                      </span>
+                      {(vpnStats.is_connected || connected) && (
+                        <span className="umm-stat-live-dot">активна</span>
+                      )}
+                    </div>
+                    {vpnStats.is_connected || connected ? (
+                      <>
+                        <div className="umm-stat-hero">
+                          {formatDurationCompact(vpnStats.session_duration_ms)}
+                        </div>
+                        <div className="umm-stat-grid">
+                          <div className="umm-stat-cell">
+                            <span className="umm-stat-k">Трафик сессии</span>
+                            <span className="umm-stat-v">
+                              {formatBytes(vpnStats.session_rx_bytes + vpnStats.session_tx_bytes)}
+                            </span>
+                            <span className="umm-stat-sub">
+                              ↓ {formatBytes(vpnStats.session_rx_bytes)} · ↑ {formatBytes(vpnStats.session_tx_bytes)}
+                            </span>
+                          </div>
+                          <div className="umm-stat-cell">
+                            <span className="umm-stat-k">Переключений</span>
+                            <span className="umm-stat-v">{vpnStats.session_switches}</span>
+                            <span className="umm-stat-sub">
+                              {activeNode
+                                ? stripLeadingFlag(activeNode.display_name ?? activeNode.name ?? activeNode.id)
+                                : vpnStats.current_node_label || "—"}
+                            </span>
+                          </div>
+                        </div>
+                      </>
+                    ) : vpnStats.last_session_duration_ms > 0 ? (
+                      <>
+                        <div className="umm-stat-hero is-muted">
+                          {formatDurationCompact(vpnStats.last_session_duration_ms)}
+                        </div>
+                        <div className="umm-stat-sub">
+                          Трафик: {formatBytes(vpnStats.last_session_rx_bytes + vpnStats.last_session_tx_bytes)}
+                          {vpnStats.last_session_ended_at_ms > 0
+                            ? ` · завершена ${formatRelativeAge(vpnStats.last_session_ended_at_ms)}`
+                            : ""}
+                        </div>
+                      </>
+                    ) : (
+                      <div className="umm-stat-empty">
+                        Подключите VPN — время и трафик начнут считаться автоматически
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="umm-stat-card">
+                    <div className="umm-stat-card-head">
+                      <span className="umm-stat-card-label">За всё время</span>
+                      {vpnStats.total_connected_ms >= 24 * 3_600_000 && (
+                        <span className="umm-mono-muted">
+                          {Math.floor(vpnStats.total_connected_ms / (24 * 3_600_000))} дн.
+                        </span>
+                      )}
+                    </div>
+                    <div className="umm-stat-hero">
+                      {formatDurationCompact(vpnStats.total_connected_ms)}
+                    </div>
+                    <div className="umm-stat-grid">
+                      <div className="umm-stat-cell">
+                        <span className="umm-stat-k">Всего трафика</span>
+                        <span className="umm-stat-v">
+                          {formatBytes(vpnStats.total_rx_bytes + vpnStats.total_tx_bytes)}
+                        </span>
+                        <span className="umm-stat-sub">
+                          ↓ {formatBytes(vpnStats.total_rx_bytes)} · ↑ {formatBytes(vpnStats.total_tx_bytes)}
+                        </span>
+                      </div>
+                      <div className="umm-stat-cell">
+                        <span className="umm-stat-k">Подключений</span>
+                        <span className="umm-stat-v">{vpnStats.total_sessions}</span>
+                        <span className="umm-stat-sub">
+                          Автосмен Smart: {vpnStats.total_auto_switches}
+                        </span>
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="umm-stat-section">
+                    <div className="umm-group-label">Подключавшиеся серверы</div>
+                    {vpnStats.recent_servers.length === 0 ? (
+                      <div className="umm-stat-empty">История подключений пока пуста</div>
+                    ) : (
+                      <div className="umm-stat-history">
+                        {vpnStats.recent_servers.map((entry, idx) => {
+                          const rawName = entry.node_label || entry.node_id;
+                          const name = stripLeadingFlag(rawName);
+                          const flag = extractFlagCode(rawName);
+                          const totalB = entry.rx_bytes + entry.tx_bytes;
+                          return (
+                            <div
+                              key={`${entry.node_id}-${entry.started_at_ms}-${idx}`}
+                              className={`umm-stat-srv-row ${entry.active ? "is-active" : ""}`}
+                            >
+                              <div className="umm-sr-left">
+                                {flag ? (
+                                  <FlagSvg code={flag} className="umm-flag" />
+                                ) : (
+                                  <Globe size={15} className="umm-muted" />
+                                )}
+                                <div className="umm-sr-copy">
+                                  <div className="umm-sr-name">{name}</div>
+                                  <div className="umm-sr-meta">
+                                    <span>
+                                      {entry.active
+                                        ? "сейчас активен"
+                                        : `${statsReasonLabel(entry.reason)} · ${formatRelativeAge(entry.ended_at_ms)}`}
+                                    </span>
+                                  </div>
+                                </div>
+                              </div>
+                              <div className="umm-stat-srv-right">
+                                <span className={entry.active ? "umm-ping-good" : "umm-stat-dur"}>
+                                  {formatDurationCompact(entry.duration_ms)}
+                                </span>
+                                {totalB > 0 && (
+                                  <span className="umm-muted">{formatBytes(totalB)}</span>
+                                )}
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="umm-stat-footer">
+                    <button
+                      type="button"
+                      className={`umm-stat-reset-btn ${confirmResetStats ? "is-confirm" : ""}`}
+                      onClick={() => void handleResetVpnStats()}
+                    >
+                      <Trash2 size={14} />
+                      <span>
+                        {confirmResetStats ? "Подтвердить сброс статистики" : "Сбросить статистику"}
+                      </span>
+                    </button>
+                  </div>
+                </div>
+              </>
+            ) : (
+              <>
+                {/* Thumb-zone frameless Mode Switcher with colored arrows */}
+                <div className="umm-mode-bar">
+                  <button
+                    type="button"
+                    className="umm-mode-heading"
+                    onClick={() => handleSetConnectMode(mode === "smart" ? "manual" : "smart")}
+                  >
+                    <span className="umm-mode-title">
+                      {mode === "smart" ? "Умный подбор" : "Ручной выбор"}
+                    </span>
+                    <span className="umm-mode-dots" aria-hidden="true">
+                      <span className={`umm-mode-dot ${mode === "smart" ? "is-on" : ""}`} />
+                      <span className={`umm-mode-dot ${mode === "manual" ? "is-on" : ""}`} />
+                    </span>
+                  </button>
+
+                  <button
+                    type="button"
+                    className="umm-mode-flip"
+                    onClick={() => handleSetConnectMode(mode === "smart" ? "manual" : "smart")}
+                  >
+                    <span className="umm-flip-arrows">
+                      <ArrowLeftRight size={16} strokeWidth={2.2} />
+                    </span>
+                    <span className="umm-flip-text">{mode === "smart" ? "Ручной" : "Умный"}</span>
+                  </button>
+                </div>
+
+                {/* Swipeable Frameless Canvas */}
+                <div
+                  className="umm-canvas-vp"
+                  onPointerDown={(e) => {
+                    swipeStartXRef.current = e.clientX;
+                    swipeStartYRef.current = e.clientY;
+                  }}
+                  onPointerUp={(e) => {
+                    if (swipeStartXRef.current === null || swipeStartYRef.current === null) return;
+                    const dx = e.clientX - swipeStartXRef.current;
+                    const dy = Math.abs(e.clientY - swipeStartYRef.current);
+                    swipeStartXRef.current = null;
+                    swipeStartYRef.current = null;
+                    if (Math.abs(dx) > 48 && Math.abs(dx) > dy * 1.3) {
+                      if (dx < 0 && mode === "smart") handleSetConnectMode("manual");
+                      if (dx > 0 && mode === "manual") handleSetConnectMode("smart");
+                    }
+                  }}
+                >
+                  <ServerTextScale />
+                  <div
+                    className="umm-canvas-track"
+                    style={{ transform: `translateX(${mode === "smart" ? "0%" : "-50%"})` }}
+                  >
+                    {/* Slide 0: Smart Mode */}
+                    <div className="umm-canvas-page umm-smart-page">
+                      {compatNodes.length > 0 && (
+                        <div className="umm-traffic">
+                          <div className="umm-speeds">
+                            <span className="umm-spd-main" ref={spdDownRef}>↓ 0 Б/с</span>
+                            <span className="umm-spd-sub" ref={spdUpRef}>↑ 0 Б/с</span>
+                            {smartPhase ? (
+                              <span className="umm-phase-inline">{smartPhase}</span>
+                            ) : (
+                              <span className="umm-session-bytes" ref={sessionBytesRef} />
+                            )}
+                          </div>
+                          <svg className="umm-spark-svg" viewBox="0 0 336 48" preserveAspectRatio="none">
+                            <defs>
+                              <linearGradient id="ummWaveGrad" x1="0" y1="0" x2="0" y2="1">
+                                <stop offset="0%" stopColor="#7db4ec" stopOpacity="0.24" />
+                                <stop offset="100%" stopColor="#7db4ec" stopOpacity="0" />
+                              </linearGradient>
+                            </defs>
+                            <path ref={waveAreaRef} fill="url(#ummWaveGrad)" d="M 0 44 L 336 44 L 336 48 L 0 48 Z" />
+                            <path ref={waveLineRef} fill="none" stroke="#7db4ec" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" d="M 0 44 L 336 44" />
+                          </svg>
+                        </div>
+                      )}
+
+                      <div className="umm-smart-scroll">
+                        {!smartPhase &&
+                          compatNodes.length > 0 &&
+                          smartPool.length > 0 &&
+                          (poolMeta.source === "active-only" ||
+                            (poolMeta.source === "cache" && (poolMeta.stale || poolMeta.networkChanged))) && (
+                            <div className="umm-cache-bar">
+                              <span className="umm-cache-text">
+                                {poolMeta.source === "active-only"
+                                  ? "Активный сервер · подбор ещё не запускался"
+                                  : poolMeta.networkChanged
+                                    ? `Другая сеть${poolMeta.updatedAtMs > 0 ? ` · проверено ${formatRelativeAge(poolMeta.updatedAtMs)}` : ""}`
+                                    : `Проверено ${formatRelativeAge(poolMeta.updatedAtMs)}`}
+                              </span>
+                              <button
+                                type="button"
+                                disabled={connecting || !!smartPhase}
+                                className="umm-cache-action"
+                                aria-label={poolMeta.source === "active-only" ? "Подобрать серверы" : "Обновить подбор"}
+                                onClick={() => void runSmartSelection(connected, "none")}
+                              >
+                                <RefreshCw size={21} strokeWidth={2.6} aria-hidden="true" />
+                              </button>
+                            </div>
+                          )}
+
+                        {compatNodes.length === 0 ? (
+                          <button
+                            type="button"
+                            className="umm-placeholder"
+                            onClick={() => setSheetAddOpen(true)}
+                          >
+                            <div className="umm-ph-ico">
+                              <Plus size={30} strokeWidth={2} aria-hidden="true" />
+                            </div>
+                            <div className="umm-ph-title">Добавьте подписку или ключ</div>
+                            <div className="umm-ph-sub">
+                              Вставьте ссылку или отсканируйте QR-код
+                            </div>
+                          </button>
+                        ) : smartPool.length === 0 && smartPhase ? (
+                          <div className="umm-empty">Ожидаем первые результаты…</div>
+                        ) : smartPool.length === 0 ? (
+                          <button
+                            type="button"
+                            disabled={connecting || !!smartPhase}
+                            className="umm-placeholder"
+                            onClick={() => void runSmartSelection(true)}
+                          >
+                            <div className="umm-ph-ico is-smart">
+                              <Zap size={27} strokeWidth={2} aria-hidden="true" />
+                            </div>
+                            <div className="umm-ph-title">
+                              {connected
+                                ? "Туннель активен"
+                                : summary.checked > 0
+                                  ? "Повторить проверку"
+                                  : "Готов к подбору"}
+                            </div>
+                            <div className="umm-ph-sub">
+                              {connected
+                                ? `Нажмите, чтобы проверить ${compatNodes.length} серверов и подобрать самый быстрый`
+                                : "Нажмите, чтобы подключиться и подобрать сервер"}
+                            </div>
+                          </button>
+                        ) : (
+                          <div
+                            className="umm-anim-list"
+                            style={{ height: `${smartPool.length * ROW_H}em` }}
+                          >
+                            {smartPool.map((item, slot) => {
+                              const badges = showServices && !item.dead && item.stage === "done" && !item.activeFallback;
+                              const isActive = connected && activeNode?.id === item.id && item.stage === "done";
+                              return (
+                                <button
+                                  type="button"
+                                  disabled={!connected || isActive || connecting || !!smartPhase || smartState?.phase !== "idle" || item.dead ||
+                                    item.stage !== "done" || item.activeFallback || poolMeta.stale || poolMeta.networkChanged}
+                                  aria-pressed={isActive}
+                                  onClick={() => void handleSelectNode(item.id, "smart")}
+                                  key={item.id}
+                                  className={`umm-anim-row ${isActive ? "is-winner" : ""} ${item.stage === "probing" ? "is-testing" : ""} ${item.dead ? "is-dead" : ""}`}
+                                  style={{ transform: `translate3d(0, ${slot * ROW_H}em, 0)` }}
+                                >
+                                  <div className="umm-sr-left">
+                                    {item.flag ? (
+                                      <FlagSvg code={item.flag} className="umm-flag" />
+                                    ) : (
+                                      <Globe size={15} className="umm-muted" />
+                                    )}
+                                    <div className="umm-sr-copy">
+                                      <ServerHeading name={item.name} protocol={badges ? item.proto : undefined} />
+                                      <div className="umm-sr-meta">
+                                        {item.dead ? (
+                                          <span>
+                                            {item.outcome === "stalled"
+                                              ? "зависание передачи"
+                                              : item.outcome === "incomplete"
+                                                ? "неполная передача"
+                                                : "нет ответа"}
+                                          </span>
+                                        ) : item.stage === "probing" ? (
+                                          <span>{smartPhase ?? "проверка передачи…"}</span>
+                                        ) : item.activeFallback ? (
+                                          <span>{item.proto} · активный сервер</span>
+                                        ) : (
+                                          <>
+                                            {badges ? (
+                                              <ServiceMiniBadges
+                                                settings={smartSettings}
+                                                tgOk={item.tgOk}
+                                                ytOk={item.ytOk}
+                                                igOk={item.igOk}
+                                                openaiOk={item.openaiOk}
+                                                cfOk={item.cfOk}
+                                              />
+                                            ) : <span>{item.proto}</span>}
+                                            {item.outcome === "slow" && <span className="umm-sr-slow">медленный</span>}
+                                          </>
+                                        )}
+                                      </div>
+                                    </div>
+                                  </div>
+                                  <div className="umm-sr-right">
+                                    {item.dead ? (
+                                      <span className="umm-ping-bad">
+                                        {item.outcome === "stalled" ? "обрыв" : "сбой"}
+                                      </span>
+                                    ) : item.stage === "probing" ? (
+                                      <>
+                                        {typeof item.ping === "number" && (
+                                          <span className={item.ping < 120 ? "umm-ping-good" : "umm-ping-warn"}>
+                                            HTTPS {item.ping} мс
+                                          </span>
+                                        )}
+                                        <span className="umm-stage">тест…</span>
+                                      </>
+                                    ) : (
+                                      <>
+                                        {typeof item.ping === "number" && (
+                                          <span className={item.ping < 85 ? "umm-ping-good" : "umm-ping-warn"}>
+                                            HTTPS {item.ping} мс
+                                          </span>
+                                        )}
+                                        {typeof item.kbps === "number" ? (
+                                          <span className="umm-speed">{formatProbeRate(item.kbps)} · 4 МиБ</span>
+                                        ) : item.transferMs !== null && (
+                                          <span className="umm-speed">64 КиБ · {item.transferMs} мс</span>
+                                        )}
+                                      </>
+                                    )}
+                                  </div>
+                                </button>
+                              );
+                            })}
+                          </div>
+                        )}
+                      </div>
+                    </div>
+
+                    {/* Slide 1: Manual Mode (Grouped by Subscriptions, same airy frameless rows) */}
+                    <div className="umm-canvas-page">
+                      {groupedBySource.length === 0 ? (
+                        <button
+                          type="button"
+                          className="umm-placeholder"
+                          onClick={() => setSheetAddOpen(true)}
+                        >
+                          <div className="umm-ph-ico">
+                            <Plus size={30} strokeWidth={2} aria-hidden="true" />
+                          </div>
+                          <div className="umm-ph-title">Нет серверов</div>
+                          <div className="umm-ph-sub">
+                            Нажмите, чтобы добавить подписку или ключ
+                          </div>
+                        </button>
+                      ) : (
+                        groupedBySource.map((grp) => {
+                          const isOpen = !collapsedSubs[grp.id];
+                          return (
+                            <div key={grp.id} className="umm-sub-section">
+                              <button
+                                type="button"
+                                className="umm-sub-head"
+                                onClick={() =>
+                                  setCollapsedSubs((p) => ({ ...p, [grp.id]: !p[grp.id] }))
+                                }
+                              >
+                                <span>
+                                  {isOpen ? "▾" : "▸"} {grp.name}
+                                </span>
+                                <span className="umm-mono-muted">{grp.nodes.length}</span>
+                              </button>
+                              {isOpen &&
+                                grp.nodes.map((n) => {
+                                  const bad = unsupportedSingBoxReason(n);
+                                  const isSel = activeNode?.id === n.id;
+                                  const rawName = n.display_name ?? n.name ?? n.id;
+                                  const name = stripLeadingFlag(rawName);
+                                  const flag = extractFlagCode(rawName);
+                                  const lat = latencies[n.id];
+                                  const spd = speeds[n.id];
+                                  const svc = showServices && !bad && smartPool.some((item) => item.id === n.id)
+                                    ? serviceChecks[n.id] : undefined;
+                                  const protocol = getNodeProtocol(n);
+                                  return (
+                                    <button
+                                      key={n.id}
+                                      type="button"
+                                      disabled={Boolean(bad)}
+                                      onClick={() => void handleSelectNode(n.id, "manual")}
+                                      className={`umm-srv-row ${isSel ? "is-selected" : ""} ${bad ? "is-disabled" : ""}`}
+                                    >
+                                      <div className="umm-sr-left">
+                                        {flag ? (
+                                          <FlagSvg code={flag} className="umm-flag" />
+                                        ) : (
+                                          <Globe size={15} className="umm-muted" />
+                                        )}
+                                        <div className="umm-sr-copy">
+                                          <ServerHeading name={name} protocol={svc ? protocol : undefined} />
+                                          <div className="umm-sr-meta">
+                                            {bad ? (
+                                              <span>{bad}</span>
+                                            ) : (
+                                              <>
+                                                {!svc && <span>{protocol}</span>}
+                                                {svc && (
+                                                  <ServiceMiniBadges
+                                                    settings={smartSettings}
+                                                    tgOk={svc.tgOk}
+                                                    ytOk={svc.ytOk}
+                                                    igOk={svc.igOk}
+                                                    openaiOk={svc.openaiOk}
+                                                    cfOk={svc.cfOk}
+                                                  />
+                                                )}
+                                              </>
+                                            )}
+                                          </div>
+                                        </div>
+                                      </div>
+                                      <div className="umm-sr-right">
+                                        {isSel && <Check size={15} className="umm-check" />}
+                                        <span
+                                          className={
+                                            typeof lat !== "number"
+                                              ? "umm-muted"
+                                              : lat < 85
+                                                ? "umm-ping-good"
+                                                : "umm-ping-warn"
+                                          }
+                                        >
+                                          {typeof lat === "number" ? `${lat} мс` : "—"}
+                                        </span>
+                                        {typeof spd === "number" && (
+                                          <span className="umm-speed">{formatProbeRate(spd)} · 4 МиБ</span>
+                                        )}
+                                      </div>
+                                    </button>
+                                  );
+                                })}
+                            </div>
+                          );
+                        })
+                      )}
+                    </div>
+                  </div>
+                </div>
+              </>
+            )}
+          </div>
+        )}
+
+        {/* TAB 2: ROUTES */}
+        {tab === "routes" && (
+          <div className="umm-page-scroll">
+            <div
+              ref={defaultTrafficRef}
+              className={`umm-default-traffic-card ${highlightDefaultTraffic ? "is-highlight" : ""}`}
+            >
+              <div className="umm-group-label">Трафик по умолчанию</div>
+              <div className="umm-seg-pair" role="radiogroup" aria-label="Трафик по умолчанию">
+                <button
+                  type="button"
+                  role="radio"
+                  aria-checked={!routing.default_direct}
+                  className={`umm-seg-btn ${!routing.default_direct ? "is-proxy-on" : ""}`}
+                  onClick={() => {
+                    if (routing.default_direct) void applyRoutingPatch({ default_direct: false });
+                  }}
+                >
+                  <span className="umm-seg-title">Прокси</span>
+                  <span className="umm-seg-sub">Через VPN</span>
+                </button>
+                <button
+                  type="button"
+                  role="radio"
+                  aria-checked={routing.default_direct}
+                  className={`umm-seg-btn ${routing.default_direct ? "is-direct-on" : ""}`}
+                  onClick={() => {
+                    if (!routing.default_direct) void applyRoutingPatch({ default_direct: true });
+                  }}
+                >
+                  <span className="umm-seg-title">Напрямую</span>
+                  <span className="umm-seg-sub">Direct</span>
+                </button>
+              </div>
+              <div className="umm-default-traffic-hint">
+                {routing.default_direct
+                  ? "Весь трафик идёт напрямую. Через VPN — только выбранные ниже категории и приложения."
+                  : "Весь трафик идёт через VPN, кроме RU напрямую и выбранных исключений."}
+              </div>
+            </div>
+
+            <div>
+              <div className="umm-group-label">Быстрые правила</div>
+              <div
+                className={`umm-hl-grid umm-hl-grid-card ${routing.default_direct ? "is-single" : ""}`}
+              >
+                <button
+                  type="button"
+                  className={`umm-hl-cell ${routing.adblock ? "is-sage" : ""}`}
+                  onClick={() => void applyRoutingPatch({ adblock: !routing.adblock })}
+                >
+                  <div className="umm-hl-l">
+                    <span className="umm-hl-ico">
+                      <ShieldCheck size={18} strokeWidth={1.9} />
+                    </span>
+                    <div className="umm-hl-copy">
+                      <div className="umm-hl-name">AdBlock</div>
+                      <div className="umm-hl-state">{routing.adblock ? "Включён" : "Выкл"}</div>
+                    </div>
+                  </div>
+                  <span className="umm-hl-ind" />
+                </button>
+
+                {!routing.default_direct && (
+                  <button
+                    type="button"
+                    className={`umm-hl-cell ${routing.ru_direct ? "is-sky" : ""}`}
+                    onClick={() => void applyRoutingPatch({ ru_direct: !routing.ru_direct })}
+                  >
+                    <div className="umm-hl-l">
+                      <span className="umm-hl-ico">
+                        <Route size={18} strokeWidth={1.9} />
+                      </span>
+                      <div className="umm-hl-copy">
+                        <div className="umm-hl-name">RU напрямую</div>
+                        <div className="umm-hl-state">{routing.ru_direct ? "Включено" : "Весь VPN"}</div>
+                      </div>
+                    </div>
+                    <span className="umm-hl-ind" />
+                  </button>
+                )}
+              </div>
+            </div>
+
+            <div>
+              <div className="umm-group-label">
+                {routing.default_direct ? "Категории через VPN" : "Категории сервисов"}
+              </div>
+              <div className="umm-cat-list">
+                {ROUTE_CATEGORIES.map((cat) => {
+                  const val = routing.categories[cat.id] ?? null;
+                  const active = Boolean(val) && !(routing.default_direct && val === "direct");
+                  return (
+                    <button
+                      key={cat.id}
+                      type="button"
+                      className={`umm-cat-row ${active ? "is-active" : ""}`}
+                      onClick={() => setActiveCatSheet(cat.id)}
+                    >
+                      <div className="umm-sr-left">
+                        <div className={`umm-cat-ico ${active ? "is-active" : ""}`}>
+                          {renderCategoryIcon(cat.id)}
+                        </div>
+                        <div className="umm-sr-copy">
+                          <div className="umm-sr-name">{cat.title}</div>
+                          <div className="umm-sr-meta">{cat.desc}</div>
+                        </div>
+                      </div>
+                      <div className="umm-cat-right">
+                        <span className={active ? "umm-cat-val-on" : "umm-muted"}>
+                          {categoryValueLabel(val)}
+                        </span>
+                        <ChevronRight size={15} className="umm-muted" />
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            <div className="umm-apps-footer">
+              <div className="umm-group-label">
+                {routing.default_direct
+                  ? "Приложения через VPN (белый список)"
+                  : "Исключения приложений (Direct)"}
+              </div>
+              <button type="button" className="umm-cat-row" onClick={() => void openAppsSheet()}>
+                <div className="umm-sr-left">
+                  <div className={`umm-cat-ico ${activeSelectedApps.length > 0 ? "is-active" : ""}`}>
+                    <Smartphone size={16} />
+                  </div>
+                  <div className="umm-sr-copy">
+                    <div className="umm-sr-name">
+                      {routing.default_direct ? "Приложения через VPN" : "Приложения напрямую"}
+                    </div>
+                    <div className="umm-sr-meta">
+                      {activeSelectedApps.length > 0
+                        ? routing.default_direct
+                          ? `Через VPN приложений: ${activeSelectedApps.length}`
+                          : `Исключено приложений: ${activeSelectedApps.length}`
+                        : routing.default_direct
+                          ? "Все приложения идут напрямую"
+                          : "Все приложения идут по правилам VPN"}
+                    </div>
+                  </div>
+                </div>
+                <ChevronRight size={16} className="umm-muted" />
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* TAB 3: SETTINGS (Minimal essentials only) */}
+        {tab === "settings" && (
+          <div className="umm-page-scroll">
+            <div>
+              <div className="umm-group-label">Умный подбор</div>
+
+              <div className="umm-setting-block">
+                <div className="umm-group-label-row" style={{ marginBottom: 0 }}>
+                  <div className="umm-sr-name">Стратегия проверки</div>
+                  {smartState && (
+                    <span className={`umm-pill-state ${smartState.effective_depth === "enhanced" ? "is-on" : ""}`}>
+                      {smartState.effective_depth === "enhanced" ? "Строгая" : "Обычная"}
+                      {smartState.network_kind !== "unknown"
+                        ? ` · ${networkKindLabel(smartState.network_kind)}`
+                        : ""}
+                    </span>
+                  )}
+                </div>
+                <div className="umm-chip-row" role="radiogroup" aria-label="Стратегия проверки">
+                  {(["auto", "off", "always"] as const).map((depthMode) => (
+                    <button
+                      key={depthMode}
+                      type="button"
+                      role="radio"
+                      aria-checked={smartSettings.check_depth === depthMode}
+                      className={`umm-chip-btn ${smartSettings.check_depth === depthMode ? "is-on" : ""}`}
+                      onClick={() => void handleUpdateSmartSettings({ check_depth: depthMode })}
+                    >
+                      {CHECK_DEPTH_META[depthMode].label}
+                    </button>
+                  ))}
+                </div>
+                <div className="umm-sr-meta">
+                  {CHECK_DEPTH_META[smartSettings.check_depth].hint}
+                </div>
+                <div className="umm-sr-meta">
+                  Строгая проверка помогает заметить зависания, но может увеличить расход трафика и заряда.
+                </div>
+              </div>
+
+              <button
+                type="button"
+                className="umm-setting-row"
+                onClick={() =>
+                  void handleUpdateSmartSettings({
+                    auto_check_enabled: !smartSettings.auto_check_enabled,
+                  })
+                }
+              >
+                <div>
+                  <div className="umm-sr-name">Фоновая проверка</div>
+                  <div className="umm-sr-meta">Периодически проверять доступ в фоне</div>
+                </div>
+                <span className={`umm-pill-state ${smartSettings.auto_check_enabled ? "is-on" : ""}`}>
+                  {smartSettings.auto_check_enabled ? "Вкл" : "Выкл"}
+                </span>
+              </button>
+
+              {smartSettings.auto_check_enabled && (
+                <div className="umm-setting-block">
+                  <div className="umm-sr-meta">Частота проверки в фоне</div>
+                  <div className="umm-chip-row">
+                    {[2, 5, 15, 30].map((m) => (
+                      <button
+                        key={m}
+                        type="button"
+                        className={`umm-chip-btn ${smartSettings.interval_min === m ? "is-on" : ""}`}
+                        onClick={() => void handleUpdateSmartSettings({ interval_min: m })}
+                      >
+                        {m} мин
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              <button
+                type="button"
+                className="umm-setting-row"
+                onClick={() =>
+                  void handleUpdateSmartSettings({
+                    auto_switch_enabled: !smartSettings.auto_switch_enabled,
+                  })
+                }
+              >
+                <div>
+                  <div className="umm-sr-name">Автосмена сервера</div>
+                  <div className="umm-sr-meta">
+                    Если соединение перестанет работать, клиент проверит запасной сервер и переключится на него
+                  </div>
+                </div>
+                <span className={`umm-pill-state ${smartSettings.auto_switch_enabled ? "is-on" : ""}`}>
+                  {smartSettings.auto_switch_enabled ? "Вкл" : "Выкл"}
+                </span>
+              </button>
+
+              <div className="umm-setting-block">
+                <div className="umm-sr-meta">Проверяемые ресурсы</div>
+                <div className="umm-chip-row">
+                  <button
+                    type="button"
+                    className={`umm-chip-btn ${smartSettings.check_telegram ? "is-on" : ""}`}
+                    onClick={() =>
+                      void handleUpdateSmartSettings({ check_telegram: !smartSettings.check_telegram })
+                    }
+                  >
+                    Telegram
+                  </button>
+                  <button
+                    type="button"
+                    className={`umm-chip-btn ${smartSettings.check_youtube ? "is-on" : ""}`}
+                    onClick={() =>
+                      void handleUpdateSmartSettings({ check_youtube: !smartSettings.check_youtube })
+                    }
+                  >
+                    YouTube
+                  </button>
+                  <button
+                    type="button"
+                    className={`umm-chip-btn ${smartSettings.check_instagram ? "is-on" : ""}`}
+                    onClick={() =>
+                      void handleUpdateSmartSettings({ check_instagram: !smartSettings.check_instagram })
+                    }
+                  >
+                    Instagram
+                  </button>
+                  <button
+                    type="button"
+                    className={`umm-chip-btn ${smartSettings.check_openai ? "is-on" : ""}`}
+                    onClick={() =>
+                      void handleUpdateSmartSettings({ check_openai: !smartSettings.check_openai })
+                    }
+                  >
+                    OpenAI
+                  </button>
+                  <button
+                    type="button"
+                    className={`umm-chip-btn ${smartSettings.check_cloudflare ? "is-on" : ""}`}
+                    onClick={() =>
+                      void handleUpdateSmartSettings({ check_cloudflare: !smartSettings.check_cloudflare })
+                    }
+                  >
+                    Cloudflare
+                  </button>
+                </div>
+              </div>
+
+              <button
+                type="button"
+                className="umm-setting-row"
+                onClick={() =>
+                  void handleUpdateSmartSettings({
+                    keep_high_ping: !smartSettings.keep_high_ping,
+                  })
+                }
+              >
+                <div>
+                  <div className="umm-sr-name">Не отсеивать высокий пинг</div>
+                  <div className="umm-sr-meta">Оценивать по стабильности и скорости</div>
+                </div>
+                <span className={`umm-pill-state ${smartSettings.keep_high_ping ? "is-on" : ""}`}>
+                  {smartSettings.keep_high_ping ? "Вкл" : "Выкл"}
+                </span>
+              </button>
+            </div>
+
+            <div>
+              <div className="umm-group-label">DNS</div>
+
+              <div className="umm-setting-row">
+                <div>
+                  <div className="umm-sr-name">Proxy DNS (через VPN)</div>
+                  <div className="umm-sr-meta">
+                    {dnsState.proxy_best
+                      ? `${dnsState.proxy_best.label} · ${dnsState.proxy_best.latency_ms} мс${
+                          routing.adblock && dnsState.proxy_adblock_best
+                            ? ` · AdBlock: ${dnsState.proxy_adblock_best.label} (${dnsState.proxy_adblock_best.latency_ms} мс)`
+                            : ""
+                        }`
+                      : "Проксируемый DNS внутри VPN (автоподбор раз в 7 дней)"}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  disabled={busyProbeProxyDns}
+                  className="umm-pill-state is-on"
+                  onClick={() => void handleProbeProxyDns()}
+                >
+                  {busyProbeProxyDns ? "Гонка…" : "Подобрать"}
+                </button>
+              </div>
+
+              <div className="umm-setting-row">
+                <div>
+                  <div className="umm-sr-name">Direct DNS (напрямую)</div>
+                  <div className="umm-sr-meta">
+                    {dnsState.direct_ranked.length > 0
+                      ? `${dnsState.direct_ranked[0].label} · ${dnsState.direct_ranked[0].latency_ms} мс${
+                          dnsState.direct_network_key ? ` · ${dnsState.direct_network_key}` : ""
+                        }`
+                      : "Для подключения, подписок и RU напрямую (авто при смене сети)"}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  disabled={busyProbeDirectDns}
+                  className="umm-pill-state is-on"
+                  onClick={() => void handleProbeDirectDns()}
+                >
+                  {busyProbeDirectDns ? "Гонка…" : "Подобрать"}
+                </button>
+              </div>
+
+              {advancedSettings && (
+                <div className="umm-setting-row">
+                  <div>
+                    <div className="umm-sr-name">DNS-режим</div>
+                    <div className="umm-sr-meta">Fake-IP быстрее и без DNS-утечек</div>
+                  </div>
+                  <button
+                    type="button"
+                    className="umm-pill-state is-on"
+                    onClick={() =>
+                      void handleUpdateAdvanced({
+                        dns_mode: advancedSettings.dns_mode === "fake-ip" ? "real-ip" : "fake-ip",
+                      })
+                    }
+                  >
+                    {advancedSettings.dns_mode === "fake-ip" ? "Fake-IP" : "Real-IP"}
+                  </button>
+                </div>
+              )}
+
+              <button
+                type="button"
+                className="umm-dns-spoiler-btn"
+                onClick={() => setDnsSpoilerOpen((v) => !v)}
+              >
+                <span className="umm-dns-spoiler-caret">{dnsSpoilerOpen ? "▾" : "▸"}</span>
+                <span className="umm-dns-spoiler-title">Результаты гонки DNS</span>
+                <span className="umm-dns-spoiler-meta">
+                  Proxy: {dnsState.proxy_ranked.length} · Direct: {dnsState.direct_ranked.length}
+                </span>
+              </button>
+
+              {dnsSpoilerOpen && (
+                <div className="umm-dns-race-panel">
+                  <div className="umm-dns-race-section">
+                    <div className="umm-dns-race-head">
+                      <span>Proxy DNS (через VPN)</span>
+                      <span className="umm-mono-muted">
+                        {dnsState.proxy_tested_at_ms > 0
+                          ? new Date(dnsState.proxy_tested_at_ms).toLocaleDateString("ru-RU")
+                          : "не проверялся"}
+                      </span>
+                    </div>
+                    {dnsState.proxy_ranked.length === 0 ? (
+                      <div className="umm-dns-race-empty">
+                        Включите VPN и нажмите «Подобрать» — покажем рейтинг серверов
+                      </div>
+                    ) : (
+                      dnsState.proxy_ranked.map((item, idx) => {
+                        const isWinner =
+                          dnsState.proxy_best?.id === item.id ||
+                          (routing.adblock && dnsState.proxy_adblock_best?.id === item.id);
+                        return (
+                          <div
+                            key={`p-${item.id}`}
+                            className={`umm-dns-race-row ${isWinner ? "is-winner" : ""}`}
+                          >
+                            <span className="umm-dns-rank">{idx + 1}</span>
+                            <span className="umm-dns-label">
+                              {item.label}
+                              {item.is_adblock && <span className="umm-dns-tag is-ad">AdBlock</span>}
+                            </span>
+                            <span className="umm-dns-stats">
+                              <span className="umm-muted">
+                                {item.resolved}/{item.total}
+                              </span>
+                              <span className={item.latency_ms < 120 ? "umm-ping-good" : "umm-ping-warn"}>
+                                {item.latency_ms} мс
+                              </span>
+                            </span>
+                          </div>
+                        );
+                      })
+                    )}
+                  </div>
+
+                  <div className="umm-dns-race-section">
+                    <div className="umm-dns-race-head">
+                      <span>Direct DNS (напрямую)</span>
+                      <span className="umm-mono-muted">
+                        {dnsState.direct_network_key || "авто"}
+                      </span>
+                    </div>
+                    {dnsState.direct_ranked.length === 0 ? (
+                      <div className="umm-dns-race-empty">
+                        Нажмите «Подобрать» или подключите VPN
+                      </div>
+                    ) : (
+                      dnsState.direct_ranked.map((item, idx) => (
+                        <div
+                          key={`d-${item.id}`}
+                          className={`umm-dns-race-row ${idx === 0 ? "is-winner" : ""}`}
+                        >
+                          <span className="umm-dns-rank">{idx + 1}</span>
+                          <span className="umm-dns-label">{item.label}</span>
+                          <span className="umm-dns-stats">
+                            <span className="umm-muted">
+                              {item.resolved}/{item.total}
+                            </span>
+                            <span className={item.latency_ms < 80 ? "umm-ping-good" : "umm-ping-warn"}>
+                              {item.latency_ms} мс
+                            </span>
+                          </span>
+                        </div>
+                      ))
+                    )}
+                  </div>
+                </div>
+              )}
+            </div>
+
+            <div>
+              <div className="umm-group-label">Система</div>
+              <button
+                type="button"
+                className="umm-setting-row"
+                onClick={() => void openVpnSettings().catch((e) => notifyErr(String(e)))}
+              >
+                <div>
+                  <div className="umm-sr-name">Always-on VPN</div>
+                  <div className="umm-sr-meta">Системные настройки VPN Android</div>
+                </div>
+                <span className="umm-link">Открыть ОС</span>
+              </button>
+            </div>
+
+            {vpnSettings && (
+              <div>
+                <div className="umm-group-label">Движок sing-box</div>
+                <button
+                  type="button"
+                  className="umm-setting-row"
+                  onClick={() => void handleUpdateVpn({ ipv6: !vpnSettings.ipv6 })}
+                >
+                  <div>
+                    <div className="umm-sr-name">IPv6 в туннеле</div>
+                    <div className="umm-sr-meta">Маршрутизация IPv6-трафика</div>
+                  </div>
+                  <span className={`umm-pill-state ${vpnSettings.ipv6 ? "is-on" : ""}`}>
+                    {vpnSettings.ipv6 ? "Вкл" : "Выкл"}
+                  </span>
+                </button>
+              </div>
+            )}
+
+            <div>
+              <div className="umm-group-label-row">
+                <span className="umm-group-label">Подписки ({sources.length})</span>
+                <button
+                  type="button"
+                  disabled={busyRefreshSubs || sources.length === 0}
+                  className="umm-link-btn"
+                  onClick={() => void handleRefreshAllSubs()}
+                >
+                  {busyRefreshSubs ? "Обновляем…" : "Обновить все"}
+                </button>
+              </div>
+              {sources.map((s) => (
+                <div key={s.id} className="umm-setting-row">
+                  <div>
+                    <div className="umm-sr-name">{s.name}</div>
+                    <div className="umm-sr-meta">Серверов: {s.nodes_count}</div>
+                  </div>
+                  <button
+                    type="button"
+                    className="umm-trash-btn"
+                    onClick={() => void handleDeleteSource(s.id)}
+                    aria-label="Удалить подписку"
+                  >
+                    <Trash2 size={15} />
+                  </button>
+                </div>
+              ))}
+
+              <button
+                type="button"
+                className="umm-setting-row"
+                onClick={() =>
+                  void handleUpdateSmartSettings({
+                    sub_auto_update_enabled: !smartSettings.sub_auto_update_enabled,
+                  })
+                }
+              >
+                <div>
+                  <div className="umm-sr-name">Автообновление подписок</div>
+                  <div className="umm-sr-meta">Обновлять устаревшие при запуске и подключении</div>
+                </div>
+                <span
+                  className={`umm-pill-state ${smartSettings.sub_auto_update_enabled ? "is-on" : ""}`}
+                >
+                  {smartSettings.sub_auto_update_enabled ? "Вкл" : "Выкл"}
+                </span>
+              </button>
+
+              {smartSettings.sub_auto_update_enabled && (
+                <div className="umm-setting-block">
+                  <div className="umm-sr-meta">Считать подписку устаревшей через</div>
+                  <div className="umm-chip-row">
+                    {[6, 12, 24, 48].map((h) => (
+                      <button
+                        key={h}
+                        type="button"
+                        className={`umm-chip-btn ${smartSettings.sub_auto_update_hours === h ? "is-on" : ""}`}
+                        onClick={() => void handleUpdateSmartSettings({ sub_auto_update_hours: h })}
+                      >
+                        {h === 24 ? "24 ч (сутки)" : `${h} ч`}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              <div className="umm-setting-block">
+                <div className="umm-sr-name">HWID устройства (для подписок)</div>
+                <div className="umm-sr-meta">
+                  Текущий: <span className="umm-mono">{deviceIdentity?.effective_hwid || "—"}</span>
+                  {deviceIdentity?.custom_hwid ? " (задан вручную)" : " (авто)"}
+                </div>
+                <input
+                  type="text"
+                  className="umm-input umm-mono"
+                  value={hwidDraft}
+                  onChange={(e) => setHwidDraft(e.target.value)}
+                  placeholder={deviceIdentity?.default_hwid || "10–64 символа [a-zA-Z0-9=-]"}
+                  autoComplete="off"
+                  autoCapitalize="none"
+                  spellCheck={false}
+                />
+                <div className="umm-chip-row">
+                  <button
+                    type="button"
+                    className="umm-chip-btn is-on"
+                    disabled={busySaveHwid}
+                    onClick={() => {
+                      const trimmed = hwidDraft.trim();
+                      setBusySaveHwid(true);
+                      void setCustomHwid(trimmed || null)
+                        .then((updated) => {
+                          if (updated) {
+                            setDeviceIdentity(updated);
+                            setHwidDraft(updated.custom_hwid ?? "");
+                            notifyOk(updated.custom_hwid ? "HWID сохранён" : "Сброшен на HWID устройства");
+                          }
+                        })
+                        .catch((err) => notifyErr(String(err)))
+                        .finally(() => setBusySaveHwid(false));
+                    }}
+                  >
+                    {busySaveHwid ? "Сохраняем…" : "Сохранить HWID"}
+                  </button>
+                  {deviceIdentity?.custom_hwid && (
+                    <button
+                      type="button"
+                      className="umm-chip-btn"
+                      disabled={busySaveHwid}
+                      onClick={() => {
+                        setBusySaveHwid(true);
+                        void setCustomHwid(null)
+                          .then((updated) => {
+                            if (updated) {
+                              setDeviceIdentity(updated);
+                              setHwidDraft("");
+                              notifyOk("Сброшен на HWID устройства");
+                            }
+                          })
+                          .catch((err) => notifyErr(String(err)))
+                          .finally(() => setBusySaveHwid(false));
+                      }}
+                    >
+                      Сбросить
+                    </button>
+                  )}
+                </div>
+              </div>
+            </div>
+
+            <div className="umm-logs-footer">
+              <button type="button" className="umm-logs-trigger" onClick={() => void openLogsSheet()}>
+                <FileText size={15} />
+                <span>Логи и диагностика</span>
+                <ChevronRight size={15} className="umm-muted" />
+              </button>
+            </div>
+
+            <div className="umm-version-foot">Umiray {version} · sing-box v1.14.10</div>
+          </div>
+        )}
+
+        {/* Edge-to-edge Bottom Navigation Bar */}
+        <nav className="umm-bottom-bar" aria-label="Навигация">
+          <button
+            type="button"
+            className={`umm-b-tab ${tab === "network" ? "is-active" : ""}`}
+            onClick={() => {
+              if (tab === "network" && showStatsPanel) {
+                setShowStatsPanel(false);
+                setConfirmResetStats(false);
+              }
+              setTab("network");
+            }}
+          >
+            <Globe size={20} strokeWidth={1.9} />
+            <span>Сеть</span>
+          </button>
+          <button
+            type="button"
+            className={`umm-b-tab ${tab === "routes" ? "is-active" : ""}`}
+            onClick={() => {
+              setShowStatsPanel(false);
+              setConfirmResetStats(false);
+              setTab("routes");
+            }}
+          >
+            <Route size={20} strokeWidth={1.9} />
+            <span>Маршруты</span>
+          </button>
+          <button
+            type="button"
+            className={`umm-b-tab ${tab === "settings" ? "is-active" : ""}`}
+            onClick={() => {
+              setShowStatsPanel(false);
+              setConfirmResetStats(false);
+              setTab("settings");
+            }}
+          >
+            <SlidersHorizontal size={20} strokeWidth={1.9} />
+            <span>Настройки</span>
+          </button>
+        </nav>
+      </div>
+
+      {/* BOTTOM SHEET 1: Add Subscription / URI / QR */}
+      {sheetAddOpen && (
+        <div className="umm-sheet-backdrop" onClick={() => setSheetAddOpen(false)}>
+          <div className="umm-sheet umm-sheet-add" onClick={(e) => e.stopPropagation()}>
+            <div className="umm-sheet-grab" />
+            <div className="umm-sheet-head">
+              <span className="umm-sheet-title">Добавить серверы</span>
+              <button
+                type="button"
+                className="umm-plus-ghost"
+                onClick={() => setSheetAddOpen(false)}
+                aria-label="Закрыть"
+              >
+                <X size={18} />
+              </button>
+            </div>
+
+            <div className="umm-sheet-body">
+              <div className="umm-add-actions">
+                <button
+                  type="button"
+                  className="umm-add-tile is-qr"
+                  onClick={() => void handleScanQr()}
+                >
+                  <span className="umm-add-tile-ico">
+                    <QrCode size={18} strokeWidth={1.9} />
+                  </span>
+                  <span className="umm-add-tile-copy">
+                    <span className="umm-add-tile-title">Сканировать QR</span>
+                    <span className="umm-add-tile-sub">Камера</span>
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  className="umm-add-tile is-paste"
+                  onClick={() => void handlePasteClipboard()}
+                >
+                  <span className="umm-add-tile-ico">
+                    <ClipboardPaste size={18} strokeWidth={1.9} />
+                  </span>
+                  <span className="umm-add-tile-copy">
+                    <span className="umm-add-tile-title">Из буфера</span>
+                    <span className="umm-add-tile-sub">Вставить</span>
+                  </span>
+                </button>
+              </div>
+
+              <div className="umm-field-group">
+                <div className="umm-field-head">
+                  <span className="umm-field-label">
+                    <Link2 size={13} />
+                    <span>Подписка или ключ</span>
+                  </span>
+                  {detectedInput.badge && (
+                    <span className={`umm-detect-chip is-${detectedInput.kind}`}>
+                      {detectedInput.badge}
+                    </span>
+                  )}
+                </div>
+                <textarea
+                  rows={4}
+                  className="umm-input umm-textarea umm-mono"
+                  placeholder="https://... (подписка)&#10;vless://... · trojan://... · ss://... · hy2://..."
+                  value={subInput}
+                  onChange={(e) => setSubInput(e.target.value)}
+                />
+              </div>
+
+              <div className="umm-field-group">
+                <div className="umm-field-head">
+                  <span className="umm-field-label">Название</span>
+                  <span className="umm-field-opt">необязательно</span>
+                </div>
+                <input
+                  type="text"
+                  className="umm-input"
+                  placeholder={detectedInput.suggestedName || "Например, Основная"}
+                  value={subName}
+                  onChange={(e) => setSubName(e.target.value)}
+                />
+              </div>
+
+              <button
+                type="button"
+                disabled={busyImport || !subInput.trim()}
+                className="umm-cta-btn"
+                onClick={() => void handleImportSource()}
+              >
+                {busyImport
+                  ? "Добавление…"
+                  : detectedInput.kind === "url"
+                    ? "Загрузить подписку"
+                    : "Добавить"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* BOTTOM SHEET 2: Pick Server/Action for Category */}
+      {activeCatSheet && (
+        <div className="umm-sheet-backdrop" onClick={() => setActiveCatSheet(null)}>
+          <div className="umm-sheet umm-sheet-tall" onClick={(e) => e.stopPropagation()}>
+            <div className="umm-sheet-grab" />
+            <div className="umm-sheet-head">
+              <span className="umm-sheet-title">
+                {ROUTE_CATEGORIES.find((c) => c.id === activeCatSheet)?.title ?? "Категория"}
+              </span>
+              <button type="button" className="umm-plus-ghost" onClick={() => setActiveCatSheet(null)}>
+                <X size={18} />
+              </button>
+            </div>
+            <div className="umm-sheet-scroll">
+              {(routing.default_direct
+                ? [
+                    {
+                      val: null as string | null,
+                      title: "Напрямую (по умолчанию)",
+                      meta: "Категория идёт в обход VPN",
+                    },
+                    {
+                      val: "smart",
+                      title: "Через VPN (умный)",
+                      meta: "Через текущий активный сервер Умного режима",
+                    },
+                  ]
+                : [
+                    {
+                      val: null as string | null,
+                      title: "Не задано",
+                      meta: "Категория не переопределена",
+                    },
+                    {
+                      val: "smart",
+                      title: "Умный (авто)",
+                      meta: "Через текущий активный VPN-выход",
+                    },
+                    {
+                      val: "direct",
+                      title: "Напрямую (Direct)",
+                      meta: "В обход VPN",
+                    },
+                  ]
+              ).map((opt) => {
+                const cur = routing.categories[activeCatSheet] ?? null;
+                const sel = cur === opt.val || (routing.default_direct && opt.val === null && cur === "direct");
+                return (
+                  <button
+                    key={opt.val ?? "none"}
+                    type="button"
+                    className={`umm-srv-row ${sel ? "is-selected" : ""}`}
+                    onClick={() => {
+                      const catId = activeCatSheet;
+                      setActiveCatSheet(null);
+                      void applyRoutingPatch({ categories: { [catId]: opt.val } });
+                    }}
+                  >
+                    <div className="umm-sr-copy">
+                      <div className="umm-sr-name">{opt.title}</div>
+                      <div className="umm-sr-meta">{opt.meta}</div>
+                    </div>
+                    {sel && <Check size={16} className="umm-check" />}
+                  </button>
+                );
+              })}
+
+              <div className="umm-group-label" style={{ marginTop: 12 }}>
+                Конкретный сервер
+              </div>
+              {compatNodes.map((n) => {
+                const val = `node:${n.id}`;
+                const sel = (routing.categories[activeCatSheet] ?? null) === val;
+                const rawName = n.display_name ?? n.name ?? n.id;
+                const name = stripLeadingFlag(rawName);
+                const flag = extractFlagCode(rawName);
+                const lat = latencies[n.id];
+                return (
+                  <button
+                    key={n.id}
+                    type="button"
+                    className={`umm-srv-row ${sel ? "is-selected" : ""}`}
+                    onClick={() => {
+                      const catId = activeCatSheet;
+                      setActiveCatSheet(null);
+                      void applyRoutingPatch({ categories: { [catId]: val } });
+                    }}
+                  >
+                    <div className="umm-sr-left">
+                      {flag ? <FlagSvg code={flag} className="umm-flag" /> : <Globe size={15} className="umm-muted" />}
+                      <div className="umm-sr-copy">
+                        <div className="umm-sr-name">{name}</div>
+                        <div className="umm-sr-meta">{getNodeProtocol(n)}</div>
+                      </div>
+                    </div>
+                    <div className="umm-sr-right">
+                      {sel && <Check size={16} className="umm-check" />}
+                      {typeof lat === "number" && <span className="umm-ping-good">{lat} мс</span>}
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* BOTTOM SHEET 3: App Split-Tunneling (Grouped with Icons + System Toggle) */}
+      {sheetAppsOpen && (
+        <div className="umm-sheet-backdrop" onClick={() => setSheetAppsOpen(false)}>
+          <div className="umm-sheet umm-sheet-apps" onClick={(e) => e.stopPropagation()}>
+            <div className="umm-sheet-grab" />
+            <div className="umm-sheet-head">
+              <div>
+                <div className="umm-sheet-title">
+                  {routing.default_direct ? "Приложения через VPN" : "Приложения напрямую"}
+                </div>
+                <div className="umm-sr-meta">
+                  {routing.default_direct
+                    ? "Выбранные приложения идут через VPN, остальные напрямую"
+                    : "Выбранные приложения идут в обход VPN"}
+                </div>
+              </div>
+              <button
+                type="button"
+                className="umm-plus-ghost"
+                onClick={() => setSheetAppsOpen(false)}
+                aria-label="Закрыть"
+              >
+                <X size={18} />
+              </button>
+            </div>
+
+            <div className="umm-search-wrap">
+              <Search size={15} className="umm-search-ico" />
+              <input
+                type="search"
+                className="umm-input umm-search-input"
+                placeholder="Поиск по названию или пакету…"
+                value={appsSearch}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  setAppsSearch(val);
+                  if (val.trim().length >= 2 && !systemAppsLoaded && !appsLoading) {
+                    void ensureSystemAppsLoaded();
+                  }
+                }}
+              />
+              {appsSearch && (
+                <button
+                  type="button"
+                  className="umm-search-clear"
+                  onClick={() => setAppsSearch("")}
+                  aria-label="Очистить поиск"
+                >
+                  <X size={14} />
+                </button>
+              )}
+            </div>
+
+            <div className="umm-apps-toolbar">
+              <button
+                type="button"
+                className={`umm-apps-filter-btn ${showSystemApps ? "is-on" : ""}`}
+                onClick={() => void handleToggleShowSystem()}
+              >
+                <Cpu size={14} />
+                <span>Системные</span>
+                <span className="umm-apps-filter-state">
+                  {showSystemApps ? "Показаны" : "Скрыты"}
+                </span>
+              </button>
+
+              <button
+                type="button"
+                disabled={activeSelectedApps.length === 0 && !onlySelectedApps}
+                className={`umm-apps-filter-btn ${onlySelectedApps ? "is-on-accent" : ""}`}
+                onClick={() => setOnlySelectedApps((v) => !v)}
+              >
+                <Check size={14} />
+                <span>Выбрано: {activeSelectedApps.length}</span>
+              </button>
+            </div>
+
+            <div className="umm-sheet-scroll">
+              {appsLoading && installedApps.length === 0 ? (
+                <div className="umm-empty">Загружаем приложения и иконки…</div>
+              ) : groupedApps.groups.length === 0 ? (
+                <div className="umm-empty">
+                  <div>Приложения не найдены</div>
+                  {groupedApps.hiddenSystemMatches > 0 && !showSystemApps && (
+                    <button
+                      type="button"
+                      className="umm-sys-hint-btn"
+                      onClick={() => void handleToggleShowSystem()}
+                    >
+                      Показать системные ({groupedApps.hiddenSystemMatches})
+                    </button>
+                  )}
+                </div>
+              ) : (
+                <>
+                  {groupedApps.groups.map((grp) => {
+                    const isSearching = appsSearch.trim().length > 0;
+                    const isOpen = isSearching || !collapsedAppGroups[grp.id];
+                    const allInGroupSelected =
+                      grp.apps.length > 0 && grp.selectedCount === grp.apps.length;
+                    const grpPkgs = grp.apps.map((a) => a.package_name);
+                    return (
+                      <div key={grp.id} className="umm-app-group">
+                        <div className="umm-app-group-head">
+                          <button
+                            type="button"
+                            className="umm-app-group-toggle"
+                            onClick={() =>
+                              setCollapsedAppGroups((p) => ({ ...p, [grp.id]: !p[grp.id] }))
+                            }
+                          >
+                            <span className="umm-app-group-caret">{isOpen ? "▾" : "▸"}</span>
+                            <span className="umm-app-group-ico">{renderAppCategoryIcon(grp.id)}</span>
+                            <span className="umm-app-group-title">{grp.title}</span>
+                            <span className="umm-app-group-count">
+                              {grp.selectedCount > 0
+                                ? `${grp.selectedCount}/${grp.apps.length}`
+                                : grp.apps.length}
+                            </span>
+                          </button>
+                          <button
+                            type="button"
+                            className={`umm-app-group-all ${allInGroupSelected ? "is-active" : ""}`}
+                            onClick={() => void toggleGroupApps(grpPkgs)}
+                          >
+                            {allInGroupSelected ? "Снять" : "Все"}
+                          </button>
+                        </div>
+
+                        {isOpen &&
+                          grp.apps.map((app) => {
+                            const sel = activeSelectedSet.has(app.package_name);
+                            const initial = (app.label.trim()[0] || "?").toUpperCase();
+                            return (
+                              <button
+                                key={app.package_name}
+                                type="button"
+                                className={`umm-app-row ${sel ? (routing.default_direct ? "is-vpn-sel" : "is-direct-sel") : ""}`}
+                                onClick={() => void toggleSelectedApp(app.package_name)}
+                              >
+                                <div className="umm-app-row-l">
+                                  {app.icon_base64 ? (
+                                    <img
+                                      src={app.icon_base64}
+                                      alt=""
+                                      className="umm-app-icon"
+                                      loading="lazy"
+                                      decoding="async"
+                                    />
+                                  ) : (
+                                    <div className="umm-app-icon umm-app-icon-fallback">{initial}</div>
+                                  )}
+                                  <div className="umm-sr-copy">
+                                    <div className="umm-app-label">{app.label}</div>
+                                    <div className="umm-app-pkg">
+                                      <span>{app.package_name}</span>
+                                      {app.is_system && <span className="umm-sys-tag">система</span>}
+                                    </div>
+                                  </div>
+                                </div>
+                                <span
+                                  className={`umm-app-badge ${sel ? (routing.default_direct ? "is-vpn" : "is-direct") : ""}`}
+                                >
+                                  {sel ? (
+                                    <>
+                                      <Check size={12.5} strokeWidth={2.4} />
+                                      <span>{routing.default_direct ? "VPN" : "Direct"}</span>
+                                    </>
+                                  ) : (
+                                    <span>{routing.default_direct ? "Direct" : "VPN"}</span>
+                                  )}
+                                </span>
+                              </button>
+                            );
+                          })}
+                      </div>
+                    );
+                  })}
+
+                  {groupedApps.hiddenSystemMatches > 0 && !showSystemApps && (
+                    <button
+                      type="button"
+                      className="umm-sys-hint-btn"
+                      onClick={() => void handleToggleShowSystem()}
+                    >
+                      Ещё {groupedApps.hiddenSystemMatches} в системных — показать
+                    </button>
+                  )}
+                  {appsLoading && installedApps.length > 0 && (
+                    <div className="umm-empty" style={{ padding: "12px" }}>
+                      Подгружаем системные приложения…
+                    </div>
+                  )}
+                </>
+              )}
+            </div>
+            {connected && (
+              <div className="umm-sheet-foot">
+                <button
+                  type="button"
+                  className="umm-cta-btn"
+                  onClick={() => {
+                    setSheetAppsOpen(false);
+                    void connectVpn(true, false)
+                      .then((s) => {
+                        setSnapshot(s);
+                        notifyOk("Правила приложений применены");
+                      })
+                      .catch((e) => notifyErr(String(e)));
+                  }}
+                >
+                  Применить к активному туннелю
+                </button>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* BOTTOM SHEET 4: Logs Viewer (hidden at bottom of Settings) */}
+      {sheetLogsOpen && (
+        <div className="umm-sheet-backdrop" onClick={() => setSheetLogsOpen(false)}>
+          <div className="umm-sheet umm-sheet-tall" onClick={(e) => e.stopPropagation()}>
+            <div className="umm-sheet-grab" />
+            <div className="umm-sheet-head">
+              <span className="umm-sheet-title">Логи</span>
+              <button
+                type="button"
+                className="umm-plus-ghost"
+                onClick={() => setSheetLogsOpen(false)}
+                aria-label="Закрыть"
+              >
+                <X size={18} />
+              </button>
+            </div>
+
+            <div className="umm-chip-row">
+              {(
+                [
+                  ["all", "Все"],
+                  ["smart", "Умный"],
+                  ["core", "Ядро"],
+                  ["error", "Ошибки"],
+                ] as const
+              ).map(([k, lbl]) => (
+                <button
+                  key={k}
+                  type="button"
+                  className={`umm-chip-btn ${logFilter === k ? "is-on" : ""}`}
+                  onClick={() => setLogFilter(k)}
+                >
+                  {lbl}
+                </button>
+              ))}
+            </div>
+
+            {(() => {
+              const combined =
+                logFilter === "core"
+                  ? logsData.core_logs
+                  : logFilter === "smart"
+                    ? logsData.app_logs.filter((l) => l.includes("[smart]"))
+                    : logFilter === "error"
+                      ? [...logsData.app_logs, ...logsData.core_logs].filter((l) =>
+                          /error|fail|сбой|ошибк|warn|timeout/i.test(l),
+                        )
+                      : [...logsData.app_logs, ...logsData.core_logs];
+              const text = combined.join("\n");
+              return (
+                <>
+                  <div className="umm-sheet-scroll umm-logs-box">
+                    {logsLoading ? (
+                      <div className="umm-empty">Загрузка логов…</div>
+                    ) : combined.length === 0 ? (
+                      <div className="umm-empty">Записей пока нет</div>
+                    ) : (
+                      <pre className="umm-logs-pre">{text}</pre>
+                    )}
+                  </div>
+                  <div className="umm-sheet-foot umm-logs-actions">
+                    <button
+                      type="button"
+                      className="umm-cta-btn"
+                      disabled={!text}
+                      onClick={() => {
+                        void copyToClipboard(text).then((ok) =>
+                          ok ? notifyOk("Логи скопированы") : notifyErr("Не удалось скопировать"),
+                        );
+                      }}
+                    >
+                      <Copy size={15} style={{ marginRight: 6, verticalAlign: -2 }} />
+                      Скопировать
+                    </button>
+                    <button
+                      type="button"
+                      className="umm-sec-btn"
+                      onClick={() => void refreshLogs()}
+                      aria-label="Обновить логи"
+                    >
+                      <RefreshCw size={17} />
+                    </button>
+                    <button
+                      type="button"
+                      className="umm-sec-btn is-danger"
+                      onClick={() => void handleClearLogs()}
+                      aria-label="Очистить логи"
+                    >
+                      <Trash2 size={17} />
+                    </button>
+                  </div>
+                </>
+              );
+            })()}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

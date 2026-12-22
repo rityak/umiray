@@ -16,8 +16,13 @@ pub mod paths;
 pub mod presets;
 pub mod redaction;
 pub mod settings;
+pub mod smart;
 pub mod storage;
+pub mod subscription;
 pub mod updater;
 pub mod verify;
+pub mod view;
 
 pub const CORE_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+pub mod manual;

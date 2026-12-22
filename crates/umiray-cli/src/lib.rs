@@ -81,7 +81,6 @@ pub enum CliCommand {
     Mcp {
         socket: Option<PathBuf>,
         mcp_guard: Option<PathBuf>,
-        stdio: bool,
     },
     Help,
 }
@@ -209,7 +208,6 @@ where
         Some("mcp") => CliCommand::Mcp {
             socket,
             mcp_guard,
-            stdio: items.iter().any(|arg| arg == "--stdio"),
         },
         _ => CliCommand::Help,
     }
@@ -253,7 +251,7 @@ pub fn execute_emergency_killswitch_off(
 /// Запрашивает снимок состояния у запущенной службы по локальному IPC.
 pub fn fetch_service_snapshot(socket: Option<&Path>) -> Result<ServiceSnapshot, String> {
     let endpoint = socket
-        .map(ServiceEndpoint::unix)
+        .map(ServiceEndpoint::from_platform_path)
         .unwrap_or_else(ServiceEndpoint::default_platform);
     let client = ServiceClient::new(endpoint, ClientActor::Cli);
     match client.send(ServiceOp::GetSnapshot, None) {
@@ -291,12 +289,12 @@ mod tests {
                 socket: Some(PathBuf::from("/tmp/s.sock"))
             }
         );
+        assert_eq!(parse_args(["mcp"]), parse_args(["mcp", "--stdio"]));
         assert_eq!(
             parse_args(["mcp", "--mcp-guard", "/tmp/guard.json"]),
             CliCommand::Mcp {
                 socket: None,
                 mcp_guard: Some(PathBuf::from("/tmp/guard.json")),
-                stdio: false,
             }
         );
         assert_eq!(

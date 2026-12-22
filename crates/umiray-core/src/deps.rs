@@ -184,21 +184,26 @@ pub const PINNED_WINDOWS_X64_CORES: &[PinnedCoreArtifact] = &[
 ];
 
 pub fn pinned_core_for_current_platform(engine: EngineKind) -> Option<&'static PinnedCoreArtifact> {
+    pinned_cores_for_current_platform()
+        .iter()
+        .find(|a| a.engine == engine)
+}
+
+pub fn pinned_cores_for_current_platform() -> &'static [PinnedCoreArtifact] {
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     {
-        PINNED_LINUX_X64_CORES.iter().find(|a| a.engine == engine)
+        PINNED_LINUX_X64_CORES
     }
     #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
     {
-        PINNED_WINDOWS_X64_CORES.iter().find(|a| a.engine == engine)
+        PINNED_WINDOWS_X64_CORES
     }
     #[cfg(not(any(
         all(target_os = "linux", target_arch = "x86_64"),
         all(target_os = "windows", target_arch = "x86_64")
     )))]
     {
-        let _ = engine;
-        None
+        &[]
     }
 }
 
@@ -233,7 +238,9 @@ pub struct InstalledCoreRecord {
 
 #[derive(Debug, Error)]
 pub enum DepsError {
-    #[error("контрольная сумма архива {asset} не совпала (ожидалось {expected}, получено {actual})")]
+    #[error(
+        "контрольная сумма архива {asset} не совпала (ожидалось {expected}, получено {actual})"
+    )]
     ArchiveHashMismatch {
         asset: String,
         expected: String,
@@ -329,7 +336,9 @@ pub fn load_verified_installed_core(
     let record: InstalledCoreRecord = serde_json::from_str(&raw).ok()?;
     let bytes = fs::read(&record.binary_path).ok()?;
     if verify_sha256_hex(&bytes, &record.binary_sha256)
-        && record.archive_sha256.eq_ignore_ascii_case(spec.archive_sha256)
+        && record
+            .archive_sha256
+            .eq_ignore_ascii_case(spec.archive_sha256)
     {
         Some(record)
     } else {
@@ -349,7 +358,10 @@ fn extract_tar_gz_binary(
             continue;
         }
         let path = entry.path()?;
-        let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default();
         if file_name == spec.binary_name {
             let mut buf = Vec::new();
             entry.read_to_end(&mut buf)?;
@@ -412,7 +424,9 @@ fn extract_zip_binary(
         let comment_len = read_u16(pos + 32).unwrap_or(0) as usize;
         let local_off = read_u32(pos + 42).unwrap_or(0) as usize;
 
-        let name_bytes = archive_bytes.get(pos + 46..pos + 46 + name_len).unwrap_or(&[]);
+        let name_bytes = archive_bytes
+            .get(pos + 46..pos + 46 + name_len)
+            .unwrap_or(&[]);
         let name = std::str::from_utf8(name_bytes).unwrap_or("");
         let basename = name.rsplit(['/', '\\']).next().unwrap_or(name);
 

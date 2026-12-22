@@ -17,7 +17,7 @@ use umiray_core::compiler::{CompileWarning, EngineCompatibilityReport};
 use umiray_core::crypto::RedactedProfileExport;
 use umiray_core::diagnostics::{JournalPage, JournalQuery, TunnelProbeResult};
 use umiray_core::domain::{
-    EngineKind, NodeOverride, ProtectionPolicy, Revision, RuleAction, SourceKind,
+    EngineKind, NodeOverride, ProtectionPolicy, Revision, RuleAction,
 };
 use umiray_core::migration::{LegacyImportOptions, LegacyImportReport, LegacyInspection};
 use umiray_core::parser::ReconcileConflict;
@@ -61,6 +61,18 @@ impl ServiceEndpoint {
         #[cfg(not(windows))]
         {
             Self::UnixSocket(umiray_core::paths::default_service_socket_path())
+        }
+    }
+
+    /// Явный --socket соответствует транспорту umiray-service на этой ОС.
+    pub fn from_platform_path(path: impl Into<PathBuf>) -> Self {
+        #[cfg(windows)]
+        {
+            Self::loopback_file(path)
+        }
+        #[cfg(not(windows))]
+        {
+            Self::unix(path)
         }
     }
 
@@ -114,26 +126,7 @@ pub struct EngineInstallView {
     pub binary_sha256: Option<String>,
 }
 
-/// Обезличенное представление источника подписки (без раскрытия сырого URL).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RedactedSourceView {
-    pub id: String,
-    pub name: String,
-    pub kind: SourceKind,
-    pub has_url: bool,
-    pub nodes_count: usize,
-    pub updated_at: Option<u64>,
-    pub etag: Option<String>,
-    pub enabled: bool,
-}
-
-/// Результат замера задержки отдельного узла.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct NodePingResult {
-    pub node_id: String,
-    pub latency_ms: Option<u32>,
-    pub error: Option<String>,
-}
+pub use umiray_core::view::{NodePingResult, RedactedSourceView};
 
 /// Конверт локального IPC-запроса к `umiray-service`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -149,6 +142,8 @@ pub struct ServiceRequestEnvelope {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "kebab-case")]
 pub enum ServiceOp {
+    InspectManual { engine: EngineKind },
+    PatchManual { expected_revision: Revision, engine: EngineKind, changes: std::collections::BTreeMap<String, serde_json::Value> },
     Handshake,
     GetSnapshot,
     PollEvents {
@@ -240,6 +235,10 @@ pub enum ServiceOp {
         source_id: String,
     },
     ListRoutePresets,
+    ApplySmartRu {
+        expected_revision: Revision,
+        node_id: String,
+    },
     SelectRoutePreset {
         expected_revision: Revision,
         preset_id: String,
@@ -274,6 +273,7 @@ pub enum ServiceOp {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "kebab-case")]
 pub enum ServiceResponseEnvelope {
+    ManualConfig { revision: Revision, config: serde_json::Value },
     HandshakeOk {
         service_ipc_version: u32,
         actor: ClientActor,
@@ -409,7 +409,7 @@ pub enum ServiceResponseEnvelope {
 pub struct ServiceClient {
     endpoint: ServiceEndpoint,
     actor: ClientActor,
-    timeout: Duration,
+    timeout: Option<Duration>,
 }
 
 impl ServiceClient {
@@ -417,12 +417,12 @@ impl ServiceClient {
         Self {
             endpoint,
             actor,
-            timeout: Duration::from_secs(3),
+            timeout: None,
         }
     }
 
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
-        self.timeout = timeout;
+        self.timeout = Some(timeout);
         self
     }
 
@@ -444,9 +444,18 @@ impl ServiceClient {
         &self,
         req: &ServiceRequestEnvelope,
     ) -> Result<ServiceResponseEnvelope, ServiceIpcError> {
+        // Старт ядра может занять 5 с, при смене возможен ещё и откат.
+        let timeout = self.timeout.unwrap_or_else(|| match req.op {
+            ServiceOp::Connect { .. } | ServiceOp::SwitchEngine { .. }
+            | ServiceOp::PatchManual { .. }
+            | ServiceOp::UpdateNodeTechnical { verify_tunnel: true, .. }
+            | ServiceOp::UpdateVpnSettings { verify_tunnel: true, .. }
+            | ServiceOp::UpdateAdvancedSettings { verify_tunnel: true, .. } => Duration::from_secs(30),
+            _ => Duration::from_secs(3),
+        });
         match &self.endpoint {
-            ServiceEndpoint::UnixSocket(path) => send_unix(path, req, self.timeout),
-            ServiceEndpoint::LoopbackTokenFile(path) => send_loopback(path, req, self.timeout),
+            ServiceEndpoint::UnixSocket(path) => send_unix(path, req, timeout),
+            ServiceEndpoint::LoopbackTokenFile(path) => send_loopback(path, req, timeout),
             ServiceEndpoint::WindowsNamedPipe(pipe) => {
                 Err(ServiceIpcError::UnsupportedTransport(format!(
                     "Windows Named Pipe «{pipe}» доступен на Windows-сборке"

@@ -3,16 +3,12 @@ import {
   Badge,
   Button,
   Callout,
-  Input,
   NumberInput,
-  oklchToSrgb,
   PageHeader,
-  parseColorToOklch,
   SegmentedControl,
   SettingsGroup,
   SettingsRow,
   Switch,
-  useRootikTheme,
 } from "rootik";
 import type * as api from "../api";
 import { has } from "../features";
@@ -21,7 +17,6 @@ import Scroll from "../shell/Scroll";
 import SoftSelect from "../shell/SoftSelect";
 import { useAppearance } from "./AppearanceProvider";
 import { Appearance, DEFAULT_APPEARANCE } from "./appearance";
-import ImageTheme from "./ImageTheme";
 
 type Props = {
   settings: api.Settings;
@@ -72,7 +67,6 @@ export default function MinimalSettings({
   onOpenAdvanced,
 }: Props) {
   const { value, change } = useAppearance();
-  const { theme } = useRootikTheme();
   const isLinux = environment?.os === "linux";
   const niri = isLinux && environment.niri;
   const windowPlacement = isLinux && (environment.windowPlacement || environment.niri);
@@ -107,9 +101,6 @@ export default function MinimalSettings({
         "Blocks internet without an active VPN. Stays active after disconnecting, exiting, and rebooting.",
       )
     : t("Blocks internet without an active VPN. Stays active after disconnecting and exiting.");
-  const accent = `#${oklchToSrgb(parseColorToOklch(value.accent ?? theme.tokens.primary))
-    .map((channel) => channel.toString(16).padStart(2, "0"))
-    .join("")}`;
 
   return (
     <div className="flex min-h-0 flex-1 flex-col">
@@ -447,8 +438,6 @@ export default function MinimalSettings({
                   change({
                     ...DEFAULT_APPEARANCE,
                     developerMode: value.developerMode,
-                    accent: undefined,
-                    palette: undefined,
                   })
                 }
               >
@@ -456,33 +445,6 @@ export default function MinimalSettings({
               </Button>
             }
           >
-            <div className="py-2">
-              <ImageTheme />
-            </div>
-            <SettingsRow
-              title={t("Theme")}
-              control={
-                <SoftSelect
-                  ariaLabel={t("Theme")}
-                  value={value.palette ? "image" : value.theme}
-                  options={[
-                    ...(value.palette
-                      ? [{ value: "image", label: value.palette.name, disabled: true }]
-                      : []),
-                    { value: "oneDarkNight", label: "One Dark Night" },
-                    { value: "cobaltMonolith", label: "Cobalt Monolith" },
-                    { value: "obsidianAmber", label: "Obsidian Amber" },
-                  ]}
-                  onValueChange={(next) =>
-                    change({
-                      theme: Appearance.shape.theme.parse(next),
-                      palette: undefined,
-                      accent: undefined,
-                    })
-                  }
-                />
-              }
-            />
             <SettingsRow
               title={t("Color scheme")}
               control={
@@ -496,17 +458,6 @@ export default function MinimalSettings({
                     { value: "dark", label: t("Dark") },
                     { value: "light", label: t("Light") },
                   ]}
-                />
-              }
-            />
-            <SettingsRow
-              title={t("High-contrast background")}
-              description={t("Pure black in dark mode, pure white in light mode")}
-              control={
-                <Switch
-                  aria-label={t("High-contrast background")}
-                  checked={value.pureBlack}
-                  onCheckedChange={(pureBlack) => change({ pureBlack })}
                 />
               }
             />
@@ -581,19 +532,6 @@ export default function MinimalSettings({
                   onValueChange={(fontSize) => fontSize !== null && change({ fontSize })}
                   incrementLabel={t("Increase")}
                   decrementLabel={t("Decrease")}
-                />
-              }
-            />
-            <SettingsRow
-              title={t("Accent color")}
-              control={
-                <Input
-                  size="sm"
-                  aria-label={t("Accent color")}
-                  type="color"
-                  value={accent}
-                  wrapperClassName="w-20"
-                  onChange={(event) => change({ accent: event.currentTarget.value })}
                 />
               }
             />

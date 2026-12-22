@@ -8,12 +8,16 @@
 //!   не привязанный к отображаемому имени (`display_name`);
 //! - при неоднозначном сопоставлении или пропаже активного узла возвращается явный конфликт без подмены.
 
-use crate::domain::{Node, ProtocolConfig};
+use crate::domain::{Node, ProtocolConfig, PROTOCOL_EXTRA_SECURITY_KEY};
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
 use base64::Engine as _;
-use serde::{Deserialize, Serialize};
+use serde::{
+    de::{MapAccess, SeqAccess, Visitor},
+    Deserialize, Deserializer, Serialize,
+};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 use thiserror::Error;
 use url::Url;
 
@@ -30,6 +34,8 @@ pub enum ParseError {
     TooManyNodes { limit: usize },
     #[error("не удалось распознать ни одного поддерживаемого узла")]
     NoSupportedNodes,
+    #[error("провайдер вернул служебное уведомление вместо узлов: {notices}")]
+    ProviderNoticeOnly { notices: String },
     #[error("некорректная структура YAML/JSON на входе")]
     MalformedStructuredConfig,
 }
@@ -140,13 +146,17 @@ pub fn parse_untrusted_payload(raw: &str) -> Result<ParseOutcome, ParseError> {
         return parse_uri_lines(trimmed, DetectedFormat::UriList);
     }
 
-    // 4. Base64-кодированный список URI
+    // 4. Base64-кодированный список URI, Clash YAML или sing-box JSON
     if let Some(decoded) = try_decode_base64_utf8(trimmed) {
-        if looks_like_uri_list(&decoded) {
-            return parse_uri_lines(&decoded, DetectedFormat::Base64UriList);
+        let dec_trim = decoded.trim_start_matches('\u{feff}').trim();
+        if dec_trim.starts_with('{') {
+            return parse_singbox_json(dec_trim);
         }
-        if looks_like_clash_yaml(&decoded) {
-            return parse_clash_yaml(&decoded);
+        if looks_like_uri_list(dec_trim) {
+            return parse_uri_lines(dec_trim, DetectedFormat::Base64UriList);
+        }
+        if looks_like_clash_yaml(dec_trim) {
+            return parse_clash_yaml(dec_trim);
         }
     }
 
@@ -188,10 +198,25 @@ fn try_decode_base64_utf8(text: &str) -> Option<String> {
 fn parse_uri_lines(text: &str, format: DetectedFormat) -> Result<ParseOutcome, ParseError> {
     let mut nodes = Vec::new();
     let mut warnings = Vec::new();
+    let mut notices = Vec::new();
 
     for (idx, raw_line) in text.lines().enumerate() {
-        let line = raw_line.trim();
+        let line = raw_line.trim_start_matches('\u{feff}').trim();
         if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        // Служебные заглушки провайдеров (Remnawave/CapyHub @0.0.0.0:1#App not supported / Лимит)
+        if line.contains("@0.0.0.0:") {
+            let note = line
+                .split_once('#')
+                .map(|(_, f)| percent_decode_lossy(f))
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "служебная заглушка провайдера".to_string());
+            notices.push(note.clone());
+            warnings.push(ParseWarning {
+                index: idx + 1,
+                reason: format!("служебное сообщение провайдера: {note}"),
+            });
             continue;
         }
         if nodes.len() >= MAX_NODES_PER_SOURCE {
@@ -209,6 +234,11 @@ fn parse_uri_lines(text: &str, format: DetectedFormat) -> Result<ParseOutcome, P
     }
 
     if nodes.is_empty() {
+        if !notices.is_empty() {
+            return Err(ParseError::ProviderNoticeOnly {
+                notices: notices.join("; "),
+            });
+        }
         return Err(ParseError::NoSupportedNodes);
     }
 
@@ -276,10 +306,29 @@ fn parse_single_uri(uri: &str) -> Result<ParsedNode, String> {
         _ => {}
     }
 
-    let query: BTreeMap<String, String> = parsed
-        .query_pairs()
-        .map(|(k, v)| (k.to_ascii_lowercase(), v.into_owned()))
-        .collect();
+    let mut query: BTreeMap<String, String> = BTreeMap::new();
+    let mut security_values: Vec<String> = Vec::new();
+    let mut conflicting_tls_param: Option<String> = None;
+    for (raw_k, raw_v) in parsed.query_pairs() {
+        let mut k = raw_k.to_ascii_lowercase();
+        if k == "peer" {
+            k = "sni".to_string();
+        }
+        let v = raw_v.into_owned();
+        if k == "security" {
+            security_values.push(v.trim().to_ascii_lowercase());
+        } else if matches!(
+            k.as_str(),
+            "sni" | "alpn" | "fp" | "pbk" | "sid" | "flow" | "type"
+        ) {
+            if let Some(prev) = query.get(&k) {
+                if prev.trim() != v.trim() {
+                    conflicting_tls_param = Some(format!("conflicting_{k}"));
+                }
+            }
+        }
+        query.insert(k, v);
+    }
 
     if let Some(pbk) = query.get("pbk").filter(|s| !s.is_empty()) {
         secrets.insert("public_key".to_string(), pbk.clone());
@@ -300,11 +349,10 @@ fn parse_single_uri(uri: &str) -> Result<ParsedNode, String> {
     });
     let sni = query
         .get("sni")
-        .or_else(|| query.get("peer"))
         .filter(|s| !s.is_empty())
         .cloned();
     let utls_fingerprint = query.get("fp").filter(|s| !s.is_empty()).cloned();
-    let alpn = query
+    let alpn: Vec<String> = query
         .get("alpn")
         .map(|v| {
             v.split(',')
@@ -323,6 +371,93 @@ fn parse_single_uri(uri: &str) -> Result<ParsedNode, String> {
         .unwrap_or_else(|| format!("{protocol}-{server}:{port}"));
 
     let mut extra = BTreeMap::new();
+    let has_pbk = secrets.get("public_key").is_some_and(|s| !s.is_empty());
+    let has_tls_hints = sni.is_some()
+        || utls_fingerprint.is_some()
+        || !alpn.is_empty()
+        || flow.is_some();
+    let security_conflict = security_values.len() > 1
+        && security_values.iter().any(|v| v != &security_values[0]);
+    let raw_security = security_values
+        .first()
+        .filter(|s| !s.is_empty())
+        .cloned();
+    if security_conflict {
+        extra.insert(
+            PROTOCOL_EXTRA_SECURITY_KEY.to_string(),
+            "ambiguous:conflicting_security_params".to_string(),
+        );
+    } else if let Some(conflict_key) = conflicting_tls_param {
+        extra.insert(
+            PROTOCOL_EXTRA_SECURITY_KEY.to_string(),
+            format!("ambiguous:{conflict_key}"),
+        );
+    } else {
+        match protocol {
+            "trojan" | "hysteria2" | "tuic" => {
+                let sec_val = match raw_security.as_deref() {
+                    None | Some("tls") => {
+                        if has_pbk {
+                            "reality".to_string()
+                        } else {
+                            "tls".to_string()
+                        }
+                    }
+                    Some("reality") => {
+                        if has_pbk {
+                            "reality".to_string()
+                        } else {
+                            "ambiguous:reality_without_pbk".to_string()
+                        }
+                    }
+                    Some("none") | Some("plain") => "ambiguous:mandatory_tls_conflict".to_string(),
+                    Some(other) => format!("ambiguous:{other}"),
+                };
+                extra.insert(PROTOCOL_EXTRA_SECURITY_KEY.to_string(), sec_val);
+            }
+            "vless" => match raw_security.as_deref() {
+                Some("tls") => {
+                    extra.insert(
+                        PROTOCOL_EXTRA_SECURITY_KEY.to_string(),
+                        if has_pbk { "reality" } else { "tls" }.to_string(),
+                    );
+                }
+                Some("reality") => {
+                    extra.insert(
+                        PROTOCOL_EXTRA_SECURITY_KEY.to_string(),
+                        if has_pbk {
+                            "reality"
+                        } else {
+                            "ambiguous:reality_without_pbk"
+                        }
+                        .to_string(),
+                    );
+                }
+                Some("none") | Some("plain") => {
+                    let sec_val = if has_pbk || has_tls_hints {
+                        "ambiguous:none_with_tls_fields"
+                    } else {
+                        "none"
+                    };
+                    extra.insert(PROTOCOL_EXTRA_SECURITY_KEY.to_string(), sec_val.to_string());
+                }
+                Some(other) => {
+                    extra.insert(
+                        PROTOCOL_EXTRA_SECURITY_KEY.to_string(),
+                        format!("ambiguous:{other}"),
+                    );
+                }
+                None => {
+                    if has_pbk {
+                        extra.insert(PROTOCOL_EXTRA_SECURITY_KEY.to_string(), "reality".to_string());
+                    } else if has_tls_hints {
+                        extra.insert(PROTOCOL_EXTRA_SECURITY_KEY.to_string(), "tls".to_string());
+                    }
+                }
+            },
+            _ => {}
+        }
+    }
     if let Some(path) = query.get("path").filter(|s| !s.is_empty()) {
         extra.insert("ws_path".to_string(), path.clone());
     }
@@ -365,7 +500,7 @@ fn parse_single_uri(uri: &str) -> Result<ParsedNode, String> {
 fn parse_vmess_uri(encoded: &str) -> Result<ParsedNode, String> {
     let decoded = try_decode_base64_utf8(encoded)
         .ok_or_else(|| "некорректный base64 в ссылке vmess".to_string())?;
-    let val: serde_json::Value = serde_json::from_str(&decoded)
+    let UniqueJsonValue(val) = serde_json::from_str(&decoded)
         .map_err(|_| "некорректный JSON внутри ссылки vmess".to_string())?;
 
     let server = val
@@ -403,18 +538,38 @@ fn parse_vmess_uri(encoded: &str) -> Result<ParsedNode, String> {
         .and_then(|v| v.as_str())
         .filter(|s| !s.is_empty())
         .map(ToString::to_string);
-    let sni = val
-        .get("sni")
-        .or_else(|| val.get("host"))
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string);
+    let raw_tls = match val.get("tls") {
+        Some(serde_json::Value::Bool(true)) => Some("tls".to_string()),
+        Some(serde_json::Value::Bool(false)) => Some("none".to_string()),
+        Some(serde_json::Value::String(s)) => {
+            let norm = s.trim().to_ascii_lowercase();
+            if norm.is_empty() || norm == "none" || norm == "plain" {
+                Some("none".to_string())
+            } else {
+                Some(norm)
+            }
+        }
+        _ => None,
+    };
+    let explicit_tls_enabled = raw_tls.as_deref() == Some("tls");
+    let sni = if explicit_tls_enabled {
+        val.get("sni")
+            .or_else(|| val.get("host"))
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+    } else {
+        val.get("sni")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+    };
     let utls_fingerprint = val
         .get("fp")
         .and_then(|v| v.as_str())
         .filter(|s| !s.is_empty())
         .map(ToString::to_string);
-    let alpn = val
+    let alpn: Vec<String> = val
         .get("alpn")
         .and_then(|v| v.as_str())
         .map(|v| {
@@ -426,6 +581,34 @@ fn parse_vmess_uri(encoded: &str) -> Result<ParsedNode, String> {
         .unwrap_or_default();
 
     let mut extra = BTreeMap::new();
+    match raw_tls.as_deref() {
+        Some("tls") => {
+            extra.insert(PROTOCOL_EXTRA_SECURITY_KEY.to_string(), "tls".to_string());
+        }
+        Some("none") => {
+            let has_tls_hints = sni.is_some() || utls_fingerprint.is_some() || !alpn.is_empty();
+            extra.insert(
+                PROTOCOL_EXTRA_SECURITY_KEY.to_string(),
+                if has_tls_hints {
+                    "ambiguous:none_with_tls_fields"
+                } else {
+                    "none"
+                }
+                .to_string(),
+            );
+        }
+        Some(other) => {
+            extra.insert(
+                PROTOCOL_EXTRA_SECURITY_KEY.to_string(),
+                format!("ambiguous:{other}"),
+            );
+        }
+        None => {
+            if sni.is_some() || utls_fingerprint.is_some() || !alpn.is_empty() {
+                extra.insert(PROTOCOL_EXTRA_SECURITY_KEY.to_string(), "tls".to_string());
+            }
+        }
+    }
     if let Some(path) = val
         .get("path")
         .and_then(|v| v.as_str())
@@ -667,7 +850,7 @@ fn parse_clash_proxy_item(val: &serde_yaml::Value) -> Result<ParsedNode, String>
     let sni = get_str("servername").or_else(|| get_str("sni"));
     let utls_fingerprint = get_str("client-fingerprint");
     let flow = get_str("flow");
-    let alpn = map
+    let alpn: Vec<String> = map
         .get(serde_yaml::Value::String("alpn".to_string()))
         .and_then(|v| v.as_sequence())
         .map(|seq| {
@@ -682,6 +865,57 @@ fn parse_clash_proxy_item(val: &serde_yaml::Value) -> Result<ParsedNode, String>
         .and_then(|m| u16::try_from(m).ok());
 
     let mut extra = BTreeMap::new();
+    let has_pbk = secrets.get("public_key").is_some_and(|s| !s.is_empty());
+    let has_tls_hints = sni.is_some() || utls_fingerprint.is_some() || !alpn.is_empty() || flow.is_some();
+    let yaml_tls = map.get(serde_yaml::Value::String("tls".to_string()));
+    let yaml_tls_parsed: Result<Option<bool>, &'static str> = match yaml_tls {
+        None => Ok(None),
+        Some(serde_yaml::Value::Bool(b)) => Ok(Some(*b)),
+        Some(_) => Err("ambiguous:invalid_yaml_tls_type"),
+    };
+    match protocol {
+        "trojan" | "hysteria2" | "tuic" => {
+            let sec_val = match yaml_tls_parsed {
+                Err(code) => code,
+                Ok(Some(false)) => "ambiguous:mandatory_tls_conflict",
+                Ok(Some(true)) | Ok(None) => {
+                    if has_pbk {
+                        "reality"
+                    } else {
+                        "tls"
+                    }
+                }
+            };
+            extra.insert(PROTOCOL_EXTRA_SECURITY_KEY.to_string(), sec_val.to_string());
+        }
+        "vless" | "vmess" => match yaml_tls_parsed {
+            Err(code) => {
+                extra.insert(PROTOCOL_EXTRA_SECURITY_KEY.to_string(), code.to_string());
+            }
+            Ok(Some(true)) => {
+                extra.insert(
+                    PROTOCOL_EXTRA_SECURITY_KEY.to_string(),
+                    if has_pbk { "reality" } else { "tls" }.to_string(),
+                );
+            }
+            Ok(Some(false)) => {
+                let sec_val = if has_pbk || has_tls_hints {
+                    "ambiguous:tls_false_conflict"
+                } else {
+                    "none"
+                };
+                extra.insert(PROTOCOL_EXTRA_SECURITY_KEY.to_string(), sec_val.to_string());
+            }
+            Ok(None) => {
+                if has_pbk {
+                    extra.insert(PROTOCOL_EXTRA_SECURITY_KEY.to_string(), "reality".to_string());
+                } else if has_tls_hints {
+                    extra.insert(PROTOCOL_EXTRA_SECURITY_KEY.to_string(), "tls".to_string());
+                }
+            }
+        },
+        _ => {}
+    }
     if let Some(ip) = get_str("ip").filter(|s| !s.is_empty()) {
         let addr = if ip.contains('/') {
             ip
@@ -752,9 +986,67 @@ fn parse_clash_proxy_item(val: &serde_yaml::Value) -> Result<ParsedNode, String>
     })
 }
 
+// Проверяем уникальность ключей до свёртки JSON в Value, включая вложенные поля TLS.
+struct UniqueJsonValue(serde_json::Value);
+impl<'de> Deserialize<'de> for UniqueJsonValue {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = UniqueJsonValue;
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("JSON value without duplicate object keys")
+            }
+            fn visit_bool<E: serde::de::Error>(self, v: bool) -> Result<Self::Value, E> {
+                Ok(UniqueJsonValue(v.into()))
+            }
+            fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<Self::Value, E> {
+                Ok(UniqueJsonValue(v.into()))
+            }
+            fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<Self::Value, E> {
+                Ok(UniqueJsonValue(v.into()))
+            }
+            fn visit_f64<E: serde::de::Error>(self, v: f64) -> Result<Self::Value, E> {
+                serde_json::Number::from_f64(v)
+                    .map(|n| UniqueJsonValue(n.into()))
+                    .ok_or_else(|| E::custom("invalid number"))
+            }
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(UniqueJsonValue(v.into()))
+            }
+            fn visit_string<E: serde::de::Error>(self, v: String) -> Result<Self::Value, E> {
+                Ok(UniqueJsonValue(v.into()))
+            }
+            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(UniqueJsonValue(serde_json::Value::Null))
+            }
+            fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                self.visit_unit()
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut a: A) -> Result<Self::Value, A::Error> {
+                let mut v = Vec::new();
+                while let Some(x) = a.next_element::<UniqueJsonValue>()? {
+                    v.push(x.0)
+                }
+                Ok(UniqueJsonValue(v.into()))
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut a: A) -> Result<Self::Value, A::Error> {
+                let mut m = serde_json::Map::new();
+                while let Some((k, x)) = a.next_entry::<String, UniqueJsonValue>()? {
+                    if m.contains_key(&k) {
+                        return Err(serde::de::Error::custom("duplicate JSON key"));
+                    }
+                    m.insert(k, x.0);
+                }
+                Ok(UniqueJsonValue(m.into()))
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
 fn parse_singbox_json(raw: &str) -> Result<ParseOutcome, ParseError> {
-    let doc: serde_json::Value =
-        serde_json::from_str(raw).map_err(|_| ParseError::MalformedStructuredConfig)?;
+    let UniqueJsonValue(doc) = serde_json::from_str(raw)
+        .map_err(|_| ParseError::MalformedStructuredConfig)?;
     let obj = doc
         .as_object()
         .ok_or(ParseError::MalformedStructuredConfig)?;
@@ -880,7 +1172,7 @@ fn parse_singbox_outbound(item: &serde_json::Value) -> Result<ParsedNode, String
         .and_then(|u| u.get("fingerprint"))
         .and_then(|v| v.as_str())
         .map(ToString::to_string);
-    let alpn = tls
+    let alpn: Vec<String> = tls
         .and_then(|t| t.get("alpn"))
         .and_then(|v| v.as_array())
         .map(|arr| {
@@ -925,6 +1217,104 @@ fn parse_singbox_outbound(item: &serde_json::Value) -> Result<ParsedNode, String
         .unwrap_or_else(|| format!("{protocol}-{server}:{port}"));
 
     let mut extra = BTreeMap::new();
+    let has_pbk = secrets.get("public_key").is_some_and(|s| !s.is_empty());
+    let has_tls_hints = sni.is_some()
+        || utls_fingerprint.is_some()
+        || !alpn.is_empty()
+        || flow.is_some();
+
+    // Строгий разбор блока `tls` в sing-box JSON (P0):
+    // отклоняем не-объект `tls`, не-булевое значение `tls.enabled` (например, `"true"`),
+    // наличие блока `tls` без поля `enabled` (например, только `server_name`), а также
+    // не-булевое/неполное `tls.reality.enabled`.
+    let parsed_sb_tls: Result<Option<(bool, bool)>, &'static str> = match tls {
+        None => Ok(None),
+        Some(serde_json::Value::Object(tls_obj)) => {
+            let enabled = match tls_obj.get("enabled") {
+                Some(serde_json::Value::Bool(b)) => Ok(*b),
+                Some(_) => Err("ambiguous:invalid_tls_enabled_type"),
+                None => Err("ambiguous:missing_tls_enabled"),
+            };
+            let has_tls_parameters = tls_obj.keys().any(|key| key != "enabled");
+            let reality_enabled = match tls_obj.get("reality") {
+                None => Ok(false),
+                Some(serde_json::Value::Object(r_obj)) => match r_obj.get("enabled") {
+                    Some(serde_json::Value::Bool(b)) => Ok(*b),
+                    Some(_) => Err("ambiguous:invalid_reality_enabled_type"),
+                    None => Err("ambiguous:missing_reality_enabled"),
+                },
+                Some(_) => Err("ambiguous:invalid_reality_block_type"),
+            };
+            match (enabled, reality_enabled) {
+                (Ok(false), Ok(false)) if has_tls_parameters => Err("ambiguous:disabled_tls_has_parameters"),
+                (Ok(en), Ok(re)) => Ok(Some((en, re))),
+                (Err(code), _) | (_, Err(code)) => Err(code),
+            }
+        }
+        Some(_) => Err("ambiguous:invalid_tls_block_type"),
+    };
+
+    match protocol.as_str() {
+        "trojan" | "hysteria2" | "tuic" => {
+            let sec_val = match parsed_sb_tls {
+                Err(code) => code,
+                Ok(Some((false, _))) => "ambiguous:mandatory_tls_conflict",
+                Ok(Some((true, sb_reality_enabled))) => {
+                    if sb_reality_enabled || has_pbk {
+                        if has_pbk {
+                            "reality"
+                        } else {
+                            "ambiguous:reality_without_pbk"
+                        }
+                    } else {
+                        "tls"
+                    }
+                }
+                Ok(None) => {
+                    if has_pbk {
+                        "reality"
+                    } else {
+                        "tls"
+                    }
+                }
+            };
+            extra.insert(PROTOCOL_EXTRA_SECURITY_KEY.to_string(), sec_val.to_string());
+        }
+        "vless" | "vmess" => match parsed_sb_tls {
+            Err(code) => {
+                extra.insert(PROTOCOL_EXTRA_SECURITY_KEY.to_string(), code.to_string());
+            }
+            Ok(Some((true, sb_reality_enabled))) => {
+                let sec_val = if sb_reality_enabled || has_pbk {
+                    if has_pbk {
+                        "reality"
+                    } else {
+                        "ambiguous:reality_without_pbk"
+                    }
+                } else {
+                    "tls"
+                };
+                extra.insert(PROTOCOL_EXTRA_SECURITY_KEY.to_string(), sec_val.to_string());
+            }
+            Ok(Some((false, sb_reality_enabled))) => {
+                let sec_val = if sb_reality_enabled || has_pbk || has_tls_hints {
+                    "ambiguous:tls_false_conflict"
+                } else {
+                    "none"
+                };
+                extra.insert(PROTOCOL_EXTRA_SECURITY_KEY.to_string(), sec_val.to_string());
+            }
+            Ok(None) => {
+                let sec_val = if has_pbk || has_tls_hints {
+                    "ambiguous:missing_tls_block"
+                } else {
+                    "none"
+                };
+                extra.insert(PROTOCOL_EXTRA_SECURITY_KEY.to_string(), sec_val.to_string());
+            }
+        },
+        _ => {}
+    }
     if let Some(tr) = item.get("transport") {
         if let Some(path) = tr.get("path").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
             extra.insert("ws_path".to_string(), path.to_string());
@@ -934,6 +1324,14 @@ fn parse_singbox_outbound(item: &serde_json::Value) -> Result<ParsedNode, String
             .and_then(|h| h.get("Host").or_else(|| h.get("host")))
             .and_then(|v| v.as_str())
             .filter(|s| !s.is_empty())
+            .or_else(|| tr.get("host").and_then(|v| v.as_str()).filter(|s| !s.is_empty()))
+            .or_else(|| {
+                tr.get("host")
+                    .and_then(|v| v.as_array())
+                    .and_then(|a| a.first())
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+            })
         {
             extra.insert("ws_host".to_string(), host.to_string());
         }
@@ -1455,5 +1853,211 @@ proxies:
                 .map(String::as_str),
             Some("BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=")
         );
+    }
+
+    #[test]
+    fn preserves_explicit_tls_security_ws_host_and_rejects_ambiguous_plaintext_downgrade() {
+        use crate::domain::ResolvedTls;
+
+        // 1. VLESS TCP с security=tls БЕЗ SNI, fp, alpn, pbk обязан сохранить TLS
+        let tls_no_sni = parse_untrusted_payload(
+            "vless://11111111-2222-3333-4444-555555555555@node1.example.com:443?security=tls&type=tcp#NoSni",
+        )
+        .expect("parse tls no sni");
+        assert_eq!(
+            tls_no_sni.nodes[0].protocol.resolve_tls_security(),
+            Ok(ResolvedTls::Tls)
+        );
+
+        // 2. Контрольный профиль без TLS работает только при явном security=none
+        let plain = parse_untrusted_payload(
+            "vless://11111111-2222-3333-4444-555555555555@node2.example.com:80?security=none&type=tcp#Plain",
+        )
+        .expect("parse explicit none");
+        assert_eq!(
+            plain.nodes[0].protocol.resolve_tls_security(),
+            Ok(ResolvedTls::None)
+        );
+
+        // 3. Отсутствующий security (или ранее сохранённый профиль до T-025) не деградирует молча в plaintext
+        let legacy = parse_untrusted_payload(
+            "vless://11111111-2222-3333-4444-555555555555@node3.example.com:443?type=tcp#Legacy",
+        )
+        .expect("parse legacy");
+        assert!(legacy.nodes[0].protocol.resolve_tls_security().is_err());
+
+        // 4. Неоднозначный security=reality без pbk и неизвестный security=xtls отклоняются
+        let bad_reality = parse_untrusted_payload(
+            "vless://11111111-2222-3333-4444-555555555555@node4.example.com:443?security=reality&type=tcp#BadReal",
+        )
+        .expect("parse bad reality");
+        assert!(bad_reality.nodes[0].protocol.resolve_tls_security().is_err());
+
+        let bad_trojan = parse_untrusted_payload(
+            "trojan://secretpass@node5.example.com:443?security=none#BadTrojan",
+        )
+        .expect("parse bad trojan");
+        assert!(bad_trojan.nodes[0].protocol.resolve_tls_security().is_err());
+
+        // 5. WS Host сохраняется в extra["ws_host"] вместе с security=tls
+        let ws = parse_untrusted_payload(
+            "vless://11111111-2222-3333-4444-555555555555@198.51.100.10:443?security=tls&type=ws&path=%2Fws&host=cdn.example.com#WS",
+        )
+        .expect("parse ws");
+        assert_eq!(
+            ws.nodes[0].protocol.resolve_tls_security(),
+            Ok(ResolvedTls::Tls)
+        );
+        assert_eq!(
+            ws.nodes[0].protocol.extra.get("ws_host").map(String::as_str),
+            Some("cdn.example.com")
+        );
+        assert_eq!(
+            ws.nodes[0].protocol.extra.get("ws_path").map(String::as_str),
+            Some("/ws")
+        );
+    }
+
+    #[test]
+    fn handles_capyhub_provider_placeholders_and_trojan_ws_base64() {
+        // Заглушки Remnawave/CapyHub (@0.0.0.0:1#App not supported) не должны становиться узлами
+        let placeholder_only = STANDARD.encode(
+            "vless://00000000-0000-0000-0000-000000000000@0.0.0.0:1?encryption=none&type=tcp&security=none#App%20not%20supported\n",
+        );
+        let err = parse_untrusted_payload(&placeholder_only).expect_err("placeholder only must fail");
+        assert!(matches!(err, ParseError::ProviderNoticeOnly { .. }), "got {err:?}");
+        assert!(err.to_string().contains("App not supported"));
+
+        // Реальный смешанный формат CapyHub (VLESS Reality + Trojan WS + служебная заглушка)
+        let mixed = STANDARD.encode(
+            "vless://00000000-0000-0000-0000-000000000000@0.0.0.0:1?security=none#Info\n\
+             vless://11111111-2222-3333-4444-555555555555@pl.example.invalid:443?encryption=none&flow=xtls-rprx-vision&type=tcp&security=reality&sni=cdn.example.invalid&fp=firefox&pbk=PUBKEY&sid=abcd#Poland\n\
+             trojan://secretpass@nl.example.invalid:443?type=ws&path=%2Fws&host=ws.example.invalid&security=tls&sni=ws.example.invalid&fp=safari&alpn=http/1.1#Netherlands\n",
+        );
+        let out = parse_untrusted_payload(&mixed).expect("parse mixed capyhub");
+        assert_eq!(out.nodes.len(), 2);
+        assert_eq!(out.nodes[0].protocol.protocol, "vless");
+        assert_eq!(out.nodes[1].protocol.protocol, "trojan");
+        assert_eq!(
+            out.nodes[1].protocol.extra.get("ws_host").map(String::as_str),
+            Some("ws.example.invalid")
+        );
+        assert_eq!(
+            out.nodes[1].protocol.extra.get("ws_path").map(String::as_str),
+            Some("/ws")
+        );
+    }
+
+    #[test]
+    fn rejects_duplicate_json_keys_before_tls_resolution() {
+        for fields in [
+            r#""tls":{"enabled":true,"enabled":false}"#,
+            r#""tls":{"enabled":false,"enabled":true}"#,
+            r#""tls":{"enabled":true},"tls":{"enabled":false}"#,
+            r#""tls":{"enabled":false},"tls":{"enabled":true}"#,
+            r#""tls":{"enabled":true,"enab\u006ced":false}"#,
+        ] {
+            let raw = format!(
+                r#"{{"outbounds":[{{"type":"vless","server":"n.invalid","server_port":443,"uuid":"test",{fields}}}]}}"#
+            );
+            assert!(matches!(
+                parse_untrusted_payload(&raw),
+                Err(ParseError::MalformedStructuredConfig)
+            ));
+        }
+        let vmess = r#"{"add":"n.invalid","port":443,"id":"test","tls":"tls","tls":"none"}"#;
+        assert!(parse_vmess_uri(&base64::engine::general_purpose::STANDARD.encode(vmess)).is_err());
+    }
+
+    #[test]
+    fn rejects_conflicting_vless_security_params_in_both_orders_and_cases_and_malformed_json_tls() {
+        use crate::domain::ResolvedTls;
+
+        // 1. Конфликт security=tls&security=none в обоих порядках и при разном регистре ключей
+        for uri in [
+            "vless://11111111-2222-3333-4444-555555555555@node.invalid:443?security=tls&security=none&type=tcp#Order1",
+            "vless://11111111-2222-3333-4444-555555555555@node.invalid:443?security=none&security=tls&type=tcp#Order2",
+            "vless://11111111-2222-3333-4444-555555555555@node.invalid:443?security=tls&SECURITY=none&type=tcp#CaseMix",
+            "vless://11111111-2222-3333-4444-555555555555@node.invalid:443?SECURITY=none&Security=tls&type=tcp#CaseMixRev",
+            "vless://11111111-2222-3333-4444-555555555555@node.invalid:443?security=tls&security=&type=tcp#EmptyDup",
+            "vless://11111111-2222-3333-4444-555555555555@node.invalid:443?security=reality&security=none&pbk=ABC#RealNone",
+        ] {
+            let parsed = parse_untrusted_payload(uri).expect("parses node with ambiguous marker");
+            assert_eq!(parsed.nodes.len(), 1);
+            let err = parsed.nodes[0]
+                .protocol
+                .resolve_tls_security()
+                .expect_err(&format!("must reject conflicting URI: {uri}"));
+            assert!(
+                err.contains("conflicting_security_params"),
+                "unexpected error for {uri}: {err}"
+            );
+        }
+
+        // Идентичный дубль security=tls&SECURITY=tls без конфликта допустим
+        let same_dup = parse_untrusted_payload(
+            "vless://11111111-2222-3333-4444-555555555555@node.invalid:443?security=tls&SECURITY=tls&type=tcp#SameDup",
+        )
+        .expect("parse same dup");
+        assert_eq!(
+            same_dup.nodes[0].protocol.resolve_tls_security(),
+            Ok(ResolvedTls::Tls)
+        );
+
+        // 2. sing-box JSON: tls.server_name без enabled, строка "enabled":"true", не-объект tls,
+        //    строка reality.enabled, enabled:false с server_name — все отклоняются!
+        let bad_sb_cases = [
+            (
+                "missing_enabled_with_sni",
+                r#"{"outbounds":[{"type":"vless","tag":"Bad1","server":"n.invalid","server_port":443,"uuid":"1111-2222","tls":{"server_name":"sni.invalid"}}]}"#,
+            ),
+            (
+                "string_enabled_true",
+                r#"{"outbounds":[{"type":"vless","tag":"Bad2","server":"n.invalid","server_port":443,"uuid":"1111-2222","tls":{"enabled":"true","server_name":"sni.invalid"}}]}"#,
+            ),
+            (
+                "string_enabled_false",
+                r#"{"outbounds":[{"type":"vless","tag":"Bad3","server":"n.invalid","server_port":443,"uuid":"1111-2222","tls":{"enabled":"false"}}]}"#,
+            ),
+            (
+                "non_object_tls",
+                r#"{"outbounds":[{"type":"vless","tag":"Bad4","server":"n.invalid","server_port":443,"uuid":"1111-2222","tls":"true"}]}"#,
+            ),
+            (
+                "false_with_sni",
+                r#"{"outbounds":[{"type":"vless","tag":"Bad5","server":"n.invalid","server_port":443,"uuid":"1111-2222","tls":{"enabled":false,"server_name":"sni.invalid"}}]}"#,
+            ),
+            (
+                "string_reality_enabled",
+                r#"{"outbounds":[{"type":"vless","tag":"Bad6","server":"n.invalid","server_port":443,"uuid":"1111-2222","tls":{"enabled":true,"reality":{"enabled":"true","public_key":"PUBKEY"}}}]}"#,
+            ),
+            (
+                "empty_tls_object",
+                r#"{"outbounds":[{"type":"vless","tag":"Bad7","server":"n.invalid","server_port":443,"uuid":"1111-2222","tls":{}}]}"#,
+            ),
+        ];
+        for (label, payload) in bad_sb_cases {
+            let parsed = parse_untrusted_payload(payload).expect(label);
+            assert!(
+                parsed.nodes[0].protocol.resolve_tls_security().is_err(),
+                "sing-box JSON case {label} must be rejected"
+            );
+        }
+
+        // 3. Корректные булевы значения в sing-box JSON работают как ожидалось (TLS, REALITY, explicit none)
+        let good_sb = r#"{"outbounds":[
+            {"type":"vless","tag":"TlsOk","server":"n.invalid","server_port":443,"uuid":"1111-2222","tls":{"enabled":true}},
+            {"type":"vless","tag":"RealityOk","server":"n.invalid","server_port":443,"uuid":"1111-2222","tls":{"enabled":true,"server_name":"sni.invalid","reality":{"enabled":true,"public_key":"PUBKEY"}}},
+            {"type":"vless","tag":"PlainOk","server":"n.invalid","server_port":80,"uuid":"1111-2222","tls":{"enabled":false}}
+        ]}"#;
+        let good_parsed = parse_untrusted_payload(good_sb).expect("good sb");
+        assert_eq!(good_parsed.nodes[0].protocol.resolve_tls_security(), Ok(ResolvedTls::Tls));
+        assert_eq!(good_parsed.nodes[1].protocol.resolve_tls_security(), Ok(ResolvedTls::Reality));
+        assert_eq!(good_parsed.nodes[2].protocol.resolve_tls_security(), Ok(ResolvedTls::None));
+
+        // 4. Clash YAML со строкой вместо bool в tls также отклоняется
+        let bad_yaml = "proxies:\n  - name: BadYaml\n    type: vless\n    server: n.invalid\n    port: 443\n    uuid: 1111-2222\n    tls: \"true\"\n";
+        let yaml_parsed = parse_untrusted_payload(bad_yaml).expect("parse bad yaml");
+        assert!(yaml_parsed.nodes[0].protocol.resolve_tls_security().is_err());
     }
 }

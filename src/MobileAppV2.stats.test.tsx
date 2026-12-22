@@ -1,0 +1,426 @@
+// @vitest-environment happy-dom
+import { act } from "react";
+import { createRoot } from "react-dom/client";
+import { ToastProvider } from "rootik";
+import { describe, expect, it, vi } from "vitest";
+import MobileAppV2 from "./MobileAppV2";
+import * as api from "./v2Api";
+
+vi.mock("./v2Api", async (load) => {
+  const actual = await load<typeof import("./v2Api")>();
+  return {
+    ...actual,
+    appMeta: vi.fn(),
+    initialSnapshot: vi.fn(),
+    listNodes: vi.fn(),
+    listSources: vi.fn(),
+    getMobileRouting: vi.fn(),
+    getSettings: vi.fn(),
+    getExcludedApps: vi.fn(),
+    getSmartSettings: vi.fn(),
+    getDnsState: vi.fn(),
+    getDeviceIdentity: vi.fn(),
+    getSmartState: vi.fn(),
+    getSmartPoolCache: vi.fn(),
+    getVpnStats: vi.fn(),
+    getTrafficStats: vi.fn(),
+    runSmartSelection: vi.fn(),
+    selectTarget: vi.fn(),
+    switchActiveProxy: vi.fn(),
+    setSmartManualMode: vi.fn(),
+    disconnectVpn: vi.fn(),
+    connectVpn: vi.fn(),
+    refreshAllSubscriptions: vi.fn(),
+    flushStatsCheckpoint: vi.fn(),
+  };
+});
+
+function setupConnectedMocks() {
+  const now = Date.now();
+  const connectedSnap: api.ServiceSnapshot = {
+    revision: 5,
+    active_connection_id: "default",
+    active_engine: "sing-box",
+    active_route_profile_id: "preset-smart-ru",
+    active_target: { kind: "node", node_id: "n-fi" },
+    sources_count: 1,
+    nodes_count: 2,
+    groups_count: 0,
+    rules_count: 0,
+    mcp_enabled: false,
+    protection: {
+      kill_switch_enabled: false,
+      mode: "single-owner",
+      allow_service_network: true,
+      allow_bootstrap_dns: true,
+      allow_lan: true,
+    },
+    connection: {
+      state: "connected",
+      engine: "sing-box",
+      pid: 1234,
+      mixed_port: 2080,
+      config_sha256: "abc",
+      rulesets_materialized: true,
+    },
+  };
+  const smartState: api.SmartStateView = {
+    phase: "idle",
+    phase_label: "",
+    check_depth_setting: "auto",
+    effective_depth: "basic",
+    network_kind: "wifi",
+    network_key: "wifi:wlan0:home",
+    network_generation: 1,
+    session_generation: 1,
+    run_id: 1,
+    connected: true,
+    manual_mode: false,
+    progress_watch_enabled: false,
+    active_node_id: "n-fi",
+    consecutive_active_failures: 0,
+    cooling_down: false,
+    backoff_active: false,
+    bytes_spent_hour: 0,
+    bytes_budget_hour: 4_000_000,
+    budget_limited: false,
+    last_decision: { kind: "idle" },
+    ranked_nodes: [], // Имитируем ситуацию после закрытия приложения / истечения 10-мин TTL
+  };
+  const cache: api.SmartPoolCache = {
+    version: 1,
+    service_session: 1, service_network: 1, service_run: 1,
+    updated_at_ms: now - 3 * 3_600_000,
+    network_key: "wifi:wlan0:home",
+    network_kind: "wifi",
+    active_node_id: "n-fi",
+    nodes: [
+      {
+        node_id: "n-fi",
+        ping_ms: 42,
+        speed_kbps: 21_000,
+        transfer_64k_ms: 420,
+        last_outcome: "ready",
+        tg_ok: true,
+        yt_ok: true,
+        ig_ok: null,
+        openai_ok: null,
+        cf_ok: null,
+        admitted: true,
+        checked_at_ms: now - 3 * 3_600_000,
+      },
+      {
+        node_id: "n-de",
+        ping_ms: 58,
+        speed_kbps: 17_500,
+        transfer_64k_ms: 520,
+        last_outcome: "ready",
+        tg_ok: true,
+        yt_ok: false,
+        ig_ok: null,
+        openai_ok: null,
+        cf_ok: null,
+        admitted: true,
+        checked_at_ms: now - 3 * 3_600_000,
+      },
+    ],
+    manual_pings: { "n-fi": 42, "n-de": 58 },
+    manual_pings_updated_at_ms: now - 3 * 3_600_000,
+  };
+  const stats: api.VpnStatsSnapshot = {
+    is_connected: true,
+    session_started_at_ms: now - 700 * 3_600_000,
+    session_duration_ms: 700 * 3_600_000,
+    session_rx_bytes: 512 * 1024 * 1024,
+    session_tx_bytes: 64 * 1024 * 1024,
+    session_switches: 3,
+    current_node_id: "n-fi",
+    current_node_label: "Finland #1",
+    total_connected_ms: 720 * 3_600_000,
+    total_rx_bytes: 2 * 1024 * 1024 * 1024,
+    total_tx_bytes: 256 * 1024 * 1024,
+    total_sessions: 9,
+    total_auto_switches: 4,
+    last_session_duration_ms: 0,
+    last_session_rx_bytes: 0,
+    last_session_tx_bytes: 0,
+    last_session_ended_at_ms: 0,
+    recent_servers: [
+      {
+        node_id: "n-fi",
+        node_label: "Finland #1",
+        started_at_ms: now - 700 * 3_600_000,
+        ended_at_ms: now,
+        duration_ms: 700 * 3_600_000,
+        rx_bytes: 512 * 1024 * 1024,
+        tx_bytes: 64 * 1024 * 1024,
+        reason: "connect",
+        active: true,
+      },
+    ],
+  };
+
+  vi.mocked(api.appMeta).mockResolvedValue({
+    is_dev: true,
+    app_name: "umiray-dev",
+    version: "2.0.0",
+    service_socket: "android://umiray",
+    service_connected: true,
+  });
+  vi.mocked(api.initialSnapshot).mockResolvedValue(connectedSnap);
+  vi.mocked(api.refreshAllSubscriptions).mockResolvedValue({ snapshot: connectedSnap, failed: [], refreshed: 0, not_modified: 1 });
+  vi.mocked(api.listNodes).mockResolvedValue([
+    { id: "n-fi", name: "Finland #1", display_name: "Finland #1", protocol: "vless" },
+    { id: "n-de", name: "Germany #2", display_name: "Germany #2", protocol: "trojan" },
+  ]);
+  vi.mocked(api.listSources).mockResolvedValue([
+    { id: "s1", name: "Основная", kind: "subscription-url", has_url: true, nodes_count: 2, enabled: true },
+  ]);
+  vi.mocked(api.getMobileRouting).mockResolvedValue({
+    adblock: false,
+    ru_direct: true,
+    lan_direct: true,
+    default_direct: false,
+    categories: {},
+  });
+  vi.mocked(api.getSettings).mockResolvedValue(null as unknown as api.SettingsBundle);
+  vi.mocked(api.getExcludedApps).mockResolvedValue([]);
+  vi.mocked(api.getSmartSettings).mockResolvedValue({ ...api.DEFAULT_MOBILE_SMART_SETTINGS, sub_auto_update_enabled: false });
+  vi.mocked(api.getDnsState).mockResolvedValue({ ...api.EMPTY_MOBILE_DNS_STATE });
+  vi.mocked(api.getDeviceIdentity).mockResolvedValue(null);
+  vi.mocked(api.getSmartState).mockResolvedValue(smartState);
+  vi.mocked(api.getSmartPoolCache).mockResolvedValue(cache);
+  vi.mocked(api.getVpnStats).mockResolvedValue(stats);
+  vi.mocked(api.getTrafficStats).mockResolvedValue({
+    rx_bytes: 512 * 1024 * 1024,
+    tx_bytes: 64 * 1024 * 1024,
+    connected_since_ms: now - 700 * 3_600_000,
+    is_running: true,
+    session_rx_bytes: 512 * 1024 * 1024,
+    session_tx_bytes: 64 * 1024 * 1024,
+    session_duration_ms: 700 * 3_600_000,
+    total_connected_ms: 720 * 3_600_000,
+  });
+  vi.mocked(api.runSmartSelection).mockResolvedValue({
+    snapshot: connectedSnap,
+    state: smartState,
+  });
+  vi.mocked(api.disconnectVpn).mockResolvedValue({
+    ...connectedSnap,
+    connection: { state: "disconnected" },
+  });
+  vi.mocked(api.flushStatsCheckpoint).mockResolvedValue(true);
+  return { cache, connectedSnap, smartState };
+}
+
+describe("MobileAppV2 cache restore & inline stats", () => {
+  it("подключает VPN до фонового подбора и не ждёт устаревшие подписки", async () => {
+    vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+    const { connectedSnap } = setupConnectedMocks();
+    vi.mocked(api.getSmartSettings).mockResolvedValue({ ...api.DEFAULT_MOBILE_SMART_SETTINGS, sub_auto_update_enabled: true });
+    vi.mocked(api.initialSnapshot).mockResolvedValueOnce({ ...connectedSnap, connection: { state: "disconnected" } });
+    vi.mocked(api.connectVpn).mockResolvedValue(connectedSnap);
+    vi.mocked(api.refreshAllSubscriptions).mockImplementation(() => new Promise(() => {}));
+    const el = document.createElement("div");
+    const root = createRoot(el);
+    try {
+      await act(async () => { root.render(<ToastProvider><MobileAppV2 /></ToastProvider>); });
+      await act(async () => { el.querySelector<HTMLButtonElement>(".umm-power-row")!.click(); });
+      expect(api.connectVpn).toHaveBeenCalledBefore(vi.mocked(api.runSmartSelection));
+      expect(api.runSmartSelection).toHaveBeenCalledWith("startup");
+      expect(el.querySelector(".umm-power-row")?.textContent).toContain("Подключено");
+      expect(el.querySelector(".umm-smart-scroll .umm-traffic")).toBeNull();
+      expect(el.querySelector(".umm-smart-page > .umm-traffic")).not.toBeNull();
+    } finally {
+      await act(async () => root.unmount());
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("учитывает масштаб WebView в списке и отключает наблюдатель при размонтировании", async () => {
+    vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+    setupConnectedMocks();
+    let resize: (() => void) | undefined;
+    const disconnect = vi.fn();
+    vi.stubGlobal("ResizeObserver", class {
+      constructor(private readonly callback: () => void) {}
+      observe(el: Element) {
+        if (el.classList.contains("umm-scale-marker")) resize = this.callback;
+      }
+      disconnect = disconnect;
+    });
+    const el = document.createElement("div");
+    const root = createRoot(el);
+    try {
+      await act(async () => { root.render(<ToastProvider><MobileAppV2 /></ToastProvider>); });
+      const marker = el.querySelector<HTMLElement>(".umm-scale-marker")!;
+      const list = el.querySelector<HTMLElement>(".umm-canvas-vp")!;
+      expect(resize).toBeDefined();
+      for (const height of [150, 100, 90]) {
+        Object.defineProperty(marker, "offsetHeight", { configurable: true, value: height });
+        resize!();
+        expect(Number(list.style.getPropertyValue("--umm-row-zoom"))).toBeCloseTo(Math.min(1, 100 / height));
+      }
+    } finally {
+      await act(async () => root.unmount());
+      vi.unstubAllGlobals();
+    }
+    expect(disconnect).toHaveBeenCalled();
+  });
+
+  it("скрывает все отключённые проверки даже при наличии кэша", async () => {
+    vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+    const { cache } = setupConnectedMocks();
+    cache.updated_at_ms = Date.now();
+    for (const row of cache.nodes) row.checked_at_ms = cache.updated_at_ms;
+    vi.mocked(api.getSmartSettings).mockResolvedValue({
+      ...api.DEFAULT_MOBILE_SMART_SETTINGS, sub_auto_update_enabled: false,
+      check_telegram: false, check_youtube: false, check_instagram: false,
+      check_openai: false, check_cloudflare: false,
+    });
+    const el = document.createElement("div");
+    const root = createRoot(el);
+    try {
+      await act(async () => { root.render(<ToastProvider><MobileAppV2 /></ToastProvider>); });
+      expect(el.querySelectorAll(".umm-anim-row")).toHaveLength(2);
+      expect(el.querySelector(".umm-svc-icons")).toBeNull();
+      for (const row of el.querySelectorAll(".umm-anim-row")) {
+        expect(row.querySelector(".umm-sr-proto")).toBeNull();
+        expect(row.querySelector(".umm-sr-meta")?.textContent?.trim()).toBeTruthy();
+      }
+    } finally {
+      await act(async () => root.unmount());
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("оставляет в строке замеры и выбранные значки, включая неопределённый результат", async () => {
+    vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+    const { cache, connectedSnap, smartState } = setupConnectedMocks();
+    cache.updated_at_ms = Date.now();
+    for (const row of cache.nodes) row.checked_at_ms = cache.updated_at_ms;
+    cache.nodes[0].winner_speed_kbps = 34_248;
+    cache.nodes[0].ig_ok = true;
+    cache.nodes[1].tg_ok = null;
+    const el = document.createElement("div");
+    const root = createRoot(el);
+    try {
+      await act(async () => {
+        root.render(<ToastProvider><MobileAppV2 /></ToastProvider>);
+      });
+      const rows = el.querySelectorAll(".umm-anim-row");
+      expect(rows).toHaveLength(2);
+      expect(rows[0].textContent).toContain("HTTPS 42 мс");
+      expect(rows[0].textContent).toContain("≈ 34,2 Мбит/с · 4 МиБ");
+      expect(rows[1].textContent).toContain("64 КиБ · 520 мс");
+      expect(rows[0].querySelectorAll(".umm-svc-ic.is-ok")).toHaveLength(2);
+      for (const row of rows) {
+        expect(row.querySelector(".umm-sr-heading .umm-sr-name + .umm-sr-proto")).not.toBeNull();
+        expect(row.querySelector(".umm-sr-meta > :first-child.umm-svc-icons")).not.toBeNull();
+      }
+      expect(rows[0].querySelector('[title^="Instagram"]')).toBeNull();
+      expect(rows[1].querySelector('.is-unknown[aria-label="Telegram · доступность неизвестна"]')).not.toBeNull();
+      expect(rows[1].querySelectorAll(".umm-svc-ic")).toHaveLength(2);
+      expect(rows[1].querySelector('.is-fail[aria-label^="YouTube"]')).not.toBeNull();
+      expect(el.textContent).not.toContain("Проверено 2 из 2");
+      expect(el.textContent).not.toContain("HTTPS — время ответа");
+      vi.mocked(api.selectTarget).mockResolvedValue({
+        ...connectedSnap, revision: 6, active_target: { kind: "node", node_id: "n-de" },
+      });
+      vi.mocked(api.switchActiveProxy).mockResolvedValue(true);
+      vi.mocked(api.getSmartState).mockResolvedValue({ ...smartState, active_node_id: "n-de" });
+      await act(async () => (rows[1] as HTMLButtonElement).click());
+      expect(api.selectTarget).toHaveBeenCalledWith(5, { kind: "node", node_id: "n-de" });
+      expect(api.switchActiveProxy).toHaveBeenCalledWith("n-de", "Germany #2");
+      expect(api.setSmartManualMode).not.toHaveBeenCalled();
+      expect(el.querySelector(".umm-anim-row.is-winner")?.textContent).toContain("Germany #2");
+    } finally {
+      await act(async () => root.unmount());
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("восстанавливает список серверов из кэша при подключённом VPN и переключает блок статистики из шапки", async () => {
+    vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+    setupConnectedMocks();
+    const el = document.createElement("div");
+    document.body.append(el);
+    const root = createRoot(el);
+    try {
+      await act(async () => {
+        root.render(
+          <ToastProvider>
+            <MobileAppV2 />
+          </ToastProvider>,
+        );
+      });
+      await act(async () => {
+        await Promise.resolve();
+      });
+
+      // 1) Никакого «Готов к подбору» при активном VPN — видны кэшированные серверы!
+      expect(el.textContent).toContain("Подключено");
+      expect(el.textContent).not.toContain("Готов к подбору");
+      expect(el.textContent).toContain("Finland #1");
+      expect(el.textContent).toContain("Germany #2");
+      expect(el.textContent).toContain("Проверено 3 ч назад");
+      const refresh = el.querySelector(".umm-cache-action");
+      expect(refresh?.getAttribute("aria-label")).toBe("Обновить подбор");
+      expect(refresh?.querySelector("svg")).not.toBeNull();
+      expect(refresh?.textContent).toBe("");
+      expect(el.querySelectorAll(".umm-anim-row")).toHaveLength(1);
+      expect(el.querySelector(".umm-anim-row .umm-svc-ic.is-ok")).toBeNull();
+
+      // 2) Кнопка статистики находится в шапке ЛЕВЕЕ кнопки обновления.
+      const actions = Array.from(el.querySelectorAll<HTMLButtonElement>(".umm-header-actions button"));
+      expect(actions.length).toBe(3);
+      expect(actions[0].getAttribute("aria-label")).toBe("Статистика подключений");
+      expect(actions[1].getAttribute("aria-label")).toBe("Обновить серверы");
+      expect(actions[2].getAttribute("aria-label")).toBe("Добавить подписку");
+
+      // 3) Клик по статистике заменяет блок серверов на статистику (700 ч + история).
+      await act(async () => {
+        actions[0].click();
+      });
+      expect(el.textContent).toContain("Статистика");
+      expect(el.textContent).toContain("700 ч");
+      expect(el.textContent).toContain("720 ч");
+      expect(el.textContent).toContain("Подключавшиеся серверы");
+      expect(el.querySelector(".umm-anim-list")).toBeNull();
+
+      // 4) Повторный клик по кнопке статистики возвращает блок серверов.
+      await act(async () => {
+        actions[0].click();
+      });
+      expect(el.querySelector(".umm-anim-list")).not.toBeNull();
+
+      // 5) Открываем статистику снова и нажимаем Обновить — автовозврат к серверам!
+      await act(async () => {
+        actions[0].click();
+      });
+      expect(el.querySelector(".umm-anim-list")).toBeNull();
+      await act(async () => {
+        actions[1].click();
+      });
+      expect(el.querySelector(".umm-anim-list")).not.toBeNull();
+
+      // 6) Открываем статистику и нажимаем кнопку питания (отключить VPN) — автовозврат!
+      await act(async () => {
+        actions[0].click();
+      });
+      expect(el.querySelector(".umm-anim-list")).toBeNull();
+      const powerBtn = el.querySelector<HTMLButtonElement>(".umm-power-row")!;
+      await act(async () => {
+        powerBtn.click();
+      });
+      expect(el.textContent).toContain("Отключено");
+      expect(el.textContent).not.toContain("Подключавшиеся серверы");
+    } finally {
+      await act(async () => {
+        root.unmount();
+      });
+      el.remove();
+      vi.unstubAllGlobals();
+    }
+  });
+});

@@ -112,20 +112,9 @@ const ru: Record<string, Entry> = {
   "Failed step": "Ошибка на шаге",
   Disconnect: "Отключить",
   Edit: "Изменить",
-  "Accent color": "Акцентный цвет",
   Decrease: "Уменьшить",
   Increase: "Увеличить",
   "Font size": "Размер шрифта",
-  "Theme from image": "Тема из картинки",
-  "Your colors, your atmosphere": "Ваши цвета, ваша атмосфера",
-  "A flowing gradient from the theme palette": "Плавный градиент из цветов темы",
-  "Choose an image or drop it here": "Выберите картинку или перетащите её сюда",
-  "Extracting colors…": "Подбираем цвета…",
-  "PNG, JPEG, WebP or AVIF, up to 10 MB. Only colors are saved on this device.":
-    "PNG, JPEG, WebP или AVIF, до 10 МБ. На устройстве сохраняются только цвета.",
-  "Choose a supported image up to 10 MB.": "Выберите картинку подходящего формата до 10 МБ.",
-  "Could not read the image. Try another PNG, JPEG, WebP or AVIF file.":
-    "Не удалось прочитать картинку. Попробуйте другой файл PNG, JPEG, WebP или AVIF.",
   "Window controls": "Кнопки окна",
   Auto: "Авто",
   "Window controls preview": "Вид кнопок окна",
@@ -139,7 +128,6 @@ const ru: Record<string, Entry> = {
   Light: "Светлая",
   Dark: "Тёмная",
   "Color scheme": "Цветовая схема",
-  Theme: "Тема",
   Confirm: "Подтвердить",
   Notifications: "Уведомления",
   Restore: "Восстановить",
@@ -1247,9 +1235,6 @@ const ru: Record<string, Entry> = {
   "Process trees": "Деревья",
   "+{n} children": ["+{n} дочерний", "+{n} дочерних", "+{n} дочерних"],
   "Active nodes": "Активные узлы",
-  "High-contrast background": "Контрастный фон",
-  "Pure black in dark mode, pure white in light mode":
-    "Чисто чёрный в тёмной теме, чисто белый в светлой",
   "Auto follows your OS; override for macOS, Windows or Linux style":
     "Автоматически по системе; можно выбрать стиль macOS, Windows или Linux",
   "Re-run guided setup for DNS, capture mode, source and route":

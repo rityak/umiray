@@ -2,8 +2,18 @@
 <html lang="en">
   <head>
     <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
     <title>umiray</title>
+    <script>
+      // Apply the saved appearance before the first WebView paint.
+      try {
+        const saved = JSON.parse(localStorage.getItem("umiray:appearance:v2") || "{}");
+        if (saved.mode === "light") document.documentElement.dataset.lightSplash = "";
+        if (saved.clarity === "minimal") document.documentElement.dataset.minimalSplash = "";
+      } catch {
+        // Use the default splash if storage is unavailable.
+      }
+    </script>
     <link rel="icon" type="image/svg+xml" href="/ray.svg" />
     <!--
       Заставка живёт здесь, а не в React, и стиль у неё встроенный, а не в styles.css.
@@ -77,6 +87,12 @@
         color: oklch(0.77 0.03 260);
         text-transform: uppercase;
       }
+      [data-light-splash] body, [data-light-splash] #splash { background: #f2f2f2; }
+      [data-light-splash] #splash-mark { color: #24292f; }
+      [data-light-splash] #splash-step { color: #505962; }
+      [data-light-splash] #splash-bar { background: #dce1e6; }
+      [data-minimal-splash] #splash { transition: none; }
+      [data-minimal-splash] #splash-bar::after { animation: none; width: 100%; }
       @keyframes splash-sweep {
         0% {
           transform: translateX(-100%);

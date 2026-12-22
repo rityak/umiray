@@ -20,3 +20,6 @@ scan.txt
 .env.*
 QD.md
 RELEASING.md
+
+# Локальные журналы переносимого прогона
+umiray-check-*.jsonl

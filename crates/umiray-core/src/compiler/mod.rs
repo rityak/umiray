@@ -29,7 +29,9 @@ pub const PROTECTED_NATIVE_KEYS: &[&str] = &[
 pub enum CompileError {
     #[error("нативная секция пытается перекрыть защищённое поле «{key}»")]
     ProtectedNativeKey { key: String },
-    #[error("движок {engine:?} не поддерживает обязательный транспорт «{transport}» в группе «{group}»")]
+    #[error(
+        "движок {engine:?} не поддерживает обязательный транспорт «{transport}» в группе «{group}»"
+    )]
     UnsupportedTransport {
         engine: EngineKind,
         group: String,
@@ -69,6 +71,8 @@ pub struct CompileOptions {
     pub mixed_port_override: Option<u16>,
     /// Переопределение включения TUN (например, loopback-тест без root); `None` берёт `vpn_settings.intercept_mode == Tun`.
     pub enable_tun_override: Option<bool>,
+    /// Адаптация конфигурации под Android `libbox` (`VpnService`, без root `auto_redirect` и `interface_name`).
+    pub android_libbox: bool,
     pub ruleset_catalog: RuleSetCatalog,
 }
 
@@ -78,6 +82,7 @@ impl Default for CompileOptions {
             engine_override: None,
             mixed_port_override: None,
             enable_tun_override: None,
+            android_libbox: false,
             ruleset_catalog: RuleSetCatalog::default(),
         }
     }
@@ -86,6 +91,8 @@ impl Default for CompileOptions {
 /// Результат компиляции: готовый конфиг для ядра и обезличенный предпросмотр для GUI/CLI/MCP.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CompiledConfig {
+    #[serde(default)]
+    pub enable_tun: bool,
     pub plan: CompilePlan,
     pub format: String,
     pub rendered: String,
@@ -114,7 +121,10 @@ pub fn resolve_group_strategy(
     strategy: GroupStrategy,
 ) -> (GroupStrategy, Option<CompileWarning>) {
     if matches!(engine, EngineKind::SingBox)
-        && matches!(strategy, GroupStrategy::Fallback | GroupStrategy::LoadBalance)
+        && matches!(
+            strategy,
+            GroupStrategy::Fallback | GroupStrategy::LoadBalance
+        )
     {
         return (
             GroupStrategy::UrlTest,
@@ -218,14 +228,17 @@ pub fn analyze_engine_compatibility(
     for node in &doc.nodes {
         let eff = node.effective_protocol();
         let reason = match target_engine {
-            EngineKind::Mihomo | EngineKind::Miray => {
-                mihomo::unsupported_reason_for_mihomo(target_engine, &eff.protocol, eff.transport.as_deref())
-            }
+            EngineKind::Mihomo | EngineKind::Miray => mihomo::unsupported_reason_for_mihomo(
+                target_engine,
+                &eff.protocol,
+                eff.transport.as_deref(),
+            ),
             EngineKind::SingBox => {
                 singbox::unsupported_reason_for_singbox(&eff.protocol, eff.transport.as_deref())
             }
             EngineKind::Qd => None,
-        };
+        }
+        .or_else(|| eff.resolve_tls_security().err());
         if let Some(r) = reason {
             incompat_map.insert(node.id.clone(), r);
         }
@@ -391,7 +404,10 @@ mod tests {
         });
 
         let mut s1 = BTreeMap::new();
-        s1.insert("uuid".to_string(), "11111111-aaaa-bbbb-cccc-222222222222".to_string());
+        s1.insert(
+            "uuid".to_string(),
+            "11111111-aaaa-bbbb-cccc-222222222222".to_string(),
+        );
         s1.insert("public_key".to_string(), "REALITY_PUB_KEY_123".to_string());
 
         doc.nodes.push(Node {
@@ -419,7 +435,10 @@ mod tests {
         });
 
         let mut s2 = BTreeMap::new();
-        s2.insert("uuid".to_string(), "99999999-aaaa-bbbb-cccc-888888888888".to_string());
+        s2.insert(
+            "uuid".to_string(),
+            "99999999-aaaa-bbbb-cccc-888888888888".to_string(),
+        );
         doc.nodes.push(Node {
             id: "xhttp-1".to_string(),
             source_id: "src-1".to_string(),
@@ -544,6 +563,43 @@ mod tests {
         assert!(strict_plan.disable_engine_firewall);
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_guard_marks_only_protected_tun_and_preserves_custom_device() {
+        let mut doc = sample_multi_engine_profile();
+        for (tun, guard) in [(true, true), (true, false), (false, true)] {
+            doc.protection.kill_switch_enabled = guard;
+            for engine in [EngineKind::Mihomo, EngineKind::SingBox] {
+                let opts = CompileOptions {
+                    engine_override: Some(engine),
+                    enable_tun_override: Some(tun),
+                    ..Default::default()
+                };
+                let compiled = compile_profile(&doc, &opts).unwrap();
+                let cfg: serde_json::Value = serde_yaml::from_str(&compiled.rendered).unwrap();
+                let mark = if engine == EngineKind::Mihomo {
+                    if tun && guard {
+                        assert_eq!(cfg["tun"]["device"], "umiray0");
+                    }
+                    &cfg["routing-mark"]
+                } else {
+                    &cfg["route"]["default_mark"]
+                };
+                assert_eq!(
+                    mark.as_u64(),
+                    (tun && guard).then_some(u64::from(crate::domain::LINUX_CORE_FWMARK))
+                );
+            }
+        }
+        doc.connection_profiles[0].advanced.mihomo.device_name = Some("tun42".into());
+        let opts = CompileOptions {
+            enable_tun_override: Some(true),
+            ..Default::default()
+        };
+        let compiled = compile_profile(&doc, &opts).unwrap();
+        assert!(compiled.rendered.contains("device: tun42"));
+    }
+
     #[test]
     fn cross_engine_compilation_mihomo_and_singbox_parity_dns_killswitch_and_redaction() {
         use crate::settings::{
@@ -557,8 +613,10 @@ mod tests {
         doc.connection_profiles[0].vpn_settings.allow_lan = true;
         doc.connection_profiles[0].advanced.mihomo.stack = MihomoTunStack::Mips;
         doc.connection_profiles[0].advanced.mihomo.prefer_h3 = true;
-        doc.connection_profiles[0].advanced.singbox.tls_fragment_mode =
-            SingBoxTlsFragmentMode::ClientHello;
+        doc.connection_profiles[0]
+            .advanced
+            .singbox
+            .tls_fragment_mode = SingBoxTlsFragmentMode::ClientHello;
         doc.connection_profiles[0].advanced.singbox.reject_method = SingBoxRejectMethod::Drop;
         doc.protection.kill_switch_enabled = true;
         doc.protection.mode = KillSwitchMode::SingleOwner;
@@ -579,8 +637,12 @@ mod tests {
             .iter()
             .any(|w| w.code == "strict_route_overridden_by_killswitch"));
         assert!(mihomo.rendered.contains("RULE-SET,rs_geosite_ru,DIRECT"));
-        assert!(mihomo.rendered.contains("IP-CIDR,192.168.0.0/16,DIRECT,no-resolve"));
-        assert!(mihomo.rendered.contains("DOMAIN-SUFFIX,openai.com,AI-Fallback"));
+        assert!(mihomo
+            .rendered
+            .contains("IP-CIDR,192.168.0.0/16,DIRECT,no-resolve"));
+        assert!(mihomo
+            .rendered
+            .contains("DOMAIN-SUFFIX,openai.com,AI-Fallback"));
         assert!(mihomo.rendered.contains("nameserver-policy:"));
         assert!(mihomo.rendered.contains("geosite-ru.mrs"));
         // Обезличенный предпросмотр скрывает все секреты
@@ -612,12 +674,18 @@ mod tests {
         assert_eq!(parsed["inbounds"][1]["mtu"], 1400);
         assert_eq!(parsed["inbounds"][1]["strict_route"], false);
         assert_eq!(parsed["inbounds"][1]["auto_redirect"], false);
-        assert_eq!(parsed["inbounds"][1]["address"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            parsed["inbounds"][1]["address"].as_array().unwrap().len(),
+            2
+        );
         assert_eq!(parsed["route"]["rules"][0]["action"], "sniff");
         assert_eq!(parsed["route"]["rules"][1]["action"], "hijack-dns");
         assert_eq!(parsed["route"]["rules"][2]["action"], "route-options");
         assert_eq!(parsed["route"]["rules"][2]["tls_fragment"], true);
-        assert_eq!(parsed["route"]["rule_set"][0]["path"], "./rulesets/geosite-ads.srs");
+        assert_eq!(
+            parsed["route"]["rule_set"][0]["path"],
+            "./rulesets/geosite-ads.srs"
+        );
         // Синхронный DNS для openai.com -> proxy-dns
         assert!(parsed["dns"]["rules"]
             .as_array()
@@ -686,10 +754,17 @@ mod tests {
         let mh_yaml = RuleSetCatalog::export_mihomo_yaml_payload(ru);
         assert!(mh_yaml.contains("'+.ru'"));
 
-        let resolved = cat.with_base_dir(std::path::Path::new("/var/cache/umiray/rulesets"));
+        let base = std::env::temp_dir().join("umiray").join("rulesets");
+        let resolved = cat.with_base_dir(&base);
         let ru_res = resolved.get("geosite:ru").expect("resolved geosite:ru");
-        assert_eq!(ru_res.mihomo_path, "/var/cache/umiray/rulesets/rs_geosite_ru.mrs");
-        assert_eq!(ru_res.singbox_path, "/var/cache/umiray/rulesets/rs_geosite_ru.srs");
+        assert_eq!(
+            std::path::Path::new(&ru_res.mihomo_path),
+            base.join("rs_geosite_ru.mrs")
+        );
+        assert_eq!(
+            std::path::Path::new(&ru_res.singbox_path),
+            base.join("rs_geosite_ru.srs")
+        );
     }
 
     #[test]
@@ -729,5 +804,108 @@ mod tests {
         assert!(qd_report.can_activate);
         assert!(qd_report.compatible_node_ids.is_empty());
         assert!(qd_report.incompatible_nodes.is_empty());
+    }
+
+    #[test]
+    fn both_compilers_reject_conflicting_vless_tls_and_preserve_valid_tls_ws_reality() {
+        use crate::parser::parse_untrusted_payload;
+
+        let make_doc = |payload: &str| {
+            let parsed = parse_untrusted_payload(payload).expect("parse payload");
+            let mut doc = ProfileDocument::default();
+            doc.sources.push(Source {
+                id: "src-1".to_string(),
+                name: "TestSub".to_string(),
+                kind: SourceKind::LocalManual,
+                url: None,
+                etag: None,
+                updated_at: None,
+                enabled: true,
+            });
+            let node = Node {
+                id: "n-1".to_string(),
+                source_id: "src-1".to_string(),
+                external_key: Some(parsed.nodes[0].fingerprint.clone()),
+                display_name: parsed.nodes[0].display_name.clone(),
+                favorite: false,
+                protocol: parsed.nodes[0].protocol.clone(),
+                override_cfg: None,
+                dialer_node_id: None,
+            };
+            doc.nodes.push(node);
+            doc.connection_profiles[0].active_target = Some(RuleAction::Node {
+                node_id: "n-1".to_string(),
+            });
+            doc.route_profiles[0].default_action = RuleAction::Node {
+                node_id: "n-1".to_string(),
+            };
+            doc
+        };
+
+        // 1. Оба конфликтующих порядка и неверный JSON отклоняются ОБОИМИ компиляторами (sing-box и Mihomo)
+        for bad_payload in [
+            "vless://11111111-2222-3333-4444-555555555555@n.invalid:443?security=tls&security=none&type=tcp#Bad1",
+            "vless://11111111-2222-3333-4444-555555555555@n.invalid:443?security=none&security=tls&type=tcp#Bad2",
+            "vless://11111111-2222-3333-4444-555555555555@n.invalid:443?security=tls&SECURITY=none&type=tcp#Bad3",
+            r#"{"outbounds":[{"type":"vless","tag":"BadJson1","server":"n.invalid","server_port":443,"uuid":"1111-2222","tls":{"server_name":"sni.invalid"}}]}"#,
+            r#"{"outbounds":[{"type":"vless","tag":"BadJson2","server":"n.invalid","server_port":443,"uuid":"1111-2222","tls":{"enabled":"true","server_name":"sni.invalid"}}]}"#,
+            "proxies:\n  - {name: bad, type: vless, server: n.invalid, port: 443, uuid: test, tls: null}",
+            r#"{"outbounds":[{"type":"vless","server":"n.invalid","server_port":443,"uuid":"1111-2222","tls":null}]}"#,
+            r#"{"outbounds":[{"type":"vless","server":"n.invalid","server_port":443,"uuid":"1111-2222","tls":{"enabled":false,"insecure":true}}]}"#,
+        ] {
+            let doc = make_doc(bad_payload);
+            for engine in [EngineKind::SingBox, EngineKind::Mihomo] {
+                let err = compile_profile(
+                    &doc,
+                    &CompileOptions {
+                        engine_override: Some(engine),
+                        android_libbox: engine == EngineKind::SingBox,
+                        ..CompileOptions::default()
+                    },
+                )
+                .expect_err(&format!(
+                    "engine {engine:?} must reject ambiguous TLS payload: {bad_payload}"
+                ));
+                let msg = err.to_string();
+                assert!(
+                    msg.contains("неоднозначный режим защиты"),
+                    "expected TLS ambiguity error for {engine:?} on {bad_payload}, got: {msg}"
+                );
+            }
+        }
+
+        // 2. Валидный VLESS TLS без SNI, WS+Host и REALITY компилируются в оба ядра с сохранённым TLS/Host
+        let ws_doc = make_doc(
+            "vless://11111111-2222-3333-4444-555555555555@198.51.100.10:443?security=tls&type=ws&path=%2Fws&host=ws.example.invalid#WsTls",
+        );
+        let sb_ws = compile_profile(
+            &ws_doc,
+            &CompileOptions {
+                engine_override: Some(EngineKind::SingBox),
+                android_libbox: true,
+                ..CompileOptions::default()
+            },
+        )
+        .expect("compile singbox ws tls");
+        let sb_json: serde_json::Value = serde_json::from_str(&sb_ws.rendered).unwrap();
+        let ob = sb_json["outbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|o| o["tag"] == "node_n-1")
+            .unwrap();
+        assert_eq!(ob["tls"]["enabled"], true);
+        assert_eq!(ob["transport"]["headers"]["Host"], "ws.example.invalid");
+
+        let mh_ws = compile_profile(
+            &ws_doc,
+            &CompileOptions {
+                engine_override: Some(EngineKind::Mihomo),
+                ..CompileOptions::default()
+            },
+        )
+        .expect("compile mihomo ws tls");
+        assert!(mh_ws.rendered.contains("tls: true"));
+        assert!(mh_ws.rendered.contains("Host: ws.example.invalid"));
     }
 }

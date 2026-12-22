@@ -55,7 +55,7 @@ impl Default for FirewallContext {
                 "umiray*".to_string(),
                 "qd*".to_string(),
             ],
-            core_fwmark: 0x1010,
+            core_fwmark: umiray_core::domain::LINUX_CORE_FWMARK,
             service_fwmark: 0x1020,
             qd_fwmark: 0x5d71,
             core_uid: None,

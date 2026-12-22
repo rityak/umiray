@@ -3375,6 +3375,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "tempfile"
+version = "3.27.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
+dependencies = [
+ "fastrand",
+ "getrandom 0.4.4",
+ "once_cell",
+ "rustix",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "tendril"
 version = "0.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3642,6 +3655,20 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b6f5e870be6c3b371b77fe0ee0bafb859fa4964b4404c27de1d380043c4dda20"
 
 [[package]]
+name = "umiray-check"
+version = "2.0.0-alpha.0"
+dependencies = [
+ "serde_json",
+ "tempfile",
+ "umiray-cli",
+ "umiray-core",
+ "umiray-helper",
+ "umiray-service",
+ "ureq",
+ "url",
+]
+
+[[package]]
 name = "umiray-cli"
 version = "2.0.0-alpha.0"
 dependencies = [
@@ -3669,6 +3696,7 @@ dependencies = [
  "sha2 0.10.9",
  "tar",
  "thiserror 2.0.21",
+ "ureq",
  "url",
  "uuid",
  "zeroize",
@@ -3700,6 +3728,9 @@ dependencies = [
 name = "umiray-mobile-ffi"
 version = "2.0.0-alpha.0"
 dependencies = [
+ "base64 0.22.1",
+ "jni",
+ "serde",
  "serde_json",
  "umiray-core",
 ]

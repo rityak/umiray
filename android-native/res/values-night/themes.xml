@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources xmlns:tools="http://schemas.android.com/tools">
+    <style name="Theme.umiray_gui" parent="Theme.MaterialComponents.DayNight.NoActionBar">
+        <item name="android:windowBackground">@color/umiray_bg</item>
+        <item name="android:statusBarColor">@color/umiray_bg</item>
+        <item name="android:navigationBarColor">@color/umiray_bg</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:windowLightNavigationBar">false</item>
+        <item name="android:windowSplashScreenBackground">@color/umiray_bg</item>
+        <item name="android:windowSplashScreenAnimatedIcon">@drawable/ic_umiray_fg</item>
+        <item name="android:windowSplashScreenIconBackgroundColor">@color/umiray_icon_bg</item>
+    </style>
+</resources>

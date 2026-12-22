@@ -10,6 +10,7 @@ pub mod qd;
 pub mod rulesets;
 pub mod subscription;
 pub mod supervisor;
+mod verified;
 
 use crate::ipc::{
     write_mcp_guard, ServiceOp, ServiceRequestEnvelope, ServiceResponseEnvelope,
@@ -35,8 +36,8 @@ use umiray_core::diagnostics::{
     DiagnosticEvent, EventJournal, LogLevel, TunnelProbeResult,
 };
 use umiray_core::domain::{
-    DnsAuthority, EngineKind, NodeOverride, ProfileDocument, ProtectionPolicy, Revision,
-    RuleAction, Source, SourceKind,
+    EngineKind, NodeOverride, ProfileDocument, ProtectionPolicy, Revision, RuleAction, Source,
+    SourceKind,
 };
 use umiray_core::parser::{parse_untrusted_payload, reconcile_source_nodes};
 use umiray_core::redaction::RedactedProtocolConfig;
@@ -85,106 +86,7 @@ pub enum ServiceError {
     McpProtectionForbidden,
 }
 
-/// Текущее состояние живого подключения ядра в `umiray-service` (T-009).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(tag = "state", rename_all = "kebab-case")]
-pub enum ConnectionState {
-    #[default]
-    Disconnected,
-    Connected {
-        engine: EngineKind,
-        pid: u32,
-        mixed_port: u16,
-        config_sha256: String,
-        rulesets_materialized: bool,
-    },
-    QdPrepared {
-        state_db_path: String,
-        args: Vec<String>,
-        manage_external_service: bool,
-    },
-    Error {
-        message: String,
-    },
-}
-
-/// Снимок состояния службы для GUI, CLI и MCP (без секретов).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ServiceSnapshot {
-    pub revision: Revision,
-    pub active_engine: EngineKind,
-    pub dns_authority: DnsAuthority,
-    pub protection: ProtectionPolicy,
-    pub mcp_enabled: bool,
-    #[serde(default)]
-    pub sources_count: usize,
-    #[serde(default)]
-    pub nodes_count: usize,
-    #[serde(default)]
-    pub active_target: Option<umiray_core::domain::RuleAction>,
-    #[serde(default)]
-    pub connection: ConnectionState,
-}
-
-impl Default for ServiceSnapshot {
-    fn default() -> Self {
-        Self {
-            revision: Revision(1),
-            active_engine: EngineKind::Mihomo,
-            dns_authority: DnsAuthority::EngineManaged,
-            protection: ProtectionPolicy::default(),
-            mcp_enabled: false,
-            sources_count: 0,
-            nodes_count: 0,
-            active_target: None,
-            connection: ConnectionState::Disconnected,
-        }
-    }
-}
-
-impl ServiceSnapshot {
-    pub fn from_profile(doc: &ProfileDocument) -> Self {
-        Self::from_profile_with_connection(doc, ConnectionState::Disconnected)
-    }
-
-    pub fn from_profile_with_connection(
-        doc: &ProfileDocument,
-        connection: ConnectionState,
-    ) -> Self {
-        let active_engine = doc
-            .active_connection()
-            .map(|c| c.engine)
-            .unwrap_or(EngineKind::Mihomo);
-        let active_target = doc
-            .active_connection()
-            .and_then(|c| c.active_target.clone());
-        let dns_authority = doc
-            .active_route_profile()
-            .map(|r| r.dns_authority.clone())
-            .unwrap_or(DnsAuthority::EngineManaged);
-        Self {
-            revision: doc.revision,
-            active_engine,
-            dns_authority,
-            protection: doc.protection.clone(),
-            mcp_enabled: doc.mcp_enabled,
-            sources_count: doc.sources.len(),
-            nodes_count: doc.nodes.len(),
-            active_target,
-            connection,
-        }
-    }
-}
-
-/// Обезличенное представление узла в ответах службы (секреты и хост скрыты).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RedactedNodeView {
-    pub id: String,
-    pub source_id: String,
-    pub display_name: String,
-    pub favorite: bool,
-    pub protocol: RedactedProtocolConfig,
-}
+pub use umiray_core::view::{ConnectionState, RedactedNodeView, ServiceSnapshot};
 
 /// Событие службы для подписчиков (GUI/CLI) с монотонным `seq` для обнаружения пропусков.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -285,7 +187,8 @@ pub struct ServiceRuntime {
     connection: ConnectionState,
     last_enable_tun: Option<bool>,
     journal: EventJournal,
-    tunnel_verifier: TunnelVerifierFn,
+    tunnel_verifier: Option<TunnelVerifierFn>,
+    live_config: Option<(CompiledConfig, InstalledCoreRecord)>,
     event_seq: u64,
     events: VecDeque<ServiceEvent>,
     idempotency: BTreeMap<String, ServiceResponseEnvelope>,
@@ -314,12 +217,8 @@ impl ServiceRuntime {
             connection: ConnectionState::Disconnected,
             last_enable_tun: None,
             journal: EventJournal::default(),
-            tunnel_verifier: Box::new(|_cfg| TunnelProbeResult {
-                reachable: true,
-                transferred_bytes: MIN_STALL_CHECK_BYTES,
-                latency_ms: 42,
-                detail: "default local verifier (>=32 KiB)".to_string(),
-            }),
+            tunnel_verifier: None,
+            live_config: None,
             event_seq: 0,
             events: VecDeque::new(),
             idempotency: BTreeMap::new(),
@@ -362,7 +261,7 @@ impl ServiceRuntime {
     }
 
     pub fn with_tunnel_verifier(mut self, verifier: TunnelVerifierFn) -> Self {
-        self.tunnel_verifier = verifier;
+        self.tunnel_verifier = Some(verifier);
         self
     }
 
@@ -440,6 +339,8 @@ impl ServiceRuntime {
                 mcp_enabled: self.doc.mcp_enabled,
                 snapshot: self.snapshot(),
             },
+            ServiceOp::InspectManual { engine } => self.handle_manual_get(req.actor, engine),
+            ServiceOp::PatchManual { expected_revision, engine, changes } => self.handle_manual_patch(req.actor, expected_revision, engine, changes),
             ServiceOp::GetSnapshot => ServiceResponseEnvelope::Snapshot {
                 snapshot: self.snapshot(),
                 event_seq: self.event_seq,
@@ -574,7 +475,10 @@ impl ServiceRuntime {
             ServiceOp::SelectRoutePreset {
                 expected_revision,
                 preset_id,
-            } => self.handle_select_route_preset(req.actor, expected_revision, preset_id),
+            } => self.handle_select_route_preset(req.actor, expected_revision, preset_id, None),
+            ServiceOp::ApplySmartRu { expected_revision, node_id } => self.handle_select_route_preset(
+                req.actor, expected_revision, "preset-smart-ru".to_string(), Some(node_id),
+            ),
             ServiceOp::ListSources => self.handle_list_sources(),
             ServiceOp::RefreshAllSubscriptions { expected_revision } => {
                 self.handle_refresh_all_subscriptions(req.actor, expected_revision)
@@ -687,6 +591,7 @@ impl ServiceRuntime {
             engine_override: Some(engine),
             mixed_port_override: None,
             enable_tun_override: enable_tun,
+            android_libbox: false,
             ruleset_catalog: resolved_catalog,
         };
         let compiled =
@@ -707,6 +612,7 @@ impl ServiceRuntime {
         if let Some(proc) = self.active_process.take() {
             proc.stop();
         }
+        self.live_config = None;
         self.supervisor.stop();
     }
 
@@ -837,7 +743,7 @@ impl ServiceRuntime {
         self.last_enable_tun = enable_tun;
 
         let probe_opt = if verify_tunnel {
-            let probe = (self.tunnel_verifier)(&compiled);
+            let probe = self.verify_transfer(&compiled, mixed_port);
             if !probe.passes_stall_check() {
                 self.stop_active_process();
                 self.connection = ConnectionState::Disconnected;
@@ -866,6 +772,7 @@ impl ServiceRuntime {
             None
         };
 
+        self.live_config = Some((compiled.clone(), installed));
         self.connection = ConnectionState::Connected {
             engine,
             pid,
@@ -926,10 +833,6 @@ impl ServiceRuntime {
         }
 
         let mut next = self.doc.clone();
-        let prev_engine = next
-            .active_connection()
-            .map(|c| c.engine)
-            .unwrap_or(EngineKind::Mihomo);
         if let Some(conn) = next.active_connection_mut() {
             conn.engine = engine;
         }
@@ -943,174 +846,7 @@ impl ServiceRuntime {
             return self.commit_mutation(actor, expected_revision, next, "switch_engine");
         }
 
-        // Живое горячее переключение (hot-swap) с предпроверкой ДО остановки старого ядра
-        // и автоматическим откатом к предыдущему живому ядру при сбое или тихом stall (<32 КиБ)!
-        let enable_tun = self.last_enable_tun;
-        let (compiled, installed, rulesets_materialized) =
-            match self.prepare_compiled_for_engine(&next, engine, enable_tun) {
-                Ok(v) => v,
-                Err((code, message)) => {
-                    return ServiceResponseEnvelope::Error {
-                        code,
-                        message,
-                        current_revision: Some(self.doc.revision),
-                    };
-                }
-            };
-
-        let mixed_port = next
-            .active_connection()
-            .map(|c| c.vpn_settings.mixed_port)
-            .unwrap_or(7890);
-
-        self.stop_active_process();
-        let spawned = self.supervisor.spawn_core_process(
-            &installed.binary_path,
-            &installed.binary_sha256,
-            &compiled,
-            mixed_port,
-            Duration::from_secs(5),
-        );
-
-        let proc = match spawned {
-            Ok(p) => p,
-            Err(e) => {
-                self.restore_previous_live_engine(prev_engine, enable_tun, mixed_port);
-                let probe = TunnelProbeResult {
-                    reachable: false,
-                    transferred_bytes: 0,
-                    latency_ms: 0,
-                    detail: format!("ошибка запуска {:?}: {e}", engine),
-                };
-                self.record_diag(
-                    LogLevel::Warn,
-                    actor.as_str(),
-                    Some("engine_switch_rollback"),
-                    None,
-                    format!(
-                        "Переключение на {:?} откачено к {:?} (ревизия {}): {e}",
-                        engine, prev_engine, self.doc.revision.0
-                    ),
-                );
-                return ServiceResponseEnvelope::ChangeRolledBack {
-                    restored_revision: self.doc.revision,
-                    reason: format!(
-                        "Не удалось запустить {:?}; восстановлено предыдущее ядро {:?}",
-                        engine, prev_engine
-                    ),
-                    probe,
-                    idempotent_replay: false,
-                };
-            }
-        };
-
-        let pid = proc.pid();
-        let config_sha256 = proc.config_sha256().to_string();
-        self.active_process = Some(proc);
-
-        let probe = (self.tunnel_verifier)(&compiled);
-        if !probe.passes_stall_check() {
-            self.stop_active_process();
-            self.restore_previous_live_engine(prev_engine, enable_tun, mixed_port);
-            self.record_diag(
-                LogLevel::Warn,
-                actor.as_str(),
-                Some("engine_switch_stall_rollback"),
-                None,
-                format!(
-                    "Переключение на {:?} откачено к {:?} (ревизия {}): получено {} Б (< {} Б): {}",
-                    engine,
-                    prev_engine,
-                    self.doc.revision.0,
-                    probe.transferred_bytes,
-                    MIN_STALL_CHECK_BYTES,
-                    probe.detail
-                ),
-            );
-            return ServiceResponseEnvelope::ChangeRolledBack {
-                restored_revision: self.doc.revision,
-                reason: format!(
-                    "Проверка ядра {:?} не прошла порог >= {} Б (получено {} Б): восстановлено {:?}",
-                    engine, MIN_STALL_CHECK_BYTES, probe.transferred_bytes, prev_engine
-                ),
-                probe,
-                idempotent_replay: false,
-            };
-        }
-
-        match self
-            .store
-            .save_profile(expected_revision, next.clone(), actor.as_str(), "switch_engine")
-        {
-            Ok(new_rev) => {
-                next.revision = new_rev;
-                self.doc = next;
-                self.connection = ConnectionState::Connected {
-                    engine,
-                    pid,
-                    mixed_port,
-                    config_sha256,
-                    rulesets_materialized,
-                };
-                self.ingest_live_core_logs();
-                self.push_event(actor, "switch_engine");
-                self.record_diag(
-                    LogLevel::Info,
-                    actor.as_str(),
-                    Some("engine_switched_live"),
-                    None,
-                    format!(
-                        "Горячее переключение {:?} → {:?} подтверждено передачей {} Б (pid={pid})",
-                        prev_engine, engine, probe.transferred_bytes
-                    ),
-                );
-                ServiceResponseEnvelope::VerifiedChangeApplied {
-                    revision: new_rev,
-                    snapshot: self.snapshot(),
-                    probe,
-                    warnings: compiled.plan.warnings,
-                    idempotent_replay: false,
-                }
-            }
-            Err(e) => ServiceResponseEnvelope::Error {
-                code: "storage_error".to_string(),
-                message: e.to_string(),
-                current_revision: Some(self.doc.revision),
-            },
-        }
-    }
-
-    fn restore_previous_live_engine(
-        &mut self,
-        prev_engine: EngineKind,
-        enable_tun: Option<bool>,
-        mixed_port: u16,
-    ) {
-        let prev_doc = self.doc.clone();
-        if let Ok((prev_compiled, prev_installed, rulesets_ok)) =
-            self.prepare_compiled_for_engine(&prev_doc, prev_engine, enable_tun)
-        {
-            if let Ok(prev_proc) = self.supervisor.spawn_core_process(
-                &prev_installed.binary_path,
-                &prev_installed.binary_sha256,
-                &prev_compiled,
-                mixed_port,
-                Duration::from_secs(5),
-            ) {
-                let pid = prev_proc.pid();
-                let sha = prev_proc.config_sha256().to_string();
-                self.active_process = Some(prev_proc);
-                self.connection = ConnectionState::Connected {
-                    engine: prev_engine,
-                    pid,
-                    mixed_port,
-                    config_sha256: sha,
-                    rulesets_materialized: rulesets_ok,
-                };
-                return;
-            }
-        }
-        self.connection = ConnectionState::Disconnected;
+        self.apply_verified(actor, expected_revision, next, "switch_engine", None)
     }
 
     fn handle_set_mcp_enabled(
@@ -1589,11 +1325,109 @@ impl ServiceRuntime {
         )
     }
 
+    fn handle_manual_get(&self, actor: ClientActor, engine: EngineKind) -> ServiceResponseEnvelope {
+        match umiray_core::manual::inspect(&self.doc, engine) {
+            Ok(mut config) => {
+                if matches!(actor, ClientActor::Mcp) {
+                    let allowed = config
+                        .get("allowed")
+                        .and_then(|v| v.as_object())
+                        .cloned()
+                        .unwrap_or_default();
+                    for section in ["base", "effective", "overrides"] {
+                        let source = config.get(section).cloned().unwrap_or_default();
+                        let mut safe = serde_json::Map::new();
+                        for path in allowed.keys() {
+                            if let Some(value) = source.get(path).or_else(|| source.pointer(path)) {
+                                if value.is_null()
+                                    || value.is_boolean()
+                                    || value.is_number()
+                                    || value.is_string()
+                                {
+                                    safe.insert(path.clone(), value.clone());
+                                }
+                            }
+                        }
+                        config[section] = serde_json::Value::Object(safe);
+                    }
+                    let mut safe = serde_json::Map::new();
+                    for key in [
+                        "engine",
+                        "base",
+                        "effective",
+                        "overrides",
+                        "allowed",
+                        "policy",
+                    ] {
+                        if let Some(v) = config.get(key) {
+                            safe.insert(key.into(), v.clone());
+                        }
+                    }
+                    config = serde_json::Value::Object(safe);
+                }
+                ServiceResponseEnvelope::ManualConfig {
+                    revision: self.doc.revision,
+                    config,
+                }
+            }
+            Err(e) => self.change_error("invalid_manual_config", &e),
+        }
+    }
+
+    fn handle_manual_patch(
+        &mut self,
+        actor: ClientActor,
+        expected_revision: Revision,
+        engine: EngineKind,
+        changes: std::collections::BTreeMap<String, serde_json::Value>,
+    ) -> ServiceResponseEnvelope {
+        if expected_revision != self.doc.revision {
+            return self.change_error("revision_conflict", "Конфликт ревизий");
+        }
+        let active = self.doc.active_connection().map(|c| c.engine) == Some(engine);
+        let connected = self.active_process.is_some();
+        if active
+            && self
+                .active_process
+                .as_ref()
+                .is_some_and(|process| process.engine() != engine)
+        {
+            return self.change_error("engine_mismatch", "Работающее ядро не совпадает с профилем");
+        }
+        if matches!(actor, ClientActor::Mcp) && (!active || !connected) {
+            return self.change_error(
+                "manual_verification_required",
+                "Для MCP требуется активное подключённое ядро",
+            );
+        }
+        let mut candidate = self.doc.clone();
+        if let Err(e) = umiray_core::manual::patch(&mut candidate, engine, changes) {
+            return self.change_error("invalid_manual_config", &e);
+        }
+        if candidate == self.doc {
+            return self.change_error("manual_unchanged", "Настройки не изменились");
+        }
+        if let Err(e) = compile_profile(
+            &candidate,
+            &CompileOptions {
+                engine_override: Some(engine),
+                ..CompileOptions::default()
+            },
+        ) {
+            return self.change_error("compile_error", e.to_string());
+        }
+        if active && connected {
+            self.apply_verified(actor, expected_revision, candidate, "patch_manual", None)
+        } else {
+            self.commit_mutation(actor, expected_revision, candidate, "patch_manual")
+        }
+    }
+
     fn apply_settings_candidate(
         &mut self,
         actor: ClientActor,
         expected_revision: Revision,
-        mut candidate: ProfileDocument,
+        candidate: ProfileDocument,
         kind: &str,
         verify_tunnel: bool,
     ) -> ServiceResponseEnvelope {
@@ -1601,63 +1435,7 @@ impl ServiceRuntime {
             return self.commit_mutation(actor, expected_revision, candidate, kind);
         }
 
-        let compiled = match compile_profile(&candidate, &CompileOptions::default()) {
-            Ok(c) => c,
-            Err(e) => {
-                return ServiceResponseEnvelope::Error {
-                    code: "compile_error".to_string(),
-                    message: e.to_string(),
-                    current_revision: Some(self.doc.revision),
-                };
-            }
-        };
-
-        let probe = (self.tunnel_verifier)(&compiled);
-        if !probe.passes_stall_check() {
-            self.record_diag(
-                LogLevel::Warn,
-                actor.as_str(),
-                Some("settings_change_rollback"),
-                None,
-                format!(
-                    "Изменение настроек ({kind}) откачено к ревизии {}: получено {} Б (< {} Б): {}",
-                    self.doc.revision.0, probe.transferred_bytes, MIN_STALL_CHECK_BYTES, probe.detail
-                ),
-            );
-            return ServiceResponseEnvelope::ChangeRolledBack {
-                restored_revision: self.doc.revision,
-                reason: format!(
-                    "Проверка настроек не прошла порог >= {} Б (получено {} Б): выполнен автооткат",
-                    MIN_STALL_CHECK_BYTES, probe.transferred_bytes
-                ),
-                probe,
-                idempotent_replay: false,
-            };
-        }
-
-        let _ = self.supervisor.stage_and_activate(&compiled);
-        match self
-            .store
-            .save_profile(expected_revision, candidate.clone(), actor.as_str(), kind)
-        {
-            Ok(new_rev) => {
-                candidate.revision = new_rev;
-                self.doc = candidate;
-                self.push_event(actor, kind);
-                ServiceResponseEnvelope::VerifiedChangeApplied {
-                    revision: new_rev,
-                    snapshot: self.snapshot(),
-                    probe,
-                    warnings: compiled.plan.warnings,
-                    idempotent_replay: false,
-                }
-            }
-            Err(e) => ServiceResponseEnvelope::Error {
-                code: "storage_error".to_string(),
-                message: e.to_string(),
-                current_revision: Some(self.doc.revision),
-            },
-        }
+        self.apply_verified(actor, expected_revision, candidate, kind, None)
     }
 
     fn handle_preview_config(&self, engine: Option<EngineKind>) -> ServiceResponseEnvelope {
@@ -1700,7 +1478,6 @@ impl ServiceRuntime {
             };
         }
 
-        let previous_doc = self.doc.clone();
         let mut candidate = self.doc.clone();
         let Some(node) = candidate.nodes.iter_mut().find(|n| n.id == node_id) else {
             return ServiceResponseEnvelope::Error {
@@ -1715,82 +1492,12 @@ impl ServiceRuntime {
             Some(override_cfg)
         };
 
-        let compiled = match compile_profile(&candidate, &CompileOptions::default()) {
-            Ok(c) => c,
-            Err(e) => {
-                return ServiceResponseEnvelope::Error {
-                    code: "compile_error".to_string(),
-                    message: e.to_string(),
-                    current_revision: Some(self.doc.revision),
-                };
-            }
-        };
-
         if verify_tunnel {
-            let probe = (self.tunnel_verifier)(&compiled);
-            if !probe.passes_stall_check() {
-                // Автоматический откат в службе при обрыве или тихом TCP stall (< 32 КиБ, D-016 / S-009)
-                self.doc = previous_doc;
-                self.record_diag(
-                    LogLevel::Warn,
-                    actor.as_str(),
-                    Some("silent_tcp_stall_rollback"),
-                    Some(node_id.clone()),
-                    format!(
-                        "Изменение узла «{node_id}» откачено к ревизии {}: проверка передала {} Б (< {} Б): {}",
-                        self.doc.revision.0,
-                        probe.transferred_bytes,
-                        MIN_STALL_CHECK_BYTES,
-                        probe.detail
-                    ),
-                );
-                return ServiceResponseEnvelope::ChangeRolledBack {
-                    restored_revision: self.doc.revision,
-                    reason: format!(
-                        "Проверка туннеля не прошла порог >= {} Б (получено {} Б): выполнен автооткат",
-                        MIN_STALL_CHECK_BYTES, probe.transferred_bytes
-                    ),
-                    probe,
-                    idempotent_replay: false,
-                };
-            }
-
-            let _ = self.supervisor.stage_and_activate(&compiled);
-            match self.store.save_profile(
-                expected_revision,
-                candidate.clone(),
-                actor.as_str(),
-                "update_node_technical_verified",
-            ) {
-                Ok(new_rev) => {
-                    candidate.revision = new_rev;
-                    self.doc = candidate;
-                    self.push_event(actor, "update_node_technical_verified");
-                    self.record_diag(
-                        LogLevel::Info,
-                        actor.as_str(),
-                        Some("verified_change_applied"),
-                        Some(node_id),
-                        format!(
-                            "Ревизия {} применена и подтверждена передачей {} Б",
-                            new_rev.0, probe.transferred_bytes
-                        ),
-                    );
-                    ServiceResponseEnvelope::VerifiedChangeApplied {
-                        revision: new_rev,
-                        snapshot: self.snapshot(),
-                        probe,
-                        warnings: compiled.plan.warnings,
-                        idempotent_replay: false,
-                    }
-                }
-                Err(e) => ServiceResponseEnvelope::Error {
-                    code: "storage_error".to_string(),
-                    message: e.to_string(),
-                    current_revision: Some(self.doc.revision),
-                },
-            }
+            self.apply_verified(actor, expected_revision, candidate, "update_node_technical_verified", Some(node_id))
         } else {
+            if let Err(e) = compile_profile(&candidate, &CompileOptions::default()) {
+                return self.change_error("compile_error", e.to_string());
+            }
             self.commit_mutation(actor, expected_revision, candidate, "update_node_technical")
         }
     }
@@ -2210,6 +1917,7 @@ impl ServiceRuntime {
         actor: ClientActor,
         expected_revision: Revision,
         preset_id: String,
+        node_id: Option<String>,
     ) -> ServiceResponseEnvelope {
         if expected_revision != self.doc.revision {
             return ServiceResponseEnvelope::Error {
@@ -2246,6 +1954,27 @@ impl ServiceRuntime {
         }
         if let Some(conn) = candidate.active_connection_mut() {
             conn.route_profile_id = preset_id;
+            if let Some(id) = &node_id {
+                conn.active_target = Some(RuleAction::Node { node_id: id.clone() });
+            }
+        }
+        if node_id.is_some() {
+            if !matches!(self.connection, ConnectionState::Disconnected) {
+                return ServiceResponseEnvelope::Error {
+                    code: "disconnect_required".into(),
+                    message: "Сначала отключите соединение".into(),
+                    current_revision: Some(self.doc.revision),
+                };
+            }
+            if umiray_core::domain::validate_profile(&candidate).is_err()
+                || compile_profile(&candidate, &CompileOptions::default()).is_err()
+            {
+                return ServiceResponseEnvelope::Error {
+                    code: "invalid_route_target".into(),
+                    message: "Проверьте узел и совместимость с активным ядром".into(),
+                    current_revision: Some(self.doc.revision),
+                };
+            }
         }
         match self.store.save_profile(
             expected_revision,
@@ -3288,6 +3017,34 @@ mod tests {
     }
 
     #[test]
+    fn manual_mcp_read_exposes_only_allowlisted_scalars() {
+        let store = ProfileStore::open_in_memory(StorageCipher::Plaintext).unwrap();
+        let rt = ServiceRuntime::new(store, "uid:1000").unwrap();
+        let response = rt.handle_manual_get(ClientActor::Mcp, EngineKind::Mihomo);
+        let ServiceResponseEnvelope::ManualConfig { config, .. } = response else { panic!("expected manual config"); };
+        let allowed = config["allowed"].as_object().unwrap();
+        for section in ["base", "effective", "overrides"] {
+            for (path, value) in config[section].as_object().unwrap() {
+                assert!(allowed.contains_key(path));
+                assert!(value.is_null() || value.is_boolean() || value.is_number() || value.is_string());
+            }
+        }
+        assert!(config["effective"].get("proxies").is_none());
+    }
+
+    #[test]
+    fn manual_mcp_requires_live_engine_and_checks_revision() {
+        let store = ProfileStore::open_in_memory(StorageCipher::Plaintext).unwrap();
+        let mut rt = ServiceRuntime::new(store, "uid:1000").unwrap();
+        let revision = rt.doc.revision;
+        let response = rt.handle_manual_patch(ClientActor::Mcp, revision, EngineKind::Mihomo, Default::default());
+        assert!(matches!(response, ServiceResponseEnvelope::Error { code, .. } if code == "manual_verification_required"));
+        let response = rt.handle_manual_patch(ClientActor::Mcp, Revision(revision.0 + 1), EngineKind::Mihomo, Default::default());
+        assert!(matches!(response, ServiceResponseEnvelope::Error { code, .. } if code == "revision_conflict"));
+        assert_eq!(rt.doc.revision, revision);
+    }
+
+    #[test]
     fn settings_ipc_enforces_mcp_boundaries_and_preserves_other_engine_advanced_settings() {
         use umiray_core::settings::{DnsMode, MihomoTunStack, SingBoxTlsFragmentMode};
 
@@ -3409,7 +3166,7 @@ mod tests {
             ServiceResponseEnvelope::Error { ref code, .. } if code == "mcp_setting_forbidden"
         ));
 
-        // 4. MCP успешно меняет безопасный ipv6 + tun_mtu с проверкой >=32 КиБ
+        // Без запущенного ядра нельзя подтверждать передачу данных.
         let mut allowed_vpn = VpnSettings::default();
         allowed_vpn.ipv6 = true;
         allowed_vpn.tun_mtu = Some(1380);
@@ -3425,11 +3182,9 @@ mod tests {
         });
         assert!(matches!(
             ok_mcp,
-            ServiceResponseEnvelope::VerifiedChangeApplied {
-                revision: Revision(5),
-                ..
-            }
+            ServiceResponseEnvelope::Error { ref code, .. } if code == "verification_requires_connection"
         ));
+        assert_eq!(rt.snapshot().revision, Revision(4));
     }
 
     #[test]

@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = [
+    "acceptance",
     "crates/umiray-core",
     "crates/umiray-service",
     "crates/umiray-helper",
@@ -31,9 +32,14 @@ zeroize = { version = "1", features = ["derive"] }
 flate2 = "1"
 tar = "0.4"
 ureq = "2"
-tauri = { version = "2", features = ["tray-icon", "image-png"] }
+tauri = { version = "2" }
 tauri-build = { version = "2", features = [] }
 
 umiray-core = { path = "crates/umiray-core" }
 umiray-service = { path = "crates/umiray-service" }
 umiray-helper = { path = "crates/umiray-helper" }
+
+# T-007. На каждый запуск конвертера правил приходится проверка хеша всего ядра.
+# В dev и унаследованном test сохраняем полную проверку в пределах срока IPC.
+[profile.dev.package.sha2]
+opt-level = 3

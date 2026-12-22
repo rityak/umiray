@@ -1,0 +1,1359 @@
+package com.umiray.client
+
+import android.content.Context
+import android.net.TrafficStats
+import android.os.PowerManager
+import android.os.Process
+import android.util.Log
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+import java.io.RandomAccessFile
+import java.net.URLEncoder
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.concurrent.Callable
+import java.util.concurrent.ExecutorCompletionService
+import java.util.concurrent.Executors
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.ThreadFactory
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.Future
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
+
+/**
+ * Настройки Умного режима Android (хранятся и валидируются в `umiray-core::smart` через FFI).
+ * Поле `checkDepth` (`"auto"` | `"always"` | `"off"`, D-019) по умолчанию `"auto"`.
+ */
+data class SmartSettings(
+    val checkDepth: String = "auto",
+    val autoCheckEnabled: Boolean = true,
+    val intervalMin: Int = 5,
+    val autoSwitchEnabled: Boolean = true,
+    val keepHighPing: Boolean = true,
+    val checkTelegram: Boolean = true,
+    val checkYoutube: Boolean = true,
+    val checkInstagram: Boolean = false,
+    val checkOpenAi: Boolean = false,
+    val checkCloudflare: Boolean = false,
+    val subAutoUpdateEnabled: Boolean = true,
+    val subAutoUpdateHours: Int = 24,
+) {
+    fun toJson(): JSONObject = JSONObject()
+        .put("check_depth", normalizeDepth(checkDepth))
+        .put("auto_check_enabled", autoCheckEnabled)
+        .put("interval_min", intervalMin)
+        .put("auto_switch_enabled", autoSwitchEnabled)
+        .put("keep_high_ping", keepHighPing)
+        .put("check_telegram", checkTelegram)
+        .put("check_youtube", checkYoutube)
+        .put("check_instagram", checkInstagram)
+        .put("check_openai", checkOpenAi)
+        .put("check_cloudflare", checkCloudflare)
+        .put("sub_auto_update_enabled", subAutoUpdateEnabled)
+        .put("sub_auto_update_hours", subAutoUpdateHours)
+
+    companion object {
+        fun normalizeDepth(raw: String?): String = when (raw?.trim()?.lowercase()) {
+            "always" -> "always"
+            "off" -> "off"
+            else -> "auto"
+        }
+
+        fun fromJson(obj: JSONObject?): SmartSettings {
+            if (obj == null) return SmartSettings()
+            val iv = obj.optInt("interval_min", 5).coerceIn(1, 60)
+            val subH = obj.optInt("sub_auto_update_hours", 24).coerceIn(1, 168)
+            return SmartSettings(
+                checkDepth = normalizeDepth(obj.optString("check_depth", "auto")),
+                autoCheckEnabled = obj.optBoolean("auto_check_enabled", true),
+                intervalMin = iv,
+                autoSwitchEnabled = obj.optBoolean("auto_switch_enabled", true),
+                keepHighPing = obj.optBoolean("keep_high_ping", true),
+                checkTelegram = obj.optBoolean("check_telegram", true),
+                checkYoutube = obj.optBoolean("check_youtube", true),
+                checkInstagram = obj.optBoolean("check_instagram", false),
+                checkOpenAi = obj.optBoolean("check_openai", false),
+                checkCloudflare = obj.optBoolean("check_cloudflare", false),
+                subAutoUpdateEnabled = obj.optBoolean("sub_auto_update_enabled", true),
+                subAutoUpdateHours = subH,
+            )
+        }
+    }
+}
+
+data class TransferVerifyResult(
+    val ok: Boolean,
+    val bytesRead: Int,
+    val latencyMs: Int,
+    val error: String? = null,
+)
+
+/** Чистая граница владения селектором; вызывающий держит общий probeLock. */
+internal data class SelectorProbeResult<T>(val value: T?, val verified: Boolean)
+
+internal fun <T> verifiedSelectorProbe(
+    target: String,
+    read: () -> String?,
+    select: (String) -> Boolean,
+    block: () -> T,
+): SelectorProbeResult<T> {
+    val previous = read()?.takeIf { it.isNotBlank() } ?: return SelectorProbeResult(null, false)
+    var result: T? = null
+    var verified = false
+    try {
+        if (target.isNotBlank() && select(target) && read() == target) {
+            result = block()
+            verified = read() == target
+        }
+    } finally {
+        // Восстановление — часть успеха, а не best effort.
+        if (!select(previous) || read() != previous) verified = false
+    }
+    return SelectorProbeResult(result, verified)
+}
+
+/**
+ * Тонкий исполнитель команд модуля `umiray-core::smart` и менеджер логов Android (D-019, T-027).
+ *
+ * Архитектурное разделение ответственности:
+ * - Вся логика выбора, глубины проверок, классификации, окна 3 попыток, задержек и отката живёт
+ *   строго в Rust `umiray-core::smart` (доступна через `UmirayNative.invoke("smart_*")`).
+ * - Kotlin-слой НЕ содержит собственных формул ранжирования или фонового выбора: он лишь
+ *   исполняет команды (`run_probe`, `apply_outbound`, `verify_active_route`, `persist_selected_node`,
+ *   `rollback_outbound`, `update_progress_watch`), сериализует доступ к `probe_sel` с `UmirayDnsEngine`,
+ *   проверяет выход до/после и возвращает обезличенные метрики обратно в Rust.
+ * - Весь сетевой I/O выполняется строго ВНЕ блокировки FFI.
+ */
+object UmiraySmartEngine {
+    private const val TAG = "UmiraySmart"
+    private const val SETTINGS_FILE = "smart_settings.json"
+    private const val LOG_FILE = "umiray_app.log"
+    private const val MAX_LOG_LINES = 320
+    private const val BOX_LOG_MAX_BYTES = 256 * 1024L
+    private const val BOX_LOG_KEEP_BYTES = 64 * 1024
+    const val TRANSFER_64K_BYTES = 65_536
+    const val TRANSFER_256K_BYTES = 262_144
+
+    private const val URL_PING = "https://www.gstatic.com/generate_204"
+    private const val URL_TG_STATIC_64K = "https://telegram.org/js/telegram-web-app.js"
+    private const val URL_YOUTUBE = "https://www.youtube.com/generate_204"
+    private const val URL_INSTAGRAM = "https://www.instagram.com/"
+    private const val URL_OPENAI_MODELS = "https://api.openai.com/v1/models"
+    private const val URL_CLOUDFLARE = "https://cp.cloudflare.com/generate_204"
+    private const val WINNER_BYTES = 4 * 1024 * 1024
+    private const val URL_WINNER = "https://speed.cloudflare.com/__down?bytes=4194304"
+    private const val URL_VERIFY_64K = "https://speed.cloudflare.com/__down?bytes=65536"
+    private const val URL_SPEED_256K = "https://speed.cloudflare.com/__down?bytes=262144"
+
+    private val probeLock = Any()
+    private val smartRunLock = Any()
+    private val switchLock = Any()
+    private val recoveryExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "umiray-smart-recovery").apply { isDaemon = true }
+    }
+
+    /** Общая граница с ручным выбором и инвалидацией поколения в службе. */
+    fun <T> withSwitchLock(block: () -> T): T = synchronized(switchLock) { block() }
+
+    @Volatile
+    var onRecoveryFailed: ((Long, String) -> Unit)? = null
+    private val logLock = Any()
+    private const val SMART_PING_LIMIT = 6
+    private val smartPingPool = Executors.newFixedThreadPool(
+        SMART_PING_LIMIT,
+        object : ThreadFactory {
+            private val idx = AtomicInteger(0)
+            override fun newThread(r: Runnable): Thread =
+                Thread(r, "umiray-smart-ping-${idx.incrementAndGet()}").apply { isDaemon = true }
+        }
+    )
+    private val transferPool = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "umiray-smart-transfer").apply { isDaemon = true }
+    }
+    private val pingPool = Executors.newFixedThreadPool(3) { r ->
+        Thread(r, "umiray-manual-ping").apply { isDaemon = true }
+    }
+    private val timeFmt = SimpleDateFormat("HH:mm:ss", Locale.US)
+
+    private val networkGenCounter = AtomicLong(0L)
+    private val lastTrackedNetKey = java.util.concurrent.atomic.AtomicReference("")
+    private val lastTrackedNetKind = java.util.concurrent.atomic.AtomicReference("none")
+    private val cancelledRunId = AtomicLong(0L)
+    private val activeSmartRun = AtomicBoolean(false)
+    private val lastTrafficTx = AtomicLong(-1)
+    private val lastTrafficRx = AtomicLong(-1)
+    private val lastActiveConnections = AtomicInteger(0)
+
+    @Volatile
+    var onProgressWatchChanged: ((Boolean) -> Unit)? = null
+
+    @Volatile
+    var onActiveNodeSwitched: ((String, String) -> Unit)? = null
+
+    private val uuidRegex = Regex("[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
+    private val secretParamRegex = Regex("(?i)(password|passwd|secret|token|pbk|sid|key|uuid|auth)=([^&\\s\"']+)")
+    private val bearerRegex = Regex("(?i)(authorization|proxy-authorization)\\s*:\\s*(bearer|basic)\\s+[A-Za-z0-9._~+/=-]+")
+    private val urlCredsRegex = Regex("(https?://)[^/@\\s]+@")
+
+    fun <T> withProbeLock(block: () -> T): T = synchronized(probeLock) { block() }
+
+    /** Немедленно отменяет любые активные пробы Smart (вызывается при остановке/отзыве VPN). */
+    fun cancelAllActiveProbes() {
+        cancelledRunId.set(Long.MAX_VALUE / 2)
+    }
+
+    /** Сбрасывает глобальный флаг аварийной отмены при старте новой VPN-сессии. */
+    fun resetCancelBarrier() {
+        cancelledRunId.set(0L)
+        lastTrafficTx.set(-1)
+        lastTrafficRx.set(-1)
+        lastActiveConnections.set(0)
+    }
+
+    fun scrub(text: String): String {
+        var s = uuidRegex.replace(text, "<uuid>")
+        s = secretParamRegex.replace(s, "$1=<redacted>")
+        s = bearerRegex.replace(s, "$1: $2 <redacted>")
+        s = urlCredsRegex.replace(s, "$1<redacted>@")
+        return s
+    }
+
+    /** Живая ротация `box.log` во время работы, если файл превысил 256 КиБ. */
+    fun rotateBoxLogIfNeeded(context: Context) {
+        try {
+            val bf = File(context.applicationContext.filesDir, "libbox/work/box.log")
+            if (!bf.isFile || bf.length() <= BOX_LOG_MAX_BYTES) return
+            RandomAccessFile(bf, "rw").use { raf ->
+                val len = raf.length()
+                val keep = minOf(len, BOX_LOG_KEEP_BYTES.toLong()).toInt()
+                val tail = ByteArray(keep)
+                raf.seek(len - keep)
+                raf.readFully(tail)
+                raf.seek(0)
+                raf.write(tail)
+                raf.setLength(keep.toLong())
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    fun appendLog(context: Context, category: String, message: String) {
+        val ts = synchronized(timeFmt) { timeFmt.format(Date()) }
+        val clean = scrub(message).replace('\n', ' ').trim()
+        val line = "$ts [$category] $clean"
+        Log.i(TAG, line)
+        synchronized(logLock) {
+            try {
+                val f = File(context.applicationContext.filesDir, LOG_FILE)
+                val existing = if (f.isFile) f.readLines().takeLast(MAX_LOG_LINES - 1) else emptyList()
+                val next = (existing + line).joinToString("\n") + "\n"
+                f.writeText(next)
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    fun getLogs(context: Context): JSONObject {
+        rotateBoxLogIfNeeded(context)
+        val appLines = synchronized(logLock) {
+            val f = File(context.applicationContext.filesDir, LOG_FILE)
+            if (f.isFile) f.readLines().takeLast(250).map { scrub(it) } else emptyList()
+        }
+        val boxLines = try {
+            val bf = File(context.applicationContext.filesDir, "libbox/work/box.log")
+            if (bf.isFile) bf.readLines().takeLast(160).map { scrub(it) } else emptyList()
+        } catch (_: Exception) {
+            emptyList()
+        }
+        val appArr = JSONArray()
+        for (l in appLines) appArr.put(l)
+        val boxArr = JSONArray()
+        for (l in boxLines) boxArr.put(l)
+        return JSONObject()
+            .put("app_logs", appArr)
+            .put("core_logs", boxArr)
+    }
+
+    fun clearLogs(context: Context) {
+        synchronized(logLock) {
+            try {
+                File(context.applicationContext.filesDir, LOG_FILE).writeText("")
+            } catch (_: Exception) {
+            }
+        }
+        try {
+            val bf = File(context.applicationContext.filesDir, "libbox/work/box.log")
+            if (bf.isFile) bf.writeText("")
+        } catch (_: Exception) {
+        }
+    }
+
+    /** Загружает настройки Smart из единого Rust-слоя (`smart_get_settings`). */
+    fun loadSettings(context: Context): SmartSettings {
+        try {
+            UmirayNative.ensureInitialized(context)
+            val env = JSONObject(UmirayNative.invoke("smart_get_settings", "{}"))
+            if (env.optBoolean("ok", false)) {
+                return SmartSettings.fromJson(env.optJSONObject("data"))
+            }
+        } catch (_: Exception) {
+        }
+        return try {
+            val f = File(context.applicationContext.filesDir, SETTINGS_FILE)
+            if (!f.isFile) SmartSettings()
+            else SmartSettings.fromJson(JSONObject(f.readText()))
+        } catch (_: Exception) {
+            SmartSettings()
+        }
+    }
+
+    /** Сохраняет настройки Smart через единый Rust-слой и сразу применяет синхронные команды (глубина/наблюдатель). */
+    fun saveSettings(context: Context, settings: SmartSettings): SmartSettings {
+        try {
+            UmirayNative.ensureInitialized(context)
+            val req = JSONObject().put("settings", settings.toJson())
+            val env = JSONObject(UmirayNative.invoke("smart_set_settings", req.toString()))
+            if (env.optBoolean("ok", false)) {
+                val data = env.getJSONObject("data")
+                val saved = SmartSettings.fromJson(data.optJSONObject("settings"))
+                handleSyncCommands(context, data.optJSONArray("commands"))
+                appendLog(
+                    context,
+                    "smart",
+                    "настройки: глубина=${saved.checkDepth}, авто=${saved.autoCheckEnabled} (${saved.intervalMin}м), переключение=${saved.autoSwitchEnabled}, tg=${saved.checkTelegram}, yt=${saved.checkYoutube}, ig=${saved.checkInstagram}, openai=${saved.checkOpenAi}, cf=${saved.checkCloudflare}"
+                )
+                return saved
+            }
+            throw IllegalStateException("Не удалось сохранить настройки Smart: ${env.optString("error")}")
+        } catch (e: Exception) {
+            throw IllegalStateException("Не удалось сохранить настройки Smart", e)
+        }
+    }
+
+    fun getSmartState(context: Context): JSONObject {
+        UmirayNative.ensureInitialized(context)
+        val env = JSONObject(UmirayNative.invoke("smart_get_state", "{}"))
+        return if (env.optBoolean("ok", false)) env.optJSONObject("data") ?: JSONObject() else JSONObject()
+    }
+
+    /** Передаёт состояние активной физической сети в Rust Smart (обновляет глубину без перезапуска туннеля). */
+    @Synchronized
+    fun syncNetworkState(context: Context, phys: UmirayNetworkHelper.PhysicalNetworkInfo?): JSONObject {
+        val kind = phys?.networkKind ?: "none"
+        val key = phys?.networkKey ?: ""
+        val prevKey = lastTrackedNetKey.get()
+        val prevKind = lastTrackedNetKind.get()
+        val gen = if (key != prevKey || kind != prevKind || networkGenCounter.get() == 0L) {
+            lastTrackedNetKey.set(key)
+            lastTrackedNetKind.set(kind)
+            networkGenCounter.incrementAndGet()
+        } else {
+            networkGenCounter.get()
+        }
+        val ev = JSONObject()
+            .put("type", "network_changed")
+            .put(
+                "network",
+                JSONObject()
+                    .put("kind", kind)
+                    .put("generation", gen)
+                    .put("key", key)
+                    .put("validated", phys?.isValidated ?: false)
+                    .put("metered", phys?.isMetered ?: false)
+            )
+        return dispatchEventSync(context, ev)
+    }
+
+    fun notifyVpnConnected(context: Context, sessionGen: Long, activeNodeId: String?, profileRevision: Long): JSONObject {
+        val ev = JSONObject()
+            .put("type", "vpn_connected")
+            .put("session_gen", sessionGen)
+            .put("active_node_id", activeNodeId?.takeIf { it.isNotBlank() } ?: JSONObject.NULL)
+            .put("profile_revision", profileRevision)
+        return dispatchEventSync(context, ev)
+    }
+
+    fun notifyVpnDisconnected(context: Context): JSONObject {
+        return dispatchEventSync(context, JSONObject().put("type", "vpn_disconnected"))
+    }
+
+    fun notifyManualModeChanged(context: Context, manualMode: Boolean): JSONObject {
+        val ev = JSONObject()
+            .put("type", "manual_mode_changed")
+            .put("manual_mode", manualMode)
+        return dispatchEventSync(context, ev)
+    }
+
+    fun notifyManualNodeSelected(context: Context, nodeId: String, profileRevision: Long): JSONObject {
+        UmiraySessionStore.updateCachedActiveNode(context, nodeId)
+        val ev = JSONObject()
+            .put("type", "manual_node_selected")
+            .put("node_id", nodeId)
+            .put("profile_revision", profileRevision)
+        return dispatchEventSync(context, ev)
+    }
+
+    /**
+     * Передаёт очередную выборку системных счётчиков трафика в Rust Smart (только когда активен
+     * усиленный наблюдатель прогресса). В простое не будит сеть; при подозрении на зависание
+     * выполняет возвращённые Rust команды проверки текущего узла.
+     */
+    fun feedTrafficSample(
+        context: Context,
+        isSessionAlive: () -> Boolean,
+        onSwitched: (String, String) -> Unit,
+    ) {
+        if (!isSessionAlive() || !UmirayVpnService.isRunning.get() || activeSmartRun.get()) return
+        val pm = context.getSystemService(PowerManager::class.java)
+        val interactive = pm?.isInteractive ?: true
+        val deviceIdle = pm?.isDeviceIdleMode ?: false
+        val uid = Process.myUid()
+        val rx = TrafficStats.getUidRxBytes(uid).coerceAtLeast(0L)
+        val tx = TrafficStats.getUidTxBytes(uid).coerceAtLeast(0L)
+        val prevTx = lastTrafficTx.getAndSet(tx)
+        val prevRx = lastTrafficRx.getAndSet(rx)
+        // Повторный локальный опрос нужен только при исходящем запросе или ожидании ответа.
+        if (prevTx < 0 || tx - prevTx >= 512 || (lastActiveConnections.get() > 0 && rx == prevRx)) {
+            lastActiveConnections.set(countActiveUserConnections())
+        }
+        val ev = JSONObject()
+            .put("type", "traffic_sample")
+            .put(
+                "counters",
+                JSONObject()
+                    .put("rx_bytes", rx)
+                    .put("tx_bytes", tx)
+                    .put("active_connections", lastActiveConnections.get())
+                    .put("interactive", interactive)
+                    .put("device_idle", deviceIdle)
+            )
+        val data = dispatchEventRaw(context, ev) ?: return
+        val cmds = data.optJSONArray("commands") ?: return
+        if (cmds.length() == 0) return
+        // Проверяем, нужно ли запускать асинхронный цикл проб
+        var hasAsync = false
+        for (i in 0 until cmds.length()) {
+            val t = cmds.optJSONObject(i)?.optString("type", "") ?: ""
+            if (t == "run_probe" || t == "apply_outbound" || t == "verify_active_route") {
+                hasAsync = true
+                break
+            }
+        }
+        if (!hasAsync) {
+            handleSyncCommands(context, cmds)
+            return
+        }
+        executeCommandLoop(
+            context = context,
+            initialCommands = cmds,
+            isSessionAlive = isSessionAlive,
+            credsOverride = null,
+            onSwitched = onSwitched,
+        )
+    }
+
+    /**
+     * Единая точка запуска Smart-подбора (старт, ручное обновление, фон, отказ старта).
+     * Использует исключительно конечный автомат Rust `umiray-core::smart`.
+     */
+    fun runSmartSelection(
+        context: Context,
+        trigger: String,
+        isSessionAlive: () -> Boolean = { UmirayVpnService.isRunning.get() },
+        credsOverride: SessionCredentials? = null,
+        onSwitched: (String, String) -> Unit = { id, lbl -> onActiveNodeSwitched?.invoke(id, lbl) },
+    ): JSONObject {
+        rotateBoxLogIfNeeded(context)
+        UmirayNative.ensureInitialized(context)
+
+        // Всегда актуализируем состояние физической сети перед циклом подбора
+        val phys = UmirayNetworkHelper.findValidatedPhysicalNetwork(context)
+        syncNetworkState(context, phys)
+
+        val startEv = JSONObject()
+            .put("type", "start_selection")
+            .put("trigger", trigger)
+        val data = dispatchEventRaw(context, startEv)
+            ?: throw IllegalStateException("Smart не принял запуск подбора")
+        val cmds = data.optJSONArray("commands") ?: JSONArray()
+        // Предыдущий цикл может ещё удерживать smartRunLock во время загрузки.
+        for (i in 0 until cmds.length()) {
+            val cmd = cmds.optJSONObject(i) ?: continue
+            if (cmd.optString("type") == "cancel_inflight_probes") {
+                cancelledRunId.updateAndGet { maxOf(it, cmd.optLong("run_id")) }
+            }
+        }
+        if (cmds.length() == 0) {
+            val st = data.optJSONObject("state") ?: getSmartState(context)
+            UmiraySessionStore.saveSmartPoolFromState(context, st)
+            return st
+        }
+        // Цикл сохраняет снимок под smartRunLock. Повторная запись после снятия
+        // блокировки могла затереть результат уже начавшегося следующего запуска.
+        return executeCommandLoop(
+            context = context,
+            initialCommands = cmds,
+            isSessionAlive = isSessionAlive,
+            credsOverride = credsOverride,
+            onSwitched = onSwitched,
+        ).also { state ->
+            if ((trigger == "startup" || trigger == "manual-refresh") && state.optString("phase") == "idle") {
+                val rows = state.optJSONArray("ranked_nodes") ?: return@also
+                var checked = 0
+                var passed = 0
+                for (i in 0 until rows.length()) {
+                    val row = rows.optJSONObject(i) ?: continue
+                    if (!row.isNull("last_outcome")) checked++
+                    if (row.optBoolean("admitted")) passed++
+                }
+                val limit = if (state.optBoolean("budget_limited")) " · достигнут лимит трафика" else ""
+                appendLog(context, "smart", "Проверено $checked из ${rows.length()} · прошли $passed$limit")
+            }
+        }
+    }
+
+    private fun dispatchEventRaw(context: Context, event: JSONObject): JSONObject? {
+        return try {
+            UmirayNative.ensureInitialized(context)
+            val req = JSONObject().put("event", event)
+            val env = JSONObject(UmirayNative.invoke("smart_dispatch_event", req.toString()))
+            if (env.optBoolean("ok", false)) env.optJSONObject("data") else null
+        } catch (e: Exception) {
+            Log.w(TAG, "smart_dispatch_event failed: ${e.message}")
+            null
+        }
+    }
+
+    private fun dispatchEventSync(context: Context, event: JSONObject): JSONObject {
+        val data = dispatchEventRaw(context, event) ?: throw IllegalStateException("Smart не принял событие ${event.optString("type")}")
+        handleSyncCommands(context, data.optJSONArray("commands"))
+        return data.optJSONObject("state") ?: JSONObject()
+    }
+
+    private fun handleSyncCommands(context: Context, cmds: JSONArray?) {
+        if (cmds == null) return
+        for (i in 0 until cmds.length()) {
+            val c = cmds.optJSONObject(i) ?: continue
+            when (c.optString("type", "")) {
+                "cancel_inflight_probes" -> {
+                    val rid = c.optLong("run_id", 0L)
+                    if (rid > 0L) cancelledRunId.updateAndGet { maxOf(it, rid) }
+                }
+                "rollback_outbound" -> {
+                    // Callbacks libbox/Android не ждут сетевую проверку восстановления.
+                    val captured = UmiraySessionAuth.current()
+                    recoveryExecutor.execute {
+                        val alive = { captured != null && UmiraySessionAuth.current()?.generation == captured.generation && UmirayVpnService.isSmartSessionAlive(c.optLong("session_gen")) }
+                        executeRollback(context, c, captured, alive, onSwitched = { id, label -> onActiveNodeSwitched?.invoke(id, label) })
+                    }
+                }
+                "update_progress_watch" -> {
+                    val enabled = c.optBoolean("enabled", false)
+                    onProgressWatchChanged?.invoke(enabled)
+                }
+                "log_event" -> {
+                    appendLog(
+                        context,
+                        c.optString("category", "smart"),
+                        c.optString("message", "")
+                    )
+                }
+                "notify_recommendation" -> {
+                    appendLog(
+                        context,
+                        "smart",
+                        "рекомендация: узел ${c.optString("node_id")} (${c.optString("reason")})"
+                    )
+                }
+                "report_failure" -> {
+                    appendLog(
+                        context,
+                        "error",
+                        "Smart [${c.optString("code")}]: ${c.optString("message")}"
+                    )
+                }
+            }
+        }
+    }
+
+    private fun executeCommandLoop(
+        context: Context,
+        initialCommands: JSONArray,
+        isSessionAlive: () -> Boolean,
+        credsOverride: SessionCredentials?,
+        onSwitched: (String, String) -> Unit,
+    ): JSONObject = synchronized(smartRunLock) {
+        activeSmartRun.set(true)
+        val creds = credsOverride ?: UmiraySessionAuth.current()
+        val commandSession = (0 until initialCommands.length()).asSequence()
+            .mapNotNull { initialCommands.optJSONObject(it) }
+            .firstOrNull { it.has("session_gen") }?.optLong("session_gen")
+        val alive = { isSessionAlive() && creds != null && UmiraySessionAuth.current()?.generation == creds.generation &&
+            (commandSession == null || UmirayVpnService.isSmartSessionAlive(commandSession)) }
+        val pending = ArrayDeque<JSONObject>()
+        enqueueCommands(pending, initialCommands)
+        var latestState = JSONObject()
+        var currentRun = (0 until initialCommands.length()).maxOfOrNull {
+            initialCommands.optJSONObject(it)?.optLong("run_id", 0L) ?: 0L
+        } ?: 0L
+        var applied: JSONObject? = null
+        val probes = ProbeQueue()
+        fun accept(data: JSONObject?) {
+            check(data != null) { "Smart FFI не вернул результат" }
+            latestState = data.optJSONObject("state") ?: latestState
+            enqueueCommands(pending, data.optJSONArray("commands"))
+        }
+        try {
+            latestState = getSmartState(context)
+            while (pending.isNotEmpty() || probes.isNotEmpty()) {
+                if (pending.isEmpty()) {
+                    // Только этот поток отправляет результаты в FFI и исполняет команды смены выхода.
+                    val obs = probes.take()
+                    accept(dispatchEventRaw(context, JSONObject().put("type", "probe_result").put("observation", obs)))
+                    continue
+                }
+                val cmd = pending.removeFirst()
+                val runId = cmd.optLong("run_id", 0L)
+                if (runId > 0) currentRun = runId
+                val cancelled = { !alive() || (runId > 0 && cancelledRunId.get() >= runId) }
+                when (cmd.optString("type")) {
+                    "cancel_inflight_probes", "update_progress_watch", "log_event", "notify_recommendation", "report_failure" ->
+                        handleSyncCommands(context, JSONArray().put(cmd))
+                    "run_probe" -> probes.submit(cmd) { ping ->
+                        when {
+                            cancelled() -> failedObservation(cmd, "cancelled")
+                            ping -> executePingProbe(cmd, creds, cancelled)
+                            else -> executeSingleProbe(context, cmd, creds, cancelled)
+                        }
+                    }
+                    "apply_outbound" -> withSwitchLock {
+                        val nodeId = cmd.getString("node_id")
+                        val permitted = !cancelled() && nativePermission("internal_smart_can_apply", cmd)
+                        // Запоминаем попытку ДО PUT: ответ PUT может потеряться после применения.
+                        if (permitted) applied = cmd
+                        val ok = permitted && selectClashGroup("smart_auto", "node_$nodeId", creds) &&
+                            getSelectedClashOutbound("smart_auto", creds) == "node_$nodeId" && !cancelled()
+                        accept(dispatchEventRaw(context, JSONObject().put("type", "switch_applied")
+                            .put("run_id", runId).put("node_id", nodeId).put("success", ok)
+                            .put("error", if (ok) JSONObject.NULL else "применение отменено или не подтверждено")))
+                    }
+                    "verify_active_route" -> {
+                        val obs = if (cancelled()) failedObservation(cmd, "cancelled", "verify-active-route")
+                            else executeVerifyActiveRoute(cmd, creds, cancelled)
+                        accept(dispatchEventRaw(context, JSONObject().put("type", "post_switch_verify_result")
+                            .put("run_id", runId).put("node_id", cmd.getString("node_id")).put("observation", obs)))
+                    }
+                    "persist_selected_node" -> withSwitchLock {
+                        val nodeId = cmd.getString("node_id")
+                        val res = if (!cancelled()) JSONObject(UmirayNative.invoke("internal_smart_persist", cmd.toString()))
+                            else JSONObject().put("ok", false).put("error", "операция отменена")
+                        if (res.optBoolean("ok")) {
+                            // Успех FFI уже атомарно перевёл автомат через PersistResult.
+                            applied = null
+                            accept(res.getJSONObject("data"))
+                            if (alive()) onSwitched(nodeId, lookupNodeLabel(context, nodeId))
+                        } else {
+                            val err = res.optString("error", "persist_failed")
+                            accept(dispatchEventRaw(context, JSONObject().put("type", "persist_result")
+                                .put("run_id", runId).put("node_id", nodeId).put("success", false)
+                                .put("revision_conflict", err.contains("ревиз", true)).put("error", err)))
+                        }
+                    }
+                    "rollback_outbound" -> {
+                        val data = executeRollback(context, cmd, creds, alive, onSwitched)
+                        if (data != null) accept(data)
+                        applied = null
+                    }
+                }
+            }
+            latestState
+        } catch (e: Exception) {
+            appendLog(context, "error", "Smart: исполнитель прерван (${e.javaClass.simpleName})")
+            val recovery = dispatchEventRaw(context, JSONObject().put("type", "executor_failed")
+                .put("run_id", currentRun).put("error", "android_executor_failed"))
+            handleSyncCommands(context, recovery?.optJSONArray("commands"))
+            // Если FFI недоступен, всё равно восстанавливаем подтверждённую цель из БД.
+            if (recovery == null && applied != null && alive()) {
+                executeRollback(context, applied!!, creds, alive, onSwitched, requirePermission = false)
+            }
+            throw IllegalStateException("Проверка Smart прервана", e)
+        } finally {
+            probes.cancel()
+            activeSmartRun.set(false)
+            if (latestState.length() > 0) {
+                UmiraySessionStore.saveSmartPoolFromState(context, latestState)
+            }
+        }
+    }
+
+    private fun nativePermission(method: String, cmd: JSONObject): Boolean {
+        val env = JSONObject(UmirayNative.invoke(method, cmd.toString()))
+        return env.optBoolean("ok") && env.optBoolean("data")
+    }
+
+    private fun executeRollback(
+        context: Context,
+        cmd: JSONObject,
+        creds: SessionCredentials?,
+        alive: () -> Boolean,
+        onSwitched: (String, String) -> Unit,
+        requirePermission: Boolean = true,
+    ): JSONObject? {
+        val gen = cmd.optLong("session_gen")
+        fun current(): Boolean = alive() && UmirayVpnService.isSmartSessionAlive(gen)
+        fun permitted(): Boolean = !requirePermission || nativePermission("internal_smart_can_rollback", cmd)
+        fun authoritativeTarget(): Pair<String, String> {
+            val env = JSONObject(UmirayNative.invoke("initial_snapshot", "{}"))
+            check(env.optBoolean("ok")) { "не удалось прочитать текущую цель" }
+            val snap = env.getJSONObject("data")
+            val target = snap.getJSONObject("active_target")
+            check(target.optString("kind") == "node") { "нет текущего узла" }
+            return target.getString("node_id") to snap.getLong("revision").toString()
+        }
+        try {
+            val plan = withSwitchLock {
+                if (!current() || !permitted()) return@withSwitchLock null
+                val target = authoritativeTarget()
+                val tag = "node_${target.first}"
+                val selected = selectClashGroup("smart_auto", tag, creds) && getSelectedClashOutbound("smart_auto", creds) == tag
+                target to selected
+            } ?: return null
+            // Сетевой I/O не блокирует новый ручной выбор или инвалидацию поколения.
+            val result = if (plan.second) verifyActiveTransfer64KiB(context, "node_${plan.first.first}", creds) { !current() }
+                else TransferVerifyResult(false, 0, 0, "выход не восстановлен")
+            return withSwitchLock {
+                if (!current() || !permitted()) return@withSwitchLock null
+                // Новый выбор C владеет маршрутом; поздняя проверка A не публикуется и не останавливает C.
+                if (authoritativeTarget() != plan.first) return@withSwitchLock null
+                val nodeId = plan.first.first
+                val ok = result.ok && getSelectedClashOutbound("smart_auto", creds) == "node_$nodeId"
+                if (ok) onSwitched(nodeId, lookupNodeLabel(context, nodeId))
+                else {
+                    appendLog(context, "error", "не удалось проверить восстановление выхода")
+                    onRecoveryFailed?.invoke(gen, "не удалось проверить восстановление выхода")
+                }
+                dispatchEventRaw(context, JSONObject().put("type", "rollback_result")
+                    .put("run_id", cmd.optLong("run_id")).put("restored_node_id", if (ok) nodeId else JSONObject.NULL)
+                    .put("success", ok).put("error", if (ok) JSONObject.NULL else "передача после восстановления не подтверждена"))
+            }
+        } catch (_: Exception) {
+            if (current()) {
+                appendLog(context, "error", "ошибка исполнения восстановления Smart")
+                onRecoveryFailed?.invoke(gen, "ошибка исполнения восстановления Smart")
+            }
+            return null
+        }
+    }
+
+    /** Очередь одного запуска. /delay адресуется конкретному выходу и не занимает probe_sel. */
+    internal class ProbeQueue(private val pingTimeoutMs: Long = 10_000) {
+        private data class Task(val cmd: JSONObject, val deadlineNs: Long?)
+
+        private val completed = LinkedBlockingQueue<Future<JSONObject>>()
+        private val pings = ExecutorCompletionService(smartPingPool, completed)
+        private val transfers = ExecutorCompletionService(transferPool, completed)
+        private val tasks = mutableMapOf<Future<JSONObject>, Task>()
+
+        fun isNotEmpty() = tasks.isNotEmpty()
+
+        fun submit(cmd: JSONObject, probe: (Boolean) -> JSONObject) {
+            val ping = cmd.getJSONObject("target").getString("kind") == "ping"
+            val count = tasks.values.count { (it.deadlineNs != null) == ping }
+            check(count < (if (ping) SMART_PING_LIMIT else 1)) { "Smart: превышен лимит одновременных проб" }
+            val deadline = if (ping) System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(pingTimeoutMs) else null
+            val future = (if (ping) pings else transfers).submit(Callable { probe(ping) })
+            tasks[future] = Task(cmd, deadline)
+        }
+
+        fun take(): JSONObject {
+            while (tasks.isNotEmpty()) {
+                val next = tasks.entries.filter { it.value.deadlineNs != null }.minByOrNull { it.value.deadlineNs!! }
+                val future = if (next == null) completed.take() else {
+                    val remaining = (next.value.deadlineNs!! - System.nanoTime()).coerceAtLeast(0)
+                    completed.poll(remaining, TimeUnit.NANOSECONDS) ?: run {
+                        if (next.key.cancel(true)) {
+                            tasks.remove(next.key)
+                            return failedObservation(next.value.cmd, "ping_timeout")
+                        }
+                        // Задача уже завершена, дождаться публикации в очереди.
+                        next.key
+                    }
+                }
+                val task = tasks.remove(future) ?: continue // поздний ответ отменённой пробы
+                try {
+                    return future.get()
+                } catch (e: java.util.concurrent.ExecutionException) {
+                    if (task.deadlineNs == null) throw e
+                    return failedObservation(task.cmd, "ping_executor_failed")
+                }
+            }
+            error("Smart: нет ожидаемых проб")
+        }
+
+        fun cancel() {
+            tasks.keys.forEach { it.cancel(true) }
+            tasks.clear()
+        }
+    }
+
+    internal fun failedObservation(cmd: JSONObject, reason: String, kind: String? = null): JSONObject =
+        metricsToObservationJson(cmd, if (kind == null) cmd.getJSONObject("target") else JSONObject().put("kind", kind),
+            DetailedProbeMetrics(false, null, 0, when (kind ?: cmd.optJSONObject("target")?.optString("kind")) {
+                "transfer64-k", "verify-active-route" -> TRANSFER_64K_BYTES
+                "winner-speed" -> WINNER_BYTES
+                "transfer256-k" -> TRANSFER_256K_BYTES
+                else -> 0
+            }, null, null, null, null, cmd.optInt("timeout_ms", 1), 0, reason))
+
+    private fun enqueueCommands(queue: ArrayDeque<JSONObject>, arr: JSONArray?) {
+        if (arr == null) return
+        for (i in 0 until arr.length()) {
+            arr.optJSONObject(i)?.let { queue.addLast(it) }
+        }
+    }
+
+    private fun lookupNodeLabel(context: Context, nodeId: String): String {
+        return try {
+            val raw = UmirayNative.invoke("list_nodes", "{}")
+            val arr = JSONObject(raw).optJSONArray("data") ?: return nodeId
+            for (i in 0 until arr.length()) {
+                val n = arr.optJSONObject(i) ?: continue
+                if (n.optString("id") == nodeId) {
+                    return n.optString("display_name", nodeId).ifBlank { nodeId }
+                }
+            }
+            nodeId
+        } catch (_: Exception) {
+            nodeId
+        }
+    }
+
+    private fun executePingProbe(
+        cmd: JSONObject,
+        credsOverride: SessionCredentials?,
+        isCancelled: () -> Boolean,
+    ): JSONObject {
+        val nodeId = cmd.optString("node_id", "")
+        val timeoutMs = cmd.optInt("timeout_ms", 4200)
+        val ms = if (!isCancelled() && nodeId.isNotBlank()) {
+            clashDelay("node_$nodeId", URL_PING, timeoutMs, credsOverride)
+        } else {
+            null
+        }
+        return JSONObject()
+            .put("session_gen", cmd.optLong("session_gen", 0L))
+            .put("network_gen", cmd.optLong("network_gen", 0L))
+            .put("run_id", cmd.optLong("run_id", 0L))
+            .put("node_id", nodeId)
+            .put("node_revision", cmd.optString("node_revision", "0"))
+            .put("attempt", cmd.optLong("attempt", 1L))
+            .put("target", cmd.getJSONObject("target"))
+            .put("verified", ms != null)
+            .put("http_status", if (ms != null) 204 else JSONObject.NULL)
+            .put("bytes_read", 0)
+            .put("target_bytes", 0)
+            .put("elapsed_ms", ms ?: timeoutMs)
+            .put("max_idle_ms", 0)
+            .put("failure_reason", if (ms != null) JSONObject.NULL else "ping_failed")
+    }
+
+    /**
+     * Выполняет пробу с монопольным владением `probe_sel` (под общим `probeLock` с `UmirayDnsEngine`),
+     * проверкой выбранного выхода ДО и ПОСЛЕ пробы и обязательным восстановлением `probe_sel`.
+     */
+    private fun runWithVerifiedProbeSelector(
+        targetTag: String,
+        credsOverride: SessionCredentials?,
+        block: () -> DetailedProbeMetrics,
+    ): DetailedProbeMetrics {
+        return synchronized(probeLock) {
+            val result = verifiedSelectorProbe(
+                targetTag,
+                read = { getSelectedClashOutbound("probe_sel", credsOverride) },
+                select = { selectClashGroup("probe_sel", it, credsOverride) },
+                block = block,
+            )
+            val metrics = result.value ?: DetailedProbeMetrics(false, null, 0, 0, null, null, null, null, 1, 0, "probe_sel_select_failed")
+            if (result.verified) metrics else metrics.copy(verified = false, failureReason = "probe_sel_not_verified_or_restored")
+        }
+    }
+
+    private fun executeSingleProbe(
+        context: Context,
+        cmd: JSONObject,
+        credsOverride: SessionCredentials?,
+        isCancelled: () -> Boolean,
+    ): JSONObject {
+        val nodeId = cmd.optString("node_id", "")
+        val targetObj = cmd.getJSONObject("target")
+        val targetKind = targetObj.optString("kind", "transfer64-k")
+        val timeoutMs = cmd.optInt("timeout_ms", 22_000)
+        val maxIdleMs = cmd.optInt("max_idle_ms", 5_000)
+        val tag = "node_$nodeId"
+
+        if (targetKind == "winner-speed") {
+            val networkKey = lastTrackedNetKey.get()
+            fun eligible(): Boolean {
+                val physical = UmirayNetworkHelper.findValidatedPhysicalNetwork(context) ?: return false
+                return physical.networkKind == "wifi" && physical.isValidated && !physical.isMetered &&
+                    physical.networkKey == networkKey && networkGenCounter.get() == cmd.optLong("network_gen")
+            }
+            if (isCancelled() || !eligible()) return failedObservation(cmd, "wifi_unavailable")
+            val result = executeVerifyActiveRoute(cmd, credsOverride, isCancelled, winner = true)
+            if (!eligible()) result.put("verified", false).put("failure_reason", "wifi_changed")
+            return result
+        }
+
+        val metrics: DetailedProbeMetrics = when (targetKind) {
+            "transfer64-k" -> runWithVerifiedProbeSelector(tag, credsOverride) {
+                UmiraySessionAuth.httpsDetailedProbeViaProxy(
+                    urlStr = URL_VERIFY_64K,
+                    targetBytes = TRANSFER_64K_BYTES,
+                    expectedStatuses = 200..200,
+                    totalTimeoutMs = timeoutMs,
+                    maxIdleTimeoutMs = maxIdleMs,
+                    credsOverride = credsOverride,
+                    isCancelled = isCancelled,
+                )
+            }
+            "transfer256-k" -> runWithVerifiedProbeSelector(tag, credsOverride) {
+                UmiraySessionAuth.httpsDetailedProbeViaProxy(
+                    urlStr = URL_SPEED_256K,
+                    targetBytes = TRANSFER_256K_BYTES,
+                    expectedStatuses = 200..200,
+                    totalTimeoutMs = timeoutMs,
+                    maxIdleTimeoutMs = maxIdleMs,
+                    credsOverride = credsOverride,
+                    isCancelled = isCancelled,
+                )
+            }
+            "service" -> {
+                val svc = targetObj.optString("service", "")
+                when (svc) {
+                    "telegram" -> runWithVerifiedProbeSelector(tag, credsOverride) {
+                        UmiraySessionAuth.httpsDetailedProbeViaProxy(
+                            urlStr = URL_TG_STATIC_64K,
+                            targetBytes = TRANSFER_64K_BYTES,
+                            expectedStatuses = 200..200,
+                            totalTimeoutMs = timeoutMs,
+                            maxIdleTimeoutMs = maxIdleMs,
+                            credsOverride = credsOverride,
+                            isCancelled = isCancelled,
+                        )
+                    }
+                    "youtube" -> runWithVerifiedProbeSelector(tag, credsOverride) {
+                        UmiraySessionAuth.httpsDetailedProbeViaProxy(
+                            urlStr = URL_YOUTUBE,
+                            targetBytes = 0,
+                            expectedStatuses = 204..204,
+                            totalTimeoutMs = timeoutMs,
+                            maxIdleTimeoutMs = maxIdleMs,
+                            credsOverride = credsOverride,
+                            isCancelled = isCancelled,
+                        )
+                    }
+                    "instagram" -> runWithVerifiedProbeSelector(tag, credsOverride) {
+                        UmiraySessionAuth.httpsDetailedProbeViaProxy(
+                            urlStr = URL_INSTAGRAM,
+                            targetBytes = 0,
+                            expectedStatuses = 200..200,
+                            totalTimeoutMs = timeoutMs,
+                            maxIdleTimeoutMs = maxIdleMs,
+                            credsOverride = credsOverride,
+                            isCancelled = isCancelled,
+                        )
+                    }
+                    "open-ai" -> runWithVerifiedProbeSelector(tag, credsOverride) {
+                        UmiraySessionAuth.httpsDetailedProbeViaProxy(
+                            urlStr = URL_OPENAI_MODELS,
+                            targetBytes = 0,
+                            expectedStatuses = 401..401,
+                            totalTimeoutMs = timeoutMs,
+                            maxIdleTimeoutMs = maxIdleMs,
+                            credsOverride = credsOverride,
+                            isCancelled = isCancelled,
+                        )
+                    }
+                    "cloudflare" -> runWithVerifiedProbeSelector(tag, credsOverride) {
+                        UmiraySessionAuth.httpsDetailedProbeViaProxy(
+                            urlStr = URL_CLOUDFLARE,
+                            targetBytes = 0,
+                            expectedStatuses = 204..204,
+                            totalTimeoutMs = timeoutMs,
+                            maxIdleTimeoutMs = maxIdleMs,
+                            credsOverride = credsOverride,
+                            isCancelled = isCancelled,
+                        )
+                    }
+                    else -> DetailedProbeMetrics(false, null, 0, 0, null, null, null, null, 1, 0, "unknown_service")
+                }
+            }
+            else -> DetailedProbeMetrics(false, null, 0, 0, null, null, null, null, 1, 0, "unknown_target")
+        }
+
+        if (BuildConfig.DEBUG && targetObj.optString("kind") == "service") {
+            Log.d(TAG, "service=${targetObj.optString("service")} status=${metrics.httpStatus} verified=${metrics.verified}")
+        }
+        return metricsToObservationJson(cmd, targetObj, metrics)
+    }
+
+    /**
+     * Независимая проверка именно рабочего маршрута (`smart_auto`) после смены выхода.
+     * Выделенный verify-in направлен прямо в smart_auto при обоих режимах маршрутизации.
+     * Сверяет smart_auto до и после проверки маршрута или замера победителя.
+     */
+    private fun executeVerifyActiveRoute(
+        cmd: JSONObject,
+        credsOverride: SessionCredentials?,
+        isCancelled: () -> Boolean,
+        winner: Boolean = false,
+    ): JSONObject {
+        val nodeId = cmd.optString("node_id", "")
+        val tag = "node_$nodeId"
+        val timeoutMs = cmd.optInt("timeout_ms", 22_000)
+        val maxIdleMs = cmd.optInt("max_idle_ms", 5_000)
+        val size = if (winner) WINNER_BYTES else TRANSFER_64K_BYTES
+        val targetObj = JSONObject().put("kind", if (winner) "winner-speed" else "verify-active-route")
+
+        val smartBefore = getSelectedClashOutbound("smart_auto", credsOverride)
+        if (smartBefore != tag) {
+            val bad = DetailedProbeMetrics(false, null, 0, size, null, null, null, null, 1, 0, "smart_auto_mismatch_before")
+            return metricsToObservationJson(cmd, targetObj, bad)
+        }
+
+        val creds = credsOverride ?: UmiraySessionAuth.current()
+        val rawMetrics = if (creds == null || isCancelled()) {
+            DetailedProbeMetrics(false, null, 0, size, null, null, null, null, 1, 0, "cancelled_or_no_session")
+        } else UmiraySessionAuth.httpsDetailedProbeViaProxy(
+            urlStr = if (winner) URL_WINNER else URL_VERIFY_64K,
+            targetBytes = size,
+            expectedStatuses = 200..200,
+            totalTimeoutMs = timeoutMs,
+            maxIdleTimeoutMs = maxIdleMs,
+            proxyPortOverride = creds.verifyPort,
+            credsOverride = creds,
+            isCancelled = isCancelled,
+        )
+        val smartAfter = getSelectedClashOutbound("smart_auto", credsOverride)
+        val finalMetrics = if (smartAfter != tag || isCancelled()) {
+            rawMetrics.copy(verified = false, failureReason = "smart_auto_mismatch_after")
+        } else {
+            rawMetrics
+        }
+        return metricsToObservationJson(cmd, targetObj, finalMetrics)
+    }
+
+    private fun metricsToObservationJson(
+        cmd: JSONObject,
+        targetObj: JSONObject,
+        m: DetailedProbeMetrics,
+    ): JSONObject = JSONObject()
+        .put("session_gen", cmd.optLong("session_gen", 0L))
+        .put("network_gen", cmd.optLong("network_gen", 0L))
+        .put("run_id", cmd.optLong("run_id", 0L))
+        .put("node_id", cmd.optString("node_id", ""))
+        .put("node_revision", cmd.optString("node_revision", "0"))
+        .put("attempt", cmd.optLong("attempt", 1L))
+        .put("target", targetObj)
+        .put("verified", m.verified)
+        .put("http_status", m.httpStatus ?: JSONObject.NULL)
+        .put("bytes_read", m.bytesRead)
+        .put("target_bytes", m.targetBytes)
+        .put("tls_ms", m.tlsMs ?: JSONObject.NULL)
+        .put("first_byte_ms", m.firstByteMs ?: JSONObject.NULL)
+        .put("bytes_16k_ms", m.bytes16kMs ?: JSONObject.NULL)
+        .put("bytes_32k_ms", m.bytes32kMs ?: JSONObject.NULL)
+        .put("body_window_bytes", m.bodyWindowBytes ?: JSONObject.NULL)
+        .put("body_window_us", m.bodyWindowUs ?: JSONObject.NULL)
+        .put("elapsed_ms", m.elapsedMs)
+        .put("max_idle_ms", m.maxIdleMs)
+        .put("failure_reason", m.failureReason ?: JSONObject.NULL)
+
+    /** Только количество; назначения соединений не сохраняются и не журналируются. */
+    private fun countActiveUserConnections(): Int = try {
+        val conn = UmiraySessionAuth.openClashConnection("/connections", "GET", 600, 600)
+        if (conn == null) 0 else try {
+            if (conn.responseCode !in 200..299) 0 else {
+                val rows = JSONObject(conn.inputStream.bufferedReader().use { it.readText() }).optJSONArray("connections")
+                (0 until (rows?.length() ?: 0)).count { i ->
+                    val meta = rows?.optJSONObject(i)?.optJSONObject("metadata")
+                    val inbound = meta?.optString("inboundName", "") ?: ""
+                    val port = meta?.optInt("inboundPort", -1) ?: -1
+                    val credentials = UmiraySessionAuth.current()
+                    inbound !in setOf("probe-in", "verify-in", "dns-in") &&
+                        port != credentials?.probePort && port != credentials?.verifyPort && port != credentials?.dnsInPort &&
+                        port != credentials?.clashPort
+                }
+            }
+        } finally { conn.disconnect() }
+    } catch (_: Exception) { 0 }
+
+    fun isClashApiAlive(credsOverride: SessionCredentials? = null): Boolean {
+        return try {
+            val conn = UmiraySessionAuth.openClashConnection(
+                pathAndQuery = "/version",
+                method = "GET",
+                connectTimeoutMs = 600,
+                readTimeoutMs = 600,
+                credsOverride = credsOverride,
+            ) ?: return false
+            val code = conn.responseCode
+            conn.disconnect()
+            code in 200..299
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    fun getSelectedClashOutbound(group: String, credsOverride: SessionCredentials? = null): String? {
+        return try {
+            val encGroup = URLEncoder.encode(group, "UTF-8")
+            val conn = UmiraySessionAuth.openClashConnection(
+                pathAndQuery = "/proxies/$encGroup",
+                method = "GET",
+                connectTimeoutMs = 1200,
+                readTimeoutMs = 1200,
+                credsOverride = credsOverride,
+            ) ?: return null
+            val code = conn.responseCode
+            if (code !in 200..299) {
+                conn.disconnect()
+                return null
+            }
+            val body = conn.inputStream.bufferedReader().use { it.readText() }
+            conn.disconnect()
+            JSONObject(body).optString("now", "").takeIf { it.isNotBlank() }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    fun getCurrentActiveNodeId(context: Context): String {
+        val selectedNow = getSelectedClashOutbound("smart_auto")
+        if (!selectedNow.isNullOrBlank() && selectedNow.startsWith("node_")) {
+            return selectedNow.removePrefix("node_")
+        }
+        return try {
+            UmirayNative.ensureInitialized(context)
+            val snapRaw = UmirayNative.invoke("initial_snapshot", "{}")
+            val target = JSONObject(snapRaw).optJSONObject("data")?.optJSONObject("active_target")
+            if (target?.optString("kind") == "node") target.optString("node_id", "") else ""
+        } catch (_: Exception) {
+            ""
+        }
+    }
+
+    /** Бесшовное переключение активного узла в `smart_auto` (и синхронизация `probe_sel`). */
+    fun switchActiveProxy(context: Context, nodeId: String): Boolean = withSwitchLock {
+        val tag = "node_$nodeId"
+        val ok = selectClashGroup("smart_auto", tag) && getSelectedClashOutbound("smart_auto") == tag
+        if (ok) appendLog(context, "smart", "бесшовное переключение smart_auto → $nodeId")
+        ok
+    }
+
+    fun selectProbeOutbound(targetTag: String, credsOverride: SessionCredentials? = null): Boolean =
+        synchronized(probeLock) { selectClashGroup("probe_sel", targetTag, credsOverride) }
+
+    private fun selectClashGroup(
+        group: String,
+        targetTag: String,
+        credsOverride: SessionCredentials? = null,
+    ): Boolean {
+        return try {
+            val encGroup = URLEncoder.encode(group, "UTF-8")
+            val conn = UmiraySessionAuth.openClashConnection(
+                pathAndQuery = "/proxies/$encGroup",
+                method = "PUT",
+                connectTimeoutMs = 1500,
+                readTimeoutMs = 1500,
+                credsOverride = credsOverride,
+            ) ?: return false
+            conn.doOutput = true
+            conn.setRequestProperty("Content-Type", "application/json")
+            val payload = JSONObject().put("name", targetTag).toString().toByteArray(Charsets.UTF_8)
+            conn.outputStream.use { it.write(payload) }
+            val code = conn.responseCode
+            conn.disconnect()
+            code in 200..299
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun clashDelay(
+        tag: String,
+        testUrl: String,
+        timeoutMs: Int = 4200,
+        credsOverride: SessionCredentials? = null,
+    ): Int? {
+        return try {
+            val encTag = URLEncoder.encode(tag, "UTF-8")
+            val encUrl = URLEncoder.encode(testUrl, "UTF-8")
+            val conn = UmiraySessionAuth.openClashConnection(
+                pathAndQuery = "/proxies/$encTag/delay?url=$encUrl&timeout=$timeoutMs",
+                method = "GET",
+                connectTimeoutMs = timeoutMs + 500,
+                readTimeoutMs = timeoutMs + 1000,
+                credsOverride = credsOverride,
+            ) ?: return null
+            val code = conn.responseCode
+            if (code !in 200..299) {
+                conn.disconnect()
+                return null
+            }
+            val body = conn.inputStream.bufferedReader().use { it.readText() }
+            conn.disconnect()
+            val delay = JSONObject(body).optInt("delay", -1)
+            if (delay > 0) delay else null
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    /**
+     * Проверка полной контрольной передачи 64 КиБ через конкретный узел (D-016 / T-025 / T-027)
+     * через verify-in с проверкой smart_auto до и после передачи.
+     */
+    fun verifyActiveTransfer64KiB(
+        context: Context,
+        targetTag: String,
+        credsOverride: SessionCredentials? = null,
+        startupRevision: String? = null,
+        isCancelled: () -> Boolean = { false },
+    ): TransferVerifyResult {
+        val networkGen = networkGenCounter.get()
+        val creds = credsOverride ?: UmiraySessionAuth.current()
+        val before = getSelectedClashOutbound("smart_auto", creds)
+        val m = if (creds == null || before != targetTag || isCancelled()) {
+            DetailedProbeMetrics(false, null, 0, TRANSFER_64K_BYTES, null, null, null, null, 1, 0, "active_route_mismatch")
+        } else UmiraySessionAuth.httpsDetailedProbeViaProxy(
+            urlStr = URL_VERIFY_64K,
+            targetBytes = TRANSFER_64K_BYTES,
+            expectedStatuses = 200..200,
+            totalTimeoutMs = 15_000,
+            maxIdleTimeoutMs = 5_000,
+            proxyPortOverride = creds.verifyPort,
+            credsOverride = creds,
+            isCancelled = isCancelled,
+        )
+        val verified = !isCancelled() && getSelectedClashOutbound("smart_auto", creds) == targetTag &&
+            m.verified && m.bytesRead == TRANSFER_64K_BYTES
+        val event = if (verified && startupRevision != null && creds != null &&
+            networkGenCounter.get() == networkGen && targetTag.startsWith("node_")) {
+            val identity = JSONObject().put("session_gen", creds.generation).put("network_gen", networkGen)
+                .put("node_id", targetTag.removePrefix("node_")).put("node_revision", startupRevision)
+            JSONObject().put("type", "startup_transfer").put("observation",
+                metricsToObservationJson(identity, JSONObject().put("kind", "transfer64-k"), m))
+        } else JSONObject().put("type", "account_transfer").put("bytes", m.bytesRead)
+        val accounting = dispatchEventRaw(context, event)
+        handleSyncCommands(context, accounting?.optJSONArray("commands"))
+        val ok = accounting != null && verified && !isCancelled()
+        val err = if (ok) null else (m.failureReason ?: "передано ${m.bytesRead}/$TRANSFER_64K_BYTES Б")
+        return TransferVerifyResult(
+            ok = ok,
+            bytesRead = m.bytesRead,
+            latencyMs = m.elapsedMs,
+            error = err,
+        )
+    }
+
+    /** Доверенный TCP cold+warm пинг внутри Rust FFI (используется для ручного режима ↻). */
+    private fun rustTcpColdWarmMap(context: Context, nodeIds: List<String>): Map<String, Pair<Int, Int>> {
+        val map = mutableMapOf<String, Pair<Int, Int>>()
+        if (nodeIds.isEmpty()) return map
+        try {
+            UmirayNative.ensureInitialized(context)
+            val req = JSONObject().put("node_ids", JSONArray(nodeIds))
+            val raw = UmirayNative.invoke("internal_ping_cold_warm", req.toString())
+            val env = JSONObject(raw)
+            if (!env.optBoolean("ok", false)) return map
+            val arr = env.optJSONArray("data") ?: return map
+            for (i in 0 until arr.length()) {
+                val item = arr.optJSONObject(i) ?: continue
+                val id = item.optString("node_id", "")
+                if (id.isNotEmpty() && !item.isNull("warm_ms")) {
+                    val cold = item.optInt("cold_ms", item.optInt("warm_ms", 1))
+                    val warm = item.optInt("warm_ms", cold)
+                    map[id] = cold to warm
+                }
+            }
+        } catch (_: Exception) {
+        }
+        return map
+    }
+
+    /**
+     * Замер пинга списка узлов для отображения в Ручном режиме (`↻`).
+     * НЕ используется для принятия решений Smart (Smart вызывает `runSmartSelection`).
+     */
+    fun probeNodesPing(context: Context, nodeIds: List<String>): JSONArray {
+        val apiAlive = isClashApiAlive()
+        val targets = nodeIds.take(24)
+        if (!apiAlive) {
+            val tcpMap = rustTcpColdWarmMap(context, targets)
+            val out = JSONArray()
+            for (nid in targets) {
+                val res = tcpMap[nid]
+                out.put(
+                    JSONObject()
+                        .put("node_id", nid)
+                        .put("cold_ms", res?.first ?: JSONObject.NULL)
+                        .put("warm_ms", res?.second ?: JSONObject.NULL)
+                        .put("method", if (res != null) "tcp" else "failed")
+                        .put("reachable", res != null)
+                )
+            }
+            UmiraySessionStore.updateManualPings(context, out)
+            return out
+        }
+
+        val tasks = targets.map { nid ->
+            Callable {
+                val tag = "node_$nid"
+                val coldMs = clashDelay(tag, URL_PING, 4200)
+                val warmMs = if (coldMs != null) clashDelay(tag, URL_PING, 3800) ?: coldMs else null
+                Triple(nid, coldMs, warmMs)
+            }
+        }
+        val proxyResults = mutableMapOf<String, Pair<Int, Int>>()
+        val failedIds = mutableListOf<String>()
+        val futures = pingPool.invokeAll(tasks, 16, TimeUnit.SECONDS)
+        for (f in futures) {
+            try {
+                if (!f.isCancelled) {
+                    val (nid, cold, warm) = f.get()
+                    if (cold != null && warm != null) proxyResults[nid] = cold to warm
+                    else failedIds.add(nid)
+                }
+            } catch (_: Exception) {
+            }
+        }
+        val tcpFallback = if (failedIds.isNotEmpty()) rustTcpColdWarmMap(context, failedIds) else emptyMap()
+        val out = JSONArray()
+        for (nid in targets) {
+            val pr = proxyResults[nid]
+            val fb = if (pr == null) tcpFallback[nid] else null
+            val cold = pr?.first ?: fb?.first
+            val warm = pr?.second ?: fb?.second
+            val method = when {
+                pr != null -> "proxy"
+                fb != null -> "tcp-fallback"
+                else -> "failed"
+            }
+            out.put(
+                JSONObject()
+                    .put("node_id", nid)
+                    .put("cold_ms", cold ?: JSONObject.NULL)
+                    .put("warm_ms", warm ?: JSONObject.NULL)
+                    .put("method", method)
+                    .put("reachable", warm != null)
+            )
+        }
+        UmiraySessionStore.updateManualPings(context, out)
+        return out
+    }
+}

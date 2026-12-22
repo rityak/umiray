@@ -1,3 +1,4 @@
+import type { Changes, ManualConfig, Scalar } from "./manualDiff";
 import { invoke } from "@tauri-apps/api/core";
 
 export type EngineKind = "mihomo" | "miray" | "sing-box" | "qd";
@@ -7,7 +8,19 @@ export type CoreLogLevel = "silent" | "error" | "warn" | "info" | "debug";
 export type DnsMode = "fake-ip" | "real-ip";
 export type KillSwitchMode = "single-owner" | "experimental-fallback-guard";
 
+export type GpuMode = "auto" | "on" | "off";
+
+export async function setGpuMode(mode: GpuMode): Promise<void> {
+  if (isTauriRuntime()) await invoke("set_gpu_mode", { mode });
+}
+
+export async function gpuReady(): Promise<void> {
+  if (isTauriRuntime()) await invoke("gpu_ready");
+}
+
 export interface AppMeta {
+  platform?: "desktop" | "android";
+  gpu?: { mode: GpuMode; software: boolean } | null;
   is_dev: boolean;
   app_name: string;
   version: string;
@@ -109,33 +122,57 @@ export interface RedactedNodeView {
   [key: string]: unknown;
 }
 
-export interface EngineCompatibilityItem {
-  feature?: string;
-  node_id?: string;
-  node_name?: string;
-  status?: string;
-  reason?: string;
-  [key: string]: unknown;
+// Формат Rust EngineCompatibilityReport и модель для отображения различаются.
+interface EngineCompatibilityPayload {
+  target_engine: EngineKind;
+  can_activate: boolean;
+  compatible_node_ids: string[];
+  incompatible_nodes: { node_id: string; display_name: string; reason: string }[];
+  degraded_groups: { group_id: string; group_name: string; original: string; effective: string }[];
+  empty_group_ids: string[];
+  skipped_engine_scoped_rule_ids: string[];
+  blocking_errors: string[];
 }
 
 export interface EngineCompatibilityReport {
-  target_engine?: EngineKind | string;
-  current_engine?: EngineKind | string;
-  compatible?: boolean;
+  target_engine: EngineKind;
+  current_engine?: EngineKind;
+  compatible: boolean;
   compatible_nodes?: number;
-  degraded_nodes?: number;
+  degraded_groups_count?: number;
   incompatible_nodes?: number;
-  warnings?: string[];
-  details?: EngineCompatibilityItem[];
+  warnings: string[];
   summary?: string;
-  [key: string]: unknown;
+}
+
+export function toCompatibilityReport(data: EngineCompatibilityPayload): EngineCompatibilityReport {
+  const skipped = data.skipped_engine_scoped_rule_ids.length;
+  return {
+    target_engine: data.target_engine,
+    compatible: data.can_activate,
+    compatible_nodes: data.compatible_node_ids.length,
+    incompatible_nodes: data.incompatible_nodes.length,
+    degraded_groups_count: data.degraded_groups.length,
+    warnings: [
+      ...data.blocking_errors,
+      ...data.degraded_groups.map(g => `${g.group_name}: ${g.original} → ${g.effective}`),
+      ...(skipped ? [`Пропущено правил для других ядер: ${skipped}`] : []),
+      ...data.incompatible_nodes.map(n => `${n.display_name}: ${n.reason}`),
+    ],
+  };
 }
 
 export interface JournalEntry {
   id?: string | number;
   seq?: number;
   timestamp_ms?: number;
-  timestamp?: string;
+  timestamp?: string | number;
+  route_action?: string | null;
+  code?: string | null;
+  engine?: EngineKind | null;
+  node_id?: string | null;
+  group_id?: string | null;
+  session_id?: string | null;
   ts?: string;
   level?: string;
   severity?: string;
@@ -183,6 +220,8 @@ export interface JournalPage {
   entries?: JournalEntry[];
   total?: number;
   total_matched?: number;
+  truncated?: boolean;
+  unattributed_count?: number;
   next_cursor?: string | number | null;
   [key: string]: unknown;
 }
@@ -268,9 +307,13 @@ export function isTauriRuntime(): boolean {
 
 export function extractRevision(value: unknown): number {
   if (typeof value === "number" && Number.isFinite(value)) return value;
-  if (value && typeof value === "object" && "0" in value) {
-    const inner = (value as Record<string, unknown>)["0"];
-    if (typeof inner === "number" && Number.isFinite(inner)) return inner;
+  if (value && typeof value === "object") {
+    const obj = value as Record<string, unknown>;
+    if ("revision" in obj) return extractRevision(obj.revision);
+    if ("0" in obj) {
+      const inner = obj["0"];
+      if (typeof inner === "number" && Number.isFinite(inner)) return inner;
+    }
   }
   return 1;
 }
@@ -393,6 +436,11 @@ export async function appMeta(): Promise<AppMeta> {
   return invoke<AppMeta>("app_meta");
 }
 
+export async function pollSnapshot(): Promise<ServiceSnapshot> {
+  if (!isTauriRuntime()) return structuredClone(previewState.snapshot);
+  return invoke<ServiceSnapshot>("poll_snapshot");
+}
+
 export async function initialSnapshot(): Promise<ServiceSnapshot> {
   if (!isTauriRuntime()) return structuredClone(previewState.snapshot);
   return invoke<ServiceSnapshot>("initial_snapshot");
@@ -510,13 +558,13 @@ export async function analyzeEngineSwitch(
       current_engine: previewState.snapshot.active_engine,
       compatible: true,
       compatible_nodes: previewState.nodes.length,
-      degraded_nodes: 0,
+      degraded_groups_count: 0,
       incompatible_nodes: 0,
       warnings: [],
       summary: `Переключение на ${targetEngine} готово`,
     };
   }
-  return invoke<EngineCompatibilityReport>("analyze_engine_switch", { targetEngine });
+  return toCompatibilityReport(await invoke<EngineCompatibilityPayload>("analyze_engine_switch", { targetEngine }));
 }
 
 export async function setMcpEnabled(
@@ -783,7 +831,7 @@ export async function pingNodes(
 ): Promise<NodesPingResult> {
   if (!isTauriRuntime()) {
     return {
-      results: previewState.nodes.map((n) => ({
+      results: previewState.nodes.filter((n) => !nodeIds || nodeIds.includes(n.id)).map((n) => ({
         node_id: n.id,
         latency_ms: Math.floor(35 + Math.random() * 60),
         error: null,
@@ -841,4 +889,586 @@ export async function windowToggleMaximize(): Promise<void> {
 
 export async function windowClose(): Promise<void> {
   if (isTauriRuntime()) await invoke("window_close");
+}
+
+export async function openVpnSettings(): Promise<void> {
+  if (isTauriRuntime()) await invoke("open_vpn_settings");
+}
+
+export interface MobileRoutingState {
+  adblock: boolean;
+  ru_direct: boolean;
+  lan_direct: boolean;
+  default_direct: boolean;
+  categories: Record<string, string | null>;
+}
+
+export interface NodeSpeedResult {
+  node_id: string;
+  latency_ms: number | null;
+  speed_mbps: number | null;
+  error: string | null;
+}
+
+export interface TrafficStatsSnapshot {
+  rx_bytes: number;
+  tx_bytes: number;
+  connected_since_ms: number;
+  is_running: boolean;
+  session_rx_bytes?: number;
+  session_tx_bytes?: number;
+  session_duration_ms?: number;
+  total_connected_ms?: number;
+}
+
+export interface SmartPoolCachedNode {
+  node_id: string;
+  ping_ms: number | null;
+  speed_kbps: number | null;
+  winner_speed_kbps?: number | null;
+  transfer_64k_ms?: number | null;
+  last_outcome: "ready" | "slow" | "stalled" | "incomplete" | "invalid" | null;
+  tg_ok: boolean | null;
+  yt_ok: boolean | null;
+  ig_ok: boolean | null;
+  openai_ok: boolean | null;
+  cf_ok: boolean | null;
+  admitted: boolean;
+  finalist?: boolean;
+  checked_at_ms: number;
+}
+
+export interface SmartPoolCache {
+  service_session?: number;
+  service_network?: number;
+  service_run?: number;
+  version: number;
+  updated_at_ms: number;
+  network_key: string;
+  network_kind: string;
+  active_node_id: string;
+  nodes: SmartPoolCachedNode[];
+  manual_pings: Record<string, number>;
+  manual_pings_updated_at_ms: number;
+}
+
+export interface RecentServerEntry {
+  node_id: string;
+  node_label: string;
+  started_at_ms: number;
+  ended_at_ms: number;
+  duration_ms: number;
+  rx_bytes: number;
+  tx_bytes: number;
+  reason: "connect" | "auto" | "manual" | string;
+  active: boolean;
+}
+
+export interface VpnStatsSnapshot {
+  is_connected: boolean;
+  session_started_at_ms: number;
+  session_duration_ms: number;
+  session_rx_bytes: number;
+  session_tx_bytes: number;
+  session_switches: number;
+  current_node_id: string;
+  current_node_label: string;
+  total_connected_ms: number;
+  total_rx_bytes: number;
+  total_tx_bytes: number;
+  total_sessions: number;
+  total_auto_switches: number;
+  last_session_duration_ms: number;
+  last_session_rx_bytes: number;
+  last_session_tx_bytes: number;
+  last_session_ended_at_ms: number;
+  recent_servers: RecentServerEntry[];
+}
+
+export const EMPTY_SMART_POOL_CACHE: SmartPoolCache = {
+  version: 1,
+  updated_at_ms: 0,
+  network_key: "",
+  network_kind: "unknown",
+  active_node_id: "",
+  nodes: [],
+  manual_pings: {},
+  manual_pings_updated_at_ms: 0,
+};
+
+export const EMPTY_VPN_STATS: VpnStatsSnapshot = {
+  is_connected: false,
+  session_started_at_ms: 0,
+  session_duration_ms: 0,
+  session_rx_bytes: 0,
+  session_tx_bytes: 0,
+  session_switches: 0,
+  current_node_id: "",
+  current_node_label: "",
+  total_connected_ms: 0,
+  total_rx_bytes: 0,
+  total_tx_bytes: 0,
+  total_sessions: 0,
+  total_auto_switches: 0,
+  last_session_duration_ms: 0,
+  last_session_rx_bytes: 0,
+  last_session_tx_bytes: 0,
+  last_session_ended_at_ms: 0,
+  recent_servers: [],
+};
+
+export interface InstalledAppInfo {
+  package_name: string;
+  label: string;
+  is_system?: boolean;
+  icon_base64?: string | null;
+}
+
+export async function measureNodesSpeed(nodeIds: string[]): Promise<NodeSpeedResult[]> {
+  if (!isTauriRuntime()) {
+    return nodeIds.map((id) => ({
+      node_id: id,
+      latency_ms: 48 + Math.floor(Math.random() * 40),
+      speed_mbps: Number((55 + Math.random() * 45).toFixed(1)),
+      error: null,
+    }));
+  }
+  return invoke<NodeSpeedResult[]>("measure_nodes_speed", { nodeIds });
+}
+
+export async function getMobileRouting(): Promise<MobileRoutingState> {
+  if (!isTauriRuntime()) {
+    return {
+      adblock: false,
+      ru_direct: true,
+      lan_direct: true,
+      default_direct: false,
+      categories: { ai: null, streaming: null },
+    };
+  }
+  const res = await invoke<MobileRoutingState>("get_mobile_routing");
+  return { ...res, default_direct: Boolean(res.default_direct) };
+}
+
+export async function setMobileRouting(
+  expectedRevision: number,
+  routing: MobileRoutingState,
+): Promise<{ snapshot: ServiceSnapshot; routing: MobileRoutingState }> {
+  if (!isTauriRuntime()) {
+    bumpRev();
+    return { snapshot: structuredClone(previewState.snapshot), routing };
+  }
+  return invoke<{ snapshot: ServiceSnapshot; routing: MobileRoutingState }>("set_mobile_routing", {
+    expectedRevision,
+    routing,
+  });
+}
+
+export async function getTrafficStats(): Promise<TrafficStatsSnapshot> {
+  if (!isTauriRuntime()) {
+    return {
+      rx_bytes: 0,
+      tx_bytes: 0,
+      connected_since_ms: 0,
+      is_running: false,
+      session_rx_bytes: 0,
+      session_tx_bytes: 0,
+      session_duration_ms: 0,
+      total_connected_ms: 0,
+    };
+  }
+  return invoke<TrafficStatsSnapshot>("get_traffic_stats");
+}
+
+export async function getSmartPoolCache(): Promise<SmartPoolCache> {
+  if (!isTauriRuntime()) return { ...EMPTY_SMART_POOL_CACHE };
+  const raw = await invoke<Partial<SmartPoolCache>>("get_smart_pool_cache");
+  return {
+    ...EMPTY_SMART_POOL_CACHE,
+    ...raw,
+    nodes: Array.isArray(raw?.nodes) ? raw.nodes : [],
+    manual_pings: raw?.manual_pings && typeof raw.manual_pings === "object" ? raw.manual_pings : {},
+  };
+}
+
+export async function getVpnStats(): Promise<VpnStatsSnapshot> {
+  if (!isTauriRuntime()) return { ...EMPTY_VPN_STATS };
+  const raw = await invoke<Partial<VpnStatsSnapshot>>("get_vpn_stats");
+  return {
+    ...EMPTY_VPN_STATS,
+    ...raw,
+    recent_servers: Array.isArray(raw?.recent_servers) ? raw.recent_servers : [],
+  };
+}
+
+export async function flushStatsCheckpoint(): Promise<boolean> {
+  if (!isTauriRuntime()) return true;
+  return invoke<boolean>("flush_stats_checkpoint");
+}
+
+export async function resetVpnStats(): Promise<VpnStatsSnapshot> {
+  if (!isTauriRuntime()) return { ...EMPTY_VPN_STATS };
+  const raw = await invoke<Partial<VpnStatsSnapshot>>("reset_vpn_stats");
+  return {
+    ...EMPTY_VPN_STATS,
+    ...raw,
+    recent_servers: Array.isArray(raw?.recent_servers) ? raw.recent_servers : [],
+  };
+}
+
+export async function listInstalledApps(includeSystem = false): Promise<InstalledAppInfo[]> {
+  if (!isTauriRuntime()) {
+    return [
+      { package_name: "org.telegram.messenger", label: "Telegram", is_system: false, icon_base64: null },
+      { package_name: "com.openai.chatgpt", label: "ChatGPT", is_system: false, icon_base64: null },
+      { package_name: "ru.sberbankmobile", label: "СберБанк", is_system: false, icon_base64: null },
+      { package_name: "ru.yandex.taxi", label: "Яндекс Go", is_system: false, icon_base64: null },
+      ...(includeSystem
+        ? [{ package_name: "com.android.providers.media", label: "Системный медиаплеер", is_system: true, icon_base64: null }]
+        : []),
+    ];
+  }
+  return invoke<InstalledAppInfo[]>("list_installed_apps", { includeSystem });
+}
+
+export async function getExcludedApps(mode: "direct" | "vpn" = "direct"): Promise<string[]> {
+  if (!isTauriRuntime()) return [];
+  return invoke<string[]>("get_excluded_apps", { mode });
+}
+
+export async function setExcludedApps(
+  packages: string[],
+  mode: "direct" | "vpn" = "direct",
+): Promise<string[]> {
+  if (!isTauriRuntime()) return packages;
+  return invoke<string[]>("set_excluded_apps", { packages, mode });
+}
+
+export interface QrScanResult {
+  text: string | null;
+  cancelled: boolean;
+}
+
+export async function scanQrCode(): Promise<QrScanResult> {
+  if (!isTauriRuntime()) return { text: null, cancelled: true };
+  return invoke<QrScanResult>("scan_qr_code");
+}
+
+export async function readClipboard(): Promise<string> {
+  if (!isTauriRuntime()) {
+    try {
+      return await navigator.clipboard.readText();
+    } catch {
+      return "";
+    }
+  }
+  return invoke<string>("read_clipboard");
+}
+
+export async function copyToClipboard(text: string): Promise<boolean> {
+  if (!isTauriRuntime()) {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+  return invoke<boolean>("copy_to_clipboard", { text });
+}
+
+export type SmartCheckDepth = "auto" | "always" | "off";
+export type EffectiveCheckDepth = "basic" | "enhanced";
+
+export interface MobileSmartSettings {
+  check_depth: SmartCheckDepth;
+  auto_check_enabled: boolean;
+  interval_min: number;
+  auto_switch_enabled: boolean;
+  keep_high_ping: boolean;
+  check_telegram: boolean;
+  check_youtube: boolean;
+  check_instagram: boolean;
+  check_openai: boolean;
+  check_cloudflare: boolean;
+  sub_auto_update_enabled: boolean;
+  sub_auto_update_hours: number;
+}
+
+export interface SmartPingEntry {
+  node_id: string;
+  cold_ms: number | null;
+  warm_ms: number | null;
+  method: "proxy" | "tcp" | "icmp-fallback" | "failed";
+  reachable: boolean;
+}
+
+export interface SmartNodeView {
+  node_id: string;
+  ping_ms: number | null;
+  transfer_64k_ms: number | null;
+  transfer_256k_ms: number | null;
+  speed_kbps: number | null;
+  winner_speed_kbps?: number | null;
+  last_outcome: "ready" | "slow" | "stalled" | "incomplete" | "invalid" | null;
+  ready_count: number;
+  sample_count: number;
+  services_passed: number;
+  services_total: number;
+  tg_ok: boolean | null;
+  yt_ok: boolean | null;
+  ig_ok: boolean | null;
+  openai_ok: boolean | null;
+  cf_ok: boolean | null;
+  admitted: boolean;
+  finalist?: boolean;
+}
+
+export type SmartDecisionSummary =
+  | { kind: "idle" }
+  | { kind: "keep"; node_id: string; reason: string }
+  | { kind: "switched"; from: string | null; to: string; reason: string }
+  | { kind: "recommended"; node_id: string; reason: string }
+  | { kind: "rolled-back"; to: string; reason: string }
+  | { kind: "wait-for-network" }
+  | { kind: "backoff"; retry_after_ms: number; reason: string }
+  | { kind: "failed"; code: string; message: string };
+
+export interface SmartStateView {
+  phase: string;
+  phase_label: string;
+  check_depth_setting: SmartCheckDepth;
+  effective_depth: EffectiveCheckDepth;
+  network_kind: "none" | "cellular" | "wifi" | "ethernet" | "unknown";
+  network_key: string;
+  network_generation: number;
+  session_generation: number;
+  run_id: number;
+  connected: boolean;
+  manual_mode: boolean;
+  progress_watch_enabled: boolean;
+  active_node_id: string | null;
+  consecutive_active_failures: number;
+  cooling_down: boolean;
+  backoff_active: boolean;
+  bytes_spent_hour: number;
+  winner_bytes_spent_hour?: number;
+  bytes_budget_hour: number;
+  budget_limited: boolean;
+  last_decision: SmartDecisionSummary;
+  ranked_nodes: SmartNodeView[];
+}
+
+export interface SmartRunResult {
+  state: SmartStateView;
+  snapshot: ServiceSnapshot;
+}
+
+export interface MobileAppLogs {
+  app_logs: string[];
+  core_logs: string[];
+}
+
+export const DEFAULT_MOBILE_SMART_SETTINGS: MobileSmartSettings = {
+  check_depth: "auto",
+  auto_check_enabled: true,
+  interval_min: 5,
+  auto_switch_enabled: true,
+  keep_high_ping: true,
+  check_telegram: true,
+  check_youtube: true,
+  check_instagram: false,
+  check_openai: false,
+  check_cloudflare: false,
+  sub_auto_update_enabled: true,
+  sub_auto_update_hours: 24,
+};
+
+export interface MobileDnsEntry {
+  id: string;
+  label: string;
+  type: "local" | "udp" | "https";
+  host: string;
+  port: number;
+  path: string;
+  is_adblock: boolean;
+  latency_ms: number;
+  resolved: number;
+  total: number;
+}
+
+export interface MobileDnsState {
+  direct_ranked: MobileDnsEntry[];
+  direct_tested_at_ms: number;
+  direct_network_key: string;
+  proxy_ranked: MobileDnsEntry[];
+  proxy_best: MobileDnsEntry | null;
+  proxy_adblock_best: MobileDnsEntry | null;
+  proxy_tested_at_ms: number;
+}
+
+export const EMPTY_MOBILE_DNS_STATE: MobileDnsState = {
+  direct_ranked: [],
+  direct_tested_at_ms: 0,
+  direct_network_key: "",
+  proxy_ranked: [],
+  proxy_best: null,
+  proxy_adblock_best: null,
+  proxy_tested_at_ms: 0,
+};
+
+export async function getDnsState(): Promise<MobileDnsState> {
+  if (!isTauriRuntime()) return { ...EMPTY_MOBILE_DNS_STATE };
+  const raw = await invoke<Partial<MobileDnsState>>("get_dns_state");
+  return { ...EMPTY_MOBILE_DNS_STATE, ...raw };
+}
+
+export async function probeDns(
+  force = true,
+  includeProxy = true,
+  scope: "all" | "direct" | "proxy" = "all",
+): Promise<MobileDnsState> {
+  if (!isTauriRuntime()) return { ...EMPTY_MOBILE_DNS_STATE };
+  const raw = await invoke<Partial<MobileDnsState>>("probe_dns", { force, includeProxy, scope });
+  return { ...EMPTY_MOBILE_DNS_STATE, ...raw };
+}
+
+export async function getSmartSettings(): Promise<MobileSmartSettings> {
+  if (!isTauriRuntime()) return { ...DEFAULT_MOBILE_SMART_SETTINGS };
+  const raw = await invoke<Partial<MobileSmartSettings>>("get_smart_settings");
+  return { ...DEFAULT_MOBILE_SMART_SETTINGS, ...raw };
+}
+
+export async function setSmartSettings(settings: MobileSmartSettings): Promise<MobileSmartSettings> {
+  if (!isTauriRuntime()) return settings;
+  return invoke<MobileSmartSettings>("set_smart_settings", { settings });
+}
+
+export async function smartProbePing(nodeIds: string[]): Promise<SmartPingEntry[]> {
+  if (!isTauriRuntime()) return [];
+  return invoke<SmartPingEntry[]>("smart_probe_ping", { nodeIds });
+}
+
+export async function runSmartSelection(
+  trigger: "startup" | "manual-refresh" = "startup",
+): Promise<SmartRunResult> {
+  if (!isTauriRuntime()) {
+    return {
+      snapshot: structuredClone(previewState.snapshot),
+      state: {
+        phase: "idle",
+        phase_label: "",
+        check_depth_setting: "auto",
+        effective_depth: "basic",
+        network_kind: "wifi",
+        network_key: "preview",
+        network_generation: 1,
+        session_generation: 1,
+        run_id: 1,
+        connected: false,
+        manual_mode: false,
+        progress_watch_enabled: false,
+        active_node_id: previewState.nodes[0]?.id ?? null,
+        consecutive_active_failures: 0,
+        cooling_down: false,
+        backoff_active: false,
+        bytes_spent_hour: 0,
+        bytes_budget_hour: 4_194_304,
+        budget_limited: false,
+        last_decision: { kind: "idle" },
+        ranked_nodes: [],
+      },
+    };
+  }
+  return invoke<SmartRunResult>("run_smart_selection", { trigger });
+}
+
+export async function getSmartState(): Promise<SmartStateView | null> {
+  if (!isTauriRuntime()) return null;
+  return invoke<SmartStateView>("get_smart_state");
+}
+
+export async function setSmartManualMode(manualMode: boolean): Promise<SmartStateView | null> {
+  if (!isTauriRuntime()) return null;
+  return invoke<SmartStateView>("set_smart_manual_mode", { manualMode });
+}
+
+export async function notifyManualNodeSelected(
+  nodeId: string,
+  revision: number,
+): Promise<SmartStateView | null> {
+  if (!isTauriRuntime()) return null;
+  return invoke<SmartStateView>("notify_manual_node_selected", { nodeId, revision });
+}
+
+export async function switchActiveProxy(nodeId: string, label: string): Promise<boolean> {
+  if (!isTauriRuntime()) return false;
+  return invoke<boolean>("switch_active_proxy", { nodeId, label });
+}
+
+export async function getAppLogs(): Promise<MobileAppLogs> {
+  if (!isTauriRuntime()) return { app_logs: [], core_logs: [] };
+  return invoke<MobileAppLogs>("get_app_logs");
+}
+
+export interface MobileDeviceIdentity {
+  effective_hwid: string;
+  custom_hwid: string | null;
+  default_hwid: string;
+  device_os: string;
+  ver_os: string;
+  device_model: string;
+}
+
+export async function getDeviceIdentity(): Promise<MobileDeviceIdentity | null> {
+  if (!isTauriRuntime()) return null;
+  return invoke<MobileDeviceIdentity>("get_device_identity");
+}
+
+export async function setCustomHwid(hwid: string | null): Promise<MobileDeviceIdentity | null> {
+  if (!isTauriRuntime()) return null;
+  return invoke<MobileDeviceIdentity>("set_custom_hwid", { hwid });
+}
+
+export async function clearAppLogs(): Promise<boolean> {
+  if (!isTauriRuntime()) return true;
+  return invoke<boolean>("clear_app_logs");
+}
+
+
+const previewOverrides = new Map<EngineKind, Record<string, Scalar>>();
+
+export async function inspectManual(engine: EngineKind): Promise<ManualConfig> {
+  if (isTauriRuntime()) return invoke("inspect_manual", { engine });
+  const sb = engine === "sing-box";
+  const vpn = previewState.settings.vpn;
+  const base: Record<string, unknown> = sb
+    ? { log: vpn.log_level === "silent" ? { disabled: true } : { level: vpn.log_level }, inbounds: [{ type: "mixed", listen_port: vpn.mixed_port }] }
+    : { "mixed-port": vpn.mixed_port, ipv6: vpn.ipv6, "log-level": vpn.log_level === "warn" ? "warning" : vpn.log_level,
+        "tcp-concurrent": false, "unified-delay": true };
+  const allowed: ManualConfig["allowed"] = sb
+    ? { "/log/level": ["error", "warn", "info", "debug", "trace"], "/log/timestamp": [true, false] }
+    : { "/log-level": ["silent", "error", "warning", "info", "debug"], "/tcp-concurrent": [true, false],
+        "/unified-delay": [true, false], "/disable-keep-alive": [true, false] };
+  const overrides = { ...previewOverrides.get(engine) };
+  const effective = structuredClone(base);
+  for (const [path, value] of Object.entries(overrides)) {
+    const parent = sb ? effective.log as Record<string, unknown> : effective;
+    parent[path.slice(path.lastIndexOf("/") + 1)] = value;
+  }
+  return { engine, revision: extractRevision(previewState.snapshot.revision), base, effective, overrides, allowed };
+}
+
+export async function patchManual(config: ManualConfig, changes: Changes): Promise<ServiceSnapshot> {
+  const { engine, revision: expectedRevision } = config;
+  if (isTauriRuntime()) return invoke("patch_manual", { expectedRevision, engine, changes });
+  if (expectedRevision !== extractRevision(previewState.snapshot.revision)) throw Error("revision_conflict");
+  const next = { ...config.overrides };
+  for (const [path, value] of Object.entries(changes)) {
+    if (value === null) delete next[path];
+    else next[path] = value;
+  }
+  previewOverrides.set(engine, next);
+  bumpRev();
+  return structuredClone(previewState.snapshot);
 }

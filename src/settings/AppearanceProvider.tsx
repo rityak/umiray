@@ -8,7 +8,7 @@ import {
   useMemo,
   useState,
 } from "react";
-import { type AmbientTint, createTheme, RootikProvider } from "rootik";
+import { type AmbientTint, RootikProvider } from "rootik";
 import { APPEARANCE_KEY, Appearance, readAppearance } from "./appearance";
 
 type Context = {
@@ -39,13 +39,6 @@ export default function AppearanceProvider({ children }: { children: ReactNode }
       // A WebView without persistent storage can still change its appearance for this run.
     }
   }, [value]);
-  const theme = useMemo(
-    () =>
-      value.palette
-        ? createTheme(value.palette, { mode: value.mode, highContrastBg: value.pureBlack })
-        : value.theme,
-    [value.palette, value.theme, value.mode, value.pureBlack],
-  );
   const contextValue = useMemo(
     () => ({ value, change, ambient, setAmbient }),
     [value, change, ambient],
@@ -54,7 +47,7 @@ export default function AppearanceProvider({ children }: { children: ReactNode }
     <Context value={contextValue}>
       <RootikProvider
         className="um-theme"
-        theme={theme}
+        theme="oneDarkNight"
         mode={value.mode}
         clarity={value.clarity}
         density="default"
@@ -62,8 +55,6 @@ export default function AppearanceProvider({ children }: { children: ReactNode }
         selectPopup="custom"
         ambient={ambient}
         fontSize={value.fontSize}
-        highContrastBg={value.pureBlack}
-        accent={value.accent}
         style={{ height: "100%" }}
       >
         {children}

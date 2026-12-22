@@ -16,11 +16,15 @@ path = "src/main.rs"
 tauri-build.workspace = true
 
 [features]
+default = ["custom-protocol"]
 custom-protocol = ["tauri/custom-protocol"]
 
 [dependencies]
 serde.workspace = true
 serde_json.workspace = true
 tauri.workspace = true
+
+[target.'cfg(not(target_os = "android"))'.dependencies]
+tauri = { workspace = true, features = ["tray-icon", "image-png"] }
 umiray-core.workspace = true
 umiray-service.workspace = true

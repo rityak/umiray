@@ -9,8 +9,7 @@
 //!   2) открытый обезличенный JSON (`RedactedProfileExport`) без секретов и URL подписок.
 
 use crate::domain::{
-    ConnectionProfile, Group, ProfileDocument, ProtectionPolicy, Revision, RouteProfile,
-    SourceKind,
+    ConnectionProfile, Group, ProfileDocument, ProtectionPolicy, Revision, RouteProfile, SourceKind,
 };
 use crate::redaction::RedactedProtocolConfig;
 use crate::settings::QdSettings;
@@ -103,8 +102,8 @@ impl FileKeyProvider {
 impl KeyProvider for FileKeyProvider {
     fn load_or_create_key(&self) -> Result<SecretKey, CryptoError> {
         if self.path.exists() {
-            let raw = fs::read_to_string(&self.path)
-                .map_err(|e| CryptoError::KeyStore(e.to_string()))?;
+            let raw =
+                fs::read_to_string(&self.path).map_err(|e| CryptoError::KeyStore(e.to_string()))?;
             let decoded = BASE64
                 .decode(raw.trim())
                 .map_err(|e| CryptoError::KeyStore(e.to_string()))?;
@@ -190,7 +189,10 @@ impl StorageCipher {
                 let mut combined = Vec::with_capacity(NONCE_LEN + ciphertext.len());
                 combined.extend_from_slice(&nonce_bytes);
                 combined.extend_from_slice(&ciphertext);
-                Ok(format!("{FIELD_ENVELOPE_PREFIX}{}", BASE64.encode(combined)))
+                Ok(format!(
+                    "{FIELD_ENVELOPE_PREFIX}{}",
+                    BASE64.encode(combined)
+                ))
             }
         }
     }
@@ -467,8 +469,14 @@ mod tests {
             enabled: true,
         });
         let mut secrets = BTreeMap::new();
-        secrets.insert("uuid".to_string(), "11111111-2222-3333-4444-555555555555".to_string());
-        secrets.insert("private_key".to_string(), "SUPER_SECRET_REALITY_KEY".to_string());
+        secrets.insert(
+            "uuid".to_string(),
+            "11111111-2222-3333-4444-555555555555".to_string(),
+        );
+        secrets.insert(
+            "private_key".to_string(),
+            "SUPER_SECRET_REALITY_KEY".to_string(),
+        );
         doc.nodes.push(Node {
             id: "node-1".to_string(),
             source_id: "src-sub".to_string(),

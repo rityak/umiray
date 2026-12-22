@@ -28,6 +28,9 @@ pub enum SupervisorError {
     BinaryHashMismatch { path: String },
     #[error("проверка конфигурации бинарником {engine:?} завершилась ошибкой: {stderr}")]
     CoreValidationFailed { engine: EngineKind, stderr: String },
+    #[cfg(target_os = "linux")]
+    #[error("Порт прокси открыт, но TUN ядра {engine:?} не подтверждён. Проверьте права на /dev/net/tun, CAP_NET_ADMIN и доступ к /proc.")]
+    TunNotReady { engine: EngineKind },
     #[error("ядро {engine:?} не подняло локальный порт {port} за {timeout_ms} мс: {detail}")]
     CoreStartupTimeout {
         engine: EngineKind,
@@ -54,6 +57,83 @@ pub enum CoreSessionState {
     },
 }
 
+/// Удаляет конфиги только заведомо завершившихся процессов. Вызывать под instance lock.
+pub fn cleanup_stale_runtime_configs(dir: &Path) -> std::io::Result<usize> {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(err) => return Err(err),
+    };
+    let mut removed = 0;
+    for entry in entries {
+        let entry = entry?;
+        if !entry.file_type()?.is_file() { continue; }
+        let name = entry.file_name();
+        let Some(pid) = name.to_str().and_then(runtime_config_pid) else { continue; };
+        if !process_definitely_dead(pid) { continue; }
+        match fs::remove_file(entry.path()) {
+            Ok(()) => removed += 1,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {},
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(removed)
+}
+
+fn runtime_config_pid(name: &str) -> Option<u32> {
+    let (stem, ext) = name.rsplit_once('.')?;
+    if !matches!(ext, "json" | "yaml") { return None; }
+    let mut parts = stem.strip_prefix("runtime-")?.split('-');
+    if !matches!(parts.next()?, "mihomo" | "miray" | "singbox" | "qd") { return None; }
+    let decimal = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let raw_pid = parts.next()?;
+    if !decimal(raw_pid) { return None; }
+    let pid = raw_pid.parse::<u32>().ok()?;
+    if pid == 0 { return None; }
+    if let Some(seq) = parts.next() {
+        if !decimal(seq) || seq.parse::<u64>().is_err() { return None; }
+    }
+    if parts.next().is_some() { return None; }
+    Some(pid)
+}
+
+#[cfg(unix)]
+fn process_definitely_dead(pid: u32) -> bool {
+    // kill(pid, 0) проверяет существование без отправки сигнала. EPERM и прочие
+    // ошибки не доказывают завершение процесса; ESRCH имеет значение 3 на Unix.
+    let Ok(pid) = i32::try_from(pid) else { return false; };
+    unsafe extern "C" { fn kill(pid: i32, signal: i32) -> i32; }
+    unsafe { kill(pid, 0) == -1 && std::io::Error::last_os_error().raw_os_error() == Some(3) }
+}
+
+#[cfg(windows)]
+fn process_definitely_dead(pid: u32) -> bool {
+    use std::ffi::c_void;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut c_void;
+        fn GetExitCodeProcess(handle: *mut c_void, code: *mut u32) -> i32;
+        fn CloseHandle(handle: *mut c_void) -> i32;
+        fn GetLastError() -> u32;
+    }
+    unsafe {
+        let handle = OpenProcess(0x1000, 0, pid); // PROCESS_QUERY_LIMITED_INFORMATION
+        if handle.is_null() {
+            return GetLastError() == 87; // ERROR_INVALID_PARAMETER: PID отсутствует
+        }
+        let mut code = 259; // STILL_ACTIVE
+        let known_dead = GetExitCodeProcess(handle, &mut code) != 0 && code != 259;
+        CloseHandle(handle);
+        known_dead
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+fn process_definitely_dead(_pid: u32) -> bool {
+    // Без надёжного результата проверки оставляем файл для следующего запуска.
+    false
+}
+
 /// RAII-обёртка временного файла конфигурации ядра с правами `0600` и автоудалением при `Drop`.
 #[derive(Debug)]
 pub struct RuntimeConfigGuard {
@@ -69,7 +149,10 @@ impl RuntimeConfigGuard {
     ) -> Result<Self, SupervisorError> {
         fs::create_dir_all(runtime_dir)?;
         let ext = if compiled.format == "yaml" { "yaml" } else { "json" };
-        let filename = format!("runtime-{:?}-{}.{ext}", engine, std::process::id()).to_ascii_lowercase();
+        // Валидация и работающий процесс могут держать разные поколения конфига.
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let filename = format!("runtime-{engine:?}-{}-{seq}.{ext}", std::process::id()).to_ascii_lowercase();
         let path = runtime_dir.join(filename);
         let bytes = compiled.rendered.as_bytes();
         let sha256 = sha256_hex(bytes);
@@ -127,6 +210,23 @@ pub struct CoreSupervisor {
     state: CoreSessionState,
     active_config: Option<RuntimeConfigGuard>,
     restart_attempts: u32,
+}
+
+// Mihomo может открыть mixed_port даже после отказа в создании TUN.
+// Проверяем привязку интерфейса к дескриптору именно запущенного ядра.
+#[cfg(target_os = "linux")]
+fn has_tun_interface(pid: u32) -> bool {
+    let Ok(entries) = fs::read_dir(format!("/proc/{pid}/fdinfo")) else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        fs::read_to_string(entry.path()).is_ok_and(|info| {
+            info.lines().any(|line| {
+                line.strip_prefix("iff:")
+                    .is_some_and(|name| !name.trim().is_empty())
+            })
+        })
+    })
 }
 
 impl CoreSupervisor {
@@ -323,6 +423,13 @@ impl CoreSupervisor {
         mixed_port: u16,
         startup_timeout: Duration,
     ) -> Result<RunningCoreProcess, SupervisorError> {
+        // Иначе чужой слушатель может подтвердить готовность ещё не запущенного ядра.
+        if TcpStream::connect_timeout(
+            &std::net::SocketAddr::from(([127, 0, 0, 1], mixed_port)),
+            Duration::from_millis(100),
+        ).is_ok() {
+            return Err(std::io::Error::new(std::io::ErrorKind::AddrInUse, "mixed_port уже занят").into());
+        }
         Self::verify_binary_hash(binary_path, expected_sha256)?;
         let cfg_guard = RuntimeConfigGuard::write_private(
             &self.runtime_dir,
@@ -375,6 +482,8 @@ impl CoreSupervisor {
 
         let deadline = Instant::now() + startup_timeout;
         let addr = format!("127.0.0.1:{mixed_port}");
+        #[cfg(target_os = "linux")]
+        let mut waiting_for_tun = false;
         let mut ready = false;
         while Instant::now() < deadline {
             if let Some(status) = child.try_wait()? {
@@ -396,6 +505,12 @@ impl CoreSupervisor {
             )
             .is_ok()
             {
+                #[cfg(target_os = "linux")]
+                if compiled.enable_tun && !has_tun_interface(child.id()) {
+                    waiting_for_tun = true;
+                    thread::sleep(Duration::from_millis(50));
+                    continue;
+                }
                 ready = true;
                 break;
             }
@@ -405,6 +520,12 @@ impl CoreSupervisor {
         if !ready {
             let _ = child.kill();
             let _ = child.wait();
+            #[cfg(target_os = "linux")]
+            if waiting_for_tun {
+                return Err(SupervisorError::TunNotReady {
+                    engine: compiled.plan.engine,
+                });
+            }
             return Err(SupervisorError::CoreStartupTimeout {
                 engine: compiled.plan.engine,
                 port: mixed_port,
@@ -420,6 +541,8 @@ impl CoreSupervisor {
             restart_count: 0,
         };
 
+        // Ядро прочитало конфигурацию. При блокировке файла в Windows Drop повторит удаление.
+        let _ = fs::remove_file(cfg_guard.path());
         Ok(RunningCoreProcess {
             engine: compiled.plan.engine,
             mixed_port,
@@ -549,5 +672,42 @@ mod tests {
         assert_eq!(sup.state(), &CoreSessionState::Stopped);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod stale_runtime_tests {
+    use super::*;
+
+    #[test]
+    fn accepts_only_owned_runtime_names() {
+        for name in ["runtime-mihomo-123.yaml", "runtime-singbox-123-45.json"] {
+            assert_eq!(runtime_config_pid(name), Some(123));
+        }
+        for name in ["runtime-other-123.json", "runtime-mihomo-0.json", "runtime-mihomo-123-.json", "runtime-mihomo-123-1-extra.json", "runtime-mihomo-123.json.bak", "runtime-mihomo-+123.json"] {
+            assert_eq!(runtime_config_pid(name), None, "{name}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cleans_dead_process_files_but_preserves_live_files_and_symlinks() {
+        let dir = std::env::temp_dir().join(format!("umiray-stale-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let mut child = Command::new("sh").args(["-c", "exit 0"]).spawn().unwrap();
+        let dead = child.id();
+        child.wait().unwrap();
+        let old = dir.join(format!("runtime-mihomo-{dead}.yaml"));
+        let new = dir.join(format!("runtime-singbox-{dead}-7.json"));
+        let live = dir.join(format!("runtime-mihomo-{}.yaml", std::process::id()));
+        let other = dir.join("unrelated.json");
+        for path in [&old, &new, &live, &other] { fs::write(path, "private").unwrap(); }
+        let link = dir.join(format!("runtime-miray-{dead}.json"));
+        std::os::unix::fs::symlink(&other, &link).unwrap();
+        assert_eq!(cleanup_stale_runtime_configs(&dir).unwrap(), 2);
+        assert!(live.exists());
+        assert!(other.exists());
+        assert!(link.symlink_metadata().unwrap().file_type().is_symlink());
+        fs::remove_dir_all(dir).unwrap();
     }
 }

@@ -2,17 +2,15 @@
 
 use crate::compiler::ruleset::RuleSetCatalog;
 use crate::compiler::{
-    collect_all_secrets, collect_group_members, prepare_compile_plan, validate_native_override_keys,
-    CompileError, CompileOptions, CompileWarning, CompiledConfig,
+    collect_all_secrets, collect_group_members, prepare_compile_plan,
+    validate_native_override_keys, CompileError, CompileOptions, CompileWarning, CompiledConfig,
 };
 use crate::domain::{
-    validate_profile, DnsTarget, EngineKind, GroupStrategy, Node, ProfileDocument, RuleAction,
-    RuleMatcher,
+    validate_profile, DnsTarget, EngineKind, GroupStrategy, Node, ProfileDocument, ResolvedTls,
+    RuleAction, RuleMatcher,
 };
 use crate::redaction::scrub_secrets;
-use crate::settings::{
-    CoreLogLevel, DnsMode, InterceptMode, MihomoAdvancedSettings, VpnSettings,
-};
+use crate::settings::{CoreLogLevel, DnsMode, InterceptMode, MihomoAdvancedSettings, VpnSettings};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -41,7 +39,13 @@ pub fn compile_mihomo(
         })?;
 
     validate_native_override_keys(conn.engine_settings.keys().map(String::as_str))?;
-    validate_native_override_keys(conn.advanced.mihomo.raw_overrides.keys().map(String::as_str))?;
+    validate_native_override_keys(
+        conn.advanced
+            .mihomo
+            .raw_overrides
+            .keys()
+            .map(String::as_str),
+    )?;
 
     let vpn = &conn.vpn_settings;
     let adv = &conn.advanced.mihomo;
@@ -72,9 +76,13 @@ pub fn compile_mihomo(
 
     for node in &doc.nodes {
         let effective = node.effective_protocol();
-        if let Some(reason) =
-            unsupported_reason_for_mihomo(engine, &effective.protocol, effective.transport.as_deref())
-        {
+        if let Some(reason) = unsupported_reason_for_mihomo(
+            engine,
+            &effective.protocol,
+            effective.transport.as_deref(),
+        ) {
+            incompatible_nodes.insert(node.id.clone(), reason);
+        } else if let Err(reason) = effective.resolve_tls_security() {
             incompatible_nodes.insert(node.id.clone(), reason);
         } else {
             node_name_by_id.insert(node.id.clone(), unique_proxy_tag(node));
@@ -153,10 +161,7 @@ pub fn compile_mihomo(
         g_obj.insert("proxies".to_string(), json!(group_entries));
         if !matches!(resolved_strategy, GroupStrategy::Select) {
             g_obj.insert("url".to_string(), json!(vpn.health_check_url));
-            g_obj.insert(
-                "interval".to_string(),
-                json!(vpn.health_check_interval_sec),
-            );
+            g_obj.insert("interval".to_string(), json!(vpn.health_check_interval_sec));
         }
         proxy_groups.push(Value::Object(g_obj));
     }
@@ -281,6 +286,9 @@ pub fn compile_mihomo(
     }
     if let Some(dev) = adv.device_name.as_deref().filter(|s| !s.trim().is_empty()) {
         tun_obj.insert("device".to_string(), json!(dev));
+    } else if cfg!(target_os = "linux") && enable_tun && doc.protection.kill_switch_enabled {
+        // Стандартное имя Meta не соответствует маскам FirewallContext.
+        tun_obj.insert("device".to_string(), json!("umiray0"));
     }
     if adv.endpoint_independent_nat {
         tun_obj.insert("endpoint-independent-nat".to_string(), json!(true));
@@ -350,9 +358,17 @@ pub fn compile_mihomo(
         root.insert(k.clone(), v.clone());
     }
 
+    crate::manual::apply(&mut root, doc, engine).map_err(CompileError::RenderFailed)?;
+
+    if cfg!(target_os = "linux") && enable_tun && doc.protection.kill_switch_enabled {
+        root.insert(
+            "routing-mark".into(),
+            json!(crate::domain::LINUX_CORE_FWMARK),
+        );
+    }
     let yaml_value = Value::Object(root);
-    let rendered =
-        serde_yaml::to_string(&yaml_value).map_err(|e| CompileError::RenderFailed(e.to_string()))?;
+    let rendered = serde_yaml::to_string(&yaml_value)
+        .map_err(|e| CompileError::RenderFailed(e.to_string()))?;
 
     let secrets = collect_all_secrets(doc);
     let secret_refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
@@ -360,6 +376,7 @@ pub fn compile_mihomo(
 
     plan.warnings = warnings;
     Ok(CompiledConfig {
+        enable_tun,
         plan,
         format: "yaml".to_string(),
         rendered,
@@ -478,20 +495,26 @@ fn build_mihomo_proxy(
             m.insert("network".to_string(), json!(net));
         }
         if net == "ws" {
-            if let Some(path) = cfg.extra.get("ws_path") {
-                m.insert("ws-opts".to_string(), json!({"path": path}));
+            let mut ws_opts = Map::new();
+            if let Some(path) = cfg.extra.get("ws_path").filter(|s| !s.is_empty()) {
+                ws_opts.insert("path".to_string(), json!(path));
+            }
+            if let Some(host) = cfg.extra.get("ws_host").filter(|s| !s.is_empty()) {
+                ws_opts.insert("headers".to_string(), json!({"Host": host}));
+            }
+            if !ws_opts.is_empty() {
+                m.insert("ws-opts".to_string(), Value::Object(ws_opts));
             }
         } else if net == "grpc" {
-            if let Some(svc) = cfg.extra.get("grpc_service_name") {
+            if let Some(svc) = cfg.extra.get("grpc_service_name").filter(|s| !s.is_empty()) {
                 m.insert("grpc-opts".to_string(), json!({"grpc-service-name": svc}));
             }
         }
     }
-    if cfg.sni.is_some()
-        || cfg.utls_fingerprint.is_some()
-        || !cfg.alpn.is_empty()
-        || cfg.secrets.contains_key("public_key")
-    {
+    if matches!(
+        cfg.resolve_tls_security(),
+        Ok(ResolvedTls::Tls | ResolvedTls::Reality)
+    ) {
         if matches!(cfg.protocol.as_str(), "vless" | "vmess") {
             m.insert("tls".to_string(), json!(true));
         }

@@ -1,0 +1,2281 @@
+//! Управление сессией, переходами, подтверждением, откатом и наблюдением за зависанием (`umiray-core::smart::session`).
+//!
+//! Конечный автомат `SmartEngine`:
+//! - принимает явные события (`SmartEvent`) и монотонное время (`now_ms`);
+//! - возвращает детерминированный список команд (`Vec<SmartCommand>`);
+//! - гарантирует одинаковые решения при запуске из окна и из фоновой службы без WebView.
+
+use crate::smart::history::ObservationHistory;
+use crate::smart::policy::{
+    allows_auto_switch, allows_background_checks, allows_progress_watcher, compute_backoff_ms,
+    compute_policy, effective_depth, is_network_ready, ACTIVE_TX_PROGRESS_THRESHOLD_BYTES,
+    FAILOVER_COOLDOWN_MS, MAX_SLOW_256K_MS, MAX_SLOW_TRANSFER_MS, PING_TIMEOUT_MS,
+    SERVICE_TIMEOUT_MS, STALL_IDLE_MS, STALL_WATCH_CONSECUTIVE_TICKS, TRANSFER_64K_BYTES,
+};
+use crate::smart::selection::{
+    build_candidate_queue, evaluate_node, rank_evaluations, NodeEvaluation,
+};
+use crate::smart::types::{
+    EffectiveCheckDepth, NetworkKind, NetworkState, NodeDescriptor, ProbeObservation, ProbeOutcome,
+    ProbeTarget, SelectionTrigger, ServiceKind, SmartCommand, SmartDecisionSummary, SmartEvent,
+    SmartSettings, SmartStateView, TrafficCounters,
+};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+const EXECUTOR_TIMEOUT_MS: u64 = 15_000;
+const ROLLBACK_TIMEOUT_MS: u64 = 45_000;
+const ACCOUNTING_WINDOW_MS: u64 = 3_600_000;
+
+#[derive(Debug, Clone)]
+struct PendingProbe {
+    session_gen: u64,
+    network_gen: u64,
+    run_id: u64,
+    node: NodeDescriptor,
+    target: ProbeTarget,
+    issued_at_ms: u64,
+}
+
+impl PendingProbe {
+    fn matches(&self, obs: &ProbeObservation, verify: bool) -> bool {
+        self.session_gen == obs.session_gen
+            && self.network_gen == obs.network_gen
+            && self.run_id == obs.run_id
+            && self.node.id == obs.node_id
+            && self.node.revision == obs.node_revision
+            && self.target == obs.target
+            && verify == (self.target == ProbeTarget::VerifyActiveRoute)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RunMode {
+    StartupOrRefresh,
+    BackgroundFailover,
+}
+
+#[derive(Debug, Clone)]
+enum Phase {
+    Idle,
+    /// Пока нет кандидатов с завершённой короткой пробой.
+    PingOrdering {
+        queue: VecDeque<NodeDescriptor>,
+        run_id: u64,
+        trigger: SelectionTrigger,
+        depth: EffectiveCheckDepth,
+    },
+    /// Последовательная проверка контрольной передачи 64 КиБ по очереди кандидатов.
+    ProbingTransfer {
+        run_id: u64,
+        mode: RunMode,
+        trigger: SelectionTrigger,
+        depth: EffectiveCheckDepth,
+        queue: VecDeque<NodeDescriptor>,
+    },
+    /// Усиленный режим: проверка сервисов и/или 256 КиБ для финалистов.
+    EnhancedChecks {
+        run_id: u64,
+        mode: RunMode,
+        depth: EffectiveCheckDepth,
+        pending_probes: VecDeque<(NodeDescriptor, ProbeTarget)>,
+        remaining_queue: VecDeque<NodeDescriptor>,
+    },
+    /// Вторая контрольная проверка 64 КиБ для резервного кандидата перед автосменой.
+    ConfirmingCandidate {
+        run_id: u64,
+        mode: RunMode,
+        depth: EffectiveCheckDepth,
+        trigger: SelectionTrigger,
+        candidate: NodeDescriptor,
+        remaining_queue: VecDeque<NodeDescriptor>,
+    },
+    /// Применение выбранного узла на `smart_auto`.
+    ApplyingSwitch {
+        run_id: u64,
+        candidate: NodeDescriptor,
+        previous_id: Option<String>,
+        reason: String,
+    },
+    /// Независимая проверка рабочего маршрута после смены.
+    VerifyingSwitch {
+        run_id: u64,
+        candidate_id: String,
+        previous_id: Option<String>,
+        reason: String,
+    },
+    /// Сохранение нового выбора с проверкой ревизии профиля.
+    PersistingSwitch {
+        run_id: u64,
+        candidate_id: String,
+        previous_id: Option<String>,
+        reason: String,
+    },
+    /// Измерение после фиксации решения. Отказ не влияет на маршрутизацию.
+    MeasuringWinner {
+        run_id: u64,
+    },
+    /// Откат к предыдущему выходу при провале проверки или конфликте ревизии.
+    RollingBack {
+        run_id: u64,
+        to_node_id: String,
+        reason: String,
+    },
+}
+
+impl Phase {
+    fn name(&self) -> &'static str {
+        match self {
+            Self::Idle => "idle",
+            Self::MeasuringWinner { .. } => "measuring_winner",
+            Self::PingOrdering { .. } => "ping_ordering",
+            Self::ProbingTransfer { .. } => "probing_transfer",
+            Self::EnhancedChecks { .. } => "enhanced_checks",
+            Self::ConfirmingCandidate { .. } => "confirming_candidate",
+            Self::ApplyingSwitch { .. } => "applying_switch",
+            Self::VerifyingSwitch { .. } => "verifying_switch",
+            Self::PersistingSwitch { .. } => "persisting_switch",
+            Self::RollingBack { .. } => "rolling_back",
+        }
+    }
+
+    fn label_ru(&self) -> &'static str {
+        match self {
+            Self::Idle => "",
+            Self::MeasuringWinner { .. } => "скорость выбранного сервера · 4 МиБ…",
+            Self::PingOrdering { .. } => "оценка очерёдности…",
+            Self::ProbingTransfer { .. } => "проверка передачи 64 КиБ…",
+            Self::EnhancedChecks { .. } => "проверка финалистов…",
+            Self::ConfirmingCandidate { .. } => "подтверждение кандидата…",
+            Self::ApplyingSwitch { .. } => "переключение сервера…",
+            Self::VerifyingSwitch { .. } => "проверка рабочего маршрута…",
+            Self::PersistingSwitch { .. } => "сохранение выбора…",
+            Self::RollingBack { .. } => "откат к прежнему серверу…",
+        }
+    }
+
+    fn run_id(&self) -> Option<u64> {
+        match self {
+            Self::Idle => None,
+            Self::MeasuringWinner { run_id }
+            | Self::PingOrdering { run_id, .. }
+            | Self::ProbingTransfer { run_id, .. }
+            | Self::EnhancedChecks { run_id, .. }
+            | Self::ConfirmingCandidate { run_id, .. }
+            | Self::ApplyingSwitch { run_id, .. }
+            | Self::VerifyingSwitch { run_id, .. }
+            | Self::PersistingSwitch { run_id, .. }
+            | Self::RollingBack { run_id, .. } => Some(*run_id),
+        }
+    }
+}
+
+/// Самостоятельный экземпляр модуля Smart.
+#[derive(Debug, Clone)]
+pub struct SmartEngine {
+    settings: SmartSettings,
+    network: NetworkState,
+    nodes: Vec<NodeDescriptor>,
+    active_node_id: Option<String>,
+    profile_revision: u64,
+    connected: bool,
+    manual_mode: bool,
+    session_gen: u64,
+    next_run_id: u64,
+    next_attempt_id: u64,
+    phase: Phase,
+    phase_deadline_ms: u64,
+    run_profile_revision: u64,
+    run_trigger: Option<SelectionTrigger>,
+    checked_nodes: BTreeSet<String>,
+    finalists: BTreeSet<String>,
+    ping_backlog: VecDeque<NodeDescriptor>,
+    extended_nodes: BTreeSet<String>,
+    last_failed_attempts: BTreeMap<String, u64>,
+    budget_limited: bool,
+    require_extended: bool,
+    pending_probes: BTreeMap<u64, PendingProbe>,
+    history: ObservationHistory,
+    startup_transfer: Option<(u64, ProbeObservation)>,
+    consecutive_active_failures: u8,
+    mass_failure_streak: u8,
+    cooldown_until_ms: u64,
+    backoff_until_ms: u64,
+    progress_watch_enabled: bool,
+    last_counters: Option<TrafficCounters>,
+    stalled_traffic_ticks: u8,
+    outstanding_traffic: bool,
+    last_decision: SmartDecisionSummary,
+}
+
+impl Default for SmartEngine {
+    fn default() -> Self {
+        Self::new(SmartSettings::default())
+    }
+}
+
+impl SmartEngine {
+    pub fn new(settings: SmartSettings) -> Self {
+        Self {
+            settings: settings.normalized(),
+            network: NetworkState::default(),
+            nodes: Vec::new(),
+            active_node_id: None,
+            profile_revision: 1,
+            connected: false,
+            manual_mode: false,
+            session_gen: 0,
+            next_run_id: 1,
+            next_attempt_id: 1,
+            phase: Phase::Idle,
+            phase_deadline_ms: 0,
+            run_profile_revision: 0,
+            run_trigger: None,
+            checked_nodes: BTreeSet::new(),
+            finalists: BTreeSet::new(),
+            ping_backlog: VecDeque::new(),
+            extended_nodes: BTreeSet::new(),
+            last_failed_attempts: BTreeMap::new(),
+            budget_limited: false,
+            require_extended: false,
+            pending_probes: BTreeMap::new(),
+            history: ObservationHistory::new(),
+            startup_transfer: None,
+            consecutive_active_failures: 0,
+            mass_failure_streak: 0,
+            cooldown_until_ms: 0,
+            backoff_until_ms: 0,
+            progress_watch_enabled: false,
+            last_counters: None,
+            stalled_traffic_ticks: 0,
+            outstanding_traffic: false,
+            last_decision: SmartDecisionSummary::Idle,
+        }
+    }
+
+    pub fn settings(&self) -> &SmartSettings {
+        &self.settings
+    }
+
+    pub fn effective_depth(&self) -> EffectiveCheckDepth {
+        effective_depth(self.settings.check_depth, self.network.kind)
+    }
+
+    /// Единая точка входа событий. Всегда возвращает список команд для исполнителя.
+    pub fn handle_event(&mut self, event: SmartEvent, now_ms: u64) -> Vec<SmartCommand> {
+        let mut cmds = Vec::new();
+        match event {
+            SmartEvent::UpdateSettings { settings } => {
+                let previous = std::mem::replace(&mut self.settings, settings.normalized());
+                let previous_depth = effective_depth(previous.check_depth, self.network.kind);
+                let background_disabled = previous.auto_check_enabled
+                    && !self.settings.auto_check_enabled
+                    && self.run_trigger.is_some_and(Self::is_background_trigger);
+                let rights_revoked =
+                    previous.auto_switch_enabled && !self.settings.auto_switch_enabled;
+                if previous_depth != self.effective_depth()
+                    || background_disabled
+                    || rights_revoked
+                    || previous.services() != self.settings.services()
+                {
+                    self.cancel_inflight_if_needed("изменены настройки подбора", now_ms, &mut cmds);
+                }
+                self.sync_progress_watcher(&mut cmds);
+            }
+            SmartEvent::SyncNodes {
+                nodes,
+                active_node_id,
+                profile_revision,
+            } => {
+                let changed = self.nodes != nodes
+                    || self.profile_revision != profile_revision
+                    || self.active_node_id != active_node_id;
+                self.last_failed_attempts.retain(|id, _| {
+                    let old = self.nodes.iter().find(|node| &node.id == id);
+                    old.is_some() && old == nodes.iter().find(|node| &node.id == id)
+                });
+                self.nodes = nodes;
+                self.profile_revision = profile_revision;
+                self.active_node_id = active_node_id;
+                if changed {
+                    self.startup_transfer = None;
+                    self.history.retain_nodes(&self.nodes);
+                    self.cancel_inflight_if_needed(
+                        "изменился профиль или каталог узлов",
+                        now_ms,
+                        &mut cmds,
+                    );
+                }
+            }
+            SmartEvent::NetworkChanged { network } => {
+                let prev_depth = self.effective_depth();
+                let prev_gen = self.network.generation;
+                let prev_kind = self.network.kind;
+                let prev_wifi = self.unmetered_wifi();
+                self.network = network;
+                let next_depth = self.effective_depth();
+
+                let gen_changed = self.network.generation != prev_gen;
+                let kind_changed = self.network.kind != prev_kind;
+
+                if gen_changed {
+                    self.startup_transfer = None;
+                    self.history
+                        .purge_before_network_gen(self.network.generation);
+                    self.last_failed_attempts.clear();
+                    self.finalists.clear();
+                    self.budget_limited = false;
+                    self.consecutive_active_failures = 0;
+                    self.mass_failure_streak = 0;
+                    self.backoff_until_ms = 0;
+                    self.reset_traffic_watch();
+                }
+
+                if !is_network_ready(&self.network) {
+                    self.cancel_inflight_if_needed("сеть недоступна", now_ms, &mut cmds);
+                    if matches!(self.phase, Phase::Idle)
+                        && !matches!(self.last_decision, SmartDecisionSummary::Failed { .. })
+                    {
+                        self.last_decision = SmartDecisionSummary::WaitForNetwork;
+                    }
+                } else if gen_changed
+                    || prev_depth != next_depth
+                    || kind_changed
+                    || (prev_wifi && !self.unmetered_wifi())
+                {
+                    // Смена сети или глубины отменяет незавершённые пробы, но НЕ переключает сервер
+                    // и НЕ перезапускает туннель сама по себе (D-019).
+                    self.cancel_inflight_if_needed(
+                        "смена активной сети/глубины",
+                        now_ms,
+                        &mut cmds,
+                    );
+                    cmds.push(SmartCommand::LogEvent {
+                        category: "smart".to_string(),
+                        message: format!(
+                            "сеть обновлена: {:?} (gen={}, глубина={:?})",
+                            self.network.kind, self.network.generation, next_depth
+                        ),
+                    });
+                }
+                self.sync_progress_watcher(&mut cmds);
+            }
+            SmartEvent::VpnConnected {
+                session_gen,
+                active_node_id,
+                profile_revision,
+            } => {
+                let new_session = !self.connected || self.session_gen != session_gen;
+                let profile_changed = self.profile_revision != profile_revision
+                    || self.active_node_id != active_node_id;
+                if new_session {
+                    self.end_session_run("новая сессия VPN", &mut cmds);
+                    self.history.clear_samples();
+                    self.consecutive_active_failures = 0;
+                    self.reset_traffic_watch();
+                }
+                self.connected = true;
+                self.session_gen = session_gen;
+                self.profile_revision = profile_revision;
+                self.active_node_id = active_node_id;
+                if !new_session && profile_changed {
+                    self.cancel_inflight_if_needed(
+                        "изменился активный профиль VPN",
+                        now_ms,
+                        &mut cmds,
+                    );
+                }
+                self.sync_progress_watcher(&mut cmds);
+            }
+            SmartEvent::StartupTransfer { observation } => {
+                self.history
+                    .record_spent_bytes(observation.bytes_read as u64, now_ms);
+                if !self.connected
+                    && self.network.kind == NetworkKind::Cellular
+                    && observation.network_gen == self.network.generation
+                    && observation.target == ProbeTarget::Transfer64K
+                    && matches!(
+                        super::classify_observation(&observation),
+                        ProbeOutcome::Ready | ProbeOutcome::Slow
+                    )
+                {
+                    self.startup_transfer = Some((now_ms, observation));
+                }
+            }
+            SmartEvent::VpnDisconnected => {
+                self.startup_transfer = None;
+                self.connected = false;
+                self.end_session_run("туннель остановлен", &mut cmds);
+                self.consecutive_active_failures = 0;
+                self.reset_traffic_watch();
+                self.sync_progress_watcher(&mut cmds);
+            }
+            SmartEvent::ManualModeChanged { manual_mode } => {
+                self.startup_transfer = None;
+                self.manual_mode = manual_mode;
+                if manual_mode {
+                    self.cancel_inflight_if_needed("переход в ручной режим", now_ms, &mut cmds);
+                }
+                self.sync_progress_watcher(&mut cmds);
+            }
+            SmartEvent::ManualNodeSelected {
+                node_id,
+                profile_revision,
+            } => {
+                self.startup_transfer = None;
+                self.active_node_id = Some(node_id.clone());
+                self.profile_revision = profile_revision;
+                self.consecutive_active_failures = 0;
+                self.reset_traffic_watch();
+                self.last_decision = SmartDecisionSummary::Keep {
+                    node_id,
+                    reason: "выбран пользователем".to_string(),
+                };
+                self.cancel_inflight_if_needed("ручной выбор сервера", now_ms, &mut cmds);
+            }
+            SmartEvent::CancelSelection { reason } => {
+                self.cancel_inflight_if_needed(&reason, now_ms, &mut cmds);
+            }
+            SmartEvent::StartSelection { trigger } => {
+                self.handle_start_selection(trigger, now_ms, &mut cmds);
+            }
+            SmartEvent::TrafficSample { counters } => {
+                self.handle_traffic_sample(counters, now_ms, &mut cmds);
+            }
+            SmartEvent::ProbeResult { observation } => {
+                self.handle_probe_result(observation, now_ms, &mut cmds);
+            }
+            SmartEvent::SwitchApplied {
+                run_id,
+                node_id,
+                success,
+                error,
+            } => {
+                self.handle_switch_applied(run_id, node_id, success, error, now_ms, &mut cmds);
+            }
+            SmartEvent::PostSwitchVerifyResult {
+                run_id,
+                node_id,
+                observation,
+            } => {
+                self.handle_post_switch_verify(run_id, node_id, observation, now_ms, &mut cmds);
+            }
+            SmartEvent::PersistResult {
+                run_id,
+                node_id,
+                new_revision,
+                success,
+                revision_conflict,
+                error,
+            } => {
+                self.handle_persist_result(
+                    run_id,
+                    node_id,
+                    new_revision,
+                    success,
+                    revision_conflict,
+                    error,
+                    now_ms,
+                    &mut cmds,
+                );
+            }
+            SmartEvent::RollbackResult {
+                run_id,
+                restored_node_id,
+                success,
+                error,
+            } => {
+                self.handle_rollback_result(
+                    run_id,
+                    restored_node_id,
+                    success,
+                    error,
+                    now_ms,
+                    &mut cmds,
+                );
+            }
+            SmartEvent::AccountTransfer { bytes } => {
+                self.history.record_spent_bytes(bytes, now_ms);
+            }
+            SmartEvent::ExecutorFailed { run_id, error } => {
+                if self.phase.run_id() == Some(run_id) {
+                    if matches!(self.phase, Phase::RollingBack { .. }) {
+                        self.handle_rollback_result(
+                            run_id,
+                            None,
+                            false,
+                            Some(error),
+                            now_ms,
+                            &mut cmds,
+                        );
+                    } else {
+                        self.cancel_inflight_if_needed(&error, now_ms, &mut cmds);
+                        if matches!(self.phase, Phase::Idle) {
+                            self.report_failure("executor_failed", &error, &mut cmds);
+                        }
+                    }
+                }
+            }
+            SmartEvent::Tick => {
+                self.expire_phase(now_ms, &mut cmds);
+                self.sync_progress_watcher(&mut cmds);
+            }
+        }
+        cmds
+    }
+
+    /// Возвращает актуальный обезличенный снимок состояния для UI и диагностики.
+    pub fn state_view(&mut self, now_ms: u64) -> SmartStateView {
+        let depth = self.effective_depth();
+        let policy = compute_policy(
+            &self.settings,
+            &self.network,
+            self.connected,
+            self.manual_mode,
+        );
+        let enabled_services = if policy.allow_service_probes {
+            self.settings.services().enabled_services()
+        } else {
+            Vec::new()
+        };
+        let mut evals: Vec<NodeEvaluation> = self
+            .nodes
+            .iter()
+            .filter(|n| n.compatible)
+            .map(|n| {
+                evaluate_node(
+                    n,
+                    &self.history,
+                    self.network.generation,
+                    now_ms,
+                    &enabled_services,
+                )
+            })
+            .collect();
+        rank_evaluations(&mut evals, depth);
+        let mut ranked_nodes: Vec<_> = evals.iter().map(|e| e.to_view(depth)).collect();
+        // Во время обхода показываем только уже прошедшие выходы текущего запуска.
+        // Фоновая проверка одного сервера сохраняет состав последней выборки.
+        let collecting = matches!(
+            self.phase,
+            Phase::ProbingTransfer {
+                mode: RunMode::StartupOrRefresh,
+                ..
+            } | Phase::ConfirmingCandidate {
+                mode: RunMode::StartupOrRefresh,
+                ..
+            } | Phase::PingOrdering { .. }
+        );
+        for row in &mut ranked_nodes {
+            row.finalist = row.admitted
+                && if collecting {
+                    self.checked_nodes.contains(&row.node_id)
+                } else {
+                    self.finalists.contains(&row.node_id)
+                        || self.active_node_id.as_ref() == Some(&row.node_id)
+                };
+        }
+        if self.connected && self.unmetered_wifi() && !self.manual_mode {
+            if let Some(row) = ranked_nodes
+                .iter_mut()
+                .find(|row| row.admitted && Some(&row.node_id) == self.active_node_id.as_ref())
+            {
+                if let Some(node) = self.nodes.iter().find(|n| n.id == row.node_id) {
+                    let latest = |target| {
+                        self.history.latest(
+                            self.network.generation,
+                            &node.id,
+                            node.revision,
+                            target,
+                            now_ms,
+                        )
+                    };
+                    row.winner_speed_kbps = latest(ProbeTarget::WinnerSpeed)
+                        .filter(|rate| {
+                            latest(ProbeTarget::Transfer64K)
+                                .is_some_and(|check| rate.obs.attempt > check.obs.attempt)
+                        })
+                        .and_then(crate::smart::selection::body_speed_kbps);
+                }
+            }
+        }
+
+        SmartStateView {
+            phase: self.phase.name().to_string(),
+            phase_label: self.phase.label_ru().to_string(),
+            check_depth_setting: self.settings.check_depth,
+            effective_depth: depth,
+            network_kind: self.network.kind,
+            network_key: self.network.key.clone(),
+            network_generation: self.network.generation,
+            session_generation: self.session_gen,
+            run_id: self
+                .phase
+                .run_id()
+                .unwrap_or(self.next_run_id.saturating_sub(1)),
+            connected: self.connected,
+            manual_mode: self.manual_mode,
+            progress_watch_enabled: self.progress_watch_enabled,
+            active_node_id: self.active_node_id.clone(),
+            consecutive_active_failures: self.consecutive_active_failures,
+            cooling_down: now_ms < self.cooldown_until_ms,
+            backoff_active: now_ms < self.backoff_until_ms,
+            bytes_spent_hour: self.history.bytes_spent_last_hour(now_ms),
+            winner_bytes_spent_hour: self.history.winner_bytes_last_hour(now_ms),
+            bytes_budget_hour: policy.hourly_byte_budget,
+            budget_limited: self.budget_limited,
+            last_decision: self.last_decision.clone(),
+            ranked_nodes,
+        }
+    }
+
+    fn alloc_run_id(&mut self) -> u64 {
+        let id = self.next_run_id;
+        self.next_run_id = self.next_run_id.saturating_add(1);
+        id
+    }
+
+    fn alloc_attempt(&mut self) -> u64 {
+        let id = self.next_attempt_id;
+        self.next_attempt_id = self.next_attempt_id.saturating_add(1);
+        id
+    }
+
+    fn sync_progress_watcher(&mut self, cmds: &mut Vec<SmartCommand>) {
+        let want = allows_progress_watcher(
+            &self.settings,
+            &self.network,
+            self.connected,
+            self.manual_mode,
+        );
+        if want != self.progress_watch_enabled {
+            self.progress_watch_enabled = want;
+            if !want {
+                self.reset_traffic_watch();
+            }
+            cmds.push(SmartCommand::UpdateProgressWatch { enabled: want });
+        }
+    }
+
+    /// Исполнитель проверяет срок непосредственно перед PUT даже без очередного Tick.
+    pub fn can_apply(&self, run_id: u64, node_id: &str, now_ms: u64) -> bool {
+        now_ms < self.phase_deadline_ms && self.matches_pending_apply(run_id, node_id)
+    }
+
+    fn matches_pending_apply(&self, run_id: u64, node_id: &str) -> bool {
+        self.switch_authorized()
+            && matches!(&self.phase, Phase::ApplyingSwitch { run_id: current, candidate, .. }
+                if *current == run_id && candidate.id == node_id)
+    }
+
+    pub fn can_persist(
+        &self,
+        run_id: u64,
+        node_id: &str,
+        expected_revision: u64,
+        now_ms: u64,
+    ) -> bool {
+        now_ms < self.phase_deadline_ms
+            && self.switch_authorized()
+            && self.run_profile_revision == expected_revision
+            && matches!(&self.phase, Phase::PersistingSwitch { run_id: current, candidate_id, .. }
+                if *current == run_id && candidate_id == node_id)
+    }
+
+    pub fn can_rollback(&self, run_id: u64, session_gen: u64) -> bool {
+        self.connected
+            && self.session_gen == session_gen
+            && self.run_profile_revision == self.profile_revision
+            && matches!(self.phase, Phase::RollingBack { run_id: current, .. } if current == run_id)
+    }
+
+    fn switch_authorized(&self) -> bool {
+        self.connected
+            && is_network_ready(&self.network)
+            && allows_auto_switch(&self.settings, self.manual_mode)
+            && self.profile_revision == self.run_profile_revision
+            && (!self.run_trigger.is_some_and(Self::is_background_trigger)
+                || self.settings.auto_check_enabled)
+    }
+
+    fn is_background_trigger(trigger: SelectionTrigger) -> bool {
+        matches!(
+            trigger,
+            SelectionTrigger::BackgroundTick | SelectionTrigger::StallSuspected
+        )
+    }
+
+    fn end_session_run(&mut self, reason: &str, cmds: &mut Vec<SmartCommand>) {
+        if let Some(run_id) = self.phase.run_id() {
+            cmds.push(SmartCommand::CancelInflightProbes {
+                run_id,
+                reason: reason.into(),
+            });
+            self.phase = Phase::Idle;
+        }
+    }
+
+    fn cancel_inflight_if_needed(
+        &mut self,
+        reason: &str,
+        now_ms: u64,
+        cmds: &mut Vec<SmartCommand>,
+    ) {
+        let Some(run_id) = self.phase.run_id() else {
+            return;
+        };
+        match &self.phase {
+            Phase::RollingBack { to_node_id, .. } => {
+                if self.active_node_id.as_ref() != Some(to_node_id)
+                    || self.profile_revision != self.run_profile_revision
+                {
+                    let replacement = self.alloc_run_id();
+                    self.trigger_rollback_or_fail(replacement, reason.into(), now_ms, cmds);
+                }
+            }
+            Phase::ApplyingSwitch { .. }
+            | Phase::VerifyingSwitch { .. }
+            | Phase::PersistingSwitch { .. } => {
+                cmds.push(SmartCommand::CancelInflightProbes {
+                    run_id,
+                    reason: reason.into(),
+                });
+                self.trigger_rollback_or_fail(run_id, reason.into(), now_ms, cmds);
+            }
+            _ => self.end_session_run(reason, cmds),
+        }
+    }
+
+    fn expire_phase(&mut self, now_ms: u64, cmds: &mut Vec<SmartCommand>) {
+        let Some(run_id) = self.phase.run_id() else {
+            return;
+        };
+        if now_ms < self.phase_deadline_ms {
+            return;
+        }
+        let reason = "истекло время ожидания исполнителя";
+        match self.phase {
+            Phase::MeasuringWinner { .. } => self.end_session_run(reason, cmds),
+            Phase::PingOrdering {
+                trigger,
+                depth,
+                ref mut queue,
+                ..
+            } => {
+                let queue = std::mem::take(queue);
+                self.pending_probes
+                    .retain(|_, probe| probe.run_id != run_id);
+                self.start_transfer_phase(
+                    run_id,
+                    RunMode::StartupOrRefresh,
+                    trigger,
+                    depth,
+                    queue,
+                    now_ms,
+                    cmds,
+                );
+            }
+            Phase::RollingBack { .. } => {
+                self.handle_rollback_result(run_id, None, false, Some(reason.into()), now_ms, cmds);
+            }
+            _ => {
+                self.cancel_inflight_if_needed(reason, now_ms, cmds);
+                if matches!(self.phase, Phase::Idle) {
+                    self.enter_backoff(now_ms, reason, cmds);
+                }
+            }
+        }
+    }
+
+    fn reset_traffic_watch(&mut self) {
+        self.last_counters = None;
+        self.stalled_traffic_ticks = 0;
+        self.outstanding_traffic = false;
+    }
+
+    fn handle_traffic_sample(
+        &mut self,
+        counters: TrafficCounters,
+        now_ms: u64,
+        cmds: &mut Vec<SmartCommand>,
+    ) {
+        if !allows_progress_watcher(
+            &self.settings,
+            &self.network,
+            self.connected,
+            self.manual_mode,
+        ) {
+            self.reset_traffic_watch();
+            return;
+        }
+        let Some(prev) = self.last_counters.replace(counters) else {
+            return;
+        };
+        let rx_delta = counters.rx_bytes.saturating_sub(prev.rx_bytes);
+        let tx_delta = counters.tx_bytes.saturating_sub(prev.tx_bytes);
+        let active_request = tx_delta >= ACTIVE_TX_PROGRESS_THRESHOLD_BYTES
+            || (counters.active_connections > 0 && (tx_delta > 0 || self.outstanding_traffic));
+        self.outstanding_traffic = !counters.device_idle
+            && (counters.interactive || tx_delta >= ACTIVE_TX_PROGRESS_THRESHOLD_BYTES)
+            && counters.rx_bytes >= prev.rx_bytes
+            && counters.tx_bytes >= prev.tx_bytes
+            && active_request
+            && rx_delta == 0;
+        if !self.outstanding_traffic {
+            self.stalled_traffic_ticks = 0;
+            return;
+        }
+
+        self.stalled_traffic_ticks = self.stalled_traffic_ticks.saturating_add(1);
+        if self.stalled_traffic_ticks >= STALL_WATCH_CONSECUTIVE_TICKS
+            && matches!(self.phase, Phase::Idle)
+            && now_ms >= self.backoff_until_ms
+        {
+            self.stalled_traffic_ticks = 0;
+            self.outstanding_traffic = false;
+            cmds.push(SmartCommand::LogEvent {
+                category: "smart".to_string(),
+                message: format!(
+                    "подозрение на зависание передачи (tx_delta={tx_delta}, rx_delta=0, conns={}) — запускаем проверку текущего выхода",
+                    counters.active_connections
+                ),
+            });
+            self.handle_start_selection(SelectionTrigger::StallSuspected, now_ms, cmds);
+        }
+    }
+
+    fn handle_start_selection(
+        &mut self,
+        trigger: SelectionTrigger,
+        now_ms: u64,
+        cmds: &mut Vec<SmartCommand>,
+    ) {
+        let commands_before_expiry = cmds.len();
+        self.expire_phase(now_ms, cmds);
+        if cmds.len() != commands_before_expiry {
+            return;
+        }
+        if !self.connected || !is_network_ready(&self.network) {
+            if matches!(self.phase, Phase::Idle) {
+                self.last_decision = SmartDecisionSummary::WaitForNetwork;
+            }
+            return;
+        }
+
+        let is_bg = Self::is_background_trigger(trigger);
+        if is_bg {
+            if !matches!(self.phase, Phase::Idle)
+                || now_ms < self.backoff_until_ms
+                || !allows_background_checks(
+                    &self.settings,
+                    &self.network,
+                    self.connected,
+                    self.manual_mode,
+                )
+                || (trigger == SelectionTrigger::StallSuspected
+                    && self.effective_depth() != EffectiveCheckDepth::Enhanced)
+            {
+                return;
+            }
+        } else {
+            self.cancel_inflight_if_needed("новый запуск подбора", now_ms, cmds);
+            if !matches!(self.phase, Phase::Idle) {
+                return;
+            }
+            if self.manual_mode && trigger == SelectionTrigger::Startup {
+                if let Some(node_id) = self.active_node_id.clone() {
+                    self.last_decision = SmartDecisionSummary::Keep {
+                        node_id,
+                        reason: "ручной режим".into(),
+                    };
+                }
+                return;
+            }
+            if trigger == SelectionTrigger::InitialVerifyFailed
+                && !allows_auto_switch(&self.settings, self.manual_mode)
+            {
+                self.report_failure(
+                    "initial_verify_failed",
+                    "Рабочий маршрут не прошёл стартовую проверку",
+                    cmds,
+                );
+                return;
+            }
+        }
+
+        let policy = compute_policy(
+            &self.settings,
+            &self.network,
+            self.connected,
+            self.manual_mode,
+        );
+        let mode = if is_bg {
+            RunMode::BackgroundFailover
+        } else {
+            RunMode::StartupOrRefresh
+        };
+        let mut queue = self.candidate_queue(
+            trigger,
+            if is_bg {
+                policy.max_background_reserves + 1
+            } else {
+                policy.max_startup_candidates
+            },
+            now_ms,
+        );
+        if queue.is_empty()
+            || (is_bg && self.active_node_id.as_ref() != queue.first().map(|n| &n.id))
+        {
+            if !is_bg {
+                self.report_failure(
+                    "no_candidates",
+                    "Нет совместимых серверов для умного подбора",
+                    cmds,
+                );
+            }
+            return;
+        }
+
+        let run_id = self.alloc_run_id();
+        self.run_profile_revision = self.profile_revision;
+        self.run_trigger = Some(trigger);
+        self.checked_nodes.clear();
+        self.extended_nodes.clear();
+        self.budget_limited = false;
+        self.require_extended = trigger == SelectionTrigger::StallSuspected;
+        self.pending_probes
+            .retain(|_, probe| now_ms.saturating_sub(probe.issued_at_ms) <= ACCOUNTING_WINDOW_MS);
+
+        self.ping_backlog.clear();
+        if matches!(
+            trigger,
+            SelectionTrigger::Startup | SelectionTrigger::ManualRefresh
+        ) {
+            self.finalists.clear();
+            self.ping_backlog.extend(
+                queue
+                    .iter()
+                    .filter(|n| {
+                        trigger == SelectionTrigger::ManualRefresh
+                            || self
+                                .history
+                                .latest(
+                                    self.network.generation,
+                                    &n.id,
+                                    n.revision,
+                                    ProbeTarget::Ping,
+                                    now_ms,
+                                )
+                                .is_none()
+                    })
+                    .cloned(),
+            );
+        }
+        // Только первый запуск в той же сессии, на той же сети и версии узла.
+        // HTTPS-задержку всё ещё измеряем, но повторять тело 64 КиБ не нужно.
+        if let Some((at, mut obs)) = self.startup_transfer.take() {
+            if trigger == SelectionTrigger::Startup
+                && self.network.kind == NetworkKind::Cellular
+                && now_ms.saturating_sub(at) <= 10_000
+                && obs.session_gen == self.session_gen
+                && obs.network_gen == self.network.generation
+                && self.active_node_id.as_ref() == Some(&obs.node_id)
+                && queue.first().is_some_and(|node| {
+                    node.id == obs.node_id && node.revision == obs.node_revision
+                })
+            {
+                obs.run_id = run_id;
+                obs.attempt = self.alloc_attempt();
+                self.checked_nodes.insert(obs.node_id.clone());
+                self.history.record_prepaid(obs, at);
+                queue.remove(0);
+                if queue.is_empty() {
+                    self.ping_backlog.clear();
+                }
+            }
+        }
+        self.start_transfer_phase(
+            run_id,
+            mode,
+            trigger,
+            policy.effective_depth,
+            queue.into(),
+            now_ms,
+            cmds,
+        );
+    }
+
+    fn candidate_queue(
+        &self,
+        trigger: SelectionTrigger,
+        limit: usize,
+        now_ms: u64,
+    ) -> Vec<NodeDescriptor> {
+        let mut queue = build_candidate_queue(
+            &self.nodes,
+            &self.history,
+            self.network.generation,
+            now_ms,
+            self.active_node_id.as_deref(),
+            trigger != SelectionTrigger::InitialVerifyFailed,
+            self.settings.keep_high_ping,
+            self.nodes.len(),
+        );
+        // Помним отказы за пределами TTL наблюдений, чтобы повторный запуск расширил охват
+        // даже после длинной паузы и изменения порядка подписки.
+        queue.sort_by_key(|node| {
+            (
+                self.active_node_id.as_ref() != Some(&node.id),
+                self.last_failed_attempts.get(&node.id).copied(),
+                node.is_ru,
+                // Следующий запуск добирает узлы, которые не вошли в предыдущий лимит.
+                matches!(
+                    trigger,
+                    SelectionTrigger::ManualRefresh | SelectionTrigger::Startup
+                ) && self
+                    .history
+                    .latest(
+                        self.network.generation,
+                        &node.id,
+                        node.revision,
+                        ProbeTarget::Transfer64K,
+                        now_ms,
+                    )
+                    .is_some(),
+            )
+        });
+        queue.truncate(limit);
+        queue
+    }
+
+    fn start_transfer_phase(
+        &mut self,
+        run_id: u64,
+        mode: RunMode,
+        trigger: SelectionTrigger,
+        depth: EffectiveCheckDepth,
+        queue: VecDeque<NodeDescriptor>,
+        now_ms: u64,
+        cmds: &mut Vec<SmartCommand>,
+    ) {
+        self.phase = Phase::ProbingTransfer {
+            run_id,
+            mode,
+            trigger,
+            depth,
+            queue,
+        };
+        self.dispatch_next_transfer_probe(now_ms, cmds);
+    }
+
+    fn evaluation(
+        &self,
+        node: &NodeDescriptor,
+        now_ms: u64,
+        services: &[ServiceKind],
+    ) -> NodeEvaluation {
+        evaluate_node(
+            node,
+            &self.history,
+            self.network.generation,
+            now_ms,
+            services,
+        )
+    }
+
+    fn switch_check_cost(&self) -> u64 {
+        // Проверка B и, при отказе B, проверка восстановленного исходного выхода.
+        let verify_size = ProbeTarget::VerifyActiveRoute.expected_bytes() as u64;
+        if self.active_node_id.is_some() {
+            2 * verify_size
+        } else {
+            verify_size
+        }
+    }
+
+    fn can_spend(&mut self, cost: u64, now_ms: u64) -> bool {
+        let policy = compute_policy(
+            &self.settings,
+            &self.network,
+            self.connected,
+            self.manual_mode,
+        );
+        let pending_bytes: u64 = self
+            .pending_probes
+            .values()
+            .filter(|probe| {
+                probe.target != ProbeTarget::WinnerSpeed
+                    && now_ms.saturating_sub(probe.issued_at_ms) <= ACCOUNTING_WINDOW_MS
+            })
+            .map(|probe| probe.target.expected_bytes() as u64)
+            .sum();
+        self.history.can_spend_bytes(
+            cost.saturating_add(pending_bytes),
+            policy.hourly_byte_budget,
+            now_ms,
+        )
+    }
+
+    fn pending_ping_count(&self, run_id: u64) -> usize {
+        self.pending_probes
+            .values()
+            .filter(|p| p.run_id == run_id && p.target == ProbeTarget::Ping)
+            .count()
+    }
+
+    fn fill_ping_slots(&mut self, run_id: u64, now_ms: u64, cmds: &mut Vec<SmartCommand>) {
+        if self.ping_backlog.is_empty() {
+            return;
+        }
+        let policy = compute_policy(
+            &self.settings,
+            &self.network,
+            self.connected,
+            self.manual_mode,
+        );
+        let busy = self.pending_ping_count(run_id);
+        if (busy > 0 && !policy.stream_pings) || !self.can_spend(TRANSFER_64K_BYTES as u64, now_ms)
+        {
+            return;
+        }
+        for _ in busy..policy.ping_batch_size {
+            let Some(node) = self.ping_backlog.pop_front() else {
+                break;
+            };
+            self.issue_probe(run_id, node, ProbeTarget::Ping, now_ms, cmds);
+        }
+    }
+
+    /// В очереди остаются только узлы исходного набора этого запуска.
+    /// При наличии готового узла следующая короткая серия идёт одновременно
+    /// с одной передачей. Пробы без ответа тоже получают шанс на передачу.
+    fn order_survey(&mut self, now_ms: u64, cmds: &mut Vec<SmartCommand>) -> bool {
+        let Phase::ProbingTransfer {
+            run_id,
+            trigger,
+            depth,
+            queue,
+            ..
+        } = &mut self.phase
+        else {
+            return false;
+        };
+        let (run_id, trigger, depth) = (*run_id, *trigger, *depth);
+        if !matches!(
+            trigger,
+            SelectionTrigger::Startup | SelectionTrigger::ManualRefresh
+        ) {
+            return true;
+        }
+
+        let mut queue = std::mem::take(queue);
+        self.fill_ping_slots(run_id, now_ms, cmds);
+        let waiting = |node: &NodeDescriptor| {
+            self.ping_backlog.iter().any(|n| n.id == node.id)
+                || self.pending_probes.values().any(|p| {
+                    p.run_id == run_id && p.target == ProbeTarget::Ping && p.node.id == node.id
+                })
+        };
+        let (delayed, ready): (Vec<_>, Vec<_>) = queue.drain(..).partition(waiting);
+        if ready.is_empty() && !delayed.is_empty() {
+            if self.pending_ping_count(run_id) > 0 {
+                self.phase = Phase::PingOrdering {
+                    run_id,
+                    trigger,
+                    depth,
+                    queue: delayed.into(),
+                };
+                self.phase_deadline_ms = now_ms.saturating_add(EXECUTOR_TIMEOUT_MS);
+                return false;
+            }
+            self.budget_limited = true;
+        } else {
+            let mut ordered = build_candidate_queue(
+                &ready,
+                &self.history,
+                self.network.generation,
+                now_ms,
+                self.active_node_id.as_deref(),
+                true,
+                self.settings.keep_high_ping,
+                ready.len(),
+            );
+            if compute_policy(
+                &self.settings,
+                &self.network,
+                self.connected,
+                self.manual_mode,
+            )
+            .stream_pings
+            {
+                // На домашней сети не задерживаем рабочий ответ ради выхода с неудачным /delay.
+                // Такие узлы остаются в очереди и тоже получат проверку тела.
+                ordered.sort_by_key(|node| {
+                    !self
+                        .history
+                        .latest(
+                            self.network.generation,
+                            &node.id,
+                            node.revision,
+                            ProbeTarget::Ping,
+                            now_ms,
+                        )
+                        .is_some_and(|entry| entry.outcome == ProbeOutcome::Ready)
+                });
+            }
+            // Не подменяем текущий выход по признаку страны при проверке его доступности.
+            ordered
+                .sort_by_key(|node| node.is_ru && self.active_node_id.as_ref() != Some(&node.id));
+            queue.extend(ordered);
+            queue.extend(delayed);
+        }
+        if let Phase::ProbingTransfer { queue: current, .. } = &mut self.phase {
+            *current = queue;
+        }
+        true
+    }
+
+    fn dispatch_next_transfer_probe(&mut self, now_ms: u64, cmds: &mut Vec<SmartCommand>) {
+        // При запуске служба уже проверила рабочий маршрут. Собираем четыре
+        // подтверждённых резерва. Явное обновление сохраняет полный обход.
+        if let Phase::ProbingTransfer {
+            run_id,
+            trigger: SelectionTrigger::Startup,
+            depth,
+            mode,
+            ..
+        } = self.phase
+        {
+            if self.checked_nodes.len() >= 5 {
+                let ready = self.checked_evaluations(depth, now_ms);
+                if ready.iter().any(|e| {
+                    self.active_node_id.as_ref() == Some(&e.node_id)
+                        && e.latest_64k_outcome == Some(ProbeOutcome::Ready)
+                        && !e.is_ru
+                }) && ready
+                    .iter()
+                    .filter(|e| !e.is_ru && self.is_eligible(e, mode, depth))
+                    .count()
+                    >= 5
+                {
+                    self.ping_backlog.clear();
+                    self.start_enhanced_or_decide(
+                        run_id,
+                        mode,
+                        SelectionTrigger::Startup,
+                        depth,
+                        VecDeque::new(),
+                        now_ms,
+                        cmds,
+                    );
+                    return;
+                }
+            }
+        }
+        while self.order_survey(now_ms, cmds) {
+            let Phase::ProbingTransfer {
+                run_id,
+                mode,
+                trigger,
+                depth,
+                queue,
+            } = &mut self.phase
+            else {
+                return;
+            };
+            let (run_id, mode, trigger, depth) = (*run_id, *mode, *trigger, *depth);
+            // Аварийный запуск по-прежнему завершаем при первом подтверждённом резерве.
+            let recovered = trigger == SelectionTrigger::InitialVerifyFailed
+                && self.checked_nodes.iter().any(|id| {
+                    self.nodes
+                        .iter()
+                        .find(|node| node.id == *id)
+                        .is_some_and(|node| {
+                            evaluate_node(node, &self.history, self.network.generation, now_ms, &[])
+                                .is_confirmed_for_failover(EffectiveCheckDepth::Basic)
+                        })
+                });
+            let next = if recovered { None } else { queue.pop_front() };
+            let Some(desc) = next else {
+                self.start_enhanced_or_decide(
+                    run_id,
+                    mode,
+                    trigger,
+                    depth,
+                    VecDeque::new(),
+                    now_ms,
+                    cmds,
+                );
+                return;
+            };
+
+            let is_active = self.active_node_id.as_ref() == Some(&desc.id);
+            let mut cost = TRANSFER_64K_BYTES as u64;
+            if !is_active && self.switch_authorized() {
+                if self.evaluation(&desc, now_ms, &[]).transfer_64k_ready_count == 0 {
+                    cost += TRANSFER_64K_BYTES as u64;
+                }
+                cost += self.switch_check_cost();
+                if self.require_extended {
+                    cost += ProbeTarget::Transfer256K.expected_bytes() as u64;
+                }
+            }
+            if self.can_spend(cost, now_ms) {
+                self.issue_probe(run_id, desc, ProbeTarget::Transfer64K, now_ms, cmds);
+                return;
+            }
+            self.budget_limited = true;
+        }
+    }
+
+    fn issue_probe(
+        &mut self,
+        run_id: u64,
+        node: NodeDescriptor,
+        target: ProbeTarget,
+        now_ms: u64,
+        cmds: &mut Vec<SmartCommand>,
+    ) {
+        let attempt = self.alloc_attempt();
+        let session_gen = self.session_gen;
+        let network_gen = self.network.generation;
+        let node_id = node.id.clone();
+        let node_revision = node.revision;
+        let timeout_ms = match target {
+            ProbeTarget::Ping => PING_TIMEOUT_MS,
+            ProbeTarget::Transfer256K | ProbeTarget::WinnerSpeed => MAX_SLOW_256K_MS,
+            _ if target.is_heavy_transfer() => MAX_SLOW_TRANSFER_MS,
+            _ => SERVICE_TIMEOUT_MS,
+        };
+        let max_idle_ms = if target == ProbeTarget::Ping {
+            PING_TIMEOUT_MS
+        } else {
+            STALL_IDLE_MS
+        };
+        // Дополнительный /delay не должен менять срок уже идущей загрузки.
+        if target != ProbeTarget::Ping {
+            self.phase_deadline_ms = now_ms.saturating_add(u64::from(timeout_ms) + 2_000);
+        } else if matches!(self.phase, Phase::PingOrdering { .. }) {
+            // При пополнении очереди отсчитываем срок от последней выданной пробы.
+            self.phase_deadline_ms = now_ms.saturating_add(EXECUTOR_TIMEOUT_MS);
+        }
+        self.pending_probes.insert(
+            attempt,
+            PendingProbe {
+                session_gen,
+                network_gen,
+                run_id,
+                node,
+                target,
+                issued_at_ms: now_ms,
+            },
+        );
+        if target == ProbeTarget::VerifyActiveRoute {
+            cmds.push(SmartCommand::VerifyActiveRoute {
+                session_gen,
+                network_gen,
+                run_id,
+                node_id,
+                node_revision,
+                attempt,
+                timeout_ms,
+                max_idle_ms,
+            });
+        } else {
+            cmds.push(SmartCommand::RunProbe {
+                session_gen,
+                network_gen,
+                run_id,
+                node_id,
+                node_revision,
+                attempt,
+                target,
+                timeout_ms,
+                max_idle_ms,
+                allow_slow_extension: target.is_heavy_transfer(),
+            });
+        }
+    }
+
+    fn accept_observation(
+        &mut self,
+        obs: ProbeObservation,
+        verify: bool,
+        now_ms: u64,
+    ) -> Option<ProbeOutcome> {
+        let probe = self.pending_probes.get(&obs.attempt)?;
+        if !probe.matches(&obs, verify) {
+            return None;
+        }
+        self.pending_probes.remove(&obs.attempt);
+        if self.phase.run_id() != Some(obs.run_id)
+            || self.session_gen != obs.session_gen
+            || self.network.generation != obs.network_gen
+            || self.profile_revision != self.run_profile_revision
+            || now_ms >= self.phase_deadline_ms
+            || matches!(self.phase, Phase::RollingBack { .. })
+        {
+            self.history
+                .record_probe_bytes(obs.target, obs.bytes_read as u64, now_ms);
+            return None;
+        }
+        Some(self.history.record(obs, now_ms))
+    }
+
+    fn handle_probe_result(
+        &mut self,
+        obs: ProbeObservation,
+        now_ms: u64,
+        cmds: &mut Vec<SmartCommand>,
+    ) {
+        let node_id = obs.node_id.clone();
+        let run_id = obs.run_id;
+        let attempt = obs.attempt;
+        let target = obs.target;
+        let Some(outcome) = self.accept_observation(obs, false, now_ms) else {
+            self.expire_phase(now_ms, cmds);
+            return;
+        };
+
+        if target == ProbeTarget::WinnerSpeed {
+            self.phase = Phase::Idle;
+            return;
+        }
+        if target == ProbeTarget::Transfer64K {
+            if outcome == ProbeOutcome::Ready {
+                self.last_failed_attempts.remove(&node_id);
+            } else {
+                self.last_failed_attempts.insert(node_id.clone(), attempt);
+            }
+        } else if target == ProbeTarget::Transfer256K {
+            self.extended_nodes.insert(node_id.clone());
+            if !matches!(outcome, ProbeOutcome::Ready | ProbeOutcome::Slow) {
+                self.last_failed_attempts.insert(node_id.clone(), attempt);
+            }
+        }
+
+        if target == ProbeTarget::Ping {
+            let stream = compute_policy(
+                &self.settings,
+                &self.network,
+                self.connected,
+                self.manual_mode,
+            )
+            .stream_pings;
+            if stream {
+                self.fill_ping_slots(run_id, now_ms, cmds);
+            }
+            if (stream && outcome == ProbeOutcome::Ready) || self.pending_ping_count(run_id) == 0 {
+                if let Phase::PingOrdering {
+                    trigger,
+                    depth,
+                    queue,
+                    ..
+                } = &mut self.phase
+                {
+                    let (trigger, depth, queue) = (*trigger, *depth, std::mem::take(queue));
+                    self.start_transfer_phase(
+                        run_id,
+                        RunMode::StartupOrRefresh,
+                        trigger,
+                        depth,
+                        queue,
+                        now_ms,
+                        cmds,
+                    );
+                }
+            }
+            return;
+        }
+
+        match &mut self.phase {
+            Phase::ProbingTransfer {
+                mode,
+                trigger,
+                depth,
+                queue,
+                ..
+            } => {
+                let (mode, trigger, depth) = (*mode, *trigger, *depth);
+                self.checked_nodes.insert(node_id.clone());
+                let Some(desc) = self.nodes.iter().find(|node| node.id == node_id).cloned() else {
+                    return;
+                };
+                let is_active = self.active_node_id.as_ref() == Some(&node_id);
+                if is_active && mode == RunMode::BackgroundFailover {
+                    if outcome == ProbeOutcome::Ready {
+                        self.consecutive_active_failures = 0;
+                        if trigger == SelectionTrigger::StallSuspected {
+                            if !self.can_spend(
+                                ProbeTarget::Transfer256K.expected_bytes() as u64,
+                                now_ms,
+                            ) {
+                                self.budget_limited = true;
+                                self.enter_backoff(
+                                    now_ms,
+                                    "достигнут часовой бюджет трафика проб",
+                                    cmds,
+                                );
+                                return;
+                            }
+                            let Phase::ProbingTransfer { queue, .. } = &mut self.phase else {
+                                unreachable!()
+                            };
+                            let mut remaining_queue = std::mem::take(queue);
+                            remaining_queue.retain(|node| node.id != node_id);
+                            self.phase = Phase::EnhancedChecks {
+                                run_id,
+                                mode,
+                                depth,
+                                pending_probes: VecDeque::new(),
+                                remaining_queue,
+                            };
+                            self.issue_probe(run_id, desc, ProbeTarget::Transfer256K, now_ms, cmds);
+                        } else {
+                            self.keep(node_id, "текущий сервер прошёл контрольную передачу");
+                        }
+                        return;
+                    }
+
+                    self.consecutive_active_failures =
+                        self.consecutive_active_failures.saturating_add(1);
+                    self.require_extended |=
+                        depth == EffectiveCheckDepth::Enhanced && outcome == ProbeOutcome::Stalled;
+                    if self.consecutive_active_failures < 2 {
+                        if trigger == SelectionTrigger::StallSuspected {
+                            queue.push_front(desc);
+                        } else {
+                            self.keep(node_id, "единичный сбой, ждём повторного подтверждения");
+                            return;
+                        }
+                    } else if now_ms < self.cooldown_until_ms {
+                        self.keep(node_id, "пауза стабилизации после недавней смены");
+                        return;
+                    }
+                } else if !is_active && outcome == ProbeOutcome::Ready {
+                    let eval = self.evaluation(&desc, now_ms, &[]);
+                    let mut cost = TRANSFER_64K_BYTES as u64;
+                    if self.switch_authorized() {
+                        cost += self.switch_check_cost();
+                        if self.require_extended {
+                            cost += ProbeTarget::Transfer256K.expected_bytes() as u64;
+                        }
+                    }
+                    if eval.needs_confirmation() {
+                        if self.can_spend(cost, now_ms) {
+                            let Phase::ProbingTransfer { queue, .. } = &mut self.phase else {
+                                unreachable!()
+                            };
+                            let remaining_queue = std::mem::take(queue);
+                            self.phase = Phase::ConfirmingCandidate {
+                                run_id,
+                                mode,
+                                trigger,
+                                depth,
+                                candidate: desc.clone(),
+                                remaining_queue,
+                            };
+                            self.issue_probe(run_id, desc, ProbeTarget::Transfer64K, now_ms, cmds);
+                            return;
+                        }
+                        self.budget_limited = true;
+                    } else if mode == RunMode::BackgroundFailover
+                        && eval.is_confirmed_for_failover(EffectiveCheckDepth::Basic)
+                    {
+                        let Phase::ProbingTransfer { queue, .. } = &mut self.phase else {
+                            unreachable!()
+                        };
+                        let remaining_queue = std::mem::take(queue);
+                        self.start_enhanced_or_decide(
+                            run_id,
+                            mode,
+                            trigger,
+                            depth,
+                            remaining_queue,
+                            now_ms,
+                            cmds,
+                        );
+                        return;
+                    }
+                }
+
+                self.dispatch_next_transfer_probe(now_ms, cmds);
+            }
+            Phase::ConfirmingCandidate {
+                mode,
+                trigger,
+                depth,
+                candidate,
+                remaining_queue,
+                ..
+            } => {
+                let (mode, trigger, depth) = (*mode, *trigger, *depth);
+                let candidate = candidate.clone();
+                let remaining_queue = std::mem::take(remaining_queue);
+                if mode == RunMode::BackgroundFailover
+                    && self
+                        .evaluation(&candidate, now_ms, &[])
+                        .is_confirmed_for_failover(EffectiveCheckDepth::Basic)
+                {
+                    self.start_enhanced_or_decide(
+                        run_id,
+                        mode,
+                        trigger,
+                        depth,
+                        remaining_queue,
+                        now_ms,
+                        cmds,
+                    );
+                } else {
+                    self.start_transfer_phase(
+                        run_id,
+                        mode,
+                        trigger,
+                        depth,
+                        remaining_queue,
+                        now_ms,
+                        cmds,
+                    );
+                }
+            }
+            Phase::EnhancedChecks {
+                mode: RunMode::BackgroundFailover,
+                remaining_queue,
+                ..
+            } if self.active_node_id.as_ref() == Some(&node_id) => {
+                if matches!(outcome, ProbeOutcome::Ready | ProbeOutcome::Slow) {
+                    self.consecutive_active_failures = 0;
+                    self.keep(
+                        node_id,
+                        "текущий сервер прошёл увеличенную контрольную передачу",
+                    );
+                    return;
+                }
+                self.consecutive_active_failures =
+                    self.consecutive_active_failures.saturating_add(1);
+                if self.consecutive_active_failures < 2 {
+                    let Some(desc) = self.nodes.iter().find(|node| node.id == node_id).cloned()
+                    else {
+                        return;
+                    };
+                    if self.can_spend(target.expected_bytes() as u64, now_ms) {
+                        self.issue_probe(run_id, desc, target, now_ms, cmds);
+                    } else {
+                        self.enter_backoff(now_ms, "достигнут часовой бюджет трафика проб", cmds);
+                    }
+                } else if now_ms < self.cooldown_until_ms {
+                    self.keep(node_id, "пауза стабилизации после недавней смены");
+                } else {
+                    let queue = std::mem::take(remaining_queue);
+                    self.start_transfer_phase(
+                        run_id,
+                        RunMode::BackgroundFailover,
+                        SelectionTrigger::StallSuspected,
+                        EffectiveCheckDepth::Enhanced,
+                        queue,
+                        now_ms,
+                        cmds,
+                    );
+                }
+            }
+            Phase::EnhancedChecks { .. } => self.dispatch_next_enhanced_probe(now_ms, cmds),
+            _ => {}
+        }
+    }
+
+    fn start_enhanced_or_decide(
+        &mut self,
+        run_id: u64,
+        mode: RunMode,
+        trigger: SelectionTrigger,
+        depth: EffectiveCheckDepth,
+        remaining_queue: VecDeque<NodeDescriptor>,
+        now_ms: u64,
+        cmds: &mut Vec<SmartCommand>,
+    ) {
+        let survey = matches!(
+            trigger,
+            SelectionTrigger::Startup | SelectionTrigger::ManualRefresh
+        );
+        if !survey && depth == EffectiveCheckDepth::Basic {
+            self.finalize_decision(run_id, mode, depth, remaining_queue, now_ms, cmds);
+            return;
+        }
+        let services = self.settings.services().enabled_services();
+        let evals = self.checked_evaluations(depth, now_ms);
+        let mut finalists: Vec<_> = evals
+            .iter()
+            .filter(|e| self.is_eligible(e, mode, EffectiveCheckDepth::Basic))
+            .filter(|e| {
+                mode != RunMode::BackgroundFailover
+                    || e.is_confirmed_for_failover(EffectiveCheckDepth::Enhanced)
+            })
+            .take(if survey { 5 } else { 1 })
+            .collect();
+        if survey {
+            // При равном качестве оставляем место текущему выходу, даже если
+            // по одному лишь времени он чуть ниже пятого. Резервы подтверждены дважды.
+            if let Some(active) = evals.iter().find(|e| {
+                self.active_node_id.as_ref() == Some(&e.node_id) && self.is_eligible(e, mode, depth)
+            }) {
+                if !finalists.iter().any(|e| e.node_id == active.node_id)
+                    && (trigger == SelectionTrigger::Startup
+                        || !self.switch_authorized()
+                        || finalists
+                            .first()
+                            .is_some_and(|best| Self::active_is_close(active, best)))
+                {
+                    finalists.truncate(4);
+                    finalists.push(active);
+                }
+            }
+            self.finalists = finalists.iter().map(|e| e.node_id.clone()).collect();
+        }
+        let need_extended = depth == EffectiveCheckDepth::Enhanced
+            && (self.require_extended || survey || self.consecutive_active_failures >= 2);
+
+        let mut pending = VecDeque::new();
+        for (index, candidate) in finalists.into_iter().enumerate() {
+            let Some(node) = self.nodes.iter().find(|n| n.id == candidate.node_id) else {
+                continue;
+            };
+            if need_extended
+                && (self.require_extended || index == 0)
+                && !self.extended_nodes.contains(&node.id)
+            {
+                let target = ProbeTarget::Transfer256K;
+                let cached = self.history.latest(
+                    self.network.generation,
+                    &node.id,
+                    node.revision,
+                    target,
+                    now_ms,
+                );
+                if self.require_extended || cached.is_none() {
+                    pending.push_back((node.clone(), target));
+                }
+            }
+            for &service in &services {
+                let target = ProbeTarget::Service { service };
+                if trigger == SelectionTrigger::ManualRefresh
+                    || self
+                        .history
+                        .latest(
+                            self.network.generation,
+                            &node.id,
+                            node.revision,
+                            target,
+                            now_ms,
+                        )
+                        .is_none()
+                {
+                    pending.push_back((node.clone(), target));
+                }
+            }
+        }
+
+        self.phase = Phase::EnhancedChecks {
+            run_id,
+            mode,
+            depth,
+            pending_probes: pending,
+            remaining_queue,
+        };
+        self.dispatch_next_enhanced_probe(now_ms, cmds);
+    }
+
+    fn dispatch_next_enhanced_probe(&mut self, now_ms: u64, cmds: &mut Vec<SmartCommand>) {
+        while let Phase::EnhancedChecks {
+            run_id,
+            mode,
+            depth,
+            pending_probes,
+            remaining_queue,
+        } = &mut self.phase
+        {
+            let (run_id, mode, depth) = (*run_id, *mode, *depth);
+            let Some((desc, target)) = pending_probes.pop_front() else {
+                let remaining_queue = std::mem::take(remaining_queue);
+                self.finalize_decision(run_id, mode, depth, remaining_queue, now_ms, cmds);
+                return;
+            };
+            let reserve = if self.switch_authorized() {
+                self.switch_check_cost()
+            } else {
+                0
+            };
+            if self.can_spend(target.expected_bytes() as u64 + reserve, now_ms) {
+                self.issue_probe(run_id, desc, target, now_ms, cmds);
+                return;
+            }
+            self.budget_limited = true;
+        }
+    }
+
+    fn checked_evaluations(&self, depth: EffectiveCheckDepth, now_ms: u64) -> Vec<NodeEvaluation> {
+        let services = if depth == EffectiveCheckDepth::Enhanced {
+            self.settings.services().enabled_services()
+        } else {
+            Vec::new()
+        };
+        let mut evals: Vec<_> = self
+            .nodes
+            .iter()
+            .filter(|node| node.compatible && self.checked_nodes.contains(&node.id))
+            .map(|node| self.evaluation(node, now_ms, &services))
+            .collect();
+        rank_evaluations(&mut evals, depth);
+        evals
+    }
+
+    fn is_eligible(
+        &self,
+        eval: &NodeEvaluation,
+        mode: RunMode,
+        depth: EffectiveCheckDepth,
+    ) -> bool {
+        let is_active = self.active_node_id.as_deref() == Some(eval.node_id.as_str());
+        if is_active {
+            return mode == RunMode::StartupOrRefresh && eval.is_admitted_for_startup(depth);
+        }
+        eval.is_confirmed_for_failover(depth)
+            && (depth == EffectiveCheckDepth::Basic
+                || !self.require_extended
+                || (self.extended_nodes.contains(&eval.node_id)
+                    && matches!(
+                        eval.transfer_256k_outcome,
+                        Some(ProbeOutcome::Ready | ProbeOutcome::Slow)
+                    )))
+    }
+
+    fn active_is_close(current: &NodeEvaluation, best: &NodeEvaluation) -> bool {
+        current.latest_64k_outcome == Some(ProbeOutcome::Ready)
+            && current.transfer_64k_score_ms.unwrap_or(u32::MAX)
+                <= best
+                    .transfer_64k_score_ms
+                    .unwrap_or(u32::MAX)
+                    .saturating_add(250)
+    }
+
+    fn finalize_decision(
+        &mut self,
+        run_id: u64,
+        mode: RunMode,
+        depth: EffectiveCheckDepth,
+        remaining_queue: VecDeque<NodeDescriptor>,
+        now_ms: u64,
+        cmds: &mut Vec<SmartCommand>,
+    ) {
+        let evals = self.checked_evaluations(depth, now_ms);
+        let Some(best) = evals.iter().find(|e| {
+            self.is_eligible(e, mode, depth)
+                && (mode != RunMode::StartupOrRefresh
+                    || self.run_trigger == Some(SelectionTrigger::InitialVerifyFailed)
+                    || self.finalists.contains(&e.node_id))
+        }) else {
+            if mode == RunMode::BackgroundFailover && !remaining_queue.is_empty() {
+                let trigger = self.run_trigger.unwrap_or(SelectionTrigger::BackgroundTick);
+                self.start_transfer_phase(
+                    run_id,
+                    mode,
+                    trigger,
+                    depth,
+                    remaining_queue,
+                    now_ms,
+                    cmds,
+                );
+                return;
+            }
+            let reason = if self.budget_limited {
+                "достигнут часовой бюджет трафика проб"
+            } else {
+                "подтверждённый рабочий сервер не найден"
+            };
+            self.enter_backoff(now_ms, reason, cmds);
+            return;
+        };
+
+        if let Some(current) = evals
+            .iter()
+            .find(|e| self.active_node_id.as_ref() == Some(&e.node_id))
+        {
+            if current.node_id == best.node_id {
+                self.keep(current.node_id.clone(), "текущий сервер прошёл проверку");
+                self.measure_winner(run_id, now_ms, cmds);
+                return;
+            }
+            if mode == RunMode::StartupOrRefresh
+                && self.finalists.contains(&current.node_id)
+                && self.is_eligible(current, mode, depth)
+                && (!current.is_ru || best.is_ru)
+                && (Self::active_is_close(current, best)
+                    || (self.run_trigger == Some(SelectionTrigger::Startup)
+                        && self.network.kind != NetworkKind::Cellular
+                        && current.latest_64k_outcome == Some(ProbeOutcome::Ready)))
+                && current.services_checked.saturating_sub(current.services_passed)
+                    <= best.services_checked.saturating_sub(best.services_passed)
+            {
+                self.keep(current.node_id.clone(), "текущий рабочий выход сохранён");
+                self.measure_winner(run_id, now_ms, cmds);
+                return;
+            }
+        }
+
+        if !self.switch_authorized() {
+            let node_id = best.node_id.clone();
+            let reason = "обнаружен исправный резерв, автосмена отключена".to_string();
+            self.phase = Phase::Idle;
+            self.last_decision = SmartDecisionSummary::Recommended {
+                node_id: node_id.clone(),
+                reason: reason.clone(),
+            };
+            cmds.push(SmartCommand::NotifyRecommendation { node_id, reason });
+            return;
+        }
+        if !self.can_spend(self.switch_check_cost(), now_ms) {
+            self.enter_backoff(now_ms, "достигнут часовой бюджет трафика проб", cmds);
+            return;
+        }
+        let Some(candidate) = self
+            .nodes
+            .iter()
+            .find(|node| node.id == best.node_id)
+            .cloned()
+        else {
+            return;
+        };
+        self.begin_switch(
+            run_id,
+            candidate,
+            "выбран подтверждённый сервер".into(),
+            now_ms,
+            cmds,
+        );
+    }
+
+    fn unmetered_wifi(&self) -> bool {
+        self.network.kind == NetworkKind::Wifi && self.network.validated && !self.network.metered
+    }
+
+    fn measure_winner(&mut self, run_id: u64, now_ms: u64, cmds: &mut Vec<SmartCommand>) {
+        if !self.unmetered_wifi()
+            || !self.connected
+            || self.manual_mode
+            || !matches!(
+                self.run_trigger,
+                Some(SelectionTrigger::Startup | SelectionTrigger::ManualRefresh)
+            )
+        {
+            return;
+        }
+        let Some(node) = self
+            .nodes
+            .iter()
+            .find(|n| {
+                Some(&n.id) == self.active_node_id.as_ref() && self.checked_nodes.contains(&n.id)
+            })
+            .cloned()
+        else {
+            return;
+        };
+        // Смена уже сохранена. Длинная проба использует новую ревизию и не вызывает откат.
+        self.run_profile_revision = self.profile_revision;
+        self.phase = Phase::MeasuringWinner { run_id };
+        self.issue_probe(run_id, node, ProbeTarget::WinnerSpeed, now_ms, cmds);
+    }
+
+    fn keep(&mut self, node_id: String, reason: &str) {
+        self.phase = Phase::Idle;
+        self.mass_failure_streak = 0;
+        self.backoff_until_ms = 0;
+        self.last_decision = SmartDecisionSummary::Keep {
+            node_id,
+            reason: reason.into(),
+        };
+    }
+
+    fn report_failure(&mut self, code: &str, message: &str, cmds: &mut Vec<SmartCommand>) {
+        self.last_decision = SmartDecisionSummary::Failed {
+            code: code.into(),
+            message: message.into(),
+        };
+        cmds.push(SmartCommand::ReportFailure {
+            code: code.into(),
+            message: message.into(),
+        });
+    }
+
+    fn begin_switch(
+        &mut self,
+        run_id: u64,
+        candidate: NodeDescriptor,
+        reason: String,
+        now_ms: u64,
+        cmds: &mut Vec<SmartCommand>,
+    ) {
+        let previous_id = self.active_node_id.clone();
+        let node_id = candidate.id.clone();
+        self.phase_deadline_ms = now_ms.saturating_add(EXECUTOR_TIMEOUT_MS);
+        self.phase = Phase::ApplyingSwitch {
+            run_id,
+            candidate,
+            previous_id: previous_id.clone(),
+            reason,
+        };
+        cmds.push(SmartCommand::ApplyOutbound {
+            run_id,
+            session_gen: self.session_gen,
+            expected_revision: self.run_profile_revision,
+            node_id,
+            previous_node_id: previous_id,
+        });
+    }
+
+    fn handle_switch_applied(
+        &mut self,
+        run_id: u64,
+        node_id: String,
+        success: bool,
+        error: Option<String>,
+        now_ms: u64,
+        cmds: &mut Vec<SmartCommand>,
+    ) {
+        if !self.matches_pending_apply(run_id, &node_id) {
+            return;
+        }
+        let Phase::ApplyingSwitch {
+            candidate,
+            previous_id,
+            reason,
+            ..
+        } = self.phase.clone()
+        else {
+            return;
+        };
+        if !success {
+            let reason = error.unwrap_or_else(|| "не удалось применить выход".into());
+            self.trigger_rollback_or_fail(run_id, reason, now_ms, cmds);
+            return;
+        }
+        if now_ms >= self.phase_deadline_ms || !self.can_spend(self.switch_check_cost(), now_ms) {
+            self.trigger_rollback_or_fail(
+                run_id,
+                "истёк срок операции или исчерпан бюджет трафика".into(),
+                now_ms,
+                cmds,
+            );
+            return;
+        }
+
+        self.phase = Phase::VerifyingSwitch {
+            run_id,
+            candidate_id: node_id,
+            previous_id,
+            reason,
+        };
+        self.issue_probe(
+            run_id,
+            candidate,
+            ProbeTarget::VerifyActiveRoute,
+            now_ms,
+            cmds,
+        );
+    }
+
+    fn handle_post_switch_verify(
+        &mut self,
+        run_id: u64,
+        node_id: String,
+        obs: ProbeObservation,
+        now_ms: u64,
+        cmds: &mut Vec<SmartCommand>,
+    ) {
+        if obs.run_id != run_id || obs.node_id != node_id {
+            return;
+        }
+        let Some(outcome) = self.accept_observation(obs, true, now_ms) else {
+            self.expire_phase(now_ms, cmds);
+            return;
+        };
+        let Phase::VerifyingSwitch {
+            candidate_id,
+            previous_id,
+            reason,
+            ..
+        } = self.phase.clone()
+        else {
+            return;
+        };
+        if self.switch_authorized() && matches!(outcome, ProbeOutcome::Ready | ProbeOutcome::Slow) {
+            self.phase_deadline_ms = now_ms.saturating_add(EXECUTOR_TIMEOUT_MS);
+            self.phase = Phase::PersistingSwitch {
+                run_id,
+                candidate_id: candidate_id.clone(),
+                previous_id,
+                reason,
+            };
+            cmds.push(SmartCommand::PersistSelectedNode {
+                run_id,
+                node_id: candidate_id,
+                expected_revision: self.run_profile_revision,
+            });
+        } else {
+            self.trigger_rollback_or_fail(
+                run_id,
+                format!("рабочий маршрут после смены не прошёл проверку ({outcome:?})"),
+                now_ms,
+                cmds,
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn handle_persist_result(
+        &mut self,
+        run_id: u64,
+        node_id: String,
+        new_revision: Option<u64>,
+        success: bool,
+        revision_conflict: bool,
+        error: Option<String>,
+        now_ms: u64,
+        cmds: &mut Vec<SmartCommand>,
+    ) {
+        let (candidate_id, previous_id, reason) = match &self.phase {
+            Phase::PersistingSwitch {
+                run_id: cur,
+                candidate_id,
+                previous_id,
+                reason,
+            } if *cur == run_id && *candidate_id == node_id => {
+                (candidate_id.clone(), previous_id.clone(), reason.clone())
+            }
+            _ => return,
+        };
+
+        if let Some(revision) =
+            new_revision.filter(|&revision| success && revision > self.run_profile_revision)
+        {
+            self.profile_revision = revision;
+            self.active_node_id = Some(candidate_id.clone());
+            self.consecutive_active_failures = 0;
+            self.mass_failure_streak = 0;
+            self.backoff_until_ms = 0;
+            self.cooldown_until_ms = now_ms.saturating_add(FAILOVER_COOLDOWN_MS);
+            self.phase = Phase::Idle;
+            self.last_decision = SmartDecisionSummary::Switched {
+                from: previous_id,
+                to: candidate_id.clone(),
+                reason: reason.clone(),
+            };
+            cmds.push(SmartCommand::LogEvent {
+                category: "smart".to_string(),
+                message: format!("активный выход обновлён: {candidate_id} ({reason})"),
+            });
+            self.measure_winner(run_id, now_ms, cmds);
+            return;
+        }
+
+        let err_reason = if revision_conflict {
+            "конфликт ревизии при сохранении выбора (более свежий ручной выбор)".to_string()
+        } else {
+            error.unwrap_or_else(|| "ошибка сохранения выбора".to_string())
+        };
+        self.trigger_rollback_or_fail(run_id, err_reason, now_ms, cmds);
+    }
+
+    fn trigger_rollback_or_fail(
+        &mut self,
+        run_id: u64,
+        reason: String,
+        now_ms: u64,
+        cmds: &mut Vec<SmartCommand>,
+    ) {
+        if let Some(current) = self.active_node_id.clone() {
+            self.run_profile_revision = self.profile_revision;
+            self.phase_deadline_ms = now_ms.saturating_add(ROLLBACK_TIMEOUT_MS);
+            self.phase = Phase::RollingBack {
+                run_id,
+                to_node_id: current.clone(),
+                reason: reason.clone(),
+            };
+            cmds.push(SmartCommand::RollbackOutbound {
+                run_id,
+                session_gen: self.session_gen,
+                expected_revision: self.profile_revision,
+                to_node_id: current,
+                reason,
+            });
+        } else {
+            self.enter_backoff(now_ms, &reason, cmds);
+            self.report_failure("switch_failed_no_previous", &reason, cmds);
+        }
+    }
+
+    fn handle_rollback_result(
+        &mut self,
+        run_id: u64,
+        restored_node_id: Option<String>,
+        success: bool,
+        error: Option<String>,
+        now_ms: u64,
+        cmds: &mut Vec<SmartCommand>,
+    ) {
+        let (to_node_id, reason) = match &self.phase {
+            Phase::RollingBack {
+                run_id: cur,
+                to_node_id,
+                reason,
+            } if *cur == run_id => (to_node_id.clone(), reason.clone()),
+            _ => return,
+        };
+
+        self.phase = Phase::Idle;
+        self.mass_failure_streak = self.mass_failure_streak.saturating_add(1);
+        let delay = compute_backoff_ms(self.mass_failure_streak);
+        self.backoff_until_ms = now_ms.saturating_add(delay);
+
+        if success && restored_node_id.as_ref() == Some(&to_node_id) {
+            let restored = to_node_id;
+            self.last_decision = SmartDecisionSummary::RolledBack {
+                to: restored.clone(),
+                reason: reason.clone(),
+            };
+            cmds.push(SmartCommand::LogEvent {
+                category: "smart".to_string(),
+                message: format!("откат выполнен к {restored}: {reason}"),
+            });
+        } else {
+            let msg = format!(
+                "не удалось откатить сервер к {}: {}",
+                to_node_id,
+                error.unwrap_or_else(|| "неизвестная ошибка".to_string())
+            );
+            self.last_decision = SmartDecisionSummary::Failed {
+                code: "rollback_failed".to_string(),
+                message: msg.clone(),
+            };
+            cmds.push(SmartCommand::ReportFailure {
+                code: "rollback_failed".to_string(),
+                message: msg,
+            });
+        }
+    }
+
+    fn enter_backoff(&mut self, now_ms: u64, reason: &str, cmds: &mut Vec<SmartCommand>) {
+        self.phase = Phase::Idle;
+        self.mass_failure_streak = self.mass_failure_streak.saturating_add(1);
+        let delay = compute_backoff_ms(self.mass_failure_streak);
+        self.backoff_until_ms = now_ms.saturating_add(delay);
+        self.last_decision = SmartDecisionSummary::Backoff {
+            retry_after_ms: delay,
+            reason: reason.to_string(),
+        };
+        cmds.push(SmartCommand::LogEvent {
+            category: "smart".to_string(),
+            message: format!(
+                "сохраняем текущий выход, пауза {} с: {reason}",
+                delay / 1000
+            ),
+        });
+    }
+}

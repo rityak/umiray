@@ -42,8 +42,15 @@ pub fn probe_http_proxy_transfer(
         }
     };
 
-    let _ = stream.set_read_timeout(Some(io_timeout));
-    let _ = stream.set_write_timeout(Some(io_timeout));
+    let remaining = || io_timeout.saturating_sub(started.elapsed());
+    if let Err(e) = stream.set_write_timeout(Some(remaining())) {
+        return umiray_core::diagnostics::TunnelProbeResult {
+            reachable: false,
+            transferred_bytes: 0,
+            latency_ms: started.elapsed().as_millis() as u64,
+            detail: format!("ошибка установки таймаута записи: {e}"),
+        };
+    }
 
     let path = if target_path.starts_with('/') {
         target_path.to_string()
@@ -67,7 +74,14 @@ pub fn probe_http_proxy_transfer(
     let mut read_err: Option<String> = None;
     let max_read_bytes = MIN_STALL_CHECK_BYTES.saturating_mul(8);
     loop {
+        // Даже при постоянном потоке мелких фрагментов бюджет времени общий.
+        let left = remaining();
+        if left.is_zero() || stream.set_read_timeout(Some(left)).is_err() {
+            read_err = Some("исчерпан таймаут чтения".into());
+            break;
+        }
         match stream.read(&mut chunk) {
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             Ok(0) => break,
             Ok(n) => {
                 raw.extend_from_slice(&chunk[..n]);
@@ -116,6 +130,64 @@ pub fn probe_http_proxy_transfer(
         latency_ms,
         detail,
     }
+}
+
+/// Проверяет HTTPS через HTTP CONNECT локального mixed proxy с обычной проверкой TLS.
+/// Диагностика намеренно не содержит URL и текст ошибок сетевой библиотеки.
+pub fn probe_https_proxy_transfer(
+    port: u16,
+    url: &str,
+    timeout: Duration,
+) -> umiray_core::diagnostics::TunnelProbeResult {
+    let started = Instant::now();
+    let mut result = umiray_core::diagnostics::TunnelProbeResult {
+        reachable: false,
+        transferred_bytes: 0,
+        latency_ms: 0,
+        detail: "HTTPS-проверка не выполнена".into(),
+    };
+    if port == 0 || timeout.is_zero() || !url.starts_with("https://") {
+        result.detail = "Некорректные параметры HTTPS-проверки".into();
+        return result;
+    }
+    let Ok(proxy) = ureq::Proxy::new(format!("http://127.0.0.1:{port}")) else {
+        return result;
+    };
+    let agent = ureq::AgentBuilder::new()
+        .try_proxy_from_env(false)
+        .proxy(proxy)
+        .https_only(true)
+        .redirects(0)
+        .timeout(timeout)
+        .timeout_connect(timeout)
+        .timeout_read(timeout)
+        .timeout_write(timeout)
+        .build();
+    // ureq's overall timeout also covers response body reads (including trickle streams).
+    match agent.get(url).set("Accept-Encoding", "identity").call() {
+        Ok(response) if response.status() == 200 => {
+            let mut reader = response.into_reader();
+            let mut buffer = [0u8; 4096];
+            while result.transferred_bytes < MIN_STALL_CHECK_BYTES {
+                let remaining = MIN_STALL_CHECK_BYTES - result.transferred_bytes;
+                match reader.read(&mut buffer[..remaining.min(4096)]) {
+                    Ok(0) => break,
+                    Ok(n) => result.transferred_bytes += n,
+                    Err(_) => break,
+                }
+            }
+            result.reachable = result.transferred_bytes >= MIN_STALL_CHECK_BYTES;
+            result.detail = if result.reachable {
+                "HTTPS 200: принято не менее 32 КиБ через локальный прокси"
+            } else {
+                "HTTPS 200: недостаточно данных или прервано чтение"
+            }.into();
+        }
+        Ok(_) => result.detail = "HTTPS-проверка: ожидался HTTP 200".into(),
+        Err(_) => result.detail = "HTTPS-проверка: ошибка соединения, TLS или HTTP".into(),
+    }
+    result.latency_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+    result
 }
 
 /// Разбирает строку stderr/stdout живого ядра (`Mihomo`/`Miray`/`sing-box`) в структурированное событие `DiagnosticEvent` (S-008).
@@ -194,6 +266,50 @@ fn extract_domain_token(line: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn https_probe_requires_tls_and_redacts_errors() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let mut request = [0; 4096];
+            let n = socket.read(&mut request).unwrap();
+            assert!(String::from_utf8_lossy(&request[..n]).starts_with("CONNECT secret.invalid:443 "));
+            socket.write_all(b"HTTP/1.1 200 Connection established\r\n\r\nnot TLS").unwrap();
+        });
+        let result = probe_https_proxy_transfer(port, "https://secret.invalid/private?token=hidden", Duration::from_secs(2));
+        assert!(!result.passes_stall_check());
+        assert!(!result.detail.contains("secret"));
+        assert!(!result.detail.contains("hidden"));
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn https_probe_rejects_plaintext_and_zero_timeout() {
+        assert!(!probe_https_proxy_transfer(1, "http://example.test/", Duration::from_secs(1)).reachable);
+        assert!(!probe_https_proxy_transfer(1, "https://example.test/", Duration::ZERO).reachable);
+    }
+
+    #[test]
+    fn slow_stream_cannot_extend_probe_deadline() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let sender = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let _ = socket.read(&mut [0; 1024]);
+            socket.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n").unwrap();
+            for _ in 0..50 {
+                if socket.write_all(&[1; 1024]).is_err() { break; }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        });
+        let result = probe_http_proxy_transfer(port, "localhost", "/", Duration::from_millis(200));
+        assert!(!result.passes_stall_check());
+        assert!(result.transferred_bytes > 0 && result.transferred_bytes < MIN_STALL_CHECK_BYTES);
+        sender.join().unwrap();
+    }
 
     #[test]
     fn parses_mihomo_and_singbox_log_lines_with_level_and_domain_attribution() {

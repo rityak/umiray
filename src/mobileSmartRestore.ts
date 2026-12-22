@@ -1,0 +1,372 @@
+import { surveySummary } from "./smartSurvey";
+import type {
+  RedactedNodeView,
+  SmartPoolCache,
+  SmartStateView,
+} from "./v2Api";
+
+export interface ServiceCheckStatus {
+  tgOk: boolean | null;
+  ytOk: boolean | null;
+  igOk: boolean | null;
+  openaiOk: boolean | null;
+  cfOk: boolean | null;
+}
+
+export interface SmartPoolItem {
+  id: string;
+  name: string;
+  flag: string | null;
+  proto: string;
+  ping: number | null;
+  tgOk: boolean | null;
+  ytOk: boolean | null;
+  igOk: boolean | null;
+  openaiOk: boolean | null;
+  cfOk: boolean | null;
+  kbps: number | null;
+  transferMs: number | null;
+  outcome: "ready" | "slow" | "stalled" | "incomplete" | "invalid" | null;
+  stage: "probing" | "done";
+  dead: boolean;
+  /** true, если строка показана как активный подключённый сервер без свежих/кэшированных замеров Smart */
+  activeFallback?: boolean;
+}
+
+export interface SmartPoolRestoreMeta {
+  source: "live" | "cache" | "active-only" | "empty";
+  updatedAtMs: number;
+  stale: boolean;
+  networkChanged: boolean;
+}
+
+export interface SmartPoolRestoreResult {
+  rows: SmartPoolItem[];
+  latencies: Record<string, number | null>;
+  speeds: Record<string, number | null>;
+  serviceChecks: Record<string, ServiceCheckStatus>;
+  summary: { checked: number; total: number; admitted: number };
+  meta: SmartPoolRestoreMeta;
+}
+
+export interface NodeMetaHelpers {
+  stripFlag: (text: string) => string;
+  extractFlag: (name: string) => string | null;
+  getProto: (node: RedactedNodeView) => string;
+}
+
+const SMART_FRESH_TTL_MS = 10 * 60 * 1000;
+
+function ensureActiveFirst(
+  rows: SmartPoolItem[],
+  activeMeta: RedactedNodeView | null,
+  connected: boolean,
+  isRunningNow: boolean,
+  activePing: number | null,
+  helpers: NodeMetaHelpers,
+): SmartPoolItem[] {
+  if (!connected || !activeMeta || isRunningNow) return rows;
+  const idx = rows.findIndex((r) => r.id === activeMeta.id);
+  const next = rows.slice();
+  if (idx >= 0) {
+    const [existing] = next.splice(idx, 1);
+    next.unshift({ ...existing, dead: false });
+    return next;
+  }
+  const rawName = activeMeta.display_name ?? activeMeta.name ?? activeMeta.id;
+  next.unshift({
+    id: activeMeta.id,
+    name: helpers.stripFlag(rawName),
+    flag: helpers.extractFlag(rawName),
+    proto: helpers.getProto(activeMeta),
+    ping: activePing,
+    tgOk: null,
+    ytOk: null,
+    igOk: null,
+    openaiOk: null,
+    cfOk: null,
+    kbps: null,
+    transferMs: null,
+    outcome: null,
+    stage: "done",
+    dead: false,
+    activeFallback: true,
+  });
+  return next;
+}
+
+/**
+ * Вычисляет отображаемый пул Smart (и метрики узлов) с fallback на персистентный кэш
+ * после повторного открытия WebView, истечения 10-минутного TTL или смены сети.
+ * При активном VPN (`connected === true`) гарантирует отсутствие пустого состояния и
+ * плейсхолдера «Готов к подбору».
+ */
+export function restoreSmartPoolView(params: {
+  smartState: SmartStateView | null;
+  cache: SmartPoolCache | null;
+  compatNodes: RedactedNodeView[];
+  activeNodeId: string | null;
+  connected: boolean;
+  isRunningNow?: boolean;
+  manualPingOverride?: Record<string, number | null> | null;
+  nowMs?: number;
+  helpers: NodeMetaHelpers;
+}): SmartPoolRestoreResult {
+  const {
+    smartState,
+    cache,
+    compatNodes,
+    activeNodeId,
+    connected,
+    manualPingOverride,
+    helpers,
+  } = params;
+  const nowMs = params.nowMs ?? Date.now();
+  const byId = new Map(compatNodes.map((n) => [n.id, n]));
+  const activeMeta = activeNodeId ? byId.get(activeNodeId) ?? null : null;
+
+  const latencies: Record<string, number | null> = {};
+  const speeds: Record<string, number | null> = {};
+  const serviceChecks: Record<string, ServiceCheckStatus> = {};
+
+  const persistedManualPings: Record<string, number | null> = {};
+  for (const [nid, ms] of Object.entries(cache?.manual_pings ?? {})) {
+    if (byId.has(nid) && typeof ms === "number" && ms > 0) {
+      latencies[nid] = ms;
+      persistedManualPings[nid] = ms;
+    }
+  }
+
+  const ranked = (smartState?.ranked_nodes ?? []).filter((n) => byId.has(n.node_id));
+  const isRunningNow = Boolean(params.isRunningNow || (smartState && smartState.phase !== "idle"));
+  const hasLiveMeasurements = ranked.some(
+    (nv) => nv.admitted || nv.last_outcome != null || nv.ping_ms != null ||
+      nv.speed_kbps != null || nv.transfer_64k_ms != null,
+  );
+  const winnerRate = (node: { node_id: string; admitted: boolean; winner_speed_kbps?: number | null }) =>
+    connected && smartState?.network_kind === "wifi" && node.admitted && node.node_id === activeNodeId &&
+    node.node_id === smartState.active_node_id && (node.winner_speed_kbps ?? 0) > 0
+      ? node.winner_speed_kbps ?? null : null;
+  const liveSummary = { ...surveySummary(ranked), total: compatNodes.length };
+
+  const applyManualOverride = () => {
+    if (manualPingOverride) {
+      for (const [nid, ms] of Object.entries(manualPingOverride)) {
+        if (byId.has(nid)) latencies[nid] = ms;
+      }
+    }
+  };
+
+  // 1) Свежий живой снимок Rust Smart (или прямо сейчас идёт подбор).
+  if (smartState && (isRunningNow || hasLiveMeasurements)) {
+    const rows: SmartPoolItem[] = [];
+    for (const nv of ranked) {
+      const meta = byId.get(nv.node_id);
+      if (!meta) continue;
+      // Текущая проверка не наследует прошлый пинг после таймаута.
+      latencies[nv.node_id] = nv.ping_ms;
+      const rate = winnerRate(nv);
+      if (rate !== null) speeds[nv.node_id] = rate;
+      const checks = {
+        tgOk: nv.tg_ok ?? null,
+        ytOk: nv.yt_ok ?? null,
+        igOk: nv.ig_ok ?? null,
+        openaiOk: nv.openai_ok ?? null,
+        cfOk: nv.cf_ok ?? null,
+      };
+      serviceChecks[nv.node_id] = checks;
+      const dead =
+        nv.last_outcome === "stalled" ||
+        nv.last_outcome === "incomplete" ||
+        nv.last_outcome === "invalid";
+      if (!nv.admitted || nv.finalist === false || dead) continue;
+      const rawName = meta.display_name ?? meta.name ?? meta.id;
+      rows.push({
+        id: meta.id,
+        name: helpers.stripFlag(rawName),
+        flag: helpers.extractFlag(rawName),
+        proto: helpers.getProto(meta),
+        ping: nv.ping_ms,
+        ...checks,
+        kbps: rate,
+        transferMs: nv.transfer_64k_ms,
+        outcome: nv.last_outcome,
+        stage: !nv.admitted ? "probing" : "done",
+        dead,
+      });
+    }
+    applyManualOverride();
+    const finalRows = ensureActiveFirst(
+      rows,
+      activeMeta,
+      connected,
+      isRunningNow,
+      ranked.find((nv) => nv.node_id === activeNodeId)?.ping_ms ?? null,
+      helpers,
+    );
+    return {
+      rows: finalRows.slice(0, 5),
+      latencies,
+      speeds,
+      serviceChecks,
+      summary: liveSummary,
+      meta: {
+        source: "live",
+        updatedAtMs: nowMs,
+        stale: false,
+        networkChanged: false,
+      },
+    };
+  }
+
+  // 2) Персистентный кэш с диска (после закрытия WebView, >10 мин TTL или рестарта).
+  const cachedValid = (cache?.nodes ?? []).filter((cn) => byId.has(cn.node_id));
+  if (cache && cachedValid.length > 0) {
+    const rows: SmartPoolItem[] = [];
+    const updatedAtMs = cache.updated_at_ms || 0;
+    const stale = updatedAtMs > 0 && nowMs - updatedAtMs > SMART_FRESH_TTL_MS;
+    const curNetKey = smartState?.network_key ?? "";
+    const networkChanged = Boolean(cache.network_key && curNetKey && cache.network_key !== curNetKey);
+    const cacheIsCurrent = !stale && updatedAtMs > 0 && updatedAtMs <= nowMs &&
+      cache.network_kind === "wifi" && !!curNetKey && cache.network_key === curNetKey;
+    const sameRun = connected && smartState?.connected && !ranked.length && curNetKey && cache.network_key === curNetKey &&
+      cache.service_session === smartState.session_generation &&
+      cache.service_network === smartState.network_generation && cache.service_run === smartState.run_id;
+    for (const cn of cachedValid) {
+      const meta = byId.get(cn.node_id)!;
+      if (cn.ping_ms !== null) latencies[cn.node_id] = cn.ping_ms;
+      const rate = cacheIsCurrent && cn.node_id === cache.active_node_id ? winnerRate(cn) : null;
+      if (rate !== null) speeds[cn.node_id] = rate;
+      const checks = {
+        tgOk: cn.tg_ok ?? null,
+        ytOk: cn.yt_ok ?? null,
+        igOk: cn.ig_ok ?? null,
+        openaiOk: cn.openai_ok ?? null,
+        cfOk: cn.cf_ok ?? null,
+      };
+      if (!sameRun || stale || !updatedAtMs || updatedAtMs > nowMs ||
+          !cn.checked_at_ms || cn.checked_at_ms > nowMs || nowMs - cn.checked_at_ms > SMART_FRESH_TTL_MS) {
+        checks.tgOk = checks.ytOk = checks.igOk = checks.openaiOk = checks.cfOk = null;
+      }
+      serviceChecks[cn.node_id] = checks;
+      const dead =
+        cn.last_outcome === "stalled" ||
+        cn.last_outcome === "incomplete" ||
+        cn.last_outcome === "invalid";
+      if (!cn.admitted || cn.finalist === false || dead || stale || networkChanged || !updatedAtMs || updatedAtMs > nowMs) continue;
+      const rawName = meta.display_name ?? meta.name ?? meta.id;
+      rows.push({
+        id: meta.id,
+        name: helpers.stripFlag(rawName),
+        flag: helpers.extractFlag(rawName),
+        proto: helpers.getProto(meta),
+        ping: cn.ping_ms,
+        ...checks,
+        kbps: rate,
+        transferMs: cn.transfer_64k_ms ?? null,
+        outcome: cn.last_outcome,
+        stage: "done",
+        dead,
+      });
+    }
+    applyManualOverride();
+    const finalRows = ensureActiveFirst(
+      rows,
+      activeMeta,
+      connected,
+      false,
+      activeNodeId ? persistedManualPings[activeNodeId] ?? null : null,
+      helpers,
+    );
+    if (finalRows.length > 0 || cachedValid.some((cn) => cn.last_outcome != null)) {
+      return {
+        rows: finalRows.slice(0, 5),
+        latencies,
+        speeds,
+        serviceChecks,
+        summary: { ...surveySummary(cachedValid), total: compatNodes.length },
+        meta: {
+          source: "cache",
+          updatedAtMs,
+          stale,
+          networkChanged,
+        },
+      };
+    }
+  }
+
+  // 3) Нет ни свежих, ни кэшированных замеров Smart, но VPN подключён — показываем активный сервер.
+  applyManualOverride();
+  if (connected && activeMeta) {
+    const finalRows = ensureActiveFirst(
+      [],
+      activeMeta,
+      true,
+      false,
+      activeNodeId ? persistedManualPings[activeNodeId] ?? null : null,
+      helpers,
+    );
+    return {
+      rows: finalRows.slice(0, 5),
+      latencies,
+      speeds,
+      serviceChecks,
+      summary: liveSummary,
+      meta: {
+        source: "active-only",
+        updatedAtMs: 0,
+        stale: false,
+        networkChanged: false,
+      },
+    };
+  }
+
+  return {
+    rows: [],
+    latencies,
+    speeds,
+    serviceChecks,
+    summary: liveSummary,
+    meta: {
+      source: "empty",
+      updatedAtMs: 0,
+      stale: false,
+      networkChanged: false,
+    },
+  };
+}
+
+export function formatBytes(bytes: number): string {
+  const safe = Math.max(0, Number.isFinite(bytes) ? bytes : 0);
+  if (safe < 1024) return `${Math.round(safe)} Б`;
+  const kb = safe / 1024;
+  if (kb < 1024) return `${kb < 10 ? kb.toFixed(1) : Math.round(kb)} КБ`;
+  const mb = kb / 1024;
+  if (mb < 1024) return `${mb < 100 ? mb.toFixed(1) : Math.round(mb)} МБ`;
+  const gb = mb / 1024;
+  if (gb < 1024) return `${gb < 100 ? gb.toFixed(2) : gb.toFixed(1)} ГБ`;
+  const tb = gb / 1024;
+  return `${tb.toFixed(2)} ТБ`;
+}
+
+export function formatDurationCompact(ms: number): string {
+  const sec = Math.max(0, Math.floor(ms / 1000));
+  if (sec < 60) return `${sec} с`;
+  const m = Math.floor((sec % 3600) / 60);
+  const h = Math.floor(sec / 3600);
+  if (h >= 100) return m > 0 ? `${h} ч ${m} мин` : `${h} ч`;
+  if (h > 0) return `${h} ч ${m} мин`;
+  return `${m} мин ${sec % 60} с`;
+}
+
+export function formatRelativeAge(updatedAtMs: number, nowMs = Date.now()): string {
+  if (!updatedAtMs || updatedAtMs <= 0) return "";
+  const diffSec = Math.max(0, Math.floor((nowMs - updatedAtMs) / 1000));
+  if (diffSec < 60) return "только что";
+  const min = Math.floor(diffSec / 60);
+  if (min < 60) return `${min} мин назад`;
+  const hours = Math.floor(min / 60);
+  if (hours < 24) return `${hours} ч назад`;
+  const days = Math.floor(hours / 24);
+  return `${days} дн. назад`;
+}

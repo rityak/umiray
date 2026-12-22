@@ -235,7 +235,7 @@ fn real_mihomo_validates_and_runs_compiled_configs_with_basic_and_advanced_setti
         )
         .expect("spawn live mihomo");
     let cfg_path = running.config_path().to_path_buf();
-    assert!(cfg_path.exists());
+    assert!(!cfg_path.exists(), "открытый конфиг остался после запуска ядра");
     running.stop();
     assert!(!cfg_path.exists());
 
@@ -325,7 +325,7 @@ fn real_singbox_validates_and_runs_compiled_configs_with_basic_and_advanced_sett
         )
         .expect("spawn live sing-box");
     let cfg_path = running.config_path().to_path_buf();
-    assert!(cfg_path.exists());
+    assert!(!cfg_path.exists(), "открытый конфиг остался после запуска ядра");
     running.stop();
     assert!(!cfg_path.exists());
 
@@ -373,7 +373,7 @@ fn real_miray_validates_and_runs_compiled_configs() {
         )
         .expect("spawn live miray");
     let cfg_path = running.config_path().to_path_buf();
-    assert!(cfg_path.exists());
+    assert!(!cfg_path.exists(), "открытый конфиг остался после запуска ядра");
     running.stop();
     assert!(!cfg_path.exists());
 
@@ -688,6 +688,7 @@ fn real_cores_multi_protocol_wireguard_detour_and_binary_mrs_srs_parity() {
             mixed_port_override: Some(port),
             enable_tun_override: Some(false),
             ruleset_catalog: catalog.clone(),
+            android_libbox: false,
         },
     )
     .expect("compile mihomo full multi-protocol");
@@ -701,6 +702,7 @@ fn real_cores_multi_protocol_wireguard_detour_and_binary_mrs_srs_parity() {
             mixed_port_override: Some(port),
             enable_tun_override: Some(false),
             ruleset_catalog: catalog,
+            android_libbox: false,
         },
     )
     .expect("compile singbox full multi-protocol");
@@ -759,7 +761,7 @@ fn real_cores_live_sequential_handoff_and_qd_plan_isolation() {
             )
             .unwrap_or_else(|e| panic!("failed live handoff to {engine:?}: {e}"));
         let cfg_path = proc.config_path().to_path_buf();
-        assert!(cfg_path.exists());
+        assert!(!cfg_path.exists(), "открытый конфиг остался после запуска ядра");
         proc.stop();
         assert!(!cfg_path.exists());
     }
@@ -781,7 +783,6 @@ fn real_cores_live_sequential_handoff_and_qd_plan_isolation() {
     let _ = fs::remove_dir_all(&work_dir);
 }
 
-#[cfg(unix)]
 #[test]
 fn real_service_e2e_connect_live_64kib_transfer_hot_swap_and_16kib_stall_rollback() {
     use std::io::{Read, Write};
@@ -793,7 +794,7 @@ fn real_service_e2e_connect_live_64kib_transfer_hot_swap_and_16kib_stall_rollbac
     use umiray_core::domain::Revision;
     use umiray_core::storage::ProfileStore;
     use umiray_service::ipc::{
-        spawn_service_server, ServiceClient, ServiceEndpoint, ServiceOp, ServiceResponseEnvelope,
+        ServiceClient, ServiceEndpoint, ServiceOp, ServiceResponseEnvelope,
     };
     use umiray_service::probe::probe_http_proxy_transfer;
     use umiray_service::{ClientActor, ConnectionState, ServiceRuntime};
@@ -907,9 +908,13 @@ fn real_service_e2e_connect_live_64kib_transfer_hot_swap_and_16kib_stall_rollbac
         }));
 
     let sock = work_dir.join("service.sock");
+    #[cfg(unix)]
+    use umiray_service::ipc::spawn_service_server;
+    #[cfg(not(unix))]
+    use umiray_service::ipc::spawn_loopback_server as spawn_service_server;
     let server = spawn_service_server(&sock, Arc::new(Mutex::new(runtime)))
-        .expect("spawn service unix ipc");
-    let client = ServiceClient::new(ServiceEndpoint::unix(&sock), ClientActor::Gui)
+        .expect("spawn service ipc");
+    let client = ServiceClient::new(ServiceEndpoint::from_platform_path(&sock), ClientActor::Gui)
         .with_timeout(Duration::from_secs(15));
 
     // 3. Connect -> реальный Mihomo v1.19.35 + .mrs + живой трансфер 64 КиБ через mixed_port!

@@ -42,6 +42,10 @@ fn main() -> ExitCode {
             }
         };
 
+        if let Err(err) = umiray_service::supervisor::cleanup_stale_runtime_configs(&runtime_dir) {
+            eprintln!("Не удалось очистить временные конфигурации: {err}");
+        }
+
         let key = match FileKeyProvider::new(&key_path).load_or_create_key() {
             Ok(k) => k,
             Err(e) => {

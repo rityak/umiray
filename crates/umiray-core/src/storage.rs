@@ -24,7 +24,7 @@ use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 
-pub const CURRENT_SCHEMA_VERSION: u32 = 2;
+pub const CURRENT_SCHEMA_VERSION: u32 = 3;
 const SQLITE_HEADER_MAGIC: &[u8; 16] = b"SQLite format 3\0";
 
 #[derive(Debug, Error)]
@@ -34,7 +34,10 @@ pub enum StorageError {
     #[error("неподдерживаемая версия схемы БД: {found} (поддерживается до {supported})")]
     UnsupportedSchemaVersion { found: u32, supported: u32 },
     #[error("конфликт ревизий в хранилище: ожидалась {expected:?}, актуальная {actual:?}")]
-    RevisionConflict { expected: Revision, actual: Revision },
+    RevisionConflict {
+        expected: Revision,
+        actual: Revision,
+    },
     #[error("нарушение целостности профиля: {0:?}")]
     Validation(Vec<ValidationError>),
     #[error("криптографическая ошибка хранилища: {0}")]
@@ -192,6 +195,15 @@ impl ProfileStore {
             if found < 2 {
                 self.migrate_v1_to_v2()?;
             }
+            if found < 3 {
+                let tx = self.conn.unchecked_transaction()?;
+                tx.execute("ALTER TABLE connection_profiles ADD COLUMN manual_json TEXT NOT NULL DEFAULT '{}'", [])?;
+                tx.execute(
+                    "UPDATE schema_meta SET value = '3' WHERE key = 'schema_version'",
+                    [],
+                )?;
+                tx.commit()?;
+            }
             return Ok(());
         }
 
@@ -258,6 +270,7 @@ impl ProfileStore {
                 vpn_settings_json TEXT NOT NULL,
                 advanced_settings_json TEXT NOT NULL,
                 engine_settings_json TEXT NOT NULL,
+                manual_json TEXT NOT NULL DEFAULT '{}',
                 sort_order INTEGER NOT NULL
             );
             CREATE TABLE change_history (
@@ -501,7 +514,7 @@ impl ProfileStore {
         let mut connection_profiles = Vec::new();
         {
             let mut stmt = self.conn.prepare(
-                "SELECT id, name, engine, route_profile_id, active_target_json, vpn_settings_json, advanced_settings_json, engine_settings_json FROM connection_profiles ORDER BY sort_order ASC",
+                "SELECT id, name, engine, route_profile_id, active_target_json, vpn_settings_json, advanced_settings_json, engine_settings_json, manual_json FROM connection_profiles ORDER BY sort_order ASC",
             )?;
             let rows = stmt.query_map([], |r| {
                 Ok((
@@ -513,6 +526,7 @@ impl ProfileStore {
                     r.get::<_, String>(5)?,
                     r.get::<_, String>(6)?,
                     r.get::<_, String>(7)?,
+                    r.get::<_, String>(8)?,
                 ))
             })?;
             for row in rows {
@@ -525,6 +539,7 @@ impl ProfileStore {
                     vpn_j,
                     adv_j,
                     settings_j,
+                    manual_j,
                 ) = row?;
                 let active_target = match active_target_j {
                     Some(j) => Some(serde_json::from_str(&j)?),
@@ -549,6 +564,7 @@ impl ProfileStore {
                     vpn_settings,
                     advanced,
                     engine_settings: serde_json::from_str(&settings_j)?,
+                    manual: serde_json::from_str(&manual_j)?,
                 });
             }
         }
@@ -765,7 +781,7 @@ impl ProfileStore {
                 None => None,
             };
             tx.execute(
-                "INSERT INTO connection_profiles (id, name, engine, route_profile_id, active_target_json, vpn_settings_json, advanced_settings_json, engine_settings_json, sort_order) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                "INSERT INTO connection_profiles (id, name, engine, route_profile_id, active_target_json, vpn_settings_json, advanced_settings_json, engine_settings_json, sort_order, manual_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
                 params![
                     conn.id,
                     conn.name,
@@ -775,7 +791,8 @@ impl ProfileStore {
                     serde_json::to_string(&conn.vpn_settings)?,
                     serde_json::to_string(&conn.advanced)?,
                     serde_json::to_string(&conn.engine_settings)?,
-                    idx as i64
+                    idx as i64,
+                    serde_json::to_string(&conn.manual)?
                 ],
             )?;
         }
@@ -832,6 +849,42 @@ mod tests {
     use crate::parser::parse_untrusted_payload;
 
     #[test]
+    fn v2_database_migrates_manual_column_transactionally() {
+        let store = ProfileStore::open_in_memory(StorageCipher::Plaintext).unwrap();
+        store
+            .conn
+            .execute(
+                "ALTER TABLE connection_profiles DROP COLUMN manual_json",
+                [],
+            )
+            .unwrap();
+        store
+            .conn
+            .execute(
+                "UPDATE schema_meta SET value = '2' WHERE key = 'schema_version'",
+                [],
+            )
+            .unwrap();
+        store.init_or_verify_schema(true).unwrap();
+        assert!(store
+            .load_profile()
+            .unwrap()
+            .active_connection()
+            .unwrap()
+            .manual
+            .is_empty());
+        let version: String = store
+            .conn
+            .query_row(
+                "SELECT value FROM schema_meta WHERE key = 'schema_version'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(version, "3");
+    }
+
+    #[test]
     fn desktop_sqlite_hides_secrets_and_subscription_urls_on_disk() {
         let dir = std::env::temp_dir().join(format!("umiray-store-{}", uuid::Uuid::new_v4()));
         let db_path = dir.join("profile.db");
@@ -879,7 +932,9 @@ mod tests {
         for entry in fs::read_dir(&dir).expect("read dir") {
             let entry = entry.expect("entry");
             let name = entry.file_name().to_string_lossy().to_string();
-            assert!(!name.ends_with(".yaml") && !name.ends_with(".yml") && !name.ends_with(".json"));
+            assert!(
+                !name.ends_with(".yaml") && !name.ends_with(".yml") && !name.ends_with(".json")
+            );
             let raw = fs::read(entry.path()).expect("read bytes");
             let lossy = String::from_utf8_lossy(&raw);
             assert!(!lossy.contains("SUB_SECRET_TOKEN_777"));
@@ -898,7 +953,11 @@ mod tests {
             Some("https://provider.invalid/sub?token=SUB_SECRET_TOKEN_777")
         );
         assert_eq!(
-            loaded.nodes[0].protocol.secrets.get("uuid").map(String::as_str),
+            loaded.nodes[0]
+                .protocol
+                .secrets
+                .get("uuid")
+                .map(String::as_str),
             Some("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee")
         );
 
@@ -944,6 +1003,10 @@ mod tests {
             updated_at: None,
             enabled: true,
         });
+        doc.active_connection_mut().unwrap().manual.insert(
+            crate::domain::EngineKind::Mihomo,
+            BTreeMap::from([("/unified-delay".into(), serde_json::json!(true))]),
+        );
         desktop_store
             .save_profile(doc.revision, doc, "gui", "add_source")
             .expect("save");
@@ -958,6 +1021,15 @@ mod tests {
         let rev = android_store
             .restore_encrypted_backup(&backup, "transfer-pass-123", "android")
             .expect("restore on android");
+        assert_eq!(
+            android_store
+                .load_profile()
+                .unwrap()
+                .active_connection()
+                .unwrap()
+                .manual[&crate::domain::EngineKind::Mihomo]["/unified-delay"],
+            serde_json::json!(true)
+        );
         assert_eq!(rev, Revision(2));
 
         let restored = android_store.load_profile().expect("load restored");

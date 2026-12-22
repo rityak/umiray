@@ -1,4 +1,5 @@
 import { indentWithTab } from "@codemirror/commands";
+import { json } from "@codemirror/lang-json";
 import { yaml } from "@codemirror/lang-yaml";
 import { HighlightStyle, indentUnit, syntaxHighlighting } from "@codemirror/language";
 import { EditorState } from "@codemirror/state";
@@ -99,13 +100,14 @@ export type Props = {
   readOnly?: boolean;
   /// Link lists are plain text: their URL fragments are node names, not comments (D-065).
   plain?: boolean;
+  language?: "yaml" | "json";
 };
 
 /**
  * Keep one editor instance and synchronize only changed external text, preventing
  * echoed keystrokes from resetting the cursor (D-042).
  */
-export default function CodeMirror({ value, onChange, readOnly = false, plain = false }: Props) {
+export default function CodeMirror({ value, onChange, readOnly = false, plain = false, language = "yaml" }: Props) {
   const host = useRef<HTMLDivElement>(null);
   const view = useRef<EditorView | null>(null);
   const latest = useRef(onChange);
@@ -124,7 +126,7 @@ export default function CodeMirror({ value, onChange, readOnly = false, plain = 
           EditorState.phrases.of(Object.fromEntries(PHRASES.map((phrase) => [phrase, t(phrase)]))),
           keymap.of([indentWithTab]),
           indentUnit.of(INDENT),
-          ...(plain ? [] : [yaml()]),
+          ...(plain ? [] : [language === "json" ? json() : yaml()]),
           syntaxHighlighting(highlight),
           theme,
           EditorView.lineWrapping,
@@ -141,7 +143,7 @@ export default function CodeMirror({ value, onChange, readOnly = false, plain = 
       editor.destroy();
       view.current = null;
     };
-  }, [readOnly, plain]);
+  }, [readOnly, plain, language]);
 
   useEffect(() => {
     const editor = view.current;

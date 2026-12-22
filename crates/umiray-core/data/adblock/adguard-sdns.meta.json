@@ -1,0 +1,20 @@
+{
+  "branch": "gh-pages",
+  "commit": "7acf4d97f282e99520b8533778b1e95cfab41ba0",
+  "commit_date": "2026-12-21T14:09:36Z",
+  "domains_count": 207431,
+  "exception_exact_count": 16,
+  "exception_suffix_count": 58,
+  "id": "adguard-dns-filter",
+  "license": "GPL-3.0",
+  "license_url": "https://github.com/AdguardTeam/AdGuardSDNSFilter/blob/master/LICENSE",
+  "policy": "D-020: Ads and known trackers (no aggressive analytics/telemetry blocking)",
+  "raw_bytes": 5093144,
+  "raw_sha256": "886a9f2fb046850a068e02d9c92001e38fc15c050852bf0d186854fcbf8068fa",
+  "snapshot_file": "adguard-sdns.json.gz",
+  "snapshot_gz_bytes": 1734518,
+  "snapshot_gz_sha256": "45fbc96a0bb7fd98bc636e952d5eaa626041341be5279a6f4bb352d15115bd84",
+  "source_repo": "https://github.com/AdguardTeam/AdGuardSDNSFilter",
+  "source_url": "https://raw.githubusercontent.com/AdguardTeam/AdGuardSDNSFilter/7acf4d97f282e99520b8533778b1e95cfab41ba0/Filters/filter.txt",
+  "title": "AdGuard DNS filter"
+}
