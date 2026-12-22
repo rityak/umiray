@@ -1,8 +1,12 @@
 import { describe, expect, it } from "vitest";
 import {
+  aggregateServerStats,
   formatBytes,
+  formatBytesRu,
   formatDurationCompact,
+  formatDurationStats,
   formatRelativeAge,
+  formatSessionClock,
   restoreSmartPoolView,
 } from "./mobileSmartRestore";
 import type { RedactedNodeView, SmartPoolCache, SmartStateView } from "./v2Api";
@@ -297,5 +301,30 @@ describe("format helpers", () => {
     expect(formatBytes(42 * 1024 * 1024)).toBe("42.0 МБ");
     expect(formatBytes(2.5 * 1024 * 1024 * 1024)).toBe("2.50 ГБ");
     expect(formatRelativeAge(1_000_000, 1_000_000 + 3 * 3_600_000)).toBe("3 ч назад");
+  });
+
+  it("форматирует часы сессии, русскую запятую, статистику длительности и агрегацию серверов", () => {
+    expect(formatSessionClock(0)).toBe("00:00:00");
+    expect(formatSessionClock(59 * 60_000 + 52_000)).toBe("00:59:52");
+    expect(formatSessionClock(700 * 3_600_000 + 5_000)).toBe("700:00:05");
+    expect(formatBytesRu(0)).toBe("0 Б");
+    expect(formatBytesRu(356.6 * 1024 * 1024)).toBe("356,6 МБ");
+    expect(formatBytesRu(735 * 1024 * 1024)).toBe("735 МБ");
+    expect(formatBytesRu(2.5 * 1024 * 1024 * 1024)).toBe("2,5 ГБ");
+    expect(formatDurationStats(45_000)).toBe("45 с");
+    expect(formatDurationStats(48 * 60_000)).toBe("48 мин");
+    expect(formatDurationStats(63 * 60_000)).toBe("1 ч 03 мин");
+    expect(formatDurationStats(11 * 3_600_000 + 31 * 60_000)).toBe("11 ч 31 мин");
+    expect(formatDurationStats(700 * 3_600_000)).toBe("700 ч");
+
+    const agg = aggregateServerStats([
+      { node_id: "de", node_label: "Germany", started_at_ms: 1, ended_at_ms: 20, duration_ms: 10_000, rx_bytes: 100, tx_bytes: 20, reason: "manual", active: false },
+      { node_id: "se", node_label: "Sweden", started_at_ms: 2, ended_at_ms: 30, duration_ms: 30_000, rx_bytes: 200, tx_bytes: 40, reason: "connect", active: true },
+      { node_id: "se", node_label: "Sweden", started_at_ms: 0, ended_at_ms: 10, duration_ms: 20_000, rx_bytes: 50, tx_bytes: 10, reason: "auto", active: false },
+      { node_id: "de", node_label: "Germany", started_at_ms: 5, ended_at_ms: 25, duration_ms: 15_000, rx_bytes: 40, tx_bytes: 10, reason: "auto", active: false },
+    ]);
+    expect(agg.map((x) => x.node_id)).toEqual(["se", "de"]);
+    expect(agg[0]).toMatchObject({ active: true, duration_ms: 50_000, rx_bytes: 250, tx_bytes: 50, sessions: 2 });
+    expect(agg[1]).toMatchObject({ active: false, duration_ms: 25_000, rx_bytes: 140, tx_bytes: 30, sessions: 2 });
   });
 });

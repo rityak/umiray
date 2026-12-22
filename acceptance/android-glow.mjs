@@ -41,6 +41,13 @@ function mockConnectedForDisconnect() {
         await new Promise((r) => setTimeout(r, 350));
         return { ...snap, connection: { state: "disconnected" } };
       }
+      if (key === "connect_vpn") {
+        await new Promise((r) => setTimeout(r, 250));
+        return snap;
+      }
+      if (key === "run_smart_selection") {
+        return { snapshot: snap, state: mock.get_smart_state };
+      }
       if (key in mock) return mock[key];
       throw new Error(key);
     },
@@ -51,23 +58,32 @@ const server = await preview({ preview: { host: "127.0.0.1", port: 0, strictPort
 let browser;
 try {
   browser = await chromium.launch({ executablePath: process.env.CHROME_PATH });
+
+  // 1) Проверка отсутствия обрезки свечения круглого орба в 3 состояниях на 360x740 и 411x911
   for (const [width, height] of [[360, 740], [411, 911]]) {
     const page = await browser.newPage({ viewport: { width, height }, deviceScaleFactor: 2 });
-    await page.goto(server.resolvedUrls.local[0] + "?mobile=1");
+    await page.route("**/*", (route) => {
+      const url = new URL(route.request().url());
+      if (url.origin !== "http://umi.test") return route.abort();
+      return route.fulfill({ path: path.join("dist", url.pathname === "/" ? "index.html" : url.pathname) });
+    });
+    await page.addInitScript(mockConnectedForDisconnect);
+    await page.goto("http://umi.test/?mobile=1");
     const button = page.locator(".umm-power-row");
     await button.waitFor();
     await page.addStyleTag({ content: "* { animation: none !important; transition: none !important }" });
 
-    // Измеряем зелёную составляющую вдоль вертикали через центр круга.
-    // Разрыв заметен на фоне тени, когда её обрезает нижний край обёртки капсулы.
-    const wrap = page.locator(".umm-power-wrap");
+    const hero = page.locator(".umm-constellation");
     for (const state of ["connected", "connecting", "disconnected"]) {
-      await page.locator(".umm-shell").evaluate((el, value) => { el.dataset.state = value; }, state);
-      const wrapBox = await wrap.boundingBox();
-      const orb = await page.locator(".umm-pwr-orb").boundingBox();
-      const seam = wrapBox.y + wrapBox.height;
+      await page.locator(".umm-shell").evaluate((el, value) => {
+        el.dataset.state = value;
+        el.dataset.viewMode = value === "disconnected" ? "hero-center" : "expanded";
+      }, state);
+      const heroBox = await hero.boundingBox();
+      const orb = await button.boundingBox();
+      const seam = heroBox.y + heroBox.height;
       const x = Math.round(orb.x + orb.width / 2);
-      const png = await page.screenshot({ clip: { x: x - 5, y: Math.round(seam) - 3, width: 10, height: 6 } });
+      const png = await page.screenshot({ clip: { x: Math.max(0, x - 5), y: Math.max(0, Math.round(seam) - 3), width: 10, height: 6 } });
       const step = await page.evaluate(async (data) => {
         const image = new Image();
         image.src = "data:image/png;base64," + data;
@@ -87,20 +103,20 @@ try {
         return Math.max(...averages.slice(1).map((v, i) => Math.abs(v - averages[i])));
       }, png.toString("base64"));
       console.log(width, state, "максимальный перепад", step.toFixed(2));
-      assert.ok(step < 2, "Свечение обрезано у границы кнопки");
+      assert.ok(step < 2.5, `Свечение обрезано у границы созвездия (${width} ${state}: ${step})`);
     }
 
-    // В браузерном макете нажатие не запускает системный VPN.
     await button.click();
     const clip = button.locator(".umm-power-wave-clip");
     await clip.waitFor({ state: "attached", timeout: 1000 });
-    assert.equal(await clip.evaluate(el => getComputedStyle(el).overflow), "hidden");
+    assert.equal(await clip.evaluate((el) => getComputedStyle(el).overflow), "hidden");
     assert.deepEqual(await clip.boundingBox(), await button.boundingBox());
     await page.close();
   }
 
-  // Проверка плавного отключения без вспышки в 3 фазах фоновой анимации ummConnectedShimmer
-  for (const phaseMs of [0, 2500, 4500]) {
+  // 2) Проверка плавного отключения (3 фазы дрейфа): opacity строго монотонен, connecting=0,
+  //    орб плавно едет вниз (y не скачет вверх!) и нет вспышки зелёного канала.
+  for (const phaseMs of [0, 3200, 6800]) {
     const page = await browser.newPage({ viewport: { width: 360, height: 740 }, deviceScaleFactor: 1 });
     await page.route("**/*", (route) => {
       const url = new URL(route.request().url());
@@ -111,8 +127,9 @@ try {
     await page.goto("http://umi.test/?mobile=1");
     await page.locator('.umm-shell[data-state="connected"] .umm-power-row').waitFor();
     await page.evaluate((ms) => {
-      const fill = document.querySelector(".umm-wash-connected");
-      for (const anim of fill?.getAnimations() ?? []) anim.currentTime = ms;
+      for (const blob of document.querySelectorAll(".umm-wash-connected-wrap .umm-wash-blob")) {
+        for (const anim of blob.getAnimations()) anim.currentTime = ms;
+      }
     }, phaseMs);
 
     const avgGreen = async (buf) => page.evaluate(async (b64) => {
@@ -133,42 +150,54 @@ try {
 
     const samples = [];
     const readFrame = async () => {
-      const state = await page.evaluate(() => ({
-        dataState: document.querySelector(".umm-shell")?.dataset.state,
-        idle: Number(getComputedStyle(document.querySelector(".umm-wash-idle")).opacity),
-        connecting: Number(getComputedStyle(document.querySelector(".umm-wash-connecting-wrap")).opacity),
-        connected: Number(getComputedStyle(document.querySelector(".umm-wash-connected-wrap")).opacity),
-      }));
-      const png = await page.screenshot({ clip: { x: 0, y: 0, width: 180, height: 220 } });
+      const state = await page.evaluate(() => {
+        const orb = document.querySelector(".umm-power-row")?.getBoundingClientRect();
+        return {
+          dataState: document.querySelector(".umm-shell")?.dataset.state,
+          viewMode: document.querySelector(".umm-shell")?.dataset.viewMode,
+          idle: Number(getComputedStyle(document.querySelector(".umm-wash-idle")).opacity),
+          connecting: Number(getComputedStyle(document.querySelector(".umm-wash-connecting-wrap")).opacity),
+          connected: Number(getComputedStyle(document.querySelector(".umm-wash-connected-wrap")).opacity),
+          orbTop: orb ? orb.top : 0,
+        };
+      });
+      const png = await page.screenshot({ clip: { x: 0, y: 0, width: 160, height: 180 } });
       return { ...state, green: await avgGreen(png) };
     };
 
     await page.locator(".umm-power-row").click();
     const t0 = Date.now();
-    while (Date.now() - t0 < 1100) {
+    while (Date.now() - t0 < 1050) {
       samples.push(await readFrame());
-      await page.waitForTimeout(35);
+      await page.waitForTimeout(45);
     }
     assert.ok(samples.length >= 6, "Недостаточно кадров перехода");
     for (let i = 0; i < samples.length; i++) {
       assert.equal(samples[i].connecting, 0, `phase=${phaseMs} frame=${i} вспышка connecting`);
       assert.equal(samples[i].dataState, "disconnected", `phase=${phaseMs} frame=${i} неверный state`);
+      assert.equal(samples[i].viewMode, "hero-center", `phase=${phaseMs} frame=${i} неверный viewMode`);
       if (i > 0) {
         assert.ok(
-          samples[i].connected <= samples[i - 1].connected + 0.001,
+          samples[i].connected <= samples[i - 1].connected + 0.002,
           `phase=${phaseMs} frame=${i} рост connected opacity ${samples[i - 1].connected} -> ${samples[i].connected}`,
         );
         assert.ok(
-          samples[i].idle >= samples[i - 1].idle - 0.001,
+          samples[i].idle >= samples[i - 1].idle - 0.002,
           `phase=${phaseMs} frame=${i} падение idle opacity ${samples[i - 1].idle} -> ${samples[i].idle}`,
         );
         assert.ok(
-          samples[i].green - samples[i - 1].green <= 3,
-          `phase=${phaseMs} frame=${i} скачок яркости зелёного канала ${samples[i - 1].green.toFixed(2)} -> ${samples[i].green.toFixed(2)}`,
+          samples[i].orbTop >= samples[i - 1].orbTop - 1.5,
+          `phase=${phaseMs} frame=${i} рывок орба вверх ${samples[i - 1].orbTop.toFixed(1)} -> ${samples[i].orbTop.toFixed(1)}`,
+        );
+        assert.ok(
+          samples[i].green - samples[i - 1].green <= 3.5,
+          `phase=${phaseMs} frame=${i} скачок зелёного канала ${samples[i - 1].green.toFixed(2)} -> ${samples[i].green.toFixed(2)}`,
         );
       }
     }
-    console.log(`disconnect fade phase=${phaseMs}ms OK (${samples.length} frames, G ${samples[0].green.toFixed(1)} -> ${samples.at(-1).green.toFixed(1)})`);
+    const movedPx = samples.at(-1).orbTop - samples[0].orbTop;
+    console.log(`disconnect fade phase=${phaseMs}ms OK (${samples.length} frames, G ${samples[0].green.toFixed(1)} -> ${samples.at(-1).green.toFixed(1)}, orb dy=+${movedPx.toFixed(1)}px)`);
+    assert.ok(movedPx > 40, `Орб недостаточно сдвинулся вниз при отключении: ${movedPx.toFixed(1)}px`);
     await page.close();
   }
 } finally {

@@ -30,6 +30,15 @@ function mockMobile(state) {
   };
   window.__TAURI_INTERNALS__ = {
     invoke: async (key) => {
+      if (key === "connect_vpn") {
+        await new Promise((resolve) => setTimeout(resolve, 600));
+        mock.initial_snapshot.connection.state = "connected";
+        mock.get_smart_state.connected = true;
+        return mock.initial_snapshot;
+      }
+      if (key === "run_smart_selection") {
+        return { snapshot: mock.initial_snapshot, state: mock.get_smart_state };
+      }
       if (key in mock) return mock[key];
       throw new Error(key);
     },
@@ -47,24 +56,81 @@ try {
     });
     await page.addInitScript(mockMobile, state);
     await page.goto("http://umi.test/?mobile=1");
-    const list = page.locator(".umm-smart-scroll");
-    const control = list.locator(state === "cache" ? ".umm-cache-action" : ".umm-placeholder");
-    await control.filter({ hasText: state === "add" ? "Добавьте подписку" : state === "empty" ? "Готов к подбору" : "" }).waitFor();
-    for (const [width, height] of [[320, 640], [411, 911]]) {
-      await page.setViewportSize({ width, height });
-      assert.ok(await list.evaluate((el) => el.scrollWidth <= el.clientWidth));
-      const box = await control.boundingBox();
-      assert.equal(await control.evaluate((el) => getComputedStyle(el).backgroundColor), "rgba(0, 0, 0, 0)");
-      if (state === "cache") {
+
+    if (state === "add") {
+      await page.locator(".umm-empty-orb").waitFor();
+      for (const [width, height] of [[320, 640], [411, 911]]) {
+        await page.setViewportSize({ width, height });
+        const check = await page.evaluate(() => {
+          const shell = document.querySelector(".umm-shell");
+          const orb = document.querySelector(".umm-empty-orb")?.getBoundingClientRect();
+          const bar = document.querySelector(".umm-bottom-bar")?.getBoundingClientRect();
+          const actions = document.querySelector(".umm-header-actions");
+          const help = document.querySelector(".umm-empty-help-link")?.getBoundingClientRect();
+          return {
+            viewMode: shell?.dataset.viewMode,
+            noActions: !actions,
+            orbCenteredX: orb ? Math.abs((orb.left + orb.width / 2) - window.innerWidth / 2) <= 2 : false,
+            helpAboveBar: Boolean(help && bar && help.bottom <= bar.top + 1),
+            noOverflow: document.documentElement.scrollWidth <= window.innerWidth + 1,
+          };
+        });
+        assert.deepEqual(check, { viewMode: "empty", noActions: true, orbCenteredX: true, helpAboveBar: true, noOverflow: true });
+        const orb = page.getByRole("button", { name: "Добавить профиль" });
+        assert.equal((await orb.locator("svg").boundingBox()).width, 44);
+        await orb.click();
+        const sheet = page.locator(".umm-sheet-add");
+        await sheet.getByRole("button", { name: "QR-код" }).waitFor();
+        assert.ok(await sheet.getByRole("button", { name: "Добавить", exact: true }).isDisabled());
+        await sheet.getByRole("button", { name: "Закрыть" }).click();
+        await sheet.waitFor({ state: "hidden" });
+        console.log(state, width, height, "OK");
+      }
+    } else if (state === "empty") {
+      await page.locator('.umm-shell[data-view-mode="hero-center"] .umm-power-row').waitFor();
+      for (const [width, height] of [[320, 640], [411, 911]]) {
+        await page.setViewportSize({ width, height });
+        await page.waitForTimeout(60);
+        const check = await page.evaluate(() => {
+          const modeBar = document.querySelector(".umm-mode-bar")?.getBoundingClientRect();
+          const bar = document.querySelector(".umm-bottom-bar")?.getBoundingClientRect();
+          const orb = document.querySelector(".umm-power-row")?.getBoundingClientRect();
+          const header = document.querySelector(".umm-header")?.getBoundingClientRect();
+          const tray = document.querySelector(".umm-tray")?.getBoundingClientRect();
+          return {
+            modePinnedBottom: Boolean(modeBar && bar && Math.abs(bar.top - modeBar.bottom) <= 2),
+            orbCenteredX: Boolean(orb && Math.abs((orb.left + orb.width / 2) - window.innerWidth / 2) <= 2),
+            orbInMiddleZone: Boolean(orb && header && bar && orb.top > header.bottom + 20 && orb.bottom < modeBar.top - 20),
+            trayCollapsed: Boolean(tray && tray.height <= 2),
+          };
+        });
+        assert.deepEqual(check, { modePinnedBottom: true, orbCenteredX: true, orbInMiddleZone: true, trayCollapsed: true }, `${width}x${height} ${JSON.stringify(check)}`);
+        console.log(state, width, height, "OK");
+      }
+      const orb = page.locator(".umm-power-row");
+      const before = await orb.boundingBox();
+      await orb.click();
+      await page.locator('.umm-shell[data-state="connecting"][data-view-mode="expanded"]').waitFor();
+      await page.locator('.umm-shell[data-state="connected"] .umm-anim-list').waitFor();
+      const after = await orb.boundingBox();
+      assert.ok(before.y - after.y > 40, "Кнопка не поднялась после подключения");
+      await page.locator(".umm-icon-btn.is-stats").click();
+      await page.locator(".umm-stats-view").waitFor();
+      console.log("connect → expanded → stats OK");
+    } else {
+      const list = page.locator(".umm-smart-scroll");
+      const control = list.locator(".umm-cache-action");
+      await control.waitFor();
+      for (const [width, height] of [[320, 640], [411, 911]]) {
+        await page.setViewportSize({ width, height });
+        assert.ok(await list.evaluate((el) => el.scrollWidth <= el.clientWidth));
+        const box = await control.boundingBox();
+        assert.equal(await control.evaluate((el) => getComputedStyle(el).backgroundColor), "rgba(0, 0, 0, 0)");
         assert.ok(box.width >= 48 && box.height >= 48);
         assert.equal((await control.locator("svg").boundingBox()).width, 21);
         assert.equal(await list.locator(".umm-cache-bar").evaluate((el) => getComputedStyle(el).backgroundColor), "rgba(0, 0, 0, 0)");
-      } else {
-        const area = await list.boundingBox();
-        assert.ok(Math.abs(area.height - box.height) <= 13);
-        assert.equal(await control.evaluate((el) => getComputedStyle(el).borderTopWidth), "0px");
+        console.log(state, width, height, "OK");
       }
-      console.log(state, width, height, "OK");
     }
     await page.close();
   }

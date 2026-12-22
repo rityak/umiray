@@ -229,12 +229,12 @@ describe("MobileAppV2 cache restore & inline stats", () => {
       await act(async () => { el.querySelector<HTMLButtonElement>(".umm-power-row")!.click(); });
       expect(api.connectVpn).toHaveBeenCalledBefore(vi.mocked(api.runSmartSelection));
       expect(api.runSmartSelection).toHaveBeenCalledWith("startup");
-      expect(el.querySelector(".umm-power-row")?.textContent).toContain("Подключено");
-      expect(el.querySelector(".umm-split-title-row .umm-split-time")).toBeNull();
-      expect(el.querySelector(".umm-split-srv .umm-srv-main")?.textContent).toBe("Finland #1");
-      expect(el.querySelector(".umm-split-meta .umm-split-time")).not.toBeNull();
-      expect(el.querySelector(".umm-split-meta .umm-srv-proto")?.textContent).toBe("vless");
-      expect(el.querySelector(".umm-power-row .umm-srv-ping")).toBeNull();
+      expect(el.querySelector(".umm-shell")?.getAttribute("data-state")).toBe("connected");
+      expect(el.querySelector(".umm-shell")?.getAttribute("data-view-mode")).toBe("expanded");
+      expect(el.querySelector(".umm-hero-status .umm-srv-main")?.textContent).toBe("Finland #1");
+      expect(el.querySelector(".umm-hero-status .umm-split-time")).not.toBeNull();
+      expect(el.querySelector(".umm-hero-status .umm-srv-proto")?.textContent).toBe("vless");
+      expect(el.querySelector(".umm-hero-status .umm-srv-ping")).toBeNull();
       expect(el.querySelector(".umm-smart-scroll .umm-traffic")).toBeNull();
       expect(el.querySelector(".umm-smart-page > .umm-traffic")).not.toBeNull();
     } finally {
@@ -388,7 +388,7 @@ describe("MobileAppV2 cache restore & inline stats", () => {
       expect(wordmark?.querySelector("text")?.getAttribute("aria-hidden")).toBe("true");
 
       // 1) Никакого «Готов к подбору» при активном VPN — видны кэшированные серверы!
-      expect(el.textContent).toContain("Подключено");
+      expect(el.querySelector(".umm-shell")?.getAttribute("data-state")).toBe("connected");
       expect(el.textContent).not.toContain("Готов к подбору");
       expect(el.textContent).toContain("Finland #1");
       expect(el.textContent).toContain("Germany #2");
@@ -405,19 +405,31 @@ describe("MobileAppV2 cache restore & inline stats", () => {
       expect(actions.length).toBe(3);
       expect(actions[0].getAttribute("aria-label")).toBe("Статистика подключений");
       expect(actions[1].getAttribute("aria-label")).toBe("Обновить серверы");
-      expect(actions[2].getAttribute("aria-label")).toBe("Добавить подписку");
+      expect(actions[2].getAttribute("aria-label")).toBe("Добавить профиль");
 
-      // 3) Клик по статистике заменяет блок серверов на статистику (700 ч + история).
+      // 3) Клик по статистике открывает полноэкранную статистику (700 ч + полоса Rx/Tx + По серверам).
       await act(async () => {
         actions[0].click();
       });
+      expect(el.querySelector(".umm-stats-view")).not.toBeNull();
       expect(el.textContent).toContain("Статистика");
-      expect(el.textContent).toContain("700 ч");
+      expect(el.textContent).toContain("700:00:00");
       expect(el.textContent).toContain("720 ч");
-      expect(el.textContent).toContain("Подключавшиеся серверы");
+      expect(el.textContent).toContain("По серверам");
+      expect(el.querySelector(".umm-stats-split-bar")).not.toBeNull();
+      expect(el.querySelector(".umm-stats-bar-rx")).not.toBeNull();
+      expect(el.querySelector(".umm-stats-bar-tx")).not.toBeNull();
       expect(el.querySelector(".umm-anim-list")).toBeNull();
+      expect(el.querySelector(".umm-network-stage")).toBeNull();
 
-      // 4) Повторный клик по кнопке статистики возвращает блок серверов.
+      // Переключатель «Недавние» ↔ «По серверам».
+      const toggleBtn = el.querySelector<HTMLButtonElement>(".umm-stats-toggle-btn")!;
+      expect(toggleBtn.textContent).toBe("Недавние");
+      await act(async () => { toggleBtn.click(); });
+      expect(el.querySelector(".umm-stats-section-title")?.textContent).not.toBeNull();
+      expect(toggleBtn.textContent).toBe("По серверам");
+
+      // 4) Повторный клик по кнопке статистики возвращает экран серверов.
       await act(async () => {
         actions[0].click();
       });
@@ -433,17 +445,23 @@ describe("MobileAppV2 cache restore & inline stats", () => {
       });
       expect(el.querySelector(".umm-anim-list")).not.toBeNull();
 
-      // 6) Открываем статистику и нажимаем кнопку питания (отключить VPN) — автовозврат!
+      // 6) Открываем статистику и нажимаем кнопку «← К серверам», затем отключаем VPN — переход в hero-center!
       await act(async () => {
         actions[0].click();
       });
       expect(el.querySelector(".umm-anim-list")).toBeNull();
+      await act(async () => {
+        el.querySelector<HTMLButtonElement>(".umm-stats-back")!.click();
+      });
+      expect(el.querySelector(".umm-anim-list")).not.toBeNull();
       const powerBtn = el.querySelector<HTMLButtonElement>(".umm-power-row")!;
       await act(async () => {
         powerBtn.click();
       });
-      expect(el.textContent).toContain("Отключено");
-      expect(el.textContent).not.toContain("Подключавшиеся серверы");
+      expect(el.querySelector(".umm-shell")?.getAttribute("data-state")).toBe("disconnected");
+      expect(el.querySelector(".umm-shell")?.getAttribute("data-view-mode")).toBe("hero-center");
+      expect(el.querySelector(".umm-hero-title")?.textContent).toBe("Подключить");
+      expect(el.textContent).not.toContain("По серверам");
     } finally {
       await act(async () => {
         root.unmount();
@@ -473,15 +491,19 @@ describe("MobileAppV2 cache restore & inline stats", () => {
 
       await act(async () => { powerBtn.click(); });
       expect(shell.dataset.state).toBe("disconnected");
-      expect(shell.querySelector(".umm-split-title")?.textContent).toBe("Отключение…");
-      expect(shell.querySelector(".umm-split-srv")?.textContent).not.toContain("запуск туннеля");
-      expect(shell.querySelector(".umm-split-time")?.textContent).toBe("");
+      expect(shell.dataset.viewMode).toBe("hero-center");
+      expect(shell.dataset.disconnecting).toBe("1");
+      expect(shell.querySelector(".umm-hero-title")?.textContent).toBe("Отключение…");
+      expect(shell.querySelector(".umm-split-srv")).toBeNull();
+      expect(shell.querySelector(".umm-split-time")).toBeNull();
 
       await act(async () => {
         resolveDisconnect({ ...connectedSnap, connection: { state: "disconnected" } });
       });
       expect(shell.dataset.state).toBe("disconnected");
-      expect(shell.querySelector(".umm-split-title")?.textContent).toBe("Отключено");
+      expect(shell.dataset.disconnecting).toBe("0");
+      expect(shell.dataset.viewMode).toBe("hero-center");
+      expect(shell.querySelector(".umm-hero-title")?.textContent).toBe("Подключить");
 
       // Ошибка disconnectVpn возвращает визуальное состояние connected.
       vi.mocked(api.connectVpn).mockResolvedValueOnce(connectedSnap);
@@ -643,7 +665,38 @@ describe("MobileAppV2 cache restore & inline stats", () => {
     }
   });
 
-  it("показывает в отключённом состоянии только «Отключено» без узла, протокола и подсказки старта", async () => {
+  it("показывает Экран 1 (пустое состояние без кнопок справа) и открывает Экран 2 и помощь", async () => {
+    vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+    const { connectedSnap } = setupConnectedMocks();
+    vi.mocked(api.initialSnapshot).mockResolvedValueOnce({ ...connectedSnap, connection: { state: "disconnected" } });
+    vi.mocked(api.listNodes).mockResolvedValueOnce([]);
+    vi.mocked(api.listSources).mockResolvedValueOnce([]);
+    const el = document.createElement("div");
+    const root = createRoot(el);
+    try {
+      await act(async () => { root.render(<ToastProvider><MobileAppV2 /></ToastProvider>); });
+      expect(el.querySelector(".umm-shell")?.getAttribute("data-view-mode")).toBe("empty");
+      expect(el.querySelector(".umm-header-actions")).toBeNull();
+      expect(el.querySelector(".umm-empty-title")?.textContent).toBe("Добавить профиль");
+      expect(el.querySelector(".umm-empty-orb")).not.toBeNull();
+      expect(el.querySelector(".umm-empty-help-link")?.textContent).toBe("Где взять профиль?");
+
+      await act(async () => { el.querySelector<HTMLButtonElement>(".umm-empty-help-link")!.click(); });
+      expect(el.querySelector(".umm-sheet-title")?.textContent).toBe("Где взять профиль?");
+      await act(async () => { el.querySelector<HTMLButtonElement>(".umm-cta-btn")!.click(); });
+      expect(el.querySelector(".umm-sheet-title")?.textContent).toBe("Добавить профиль");
+      expect(el.textContent).toContain("Из буфера");
+      expect(el.textContent).toContain("QR-код");
+      expect(el.textContent).toContain("Ссылка или ключ");
+      expect(el.textContent).toContain("Название");
+      expect(el.querySelector(".umm-cta-btn")?.textContent).toBe("Добавить");
+    } finally {
+      await act(async () => root.unmount());
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("показывает в отключённом состоянии центрированный орб с «Подключить» и плавно раскрывает статус при подключении", async () => {
     vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
     const { connectedSnap } = setupConnectedMocks();
     vi.mocked(api.initialSnapshot).mockResolvedValueOnce({ ...connectedSnap, connection: { state: "disconnected" } });
@@ -653,17 +706,18 @@ describe("MobileAppV2 cache restore & inline stats", () => {
     const root = createRoot(el);
     try {
       await act(async () => { root.render(<ToastProvider><MobileAppV2 /></ToastProvider>); });
+      const shell = el.querySelector<HTMLElement>(".umm-shell")!;
       const powerBtn = el.querySelector<HTMLButtonElement>(".umm-power-row")!;
-      expect(powerBtn.dataset.hasDetails).toBe("0");
-      expect(powerBtn.textContent?.trim()).toBe("Отключено");
-      expect(powerBtn.textContent).not.toMatch(/Finland|vless|нажмите/i);
+      expect(shell.dataset.viewMode).toBe("hero-center");
+      expect(el.querySelector(".umm-hero-title")?.textContent).toBe("Подключить");
+      expect(el.querySelectorAll(".umm-sat")).toHaveLength(2);
+      expect(el.querySelectorAll(".umm-link-line")).toHaveLength(2);
 
       await act(async () => { powerBtn.click(); });
-      expect(powerBtn.dataset.hasDetails).toBe("1");
-      expect(powerBtn.querySelector(".umm-cap-details.is-open")).not.toBeNull();
-      expect(powerBtn.querySelector(".umm-split-srv .umm-srv-main")?.textContent).toBe("Finland #1");
-      expect(powerBtn.querySelector(".umm-split-meta .umm-srv-proto")?.textContent).toBe("vless");
-      expect(powerBtn.querySelector(".umm-split-meta .umm-split-time")).not.toBeNull();
+      expect(shell.dataset.viewMode).toBe("expanded");
+      expect(el.querySelector(".umm-hero-status .umm-srv-main")?.textContent).toBe("Finland #1");
+      expect(el.querySelector(".umm-hero-status .umm-srv-proto")?.textContent).toBe("vless");
+      expect(el.querySelector(".umm-hero-status .umm-split-time")).not.toBeNull();
     } finally {
       await act(async () => root.unmount());
       vi.unstubAllGlobals();

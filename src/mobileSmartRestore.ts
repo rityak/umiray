@@ -370,3 +370,109 @@ export function formatRelativeAge(updatedAtMs: number, nowMs = Date.now()): stri
   const days = Math.floor(hours / 24);
   return `${days} дн. назад`;
 }
+
+export function formatSessionClock(ms: number): string {
+  const totalSec = Math.max(0, Math.floor((Number.isFinite(ms) ? ms : 0) / 1000));
+  const h = Math.floor(totalSec / 3600);
+  const m = Math.floor((totalSec % 3600) / 60);
+  const s = totalSec % 60;
+  const hh = String(h).padStart(2, "0");
+  const mm = String(m).padStart(2, "0");
+  const ss = String(s).padStart(2, "0");
+  return `${hh}:${mm}:${ss}`;
+}
+
+export function formatBytesRu(bytes: number): string {
+  const safe = Math.max(0, Number.isFinite(bytes) ? bytes : 0);
+  if (safe < 1024) return `${Math.round(safe)} Б`;
+  const kb = safe / 1024;
+  if (kb < 1024) {
+    return kb < 10 ? `${kb.toFixed(1).replace(".", ",")} КБ` : `${Math.round(kb)} КБ`;
+  }
+  const mb = kb / 1024;
+  if (mb < 1024) {
+    if (mb < 500 && Math.abs(mb - Math.round(mb)) >= 0.05) {
+      return `${mb.toFixed(1).replace(".", ",")} МБ`;
+    }
+    return `${Math.round(mb)} МБ`;
+  }
+  const gb = mb / 1024;
+  if (gb < 100) return `${gb.toFixed(1).replace(".", ",")} ГБ`;
+  return `${Math.round(gb)} ГБ`;
+}
+
+export function formatDurationStats(ms: number): string {
+  const totalSec = Math.max(0, Math.floor((Number.isFinite(ms) ? ms : 0) / 1000));
+  if (totalSec < 60) return `${totalSec} с`;
+  const h = Math.floor(totalSec / 3600);
+  const m = Math.floor((totalSec % 3600) / 60);
+  if (h === 0) return `${m} мин`;
+  if (m === 0) return `${h} ч`;
+  return `${h} ч ${String(m).padStart(2, "0")} мин`;
+}
+
+export interface ServerStatLike {
+  node_id: string;
+  node_label: string;
+  started_at_ms: number;
+  ended_at_ms: number;
+  duration_ms: number;
+  rx_bytes: number;
+  tx_bytes: number;
+  reason: string;
+  active: boolean;
+}
+
+export interface AggregatedServerStat {
+  key: string;
+  node_id: string;
+  node_label: string;
+  duration_ms: number;
+  rx_bytes: number;
+  tx_bytes: number;
+  sessions: number;
+  last_ended_at_ms: number;
+  last_reason: string;
+  active: boolean;
+}
+
+export function aggregateServerStats(entries: ServerStatLike[]): AggregatedServerStat[] {
+  const map = new Map<string, AggregatedServerStat>();
+  for (const e of entries) {
+    const key = e.node_id || e.node_label;
+    const existing = map.get(key);
+    if (!existing) {
+      map.set(key, {
+        key,
+        node_id: e.node_id,
+        node_label: e.node_label,
+        duration_ms: Math.max(0, e.duration_ms || 0),
+        rx_bytes: Math.max(0, e.rx_bytes || 0),
+        tx_bytes: Math.max(0, e.tx_bytes || 0),
+        sessions: 1,
+        last_ended_at_ms: e.ended_at_ms || 0,
+        last_reason: e.reason,
+        active: Boolean(e.active),
+      });
+    } else {
+      existing.duration_ms += Math.max(0, e.duration_ms || 0);
+      existing.rx_bytes += Math.max(0, e.rx_bytes || 0);
+      existing.tx_bytes += Math.max(0, e.tx_bytes || 0);
+      existing.sessions += 1;
+      if (e.active) {
+        existing.active = true;
+        existing.last_reason = e.reason;
+      }
+      if ((e.ended_at_ms || 0) >= existing.last_ended_at_ms) {
+        existing.last_ended_at_ms = e.ended_at_ms || 0;
+        if (!existing.active) existing.last_reason = e.reason;
+        if (e.node_label) existing.node_label = e.node_label;
+      }
+    }
+  }
+  return Array.from(map.values()).sort((a, b) => {
+    if (a.active !== b.active) return a.active ? -1 : 1;
+    if (b.last_ended_at_ms !== a.last_ended_at_ms) return b.last_ended_at_ms - a.last_ended_at_ms;
+    return b.duration_ms - a.duration_ms;
+  });
+}

@@ -5,7 +5,7 @@ import {
   Briefcase,
   Check,
   ChevronRight,
-  ClipboardPaste,
+  Clipboard,
   Code2,
   Compass,
   Copy,
@@ -14,16 +14,17 @@ import {
   FileText,
   Gamepad2,
   Globe,
+  KeyRound,
   Layers,
   Link2,
   Lock,
   MessageCircle,
   Plane,
   Plus,
-  QrCode,
   RefreshCw,
   Route,
   RouteOff,
+  ScanQrCode,
   Search,
   Share2,
   ShieldCheck,
@@ -44,9 +45,11 @@ import {
   groupAppsForPicker,
 } from "./mobileAppCategories";
 import {
-  formatBytes,
-  formatDurationCompact,
+  aggregateServerStats,
+  formatBytesRu,
+  formatDurationStats,
   formatRelativeAge,
+  formatSessionClock,
   restoreSmartPoolView,
 } from "./mobileSmartRestore";
 import { FlagSvg } from "./shell/Flag";
@@ -358,8 +361,21 @@ function extractFlagCode(name: string): string | null {
   if (low.includes("estonia") || low.includes("tallinn")) return "EE";
   if (low.includes("norway") || low.includes("oslo")) return "NO";
   if (low.includes("turkey") || low.includes("istanbul")) return "TR";
-  if (low.includes("serbia")) return "RS";
-  if (low.includes("denmark")) return "DK";
+  if (low.includes("serbia") || low.includes("belgrade")) return "RS";
+  if (low.includes("denmark") || low.includes("copenhagen")) return "DK";
+  if (low.includes("united kingdom") || low.includes("london") || low.includes("britain") || /\buk\b/.test(low)) return "GB";
+  if (low.includes("united states") || low.includes("new york") || low.includes("los angeles") || low.includes("miami") || low.includes("chicago") || /\busa?\b/.test(low)) return "US";
+  if (low.includes("france") || low.includes("paris")) return "FR";
+  if (low.includes("switzerland") || low.includes("zurich") || low.includes("geneva")) return "CH";
+  if (low.includes("japan") || low.includes("tokyo") || low.includes("osaka")) return "JP";
+  if (low.includes("singapore")) return "SG";
+  if (low.includes("canada") || low.includes("toronto") || low.includes("montreal")) return "CA";
+  if (low.includes("latvia") || low.includes("riga")) return "LV";
+  if (low.includes("lithuania") || low.includes("vilnius")) return "LT";
+  if (low.includes("austria") || low.includes("vienna")) return "AT";
+  if (low.includes("czech") || low.includes("prague")) return "CZ";
+  if (low.includes("italy") || low.includes("milan") || low.includes("rome")) return "IT";
+  if (low.includes("spain") || low.includes("madrid") || low.includes("barcelona")) return "ES";
   if (low.includes("lte") || low.includes("msk") || low.includes("russia") || low.includes("рф")) return "RU";
   return null;
 }
@@ -396,7 +412,7 @@ function unsupportedSingBoxReason(node: RedactedNodeView): string | null {
 function formatRate(bytesPerSec: number): string {
   if (bytesPerSec <= 10) return "0 Б/с";
   const mbps = (bytesPerSec * 8) / 1_000_000;
-  if (mbps >= 1) return `${mbps.toFixed(1)} Мбит/с`;
+  if (mbps >= 1) return `${mbps.toFixed(1).replace(".", ",")} Мбит/с`;
   const kbps = bytesPerSec / 1024;
   if (kbps >= 1) return `${kbps.toFixed(0)} КБ/с`;
   return `${Math.round(bytesPerSec)} Б/с`;
@@ -524,6 +540,8 @@ export default function MobileAppV2() {
   const [smartState, setSmartState] = useState<SmartStateView | null>(null);
   const [poolCache, setPoolCache] = useState<SmartPoolCache>({ ...EMPTY_SMART_POOL_CACHE });
   const [showStatsPanel, setShowStatsPanel] = useState(false);
+  const [statsRecentView, setStatsRecentView] = useState(false);
+  const [expandedStatKey, setExpandedStatKey] = useState<string | null>(null);
   const [vpnStats, setVpnStats] = useState<VpnStatsSnapshot>({ ...EMPTY_VPN_STATS });
   const [confirmResetStats, setConfirmResetStats] = useState(false);
   const [smartPhase, setSmartPhase] = useState<string | null>(null);
@@ -537,6 +555,7 @@ export default function MobileAppV2() {
 
   // Bottom sheets
   const [sheetAddOpen, setSheetAddOpen] = useState(false);
+  const [sheetHelpOpen, setSheetHelpOpen] = useState(false);
   const [subName, setSubName] = useState("");
   const [subInput, setSubInput] = useState("");
   const [busyImport, setBusyImport] = useState(false);
@@ -558,6 +577,8 @@ export default function MobileAppV2() {
 
   // Zero-rerender live telemetry refs (timer + sparkline + session traffic)
   const timerRef = useRef<HTMLSpanElement | null>(null);
+  const statsClockRef = useRef<HTMLDivElement | null>(null);
+  const statsVolumeRef = useRef<HTMLDivElement | null>(null);
   const spdDownRef = useRef<HTMLSpanElement | null>(null);
   const spdUpRef = useRef<HTMLSpanElement | null>(null);
   const sessionBytesRef = useRef<HTMLSpanElement | null>(null);
@@ -743,18 +764,6 @@ export default function MobileAppV2() {
         ? "connected"
         : "disconnected";
 
-  const showPowerDetails = connecting || connected || (!disconnecting && snapshot !== null && nodes.length === 0);
-  const [powerDetailsKeeping, setPowerDetailsKeeping] = useState(false);
-  useEffect(() => {
-    if (showPowerDetails) {
-      setPowerDetailsKeeping(true);
-      return;
-    }
-    const timer = window.setTimeout(() => setPowerDetailsKeeping(false), 420);
-    return () => window.clearTimeout(timer);
-  }, [showPowerDetails]);
-  const renderPowerDetails = showPowerDetails || powerDetailsKeeping;
-
   // Live traffic & timer ticker via direct DOM refs (0 React re-renders per second!)
   useEffect(() => {
     const paintWave = (pts: number[]) => {
@@ -786,18 +795,25 @@ export default function MobileAppV2() {
         if (st.connected_since_ms > 0) {
           connectedSinceRef.current = st.connected_since_ms;
         }
+        const durMs =
+          typeof st.session_duration_ms === "number" && st.session_duration_ms > 0
+            ? st.session_duration_ms
+            : connectedSinceRef.current > 0
+              ? Math.max(0, now - connectedSinceRef.current)
+              : 0;
+        const clockText = formatSessionClock(durMs);
         if (connected && timerRef.current) {
-          const durMs =
-            typeof st.session_duration_ms === "number" && st.session_duration_ms > 0
-              ? st.session_duration_ms
-              : connectedSinceRef.current > 0
-                ? Math.max(0, now - connectedSinceRef.current)
-                : 0;
-          timerRef.current.textContent = formatDurationCompact(durMs);
+          timerRef.current.textContent = clockText;
         }
+        if (connected && statsClockRef.current) {
+          statsClockRef.current.textContent = clockText;
+        }
+        const totalSess = (st.session_rx_bytes ?? 0) + (st.session_tx_bytes ?? 0);
         if (sessionBytesRef.current) {
-          const totalSess = (st.session_rx_bytes ?? 0) + (st.session_tx_bytes ?? 0);
-          sessionBytesRef.current.textContent = connected && totalSess > 0 ? formatBytes(totalSess) : "";
+          sessionBytesRef.current.textContent = connected && totalSess > 0 ? formatBytesRu(totalSess) : "";
+        }
+        if (connected && statsVolumeRef.current && totalSess > 0) {
+          statsVolumeRef.current.textContent = formatBytesRu(totalSess);
         }
         const prev = lastStatsRef.current;
         if (prev && now > prev.ts) {
@@ -1229,7 +1245,7 @@ export default function MobileAppV2() {
       const waveId = Date.now();
       setPowerWave({
         id: waveId,
-        x: e.clientX > 0 ? e.clientX - rect.left : rect.width * 0.25,
+        x: e.clientX > 0 ? e.clientX - rect.left : rect.width * 0.5,
         y: e.clientY > 0 ? e.clientY - rect.top : rect.height * 0.5,
       });
       window.setTimeout(() => {
@@ -1658,6 +1674,20 @@ export default function MobileAppV2() {
     ? stripLeadingFlag(activeNode.display_name ?? activeNode.name ?? activeNode.id)
     : "";
 
+  const isEmptyNetwork = nodes.length === 0 && !connected && !connecting;
+  const viewMode: "empty" | "hero-center" | "expanded" | "stats" = showStatsPanel
+    ? "stats"
+    : isEmptyNetwork
+      ? "empty"
+      : mode === "smart" && (!connected || disconnecting) && !connecting
+        ? "hero-center"
+        : "expanded";
+
+  const aggregatedServers = useMemo(
+    () => aggregateServerStats(vpnStats.recent_servers),
+    [vpnStats.recent_servers],
+  );
+
   const activeSelectedSet = useMemo(() => new Set(activeSelectedApps), [activeSelectedApps]);
 
   const groupedApps = useMemo(
@@ -1673,65 +1703,85 @@ export default function MobileAppV2() {
   );
 
   return (
-    <div className="umm-shell" data-state={visualState} data-mode={mode} data-tab={tab}>
+    <div
+      className="umm-shell"
+      data-state={visualState}
+      data-mode={mode}
+      data-tab={tab}
+      data-view-mode={viewMode}
+      data-disconnecting={disconnecting ? "1" : "0"}
+      data-adblock={routing.adblock ? "1" : "0"}
+      data-rudirect={routing.ru_direct || routing.default_direct ? "1" : "0"}
+    >
       <ServerTextScale />
-      {/* Seamless full-bleed aurora wash from under status bar all the way down to the speed chart */}
+      {/* Live full-bleed GPU aurora wash (strictly opacity crossfade across states, zero jumps) */}
       <div className="umm-wash" aria-hidden="true">
-        <div className="umm-wash-layer umm-wash-idle" />
+        <div className="umm-wash-layer umm-wash-idle">
+          <div className="umm-wash-blob umm-blob-teal" />
+          <div className="umm-wash-blob umm-blob-blue" />
+          <div className="umm-wash-blob umm-blob-deep" />
+        </div>
         <div className="umm-wash-layer umm-wash-connecting-wrap">
-          <div className="umm-wash-fill umm-wash-connecting" />
+          <div className="umm-wash-blob umm-blob-sky" />
+          <div className="umm-wash-blob umm-blob-indigo" />
+          <div className="umm-wash-blob umm-blob-mint" />
         </div>
         <div className="umm-wash-layer umm-wash-connected-wrap">
-          <div className="umm-wash-fill umm-wash-connected" />
+          <div className="umm-wash-blob umm-blob-emerald" />
+          <div className="umm-wash-blob umm-blob-cobalt" />
+          <div className="umm-wash-blob umm-blob-halo" />
+        </div>
+        <div className="umm-wash-reactive">
+          <div className="umm-wash-react-left" />
+          <div className="umm-wash-react-right" />
         </div>
       </div>
 
       <div className="umm-layer">
-        {/* Frameless top area seamlessly floating over the aurora wash */}
+        {/* Frameless brand header over live aurora */}
         <div className="umm-mast">
-          <div className="umm-mast-inner">
-            {/* Seamless Brand Header: unified Umiray wordmark + clean frameless Refresh & Plus */}
-            <header className="umm-header">
-              <div className="umm-brand">
-                <svg
-                  className="umm-brand-wordmark"
-                  role="img"
-                  aria-label="Umiray"
-                  viewBox="0 0 96 28"
-                  fill="none"
+          <header className="umm-header">
+            <div className="umm-brand">
+              <svg
+                className="umm-brand-wordmark"
+                role="img"
+                aria-label="Umiray"
+                viewBox="0 0 96 28"
+                fill="none"
+              >
+                <defs>
+                  <linearGradient id="ummLogoGrad" x1="48" y1="48" x2="208" y2="218" gradientUnits="userSpaceOnUse">
+                    <stop offset="0%" stopColor="#9d97ff" />
+                    <stop offset="60%" stopColor="#7b96f6" />
+                    <stop offset="100%" stopColor="#7bc2e8" />
+                  </linearGradient>
+                </defs>
+                <g
+                  transform="translate(-4.7 -1.2) scale(0.108)"
+                  style={{ filter: "drop-shadow(0 2px 8px rgba(132, 134, 242, 0.30))" }}
+                  aria-hidden="true"
                 >
-                  <defs>
-                    <linearGradient id="ummLogoGrad" x1="48" y1="48" x2="208" y2="218" gradientUnits="userSpaceOnUse">
-                      <stop offset="0%" stopColor="#9d97ff" />
-                      <stop offset="60%" stopColor="#7b96f6" />
-                      <stop offset="100%" stopColor="#7bc2e8" />
-                    </linearGradient>
-                  </defs>
-                  <g
-                    transform="translate(-4.7 -1.2) scale(0.108)"
-                    style={{ filter: "drop-shadow(0 2px 8px rgba(132, 134, 242, 0.30))" }}
-                    aria-hidden="true"
-                  >
-                    <path
-                      fill="url(#ummLogoGrad)"
-                      d="M48 104a20 20 0 0 1 40 0v34a40 40 0 0 0 80 0v-18l40-34v52a80 80 0 0 1-160 0Z"
-                    />
-                    <path fill="url(#ummLogoGrad)" d="m168 82 40-34v24l-40 34Z" />
-                  </g>
-                  <text
-                    x="19.0"
-                    y="22.1"
-                    fill="#f0f3f8"
-                    fontFamily='var(--rk-font-sans, "Golos Text", system-ui, sans-serif)'
-                    fontSize="22"
-                    fontWeight="600"
-                    letterSpacing="-0.03em"
-                    aria-hidden="true"
-                  >
-                    miray
-                  </text>
-                </svg>
-              </div>
+                  <path
+                    fill="url(#ummLogoGrad)"
+                    d="M48 104a20 20 0 0 1 40 0v34a40 40 0 0 0 80 0v-18l40-34v52a80 80 0 0 1-160 0Z"
+                  />
+                  <path fill="url(#ummLogoGrad)" d="m168 82 40-34v24l-40 34Z" />
+                </g>
+                <text
+                  x="19.0"
+                  y="22.1"
+                  fill="#f0f3f8"
+                  fontFamily='var(--rk-font-sans, "Golos Text", system-ui, sans-serif)'
+                  fontSize="22"
+                  fontWeight="600"
+                  letterSpacing="-0.03em"
+                  aria-hidden="true"
+                >
+                  miray
+                </text>
+              </svg>
+            </div>
+            {!(tab === "network" && isEmptyNetwork && !showStatsPanel) && (
               <div className="umm-header-actions">
                 {tab === "network" && (
                   <button
@@ -1752,7 +1802,7 @@ export default function MobileAppV2() {
                     onClick={handleHeaderRefresh}
                     aria-label="Обновить серверы"
                   >
-                    <RefreshCw size={22} strokeWidth={1.9} />
+                    <RefreshCw size={21} strokeWidth={1.9} />
                   </button>
                 )}
                 <button
@@ -1763,70 +1813,381 @@ export default function MobileAppV2() {
                     setConfirmResetStats(false);
                     setSheetAddOpen(true);
                   }}
-                  aria-label="Добавить подписку"
+                  aria-label="Добавить профиль"
                 >
                   <Plus size={25} strokeWidth={1.9} />
                 </button>
               </div>
-            </header>
+            )}
+          </header>
+        </div>
 
-            {tab === "network" && (
-              <>
-                {/* Frameless edge-aligned quick toggles: AdBlock / RU напрямую (or Direct) */}
-                <div className="umm-quick-bar">
+        {/* TAB 1: NETWORK */}
+        {tab === "network" && (
+          showStatsPanel ? (
+            /* SCREEN 5: Full-height frameless statistics */
+            <div className="umm-stats-view">
+              <div className="umm-stats-topbar">
+                <h1 className="umm-stats-title">Статистика</h1>
+                <button
+                  type="button"
+                  className="umm-stats-back"
+                  onClick={() => {
+                    setShowStatsPanel(false);
+                    setConfirmResetStats(false);
+                  }}
+                >
+                  <ArrowLeft size={16} strokeWidth={2.1} />
+                  <span>К серверам</span>
+                </button>
+              </div>
+
+              <div className="umm-stats-scroll">
+                {(() => {
+                  const isLive = vpnStats.is_connected || connected;
+                  const sessRx = isLive ? vpnStats.session_rx_bytes : vpnStats.last_session_rx_bytes;
+                  const sessTx = isLive ? vpnStats.session_tx_bytes : vpnStats.last_session_tx_bytes;
+                  const sessTotal = sessRx + sessTx;
+                  const hasSession = isLive || vpnStats.last_session_duration_ms > 0 || sessTotal > 0;
+                  const rxPct = sessTotal > 0 ? Math.max(4, Math.min(96, (sessRx / sessTotal) * 100)) : 0;
+                  const txPct = sessTotal > 0 ? 100 - rxPct : 0;
+                  const sessLabel = activeNode
+                    ? activeNodeName
+                    : vpnStats.current_node_label
+                      ? stripLeadingFlag(vpnStats.current_node_label)
+                      : "";
+                  const sessFlag = activeFlag || (vpnStats.current_node_label ? extractFlagCode(vpnStats.current_node_label) : null);
+                  return (
+                    <section className="umm-stats-session">
+                      <div className="umm-stats-session-head">
+                        <span className="umm-stats-dot-label">
+                          <span className={`umm-stats-dot ${isLive ? "is-live" : ""}`} aria-hidden="true" />
+                          <span>{isLive ? "Текущая сессия" : "Последняя сессия"}</span>
+                        </span>
+                        {isLive && sessLabel && (
+                          <span className="umm-stats-srv-pill">
+                            {sessFlag ? (
+                              <FlagSvg code={sessFlag} className="umm-flag" />
+                            ) : (
+                              <Globe size={15} className="umm-muted" />
+                            )}
+                            <span>{sessLabel}</span>
+                          </span>
+                        )}
+                      </div>
+
+                      {hasSession ? (
+                        <>
+                          <div className="umm-stats-hero-row">
+                            <div
+                              ref={isLive ? statsClockRef : undefined}
+                              className={`umm-stats-clock ${isLive ? "" : "is-muted"}`}
+                            >
+                              {formatSessionClock(
+                                isLive ? vpnStats.session_duration_ms : vpnStats.last_session_duration_ms,
+                              )}
+                            </div>
+                            <div ref={isLive ? statsVolumeRef : undefined} className="umm-stats-volume">
+                              {formatBytesRu(sessTotal)}
+                            </div>
+                          </div>
+
+                          <div className="umm-stats-split-bar" aria-label="Соотношение входящего и исходящего трафика">
+                            {sessTotal > 0 && (
+                              <>
+                                <div className="umm-stats-bar-rx" style={{ width: `${rxPct}%` }} />
+                                <div className="umm-stats-bar-tx" style={{ width: `${txPct}%` }} />
+                              </>
+                            )}
+                          </div>
+
+                          <div className="umm-stats-rxtx-row">
+                            <span className="umm-stats-rx">↓ {formatBytesRu(sessRx)}</span>
+                            <span className="umm-stats-tx">↑ {formatBytesRu(sessTx)}</span>
+                          </div>
+                        </>
+                      ) : (
+                        <div className="umm-stat-empty">
+                          Подключите VPN — время и трафик начнут считаться автоматически
+                        </div>
+                      )}
+                    </section>
+                  );
+                })()}
+
+                <section className="umm-stats-alltime">
+                  <h2 className="umm-stats-section-title">За всё время</h2>
+                  <div className="umm-stats-kv-list">
+                    <div className="umm-stats-kv">
+                      <span className="umm-stats-k">Время в сети</span>
+                      <span className="umm-stats-v">{formatDurationStats(vpnStats.total_connected_ms)}</span>
+                    </div>
+                    <div className="umm-stats-kv">
+                      <span className="umm-stats-k">Трафик</span>
+                      <span className="umm-stats-v">
+                        {formatBytesRu(vpnStats.total_rx_bytes + vpnStats.total_tx_bytes)}
+                      </span>
+                    </div>
+                    <div className="umm-stats-kv">
+                      <span className="umm-stats-k">Подключения</span>
+                      <span className="umm-stats-v">{vpnStats.total_sessions}</span>
+                    </div>
+                  </div>
+                  <div className="umm-stats-note">
+                    Автосмен Smart · {vpnStats.total_auto_switches}
+                  </div>
+                </section>
+
+                <div className="umm-stats-divider" />
+
+                <section className="umm-stats-servers">
+                  <div className="umm-stats-servers-head">
+                    <h2 className="umm-stats-section-title">
+                      {statsRecentView ? "Недавние" : "По серверам"}
+                    </h2>
+                    <button
+                      type="button"
+                      className={`umm-stats-toggle-btn ${statsRecentView ? "is-on" : ""}`}
+                      onClick={() => {
+                        setStatsRecentView((v) => !v);
+                        setExpandedStatKey(null);
+                      }}
+                    >
+                      {statsRecentView ? "По серверам" : "Недавние"}
+                    </button>
+                  </div>
+
+                  {vpnStats.recent_servers.length === 0 ? (
+                    <div className="umm-stat-empty">История подключений пока пуста</div>
+                  ) : statsRecentView ? (
+                    <div className="umm-stat-history">
+                      {vpnStats.recent_servers.map((entry, idx) => {
+                        const rawName = entry.node_label || entry.node_id;
+                        const name = stripLeadingFlag(rawName);
+                        const flag = extractFlagCode(rawName);
+                        const totalB = entry.rx_bytes + entry.tx_bytes;
+                        const key = `r-${entry.node_id}-${entry.started_at_ms}-${idx}`;
+                        const isOpen = expandedStatKey === key;
+                        return (
+                          <div key={key} className={`umm-stat-srv-item ${entry.active ? "is-active" : ""}`}>
+                            <button
+                              type="button"
+                              className="umm-stat-srv-row"
+                              onClick={() => setExpandedStatKey(isOpen ? null : key)}
+                            >
+                              <div className="umm-stat-srv-left">
+                                {flag ? (
+                                  <FlagSvg code={flag} className="umm-flag" />
+                                ) : (
+                                  <Globe size={16} className="umm-muted" />
+                                )}
+                                <div className="umm-stat-srv-copy">
+                                  <div className="umm-stat-srv-name">{name}</div>
+                                  {entry.active ? (
+                                    <div className="umm-stat-now">
+                                      <span className="umm-stat-now-dot" aria-hidden="true" />
+                                      <span>Сейчас</span>
+                                    </div>
+                                  ) : (
+                                    <div className="umm-stats-note" style={{ marginTop: 0 }}>
+                                      {statsReasonLabel(entry.reason)} · {formatRelativeAge(entry.ended_at_ms)}
+                                    </div>
+                                  )}
+                                </div>
+                              </div>
+                              <div className="umm-stat-srv-right">
+                                <div className="umm-stat-srv-metrics">
+                                  <span className="umm-stat-dur">{formatDurationStats(entry.duration_ms)}</span>
+                                  {totalB > 0 && <span>{formatBytesRu(totalB)}</span>}
+                                </div>
+                                <ChevronRight size={16} className={`umm-stat-chev ${isOpen ? "is-open" : ""}`} />
+                              </div>
+                            </button>
+                            {isOpen && (
+                              <div className="umm-stat-srv-details">
+                                <span>↓ {formatBytesRu(entry.rx_bytes)}</span>
+                                <span>↑ {formatBytesRu(entry.tx_bytes)}</span>
+                                <span>{entry.active ? "активная сессия" : statsReasonLabel(entry.reason)}</span>
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  ) : (
+                    <div className="umm-stat-history">
+                      {aggregatedServers.map((entry) => {
+                        const rawName = entry.node_label || entry.node_id;
+                        const name = stripLeadingFlag(rawName);
+                        const flag = extractFlagCode(rawName);
+                        const totalB = entry.rx_bytes + entry.tx_bytes;
+                        const key = `a-${entry.key}`;
+                        const isOpen = expandedStatKey === key;
+                        return (
+                          <div key={key} className={`umm-stat-srv-item ${entry.active ? "is-active" : ""}`}>
+                            <button
+                              type="button"
+                              className="umm-stat-srv-row"
+                              onClick={() => setExpandedStatKey(isOpen ? null : key)}
+                            >
+                              <div className="umm-stat-srv-left">
+                                {flag ? (
+                                  <FlagSvg code={flag} className="umm-flag" />
+                                ) : (
+                                  <Globe size={16} className="umm-muted" />
+                                )}
+                                <div className="umm-stat-srv-copy">
+                                  <div className="umm-stat-srv-name">{name}</div>
+                                  {entry.active && (
+                                    <div className="umm-stat-now">
+                                      <span className="umm-stat-now-dot" aria-hidden="true" />
+                                      <span>Сейчас</span>
+                                    </div>
+                                  )}
+                                </div>
+                              </div>
+                              <div className="umm-stat-srv-right">
+                                <div className="umm-stat-srv-metrics">
+                                  <span className="umm-stat-dur">{formatDurationStats(entry.duration_ms)}</span>
+                                  {totalB > 0 && <span>{formatBytesRu(totalB)}</span>}
+                                </div>
+                                <ChevronRight size={16} className={`umm-stat-chev ${isOpen ? "is-open" : ""}`} />
+                              </div>
+                            </button>
+                            {isOpen && (
+                              <div className="umm-stat-srv-details">
+                                <span>↓ {formatBytesRu(entry.rx_bytes)}</span>
+                                <span>↑ {formatBytesRu(entry.tx_bytes)}</span>
+                                <span>Сессий: {entry.sessions}</span>
+                                {!entry.active && entry.last_ended_at_ms > 0 && (
+                                  <span>{formatRelativeAge(entry.last_ended_at_ms)}</span>
+                                )}
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </section>
+
+                <div className="umm-stat-footer">
                   <button
                     type="button"
-                    className={`umm-quick-btn ${routing.adblock ? "is-sage" : ""}`}
-                    onClick={() => void applyRoutingPatch({ adblock: !routing.adblock })}
+                    className={`umm-stat-reset-btn ${confirmResetStats ? "is-confirm" : ""}`}
+                    onClick={() => void handleResetVpnStats()}
                   >
-                    {routing.adblock ? (
-                      <ShieldCheck size={19} strokeWidth={1.9} />
-                    ) : (
-                      <ShieldOff size={19} strokeWidth={1.85} />
-                    )}
-                    <span>AdBlock</span>
+                    <Trash2 size={14} />
+                    <span>
+                      {confirmResetStats ? "Подтвердить сброс статистики" : "Сбросить статистику"}
+                    </span>
+                  </button>
+                </div>
+              </div>
+            </div>
+          ) : isEmptyNetwork ? (
+            /* SCREEN 1: Empty state (no profiles) */
+            <div className="umm-empty-stage">
+              <div className="umm-empty-center">
+                <button
+                  type="button"
+                  className="umm-empty-orb"
+                  onClick={() => setSheetAddOpen(true)}
+                  aria-label="Добавить профиль"
+                >
+                  <Plus size={44} strokeWidth={2.3} />
+                </button>
+                <h1 className="umm-empty-title">Добавить профиль</h1>
+                <p className="umm-empty-sub">
+                  Понадобится ссылка на подписку,
+                  <br />
+                  ключ или QR-код
+                </p>
+              </div>
+              <button
+                type="button"
+                className="umm-empty-help-link"
+                onClick={() => setSheetHelpOpen(true)}
+              >
+                Где взять профиль?
+              </button>
+            </div>
+          ) : (
+            /* SCREENS 3 & 4: Unified Constellation Stage (seamless center <-> top transit) */
+            <div className="umm-network-stage">
+              <div className="umm-stage-spacer" aria-hidden="true" />
+
+              <div className="umm-hero-stage">
+                <div className="umm-constellation">
+                  {/* Diagonal connector lines linked from satellites to orb */}
+                  <span
+                    className={`umm-link-line is-left ${routing.adblock ? "is-on" : ""}`}
+                    aria-hidden="true"
+                  />
+                  <span
+                    className={`umm-link-line is-right ${
+                      routing.default_direct ? "is-indigo" : routing.ru_direct ? "is-on" : ""
+                    }`}
+                    aria-hidden="true"
+                  />
+
+                  {/* Left satellite: AdBlock */}
+                  <button
+                    type="button"
+                    className={`umm-sat is-left ${routing.adblock ? "is-sage" : ""}`}
+                    onClick={() => void applyRoutingPatch({ adblock: !routing.adblock })}
+                    aria-pressed={routing.adblock}
+                  >
+                    <span className="umm-sat-ring">
+                      {routing.adblock ? (
+                        <ShieldCheck size={24} strokeWidth={1.9} />
+                      ) : (
+                        <ShieldOff size={22} strokeWidth={1.85} />
+                      )}
+                    </span>
+                    <span className="umm-sat-label">AdBlock</span>
                   </button>
 
+                  {/* Right satellite: RU напрямую (or Direct) */}
                   {routing.default_direct ? (
                     <button
                       type="button"
-                      className="umm-quick-btn is-indigo"
+                      className="umm-sat is-right is-indigo"
                       onClick={jumpToDefaultTraffic}
                     >
-                      <Route size={19} strokeWidth={1.9} />
-                      <span>Direct</span>
+                      <span className="umm-sat-ring">
+                        <Route size={23} strokeWidth={1.9} />
+                      </span>
+                      <span className="umm-sat-label">Direct</span>
                     </button>
                   ) : (
                     <button
                       type="button"
-                      className={`umm-quick-btn ${routing.ru_direct ? "is-sky" : ""}`}
+                      className={`umm-sat is-right ${routing.ru_direct ? "is-sky" : ""}`}
                       onClick={() => void applyRoutingPatch({ ru_direct: !routing.ru_direct })}
+                      aria-pressed={routing.ru_direct}
                     >
-                      {routing.ru_direct ? (
-                        <Route size={19} strokeWidth={1.9} />
-                      ) : (
-                        <RouteOff size={19} strokeWidth={1.85} />
-                      )}
-                      <span>RU напрямую</span>
+                      <span className="umm-sat-ring">
+                        {routing.ru_direct ? (
+                          <Route size={23} strokeWidth={1.9} />
+                        ) : (
+                          <RouteOff size={22} strokeWidth={1.85} />
+                        )}
+                      </span>
+                      <span className="umm-sat-label">RU напрямую</span>
                     </button>
                   )}
-                </div>
 
-                {/* Full-width horizontal Power-U toggle-slider capsule */}
-                <div className="umm-power-wrap">
+                  {/* Center circular Power-U orb */}
                   <button
                     type="button"
                     className="umm-power-row"
-                    data-has-details={showPowerDetails ? "1" : "0"}
                     onClick={(e) => void handleTogglePower(e)}
                     aria-label={connected ? "Отключить VPN" : "Подключить VPN"}
                   >
-                    <span className="umm-cap-border-clip" aria-hidden="true">
-                      <span className="umm-cap-border-layer umm-cap-b-idle" />
-                      <span className="umm-cap-border-layer umm-cap-b-conn" />
-                      <span className="umm-cap-border-layer umm-cap-b-on" />
-                      <span className="umm-cap-beam" />
-                    </span>
+                    <span className="umm-orb-aura umm-orb-aura-idle" aria-hidden="true" />
+                    <span className="umm-orb-aura umm-orb-aura-conn" aria-hidden="true" />
+                    <span className="umm-orb-aura umm-orb-aura-on" aria-hidden="true" />
 
                     {powerWave && (
                       <span className="umm-power-wave-clip" aria-hidden="true">
@@ -1838,292 +2199,87 @@ export default function MobileAppV2() {
                       </span>
                     )}
 
-                    <span className="umm-cap-body">
-                      <span className="umm-cap-bg-layer umm-cap-bg-idle" aria-hidden="true" />
-                      <span className="umm-cap-bg-layer umm-cap-bg-conn" aria-hidden="true" />
-                      <span className="umm-cap-bg-layer umm-cap-bg-on" aria-hidden="true" />
-                      <span className="umm-cap-pulse" aria-hidden="true" />
-                      <span className="umm-cap-sweep" aria-hidden="true" />
-
-                      <span className="umm-cap-orb-track" aria-hidden="true">
-                        <span className="umm-pwr-orb">
-                          <span className="umm-pwr-ring-bg">
-                            <span className="umm-orb-ring-layer umm-orb-ring-idle" />
-                            <span className="umm-orb-ring-layer umm-orb-ring-conn" />
-                            <span className="umm-orb-ring-layer umm-orb-ring-on" />
-                          </span>
-                          <span className="umm-pwr-core">
-                            <span className="umm-orb-core-layer umm-orb-core-idle" />
-                            <span className="umm-orb-core-layer umm-orb-core-conn" />
-                            <span className="umm-orb-core-layer umm-orb-core-on" />
-                            <span className="umm-orb-pulse" />
-                            <PowerUMark />
-                          </span>
-                        </span>
+                    <span className="umm-orb-shell" aria-hidden="true">
+                      <span className="umm-orb-ring-layer umm-orb-ring-idle" />
+                      <span className="umm-orb-ring-layer umm-orb-ring-conn" />
+                      <span className="umm-orb-ring-layer umm-orb-ring-on" />
+                      <span className="umm-orb-core">
+                        <span className="umm-orb-core-layer umm-orb-core-idle" />
+                        <span className="umm-orb-core-layer umm-orb-core-conn" />
+                        <span className="umm-orb-core-layer umm-orb-core-on" />
+                        <PowerUMark />
                       </span>
+                    </span>
+                  </button>
+                </div>
 
-                      <span className="umm-split-copy">
-                        <span className="umm-split-title-row">
-                          <span className="umm-split-title">
-                            {connecting ? "Подключение…" : disconnecting ? "Отключение…" : connected ? "Подключено" : "Отключено"}
-                          </span>
-                        </span>
-                        {renderPowerDetails && (
-                          <span
-                            className={`umm-cap-details ${showPowerDetails ? "is-open" : ""}`}
-                            aria-hidden={!showPowerDetails}
-                          >
-                            <span className="umm-cap-details-inner">
-                              {connecting ? (
-                                <>
-                                  <span className="umm-split-srv">
-                                    <span className="umm-muted">{smartPhase ?? "запуск туннеля…"}</span>
-                                  </span>
-                                  <span className="umm-split-meta">
-                                    {activeNode && (
-                                      <span className="umm-srv-proto umm-cap-conn-node">{activeNodeName}</span>
-                                    )}
-                                    <span className="umm-split-time" ref={timerRef} />
-                                  </span>
-                                </>
-                              ) : activeNode ? (
-                                <>
-                                  <span className="umm-split-srv">
-                                    {activeFlag ? (
-                                      <FlagSvg code={activeFlag} className="umm-flag" />
-                                    ) : (
-                                      <Globe size={14} className="umm-muted" />
-                                    )}
-                                    <span className="umm-srv-main" title={activeNodeName} aria-label={activeNodeName}>
-                                      {activeNodeName}
-                                    </span>
-                                  </span>
-                                  <span className="umm-split-meta">
-                                    <span className="umm-srv-proto">{getNodeProtocol(activeNode)}</span>
-                                    <span className="umm-split-time" ref={timerRef} />
-                                  </span>
-                                </>
-                              ) : nodes.length === 0 ? (
-                                <span className="umm-split-srv">
-                                  <span className="umm-hero-add-hint">Добавить подписку →</span>
-                                </span>
-                              ) : null}
-                            </span>
-                          </span>
+                {/* Status text underneath the orb */}
+                <div className="umm-hero-status">
+                  {disconnecting ? (
+                    <span className="umm-hero-title is-subtle">Отключение…</span>
+                  ) : connecting ? (
+                    <>
+                      <span className="umm-hero-title">Подключение…</span>
+                      <span className="umm-hero-sub">{smartPhase ?? "запуск туннеля…"}</span>
+                    </>
+                  ) : connected && activeNode ? (
+                    <>
+                      <span className="umm-split-srv">
+                        {activeFlag ? (
+                          <FlagSvg code={activeFlag} className="umm-flag" />
+                        ) : (
+                          <Globe size={15} className="umm-muted" />
                         )}
+                        <span className="umm-srv-main" title={activeNodeName} aria-label={activeNodeName}>
+                          {activeNodeName}
+                        </span>
                       </span>
-                    </span>
-                  </button>
-                  {lastError && <div className="umm-error-line">{lastError}</div>}
-                </div>
-              </>
-            )}
-          </div>
-        </div>
-
-        {/* TAB 1: NETWORK */}
-        {tab === "network" && (
-          <div className="umm-view">
-            {showStatsPanel ? (
-              <>
-                <div className="umm-mode-bar">
-                  <div className="umm-stats-head-title">
-                    <BarChart3 size={17} strokeWidth={2} className="umm-stats-head-ico" />
-                    <span className="umm-mode-title">Статистика</span>
-                  </div>
-                  <button
-                    type="button"
-                    className="umm-mode-flip"
-                    onClick={() => {
-                      setShowStatsPanel(false);
-                      setConfirmResetStats(false);
-                    }}
-                  >
-                    <ArrowLeft size={16} strokeWidth={2.1} />
-                    <span className="umm-flip-text">К серверам</span>
-                  </button>
-                </div>
-
-                <div className="umm-stats-scroll">
-                  <div className="umm-stat-card">
-                    <div className="umm-stat-card-head">
-                      <span className="umm-stat-card-label">
-                        {vpnStats.is_connected || connected ? "Текущая сессия" : "Последняя сессия"}
+                      <span className="umm-split-meta">
+                        <span className="umm-srv-proto">{getNodeProtocol(activeNode)}</span>
+                        <span className="umm-split-time" ref={timerRef} />
                       </span>
-                      {(vpnStats.is_connected || connected) && (
-                        <span className="umm-stat-live-dot">активна</span>
-                      )}
-                    </div>
-                    {vpnStats.is_connected || connected ? (
-                      <>
-                        <div className="umm-stat-hero">
-                          {formatDurationCompact(vpnStats.session_duration_ms)}
-                        </div>
-                        <div className="umm-stat-grid">
-                          <div className="umm-stat-cell">
-                            <span className="umm-stat-k">Трафик сессии</span>
-                            <span className="umm-stat-v">
-                              {formatBytes(vpnStats.session_rx_bytes + vpnStats.session_tx_bytes)}
-                            </span>
-                            <span className="umm-stat-sub">
-                              ↓ {formatBytes(vpnStats.session_rx_bytes)} · ↑ {formatBytes(vpnStats.session_tx_bytes)}
-                            </span>
-                          </div>
-                          <div className="umm-stat-cell">
-                            <span className="umm-stat-k">Переключений</span>
-                            <span className="umm-stat-v">{vpnStats.session_switches}</span>
-                            <span className="umm-stat-sub">
-                              {activeNode
-                                ? stripLeadingFlag(activeNode.display_name ?? activeNode.name ?? activeNode.id)
-                                : vpnStats.current_node_label || "—"}
-                            </span>
-                          </div>
-                        </div>
-                      </>
-                    ) : vpnStats.last_session_duration_ms > 0 ? (
-                      <>
-                        <div className="umm-stat-hero is-muted">
-                          {formatDurationCompact(vpnStats.last_session_duration_ms)}
-                        </div>
-                        <div className="umm-stat-sub">
-                          Трафик: {formatBytes(vpnStats.last_session_rx_bytes + vpnStats.last_session_tx_bytes)}
-                          {vpnStats.last_session_ended_at_ms > 0
-                            ? ` · завершена ${formatRelativeAge(vpnStats.last_session_ended_at_ms)}`
-                            : ""}
-                        </div>
-                      </>
-                    ) : (
-                      <div className="umm-stat-empty">
-                        Подключите VPN — время и трафик начнут считаться автоматически
-                      </div>
-                    )}
-                  </div>
-
-                  <div className="umm-stat-card">
-                    <div className="umm-stat-card-head">
-                      <span className="umm-stat-card-label">За всё время</span>
-                      {vpnStats.total_connected_ms >= 24 * 3_600_000 && (
-                        <span className="umm-mono-muted">
-                          {Math.floor(vpnStats.total_connected_ms / (24 * 3_600_000))} дн.
-                        </span>
-                      )}
-                    </div>
-                    <div className="umm-stat-hero">
-                      {formatDurationCompact(vpnStats.total_connected_ms)}
-                    </div>
-                    <div className="umm-stat-grid">
-                      <div className="umm-stat-cell">
-                        <span className="umm-stat-k">Всего трафика</span>
-                        <span className="umm-stat-v">
-                          {formatBytes(vpnStats.total_rx_bytes + vpnStats.total_tx_bytes)}
-                        </span>
-                        <span className="umm-stat-sub">
-                          ↓ {formatBytes(vpnStats.total_rx_bytes)} · ↑ {formatBytes(vpnStats.total_tx_bytes)}
-                        </span>
-                      </div>
-                      <div className="umm-stat-cell">
-                        <span className="umm-stat-k">Подключений</span>
-                        <span className="umm-stat-v">{vpnStats.total_sessions}</span>
-                        <span className="umm-stat-sub">
-                          Автосмен Smart: {vpnStats.total_auto_switches}
-                        </span>
-                      </div>
-                    </div>
-                  </div>
-
-                  <div className="umm-stat-section">
-                    <div className="umm-group-label">Подключавшиеся серверы</div>
-                    {vpnStats.recent_servers.length === 0 ? (
-                      <div className="umm-stat-empty">История подключений пока пуста</div>
-                    ) : (
-                      <div className="umm-stat-history">
-                        {vpnStats.recent_servers.map((entry, idx) => {
-                          const rawName = entry.node_label || entry.node_id;
-                          const name = stripLeadingFlag(rawName);
-                          const flag = extractFlagCode(rawName);
-                          const totalB = entry.rx_bytes + entry.tx_bytes;
-                          return (
-                            <div
-                              key={`${entry.node_id}-${entry.started_at_ms}-${idx}`}
-                              className={`umm-stat-srv-row ${entry.active ? "is-active" : ""}`}
-                            >
-                              <div className="umm-sr-left">
-                                {flag ? (
-                                  <FlagSvg code={flag} className="umm-flag" />
-                                ) : (
-                                  <Globe size={15} className="umm-muted" />
-                                )}
-                                <div className="umm-sr-copy">
-                                  <div className="umm-sr-name">{name}</div>
-                                  <div className="umm-sr-meta">
-                                    <span>
-                                      {entry.active
-                                        ? "сейчас активен"
-                                        : `${statsReasonLabel(entry.reason)} · ${formatRelativeAge(entry.ended_at_ms)}`}
-                                    </span>
-                                  </div>
-                                </div>
-                              </div>
-                              <div className="umm-stat-srv-right">
-                                <span className={entry.active ? "umm-ping-good" : "umm-stat-dur"}>
-                                  {formatDurationCompact(entry.duration_ms)}
-                                </span>
-                                {totalB > 0 && (
-                                  <span className="umm-muted">{formatBytes(totalB)}</span>
-                                )}
-                              </div>
-                            </div>
-                          );
-                        })}
-                      </div>
-                    )}
-                  </div>
-
-                  <div className="umm-stat-footer">
-                    <button
-                      type="button"
-                      className={`umm-stat-reset-btn ${confirmResetStats ? "is-confirm" : ""}`}
-                      onClick={() => void handleResetVpnStats()}
-                    >
-                      <Trash2 size={14} />
-                      <span>
-                        {confirmResetStats ? "Подтвердить сброс статистики" : "Сбросить статистику"}
-                      </span>
-                    </button>
-                  </div>
+                    </>
+                  ) : connected ? (
+                    <span className="umm-hero-title">Подключено</span>
+                  ) : (
+                    <span className="umm-hero-title">Подключить</span>
+                  )}
                 </div>
-              </>
-            ) : (
-              <>
-                {/* Thumb-zone frameless Mode Switcher with colored arrows */}
-                <div className="umm-mode-bar">
-                  <button
-                    type="button"
-                    className="umm-mode-heading"
-                    onClick={() => handleSetConnectMode(mode === "smart" ? "manual" : "smart")}
-                  >
-                    <span className="umm-mode-title">
-                      {mode === "smart" ? "Умный подбор" : "Ручной выбор"}
-                    </span>
-                    <span className="umm-mode-dots" aria-hidden="true">
-                      <span className={`umm-mode-dot ${mode === "smart" ? "is-on" : ""}`} />
-                      <span className={`umm-mode-dot ${mode === "manual" ? "is-on" : ""}`} />
-                    </span>
-                  </button>
+                {lastError && <div className="umm-error-line">{lastError}</div>}
+              </div>
 
-                  <button
-                    type="button"
-                    className="umm-mode-flip"
-                    onClick={() => handleSetConnectMode(mode === "smart" ? "manual" : "smart")}
-                  >
-                    <span className="umm-flip-arrows">
-                      <ArrowLeftRight size={16} strokeWidth={2.2} />
-                    </span>
-                    <span className="umm-flip-text">{mode === "smart" ? "Ручной" : "Умный"}</span>
-                  </button>
-                </div>
+              <div className="umm-stage-spacer" aria-hidden="true" />
 
-                {/* Swipeable Frameless Canvas */}
+              {/* Mode Switcher Bar (pinned near bottom in hero-center, glides up above tray in expanded) */}
+              <div className="umm-mode-bar">
+                <button
+                  type="button"
+                  className="umm-mode-heading"
+                  onClick={() => handleSetConnectMode(mode === "smart" ? "manual" : "smart")}
+                >
+                  <span className="umm-mode-title">
+                    {mode === "smart" ? "Умный подбор" : "Ручной выбор"}
+                  </span>
+                  <span className="umm-mode-dots" aria-hidden="true">
+                    <span className={`umm-mode-dot ${mode === "smart" ? "is-on" : ""}`} />
+                    <span className={`umm-mode-dot ${mode === "manual" ? "is-on" : ""}`} />
+                  </span>
+                </button>
+
+                <button
+                  type="button"
+                  className="umm-mode-flip"
+                  onClick={() => handleSetConnectMode(mode === "smart" ? "manual" : "smart")}
+                >
+                  <span className="umm-flip-arrows">
+                    <ArrowLeftRight size={16} strokeWidth={2.2} />
+                  </span>
+                  <span className="umm-flip-text">{mode === "smart" ? "Ручной" : "Умный"}</span>
+                </button>
+              </div>
+
+              {/* Sliding tray with speed chart + server lists */}
+              <div className="umm-tray" aria-hidden={viewMode === "hero-center"}>
                 <div
                   className="umm-canvas-vp"
                   onPointerDown={(e) => {
@@ -2164,12 +2320,12 @@ export default function MobileAppV2() {
                           <svg className="umm-spark-svg" viewBox="0 0 336 48" preserveAspectRatio="none">
                             <defs>
                               <linearGradient id="ummWaveGrad" x1="0" y1="0" x2="0" y2="1">
-                                <stop offset="0%" stopColor="#7db4ec" stopOpacity="0.24" />
-                                <stop offset="100%" stopColor="#7db4ec" stopOpacity="0" />
+                                <stop offset="0%" stopColor="#5aa8ff" stopOpacity="0.28" />
+                                <stop offset="100%" stopColor="#3268be" stopOpacity="0.06" />
                               </linearGradient>
                             </defs>
                             <path ref={waveAreaRef} fill="url(#ummWaveGrad)" d="M 0 44 L 336 44 L 336 48 L 0 48 Z" />
-                            <path ref={waveLineRef} fill="none" stroke="#7db4ec" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" d="M 0 44 L 336 44" />
+                            <path ref={waveLineRef} fill="none" stroke="#6ab4ff" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" d="M 0 44 L 336 44" />
                           </svg>
                         </div>
                       )}
@@ -2346,7 +2502,7 @@ export default function MobileAppV2() {
                       </div>
                     </div>
 
-                    {/* Slide 1: Manual Mode (Grouped by Subscriptions, same airy frameless rows) */}
+                    {/* Slide 1: Manual Mode (Grouped by Subscriptions) */}
                     <div className="umm-canvas-page">
                       {groupedBySource.length === 0 ? (
                         <button
@@ -2447,9 +2603,9 @@ export default function MobileAppV2() {
                     </div>
                   </div>
                 </div>
-              </>
-            )}
-          </div>
+              </div>
+            </div>
+          )
         )}
 
         {/* TAB 2: ROUTES */}
@@ -3199,20 +3355,20 @@ export default function MobileAppV2() {
         </nav>
       </div>
 
-      {/* BOTTOM SHEET 1: Add Subscription / URI / QR */}
+      {/* BOTTOM SHEET 1: Add Profile / Subscription / URI / QR (exact 02-add-sheet.png) */}
       {sheetAddOpen && (
         <div className="umm-sheet-backdrop" onClick={() => setSheetAddOpen(false)}>
           <div className="umm-sheet umm-sheet-add" onClick={(e) => e.stopPropagation()}>
             <div className="umm-sheet-grab" />
             <div className="umm-sheet-head">
-              <span className="umm-sheet-title">Добавить серверы</span>
+              <span className="umm-sheet-title">Добавить профиль</span>
               <button
                 type="button"
                 className="umm-plus-ghost"
                 onClick={() => setSheetAddOpen(false)}
                 aria-label="Закрыть"
               >
-                <X size={18} />
+                <X size={20} strokeWidth={1.9} />
               </button>
             </div>
 
@@ -3220,38 +3376,29 @@ export default function MobileAppV2() {
               <div className="umm-add-actions">
                 <button
                   type="button"
-                  className="umm-add-tile is-qr"
-                  onClick={() => void handleScanQr()}
-                >
-                  <span className="umm-add-tile-ico">
-                    <QrCode size={18} strokeWidth={1.9} />
-                  </span>
-                  <span className="umm-add-tile-copy">
-                    <span className="umm-add-tile-title">Сканировать QR</span>
-                    <span className="umm-add-tile-sub">Камера</span>
-                  </span>
-                </button>
-                <button
-                  type="button"
-                  className="umm-add-tile is-paste"
+                  className="umm-add-tile"
                   onClick={() => void handlePasteClipboard()}
                 >
                   <span className="umm-add-tile-ico">
-                    <ClipboardPaste size={18} strokeWidth={1.9} />
+                    <Clipboard size={19} strokeWidth={1.9} />
                   </span>
-                  <span className="umm-add-tile-copy">
-                    <span className="umm-add-tile-title">Из буфера</span>
-                    <span className="umm-add-tile-sub">Вставить</span>
+                  <span>Из буфера</span>
+                </button>
+                <button
+                  type="button"
+                  className="umm-add-tile"
+                  onClick={() => void handleScanQr()}
+                >
+                  <span className="umm-add-tile-ico">
+                    <ScanQrCode size={19} strokeWidth={1.9} />
                   </span>
+                  <span>QR-код</span>
                 </button>
               </div>
 
               <div className="umm-field-group">
                 <div className="umm-field-head">
-                  <span className="umm-field-label">
-                    <Link2 size={13} />
-                    <span>Подписка или ключ</span>
-                  </span>
+                  <span className="umm-field-label">Ссылка или ключ</span>
                   {detectedInput.badge && (
                     <span className={`umm-detect-chip is-${detectedInput.kind}`}>
                       {detectedInput.badge}
@@ -3259,9 +3406,9 @@ export default function MobileAppV2() {
                   )}
                 </div>
                 <textarea
-                  rows={4}
+                  rows={3}
                   className="umm-input umm-textarea umm-mono"
-                  placeholder="https://... (подписка)&#10;vless://... · trojan://... · ss://... · hy2://..."
+                  placeholder="https://vpn.example/sub/••••••"
                   value={subInput}
                   onChange={(e) => setSubInput(e.target.value)}
                 />
@@ -3270,12 +3417,11 @@ export default function MobileAppV2() {
               <div className="umm-field-group">
                 <div className="umm-field-head">
                   <span className="umm-field-label">Название</span>
-                  <span className="umm-field-opt">необязательно</span>
                 </div>
                 <input
                   type="text"
                   className="umm-input"
-                  placeholder={detectedInput.suggestedName || "Например, Основная"}
+                  placeholder={detectedInput.suggestedName || "Домашний"}
                   value={subName}
                   onChange={(e) => setSubName(e.target.value)}
                 />
@@ -3287,11 +3433,68 @@ export default function MobileAppV2() {
                 className="umm-cta-btn"
                 onClick={() => void handleImportSource()}
               >
-                {busyImport
-                  ? "Добавление…"
-                  : detectedInput.kind === "url"
-                    ? "Загрузить подписку"
-                    : "Добавить"}
+                {busyImport ? "Добавление…" : "Добавить"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* BOTTOM SHEET 5: Where to get a profile */}
+      {sheetHelpOpen && (
+        <div className="umm-sheet-backdrop" onClick={() => setSheetHelpOpen(false)}>
+          <div className="umm-sheet umm-sheet-add" onClick={(e) => e.stopPropagation()}>
+            <div className="umm-sheet-grab" />
+            <div className="umm-sheet-head">
+              <span className="umm-sheet-title">Где взять профиль?</span>
+              <button
+                type="button"
+                className="umm-plus-ghost"
+                onClick={() => setSheetHelpOpen(false)}
+                aria-label="Закрыть"
+              >
+                <X size={20} strokeWidth={1.9} />
+              </button>
+            </div>
+            <div className="umm-sheet-body">
+              <div className="umm-help-list">
+                <div className="umm-help-item">
+                  <Link2 size={18} className="umm-help-ico" />
+                  <div>
+                    <div className="umm-help-title">Ссылка на подписку</div>
+                    <div className="umm-help-desc">
+                      Скопируйте URL вида https://… из личного кабинета или бота вашего VPN-провайдера.
+                    </div>
+                  </div>
+                </div>
+                <div className="umm-help-item">
+                  <KeyRound size={18} className="umm-help-ico" />
+                  <div>
+                    <div className="umm-help-title">Ключ подключения</div>
+                    <div className="umm-help-desc">
+                      Поддерживаются VLESS, VMess, Trojan, Shadowsocks, Hysteria2, TUIC и WireGuard.
+                    </div>
+                  </div>
+                </div>
+                <div className="umm-help-item">
+                  <ScanQrCode size={18} className="umm-help-ico" />
+                  <div>
+                    <div className="umm-help-title">QR-код с другого устройства</div>
+                    <div className="umm-help-desc">
+                      Откройте QR-код на экране ПК или у провайдера и отсканируйте камерой телефона.
+                    </div>
+                  </div>
+                </div>
+              </div>
+              <button
+                type="button"
+                className="umm-cta-btn"
+                onClick={() => {
+                  setSheetHelpOpen(false);
+                  setSheetAddOpen(true);
+                }}
+              >
+                Добавить профиль
               </button>
             </div>
           </div>

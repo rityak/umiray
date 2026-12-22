@@ -372,62 +372,54 @@ async function checkSmartStatusRow(page, ctx, item) {
 }
 
 const CONNECTION_CASES = [
-  { lang: "ru", label: "short", name: "Finland #1", timer: "2 с" },
-  { lang: "ru", label: "sec-59", name: "Finland #1", timer: "59 с" },
-  { lang: "ru", label: "min-59", name: "Finland #1", timer: "59 мин 59 с" },
-  { lang: "ru", label: "hours-700", name: "Finland #1", timer: "700 ч 12 мин" },
-  { lang: "en", label: "three-word-ny", name: "New York Prime", timer: "4 мин 37 с" },
-  { lang: "en", label: "three-word-uk", name: "United Kingdom London", timer: "4 мин 37 с" },
-  { lang: "ru", label: "three-word-ru", name: "Франкфурт Быстрый Узел", timer: "12 мин 34 с" },
-  { lang: "en", label: "long-profile", name: "Stockholm Ultra Fast Residential Exit Node #42", timer: "12 мин 34 с" },
-  { lang: "xx", label: "spaceless-profile", name: "HelsinkiDedicatedTunnelExitNodeWithoutSpaces42", timer: "700 ч 12 мин" },
+  { lang: "ru", label: "short", name: "Finland #1", timer: "00:00:02" },
+  { lang: "ru", label: "sec-59", name: "Finland #1", timer: "00:00:59" },
+  { lang: "ru", label: "min-59", name: "Finland #1", timer: "00:59:59" },
+  { lang: "ru", label: "hours-700", name: "Finland #1", timer: "700:12:04" },
+  { lang: "en", label: "three-word-ny", name: "New York Prime", timer: "00:04:37" },
+  { lang: "en", label: "three-word-uk", name: "United Kingdom London", timer: "00:04:37" },
+  { lang: "ru", label: "three-word-ru", name: "Франкфурт Быстрый Узел", timer: "00:12:34" },
+  { lang: "en", label: "long-profile", name: "Stockholm Ultra Fast Residential Exit Node #42", timer: "00:12:34" },
+  { lang: "xx", label: "spaceless-profile", name: "HelsinkiDedicatedTunnelExitNodeWithoutSpaces42", timer: "700:12:04" },
 ];
 
 async function checkConnectionBlock(page, ctx, item) {
   const result = await page.evaluate(({ item: c, vw }) => {
-    const row = document.querySelector(".umm-power-row");
-    const orb = row?.querySelector(".umm-pwr-orb");
-    const titleRow = row?.querySelector(".umm-split-title-row");
-    const title = titleRow?.querySelector(".umm-split-title");
-    const srv = row?.querySelector(".umm-split-srv");
+    const hero = document.querySelector(".umm-constellation");
+    const orb = hero?.querySelector(".umm-power-row");
+    const sats = [...(hero?.querySelectorAll(".umm-sat") ?? [])];
+    const lines = [...(hero?.querySelectorAll(".umm-link-line") ?? [])];
+    const status = document.querySelector(".umm-hero-status");
+    const srv = status?.querySelector(".umm-split-srv");
     const main = srv?.querySelector(".umm-srv-main");
-    const meta = row?.querySelector(".umm-split-meta");
+    const meta = status?.querySelector(".umm-split-meta");
     const proto = meta?.querySelector(".umm-srv-proto");
     const time = meta?.querySelector(".umm-split-time");
-    if (!row || !orb || !titleRow || !title || !srv || !main || !meta || !proto || !time) {
-      return { ok: false, field: "connection-block", reason: "missing connection block nodes" };
+    if (!hero || !orb || sats.length !== 2 || lines.length !== 2 || !srv || !main || !meta || !proto || !time) {
+      return { ok: false, field: "connection-block", reason: "missing constellation nodes" };
     }
     main.textContent = c.name;
     main.setAttribute("title", c.name);
     main.setAttribute("aria-label", c.name);
     time.textContent = c.timer;
 
-    const rowR = row.getBoundingClientRect();
     const orbR = orb.getBoundingClientRect();
-    const titleR = title.getBoundingClientRect();
+    const satLeftR = sats[0].getBoundingClientRect();
+    const satRightR = sats[1].getBoundingClientRect();
     const srvR = srv.getBoundingClientRect();
     const mainR = main.getBoundingClientRect();
     const metaR = meta.getBoundingClientRect();
     const protoR = proto.getBoundingClientRect();
     const timeR = time.getBoundingClientRect();
-    const rowCenter = rowR.left + rowR.width / 2;
     const centerOf = (r) => r.left + r.width / 2;
-    const titleCenterDiff = Math.abs(centerOf(titleR) - rowCenter);
-    const srvCenterDiff = Math.abs(centerOf(srvR) - rowCenter);
-    const metaCenterDiff = Math.abs(centerOf(metaR) - rowCenter);
-    const railSymmetric = Math.abs(rowR.left - (vw - rowR.right)) <= 1.5;
-    const orbFlushRight = Math.abs(orbR.right - (rowR.right - 1.75)) <= 2.5;
-    const noOrbCollision =
-      titleR.right <= orbR.left - 1.5 &&
-      srvR.right <= orbR.left - 1.5 &&
-      metaR.right <= orbR.left - 1.5;
-    const leftClearance =
-      titleR.left >= rowR.left + orbR.width + 1.5 &&
-      srvR.left >= rowR.left + orbR.width + 1.5 &&
-      metaR.left >= rowR.left + orbR.width + 1.5;
-    const hasTimerInTitle = Boolean(titleRow.querySelector(".umm-split-time"));
-    const timerCount = row.querySelectorAll(".umm-split-time").length;
-    const hasPing = Boolean(row.querySelector(".umm-srv-ping"));
+    const vwCenter = vw / 2;
+    const orbCenterDiff = Math.abs(centerOf(orbR) - vwCenter);
+    const srvCenterDiff = Math.abs(centerOf(srvR) - vwCenter);
+    const metaCenterDiff = Math.abs(centerOf(metaR) - vwCenter);
+    const satsInBounds = satLeftR.left >= -0.5 && satRightR.right <= vw + 0.5;
+    const satsNoOverlapOrb = satLeftR.right <= orbR.left + 8 && satRightR.left >= orbR.right - 8;
+    const timerCount = status.querySelectorAll(".umm-split-time").length;
+    const hasPing = Boolean(status.querySelector(".umm-srv-ping"));
     const rangeLines = (el) => {
       if (!el.firstChild || !el.textContent) return 1;
       const r = document.createRange();
@@ -435,22 +427,21 @@ async function checkConnectionBlock(page, ctx, item) {
       const ys = new Set([...r.getClientRects()].filter((b) => b.width > 0.5 && b.height > 0.5).map((b) => Math.round(b.top)));
       return ys.size;
     };
-    const singleLine = rangeLines(title) <= 1 && rangeLines(main) <= 1 && rangeLines(proto) <= 1 && rangeLines(time) <= 1;
+    const singleLine = rangeLines(main) <= 1 && rangeLines(proto) <= 1 && rangeLines(time) <= 1;
     const clippedMain = main.scrollWidth > main.clientWidth + 1;
     const ellipsisOk = !clippedMain || getComputedStyle(main).textOverflow === "ellipsis";
     const ariaOk = main.getAttribute("aria-label") === c.name;
-    const noOverlap = protoR.right <= timeR.left + 1 && mainR.right <= orbR.left - 1.5;
-    const inBounds = srv.scrollWidth <= srv.clientWidth + 1 && meta.scrollWidth <= meta.clientWidth + 1 && timeR.right <= orbR.left - 1.5;
+    const noOverlap = protoR.right <= timeR.left + 1 && mainR.right <= vw + 0.5;
+    const inBounds = srv.scrollWidth <= srv.clientWidth + 1 && meta.scrollWidth <= meta.clientWidth + 1;
+    const srvBelowOrb = srvR.top >= orbR.bottom - 2;
     return {
       ok:
-        railSymmetric &&
-        orbFlushRight &&
-        titleCenterDiff <= 2.5 &&
+        orbCenterDiff <= 2.5 &&
         srvCenterDiff <= 2.5 &&
         metaCenterDiff <= 2.5 &&
-        noOrbCollision &&
-        leftClearance &&
-        !hasTimerInTitle &&
+        satsInBounds &&
+        satsNoOverlapOrb &&
+        srvBelowOrb &&
         timerCount === 1 &&
         !hasPing &&
         singleLine &&
@@ -459,18 +450,12 @@ async function checkConnectionBlock(page, ctx, item) {
         noOverlap &&
         inBounds,
       field: "connection-block",
-      railSymmetric,
-      orbFlushRight,
-      titleCenterDiff,
+      orbCenterDiff,
       srvCenterDiff,
       metaCenterDiff,
-      noOrbCollision,
-      leftClearance,
-      rowLeft: rowR.left,
-      rowRight: rowR.right,
-      orbLeft: orbR.left,
-      orbRight: orbR.right,
-      hasTimerInTitle,
+      satsInBounds,
+      satsNoOverlapOrb,
+      srvBelowOrb,
       timerCount,
       hasPing,
       singleLine,
@@ -479,7 +464,8 @@ async function checkConnectionBlock(page, ctx, item) {
       ariaOk,
       noOverlap,
       inBounds,
-      titleRect: { left: titleR.left, top: titleR.top, width: titleR.width, height: titleR.height },
+      titleRect: { left: srvR.left, top: srvR.top, width: srvR.width, height: srvR.height },
+      protoTop: protoR.top,
     };
   }, { item, vw: ctx.width });
   const tag = JSON.stringify({ field: result.field, width: ctx.width, lang: item.lang, scale: ctx.scale, case: item.label });
@@ -487,40 +473,39 @@ async function checkConnectionBlock(page, ctx, item) {
   return result;
 }
 
-async function checkDisconnectedCapsule(page, ctx, connectedTitleHeight) {
-  const result = await page.evaluate((connH) => {
-    const row = document.querySelector(".umm-power-row");
-    const orb = row?.querySelector(".umm-pwr-orb");
-    const title = row?.querySelector(".umm-split-title");
-    if (!row || !orb || !title) {
-      return { ok: false, field: "disconnected-capsule", reason: "missing capsule nodes" };
+async function checkDisconnectedHero(page, ctx) {
+  const result = await page.evaluate((vw) => {
+    const shell = document.querySelector(".umm-shell");
+    const orb = document.querySelector(".umm-power-row");
+    const title = document.querySelector(".umm-hero-title");
+    const modeBar = document.querySelector(".umm-mode-bar");
+    const bar = document.querySelector(".umm-bottom-bar");
+    if (!shell || !orb || !title || !modeBar || !bar) {
+      return { ok: false, field: "disconnected-hero", reason: "missing hero nodes" };
     }
-    const rowR = row.getBoundingClientRect();
     const orbR = orb.getBoundingClientRect();
     const titleR = title.getBoundingClientRect();
-    const rowCenter = rowR.left + rowR.width / 2;
-    const titleCenterDiff = Math.abs((titleR.left + titleR.width / 2) - rowCenter);
-    const orbFlushLeft = Math.abs(orbR.left - (rowR.left + 1.75)) <= 2.5;
-    const textExact = row.textContent?.trim() === "Отключено";
-    const noOrbCollision = titleR.left >= orbR.right + 1.5;
-    const tallerThanConnected = titleR.height > connH + 1.5;
+    const modeR = modeBar.getBoundingClientRect();
+    const barR = bar.getBoundingClientRect();
+    const orbCenterDiff = Math.abs((orbR.left + orbR.width / 2) - vw / 2);
+    const titleCenterDiff = Math.abs((titleR.left + titleR.width / 2) - vw / 2);
     return {
-      ok: orbFlushLeft && textExact && titleCenterDiff <= 2.5 && noOrbCollision && tallerThanConnected,
-      field: "disconnected-capsule",
-      orbFlushLeft,
-      textExact,
-      text: row.textContent?.trim(),
+      ok:
+        shell.dataset.viewMode === "hero-center" &&
+        title.textContent?.trim() === "Подключить" &&
+        orbCenterDiff <= 2.5 &&
+        titleCenterDiff <= 2.5 &&
+        Math.abs(barR.top - modeR.bottom) <= 2 &&
+        titleR.bottom < modeR.top,
+      field: "disconnected-hero",
+      viewMode: shell.dataset.viewMode,
+      text: title.textContent?.trim(),
+      orbCenterDiff,
       titleCenterDiff,
-      noOrbCollision,
-      tallerThanConnected,
-      titleHeight: titleR.height,
-      connectedTitleHeight: connH,
-      orbLeft: orbR.left,
-      orbRight: orbR.right,
-      rowLeft: rowR.left,
-      titleLeft: titleR.left,
+      gapToMode: modeR.top - titleR.bottom,
+      modeToBar: barR.top - modeR.bottom,
     };
-  }, connectedTitleHeight);
+  }, ctx.width);
   const tag = JSON.stringify({ field: result.field, width: ctx.width, scale: ctx.scale });
   assert.equal(result.ok, true, `${tag} ${JSON.stringify(result)}`);
   return result;
@@ -694,13 +679,12 @@ try {
       const connBase = await checkConnectionBlock(page, { width, scale }, CONNECTION_CASES[0]);
       for (const item of CONNECTION_CASES) {
         const res = await checkConnectionBlock(page, { width, scale }, item);
-        for (const k of ["left", "top", "width", "height"]) {
-          const shift = Math.abs(res.titleRect[k] - connBase.titleRect[k]);
-          assert.ok(
-            shift <= 0.5,
-            `${JSON.stringify({ field: "connection-title-shift", width, lang: item.lang, scale, case: item.label, prop: k })} shift=${shift.toFixed(2)}`,
-          );
-        }
+        const shiftTop = Math.abs(res.titleRect.top - connBase.titleRect.top);
+        const shiftH = Math.abs(res.titleRect.height - connBase.titleRect.height);
+        assert.ok(
+          shiftTop <= 0.5 && shiftH <= 0.5,
+          `${JSON.stringify({ field: "connection-title-shift", width, lang: item.lang, scale, case: item.label })} shiftTop=${shiftTop.toFixed(2)} shiftH=${shiftH.toFixed(2)}`,
+        );
       }
       const brandCheck = await page.evaluate(() => {
         const header = document.querySelector(".umm-header");
@@ -738,7 +722,7 @@ try {
       console.log(`overflow matrix ${width}x${height} @ ${scale * 100}% OK (${SMART_STATUS_CASES.length} status, ${CONNECTION_CASES.length} conn cases)`);
       await page.close();
 
-      // Проверка отключённой капсулы: орб слева, только «Отключено», крупнее подключённого заголовка, по центру от края до края
+      // Проверка отключённого героя (Screen 3): орб по центру, «Подключить», нижняя полоса прижата к навигации
       {
         const dp = await browser.newPage({ viewport: { width, height }, deviceScaleFactor: 2 });
         await dp.route("**/*", (route) => {
@@ -755,10 +739,10 @@ try {
           m.get_smart_state.phase_label = "";
         });
         await dp.goto("http://umi.test/?mobile=1");
-        await dp.locator('.umm-shell[data-state="disconnected"] .umm-power-row[data-has-details="0"]').waitFor();
+        await dp.locator('.umm-shell[data-state="disconnected"][data-view-mode="hero-center"] .umm-power-row').waitFor();
         await applyFontScale(dp, scale);
         await waitForFiniteAnimations(dp);
-        await checkDisconnectedCapsule(dp, { width, scale }, connBase.titleRect.height);
+        await checkDisconnectedHero(dp, { width, scale });
         await dp.close();
       }
 
