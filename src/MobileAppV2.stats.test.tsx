@@ -229,6 +229,10 @@ describe("MobileAppV2 cache restore & inline stats", () => {
       expect(api.connectVpn).toHaveBeenCalledBefore(vi.mocked(api.runSmartSelection));
       expect(api.runSmartSelection).toHaveBeenCalledWith("startup");
       expect(el.querySelector(".umm-power-row")?.textContent).toContain("Подключено");
+      expect(el.querySelector(".umm-split-title-row .umm-split-time")).toBeNull();
+      expect(el.querySelector(".umm-split-srv .umm-split-time")).not.toBeNull();
+      expect(el.querySelector(".umm-split-srv .umm-srv-proto")?.textContent).toBe("vless");
+      expect(el.querySelector(".umm-power-row .umm-srv-ping")).toBeNull();
       expect(el.querySelector(".umm-smart-scroll .umm-traffic")).toBeNull();
       expect(el.querySelector(".umm-smart-page > .umm-traffic")).not.toBeNull();
     } finally {

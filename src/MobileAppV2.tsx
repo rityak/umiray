@@ -1609,7 +1609,9 @@ export default function MobileAppV2() {
   };
 
   const activeFlag = activeNode ? extractFlagCode(activeNode.display_name ?? activeNode.name ?? "") : null;
-  const activePing = activeNode ? latencies[activeNode.id] : null;
+  const activeNodeName = activeNode
+    ? stripLeadingFlag(activeNode.display_name ?? activeNode.name ?? activeNode.id)
+    : "";
 
   const activeSelectedSet = useMemo(() => new Set(activeSelectedApps), [activeSelectedApps]);
 
@@ -1768,7 +1770,6 @@ export default function MobileAppV2() {
                       <span className="umm-split-title">
                         {connecting ? "Подключение…" : connected ? "Подключено" : "Отключено"}
                       </span>
-                      <span className="umm-split-time" ref={timerRef} />
                     </div>
                     <div className="umm-split-srv">
                       {connecting ? (
@@ -1780,13 +1781,11 @@ export default function MobileAppV2() {
                           ) : (
                             <Globe size={14} className="umm-muted" />
                           )}
-                          <span className="umm-srv-main">
-                            {stripLeadingFlag(activeNode.display_name ?? activeNode.name ?? activeNode.id)}
+                          <span className="umm-srv-main" title={activeNodeName} aria-label={activeNodeName}>
+                            {activeNodeName}
                           </span>
                           <span className="umm-srv-proto">{getNodeProtocol(activeNode)}</span>
-                          {typeof activePing === "number" && (
-                            <span className="umm-srv-ping">{activePing} мс</span>
-                          )}
+                          <span className="umm-split-time" ref={timerRef} />
                         </>
                       ) : nodes.length > 0 ? (
                         <span className="umm-muted">Нажмите, чтобы подключить</span>

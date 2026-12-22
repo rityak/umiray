@@ -360,6 +360,81 @@ async function checkSmartStatusRow(page, ctx, item) {
   return result;
 }
 
+const CONNECTION_CASES = [
+  { lang: "ru", label: "short", name: "Finland #1", timer: "2 с" },
+  { lang: "ru", label: "sec-59", name: "Finland #1", timer: "59 с" },
+  { lang: "ru", label: "min-59", name: "Finland #1", timer: "59 мин 59 с" },
+  { lang: "ru", label: "hours-700", name: "Finland #1", timer: "700 ч 12 мин" },
+  { lang: "en", label: "long-profile", name: "Stockholm Ultra Fast Residential Exit Node #42", timer: "12 мин 34 с" },
+  { lang: "xx", label: "spaceless-profile", name: "HelsinkiDedicatedTunnelExitNodeWithoutSpaces42", timer: "700 ч 12 мин" },
+];
+
+async function checkConnectionBlock(page, ctx, item) {
+  const result = await page.evaluate(({ item: c, vw }) => {
+    const row = document.querySelector(".umm-power-row");
+    const orb = row?.querySelector(".umm-pwr-orb");
+    const titleRow = row?.querySelector(".umm-split-title-row");
+    const title = titleRow?.querySelector(".umm-split-title");
+    const srv = row?.querySelector(".umm-split-srv");
+    const main = srv?.querySelector(".umm-srv-main");
+    const proto = srv?.querySelector(".umm-srv-proto");
+    const time = srv?.querySelector(".umm-split-time");
+    if (!row || !orb || !titleRow || !title || !srv || !main || !proto || !time) {
+      return { ok: false, field: "connection-block", reason: "missing connection block nodes" };
+    }
+    main.textContent = c.name;
+    main.setAttribute("title", c.name);
+    main.setAttribute("aria-label", c.name);
+    time.textContent = c.timer;
+
+    const orbR = orb.getBoundingClientRect();
+    const titleR = title.getBoundingClientRect();
+    const srvR = srv.getBoundingClientRect();
+    const mainR = main.getBoundingClientRect();
+    const protoR = proto.getBoundingClientRect();
+    const timeR = time.getBoundingClientRect();
+    const leftGap = titleR.left - orbR.right;
+    const rightGap = vw - titleR.right;
+    const centerDiff = Math.abs(leftGap - rightGap);
+    const hasTimerInTitle = Boolean(titleRow.querySelector(".umm-split-time"));
+    const timerCount = row.querySelectorAll(".umm-split-time").length;
+    const hasPing = Boolean(row.querySelector(".umm-srv-ping"));
+    const rangeLines = (el) => {
+      if (!el.firstChild || !el.textContent) return 1;
+      const r = document.createRange();
+      r.selectNodeContents(el);
+      const ys = new Set([...r.getClientRects()].filter((b) => b.width > 0.5 && b.height > 0.5).map((b) => Math.round(b.top)));
+      return ys.size;
+    };
+    const singleLine = rangeLines(title) <= 1 && rangeLines(main) <= 1 && rangeLines(proto) <= 1 && rangeLines(time) <= 1;
+    const clippedMain = main.scrollWidth > main.clientWidth + 1;
+    const ellipsisOk = !clippedMain || getComputedStyle(main).textOverflow === "ellipsis";
+    const ariaOk = main.getAttribute("aria-label") === c.name;
+    const noOverlap = mainR.right <= protoR.left + 0.5 && protoR.right <= timeR.left + 0.5;
+    const inBounds = srvR.left >= orbR.right - 0.5 && timeR.right <= vw + 0.5 && srv.scrollWidth <= srv.clientWidth + 1;
+    return {
+      ok: centerDiff <= 3 && !hasTimerInTitle && timerCount === 1 && !hasPing && singleLine && ellipsisOk && ariaOk && noOverlap && inBounds,
+      field: "connection-block",
+      centerDiff,
+      leftGap,
+      rightGap,
+      hasTimerInTitle,
+      timerCount,
+      hasPing,
+      singleLine,
+      clippedMain,
+      ellipsisOk,
+      ariaOk,
+      noOverlap,
+      inBounds,
+      titleRect: { left: titleR.left, top: titleR.top, width: titleR.width, height: titleR.height },
+    };
+  }, { item, vw: ctx.width });
+  const tag = JSON.stringify({ field: result.field, width: ctx.width, lang: item.lang, scale: ctx.scale, case: item.label });
+  assert.equal(result.ok, true, `${tag} ${JSON.stringify(result)}`);
+  return result;
+}
+
 const browser = await chromium.launch({ executablePath: process.env.CHROME_PATH });
 try {
   // 1) Негативный самотест: проверяем, что тест ловит прежний перенос статуса при flex-wrap: wrap
@@ -412,7 +487,18 @@ try {
           `${JSON.stringify({ field: "smart-status-graph-shift", width, lang: item.lang, scale, case: item.label })} shift=${shift.toFixed(2)}`,
         );
       }
-      console.log(`overflow matrix ${width}x${height} @ ${scale * 100}% OK (${SMART_STATUS_CASES.length} smart-status cases)`);
+      const connBase = await checkConnectionBlock(page, { width, scale }, CONNECTION_CASES[0]);
+      for (const item of CONNECTION_CASES) {
+        const res = await checkConnectionBlock(page, { width, scale }, item);
+        for (const k of ["left", "top", "width", "height"]) {
+          const shift = Math.abs(res.titleRect[k] - connBase.titleRect[k]);
+          assert.ok(
+            shift <= 0.5,
+            `${JSON.stringify({ field: "connection-title-shift", width, lang: item.lang, scale, case: item.label, prop: k })} shift=${shift.toFixed(2)}`,
+          );
+        }
+      }
+      console.log(`overflow matrix ${width}x${height} @ ${scale * 100}% OK (${SMART_STATUS_CASES.length} status, ${CONNECTION_CASES.length} conn cases)`);
       await page.close();
     }
   }
