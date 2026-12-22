@@ -1145,7 +1145,7 @@ export default function MobileAppV2() {
     setTab("routes");
     setHighlightDefaultTraffic(true);
     window.setTimeout(() => {
-      defaultTrafficRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
+      defaultTrafficRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
     }, 40);
     window.setTimeout(() => setHighlightDefaultTraffic(false), 1400);
   };
@@ -2367,45 +2367,7 @@ export default function MobileAppV2() {
         {/* TAB 2: ROUTES */}
         {tab === "routes" && (
           <div className="umm-page-scroll">
-            <div
-              ref={defaultTrafficRef}
-              className={`umm-default-traffic-card ${highlightDefaultTraffic ? "is-highlight" : ""}`}
-            >
-              <div className="umm-group-label">Трафик по умолчанию</div>
-              <div className="umm-seg-pair" role="radiogroup" aria-label="Трафик по умолчанию">
-                <button
-                  type="button"
-                  role="radio"
-                  aria-checked={!routing.default_direct}
-                  className={`umm-seg-btn ${!routing.default_direct ? "is-proxy-on" : ""}`}
-                  onClick={() => {
-                    if (routing.default_direct) void applyRoutingPatch({ default_direct: false });
-                  }}
-                >
-                  <span className="umm-seg-title">Прокси</span>
-                  <span className="umm-seg-sub">Через VPN</span>
-                </button>
-                <button
-                  type="button"
-                  role="radio"
-                  aria-checked={routing.default_direct}
-                  className={`umm-seg-btn ${routing.default_direct ? "is-direct-on" : ""}`}
-                  onClick={() => {
-                    if (!routing.default_direct) void applyRoutingPatch({ default_direct: true });
-                  }}
-                >
-                  <span className="umm-seg-title">Напрямую</span>
-                  <span className="umm-seg-sub">Direct</span>
-                </button>
-              </div>
-              <div className="umm-default-traffic-hint">
-                {routing.default_direct
-                  ? "Весь трафик идёт напрямую. Через VPN — только выбранные ниже категории и приложения."
-                  : "Весь трафик идёт через VPN, кроме RU напрямую и выбранных исключений."}
-              </div>
-            </div>
-
-            <div>
+            <div data-route-section="quick">
               <div className="umm-group-label">Быстрые правила</div>
               <div
                 className={`umm-hl-grid umm-hl-grid-card ${routing.default_direct ? "is-single" : ""}`}
@@ -2448,7 +2410,37 @@ export default function MobileAppV2() {
               </div>
             </div>
 
-            <div>
+            <div className="umm-apps-section" data-route-section="apps">
+              <div className="umm-group-label">
+                {routing.default_direct
+                  ? "Приложения через VPN (белый список)"
+                  : "Исключения приложений (Direct)"}
+              </div>
+              <button type="button" className="umm-cat-row" onClick={() => void openAppsSheet()}>
+                <div className="umm-sr-left">
+                  <div className={`umm-cat-ico ${activeSelectedApps.length > 0 ? "is-active" : ""}`}>
+                    <Smartphone size={16} />
+                  </div>
+                  <div className="umm-sr-copy">
+                    <div className="umm-sr-name">
+                      {routing.default_direct ? "Приложения через VPN" : "Приложения напрямую"}
+                    </div>
+                    <div className="umm-sr-meta">
+                      {activeSelectedApps.length > 0
+                        ? routing.default_direct
+                          ? `Через VPN приложений: ${activeSelectedApps.length}`
+                          : `Исключено приложений: ${activeSelectedApps.length}`
+                        : routing.default_direct
+                          ? "Все приложения идут напрямую"
+                          : "Все приложения идут по правилам VPN"}
+                    </div>
+                  </div>
+                </div>
+                <ChevronRight size={16} className="umm-muted" />
+              </button>
+            </div>
+
+            <div data-route-section="categories">
               <div className="umm-group-label">
                 {routing.default_direct ? "Категории через VPN" : "Категории сервисов"}
               </div>
@@ -2484,34 +2476,43 @@ export default function MobileAppV2() {
               </div>
             </div>
 
-            <div className="umm-apps-footer">
-              <div className="umm-group-label">
-                {routing.default_direct
-                  ? "Приложения через VPN (белый список)"
-                  : "Исключения приложений (Direct)"}
+            <div
+              ref={defaultTrafficRef}
+              data-route-section="default-traffic"
+              className={`umm-default-traffic-card ${highlightDefaultTraffic ? "is-highlight" : ""}`}
+            >
+              <div className="umm-group-label">Трафик по умолчанию</div>
+              <div className="umm-seg-pair" role="radiogroup" aria-label="Трафик по умолчанию">
+                <button
+                  type="button"
+                  role="radio"
+                  aria-checked={!routing.default_direct}
+                  className={`umm-seg-btn ${!routing.default_direct ? "is-proxy-on" : ""}`}
+                  onClick={() => {
+                    if (routing.default_direct) void applyRoutingPatch({ default_direct: false });
+                  }}
+                >
+                  <span className="umm-seg-title">Прокси</span>
+                  <span className="umm-seg-sub">Через VPN</span>
+                </button>
+                <button
+                  type="button"
+                  role="radio"
+                  aria-checked={routing.default_direct}
+                  className={`umm-seg-btn ${routing.default_direct ? "is-direct-on" : ""}`}
+                  onClick={() => {
+                    if (!routing.default_direct) void applyRoutingPatch({ default_direct: true });
+                  }}
+                >
+                  <span className="umm-seg-title">Напрямую</span>
+                  <span className="umm-seg-sub">Direct</span>
+                </button>
               </div>
-              <button type="button" className="umm-cat-row" onClick={() => void openAppsSheet()}>
-                <div className="umm-sr-left">
-                  <div className={`umm-cat-ico ${activeSelectedApps.length > 0 ? "is-active" : ""}`}>
-                    <Smartphone size={16} />
-                  </div>
-                  <div className="umm-sr-copy">
-                    <div className="umm-sr-name">
-                      {routing.default_direct ? "Приложения через VPN" : "Приложения напрямую"}
-                    </div>
-                    <div className="umm-sr-meta">
-                      {activeSelectedApps.length > 0
-                        ? routing.default_direct
-                          ? `Через VPN приложений: ${activeSelectedApps.length}`
-                          : `Исключено приложений: ${activeSelectedApps.length}`
-                        : routing.default_direct
-                          ? "Все приложения идут напрямую"
-                          : "Все приложения идут по правилам VPN"}
-                    </div>
-                  </div>
-                </div>
-                <ChevronRight size={16} className="umm-muted" />
-              </button>
+              <div className="umm-default-traffic-hint">
+                {routing.default_direct
+                  ? "Весь трафик идёт напрямую. Через VPN — только выбранные выше категории и приложения."
+                  : "Весь трафик идёт через VPN, кроме RU напрямую и выбранных исключений."}
+              </div>
             </div>
           </div>
         )}

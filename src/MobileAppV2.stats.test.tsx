@@ -16,6 +16,7 @@ vi.mock("./v2Api", async (load) => {
     listSources: vi.fn(),
     getMobileRouting: vi.fn(),
     getSettings: vi.fn(),
+    listInstalledApps: vi.fn(),
     getExcludedApps: vi.fn(),
     getSmartSettings: vi.fn(),
     getDnsState: vi.fn(),
@@ -493,5 +494,54 @@ describe("MobileAppV2 cache restore & inline stats", () => {
       await act(async () => root.unmount());
       vi.unstubAllGlobals();
     }
+  });
+
+  it("упорядочивает вкладку маршрутизации в обоих режимах (Proxy и Direct) и открывает выбор приложений", async () => {
+    vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+    setupConnectedMocks();
+    vi.mocked(api.getExcludedApps).mockImplementation(async (m) =>
+      m === "vpn" ? ["com.example.vpn"] : ["com.example.a", "com.example.b"],
+    );
+    vi.mocked(api.listInstalledApps).mockResolvedValue([]);
+
+    for (const defaultDirect of [false, true]) {
+      vi.mocked(api.getMobileRouting).mockResolvedValue({
+        adblock: true,
+        ru_direct: true,
+        lan_direct: true,
+        default_direct: defaultDirect,
+        categories: {},
+      });
+      const el = document.createElement("div");
+      const root = createRoot(el);
+      try {
+        await act(async () => {
+          root.render(<ToastProvider><MobileAppV2 /></ToastProvider>);
+        });
+        const tabs = Array.from(el.querySelectorAll<HTMLButtonElement>(".umm-b-tab"));
+        await act(async () => { tabs[1].click(); });
+
+        const order = Array.from(el.querySelectorAll<HTMLElement>("[data-route-section]")).map(
+          (node) => node.dataset.routeSection,
+        );
+        expect(order).toEqual(["quick", "apps", "categories", "default-traffic"]);
+
+        const appsBlock = el.querySelector<HTMLElement>('[data-route-section="apps"]')!;
+        expect(appsBlock.textContent).toContain(
+          defaultDirect ? "Через VPN приложений: 1" : "Исключено приложений: 2",
+        );
+
+        const defaultBlock = el.querySelector<HTMLElement>('[data-route-section="default-traffic"]')!;
+        if (defaultDirect) {
+          expect(defaultBlock.textContent).toContain("выбранные выше категории и приложения");
+        }
+
+        await act(async () => { appsBlock.querySelector<HTMLButtonElement>("button")!.click(); });
+        expect(el.querySelector(".umm-sheet-apps")).not.toBeNull();
+      } finally {
+        await act(async () => root.unmount());
+      }
+    }
+    vi.unstubAllGlobals();
   });
 });

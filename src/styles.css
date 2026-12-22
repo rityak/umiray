@@ -1042,13 +1042,6 @@
     white-space: nowrap;
   }
   .umm-srv-proto { color: var(--umm-muted); font-size: 12.5px; flex: 0 0 auto; white-space: nowrap; }
-  .umm-srv-ping {
-    color: var(--umm-green);
-    font-family: var(--rk-font-mono, monospace);
-    font-size: 12.5px;
-    font-variant-numeric: tabular-nums;
-    flex-shrink: 0;
-  }
   .umm-hero-add-hint {
     color: var(--umm-blue);
     font-size: 13.5px;
@@ -1867,7 +1860,7 @@
   .umm-cat-ico.is-active { background: rgba(96, 168, 255, 0.18); color: var(--umm-blue); }
   .umm-cat-right { display: flex; align-items: center; gap: 6px; font-size: 13px; flex-shrink: 0; max-width: 44%; }
   .umm-cat-val-on { color: var(--umm-blue); font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .umm-apps-footer { margin-top: auto; padding-top: 6px; }
+  .umm-apps-section { margin-top: 0; padding-top: 0; }
 
   .umm-setting-row {
     width: 100%;

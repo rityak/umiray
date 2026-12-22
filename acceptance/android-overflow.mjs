@@ -620,6 +620,19 @@ try {
         };
       });
       assert.equal(brandCheck.ok, true, `${JSON.stringify({ field: "brand-wordmark", width, lang: "ru", scale })} ${JSON.stringify(brandCheck)}`);
+      const routesCheck = await page.evaluate(async () => {
+        const tabs = [...document.querySelectorAll(".umm-b-tab")];
+        tabs[1]?.click();
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        const sections = [...document.querySelectorAll("[data-route-section]")];
+        const order = sections.map((s) => s.dataset.routeSection);
+        const tops = sections.map((s) => s.getBoundingClientRect().top);
+        const monotonic = tops.every((t, i) => i === 0 || t > tops[i - 1]);
+        tabs[0]?.click();
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        return { order, monotonic, ok: order.join(",") === "quick,apps,categories,default-traffic" && monotonic };
+      });
+      assert.equal(routesCheck.ok, true, `${JSON.stringify({ field: "routes-order", width, lang: "ru", scale })} ${JSON.stringify(routesCheck)}`);
       for (const item of CONNECTION_CASES) {
         const res = await checkConnectionBlock(page, { width, scale }, item);
         for (const k of ["left", "top", "width", "height"]) {
