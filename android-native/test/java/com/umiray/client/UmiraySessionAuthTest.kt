@@ -14,14 +14,21 @@ class UmiraySessionAuthTest {
     fun serviceResponsesNeedEndpointEvidence() {
         for (code in listOf(200, 302, 403, 429, 451)) {
             assertTrue(UmiraySessionAuth.statusFailure(code, 204..204, emptySet()) != null)
+            assertTrue(UmiraySessionAuth.statusFailure(code, 400..400, emptySet()) != null)
         }
         assertNull(UmiraySessionAuth.statusFailure(204, 204..204, emptySet()))
+        assertNull(UmiraySessionAuth.statusFailure(400, 400..400, emptySet()))
         val html = "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n"
-        assertEquals("unverified_html", UmiraySessionAuth.serviceHeaderProblem("www.instagram.com", html))
-        val preload = "Link: <https://static.cdninstagram.com/app.js>; rel=preload; as=script"
-        assertNull(UmiraySessionAuth.serviceHeaderProblem("www.instagram.com", html + preload))
-        assertEquals("unverified_html", UmiraySessionAuth.serviceHeaderProblem("www.instagram.com",
-            html + preload.replace(".com/", ".com.example/")))
+        val igHtml400 = "HTTP/1.1 400 Bad Request\r\nContent-Type: text/html\r\n"
+        val igJsonNoAuth = "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json; charset=UTF-8\r\n"
+        val igJsonOtherAuth = igJsonNoAuth + "WWW-Authenticate: Bearer realm=\"other\"\r\n"
+        val igJsonValid = igJsonNoAuth + "WWW-Authenticate: OAuth \"Facebook Platform\" \"invalid_request\" \"Invalid OAuth 2.0 Access Token\"\r\n"
+        assertEquals("unexpected_content_type", UmiraySessionAuth.serviceHeaderProblem("graph.instagram.com", html))
+        assertEquals("unexpected_content_type", UmiraySessionAuth.serviceHeaderProblem("graph.instagram.com", igHtml400))
+        assertEquals("unverified_instagram_api", UmiraySessionAuth.serviceHeaderProblem("graph.instagram.com", igJsonNoAuth))
+        assertEquals("unverified_instagram_api", UmiraySessionAuth.serviceHeaderProblem("graph.instagram.com", igJsonOtherAuth))
+        assertNull(UmiraySessionAuth.serviceHeaderProblem("graph.instagram.com", igJsonValid))
+        assertTrue(UmiraySessionAuth.hasChallenge("HTTP/1.1 400 Bad Request\r\nCF-Mitigated: challenge"))
         assertTrue(UmiraySessionAuth.hasChallenge("HTTP/1.1 451\r\nCF-Mitigated: challenge"))
         assertEquals("unexpected_content_type", UmiraySessionAuth.serviceHeaderProblem("api.openai.com", html))
         assertNull(UmiraySessionAuth.serviceHeaderProblem("api.openai.com", "HTTP/1.1 401\r\nContent-Type: application/json; charset=utf-8"))
@@ -91,8 +98,8 @@ class UmiraySessionAuthTest {
 
     @Test
     fun statusOnlyAllowsHtmlButDownloadsRejectAmbiguousFraming() {
-        val status = UmiraySessionAuth.responsePolicy(URL("https://www.instagram.com/"), 0)
-        assertNull(UmiraySessionAuth.validateResponseHeaders("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\r\n", status))
+        val status = UmiraySessionAuth.responsePolicy(URL("https://graph.instagram.com/me"), 0)
+        assertNull(UmiraySessionAuth.validateResponseHeaders("HTTP/1.1 400 Bad Request\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n", status))
         val exact = UmiraySessionAuth.responsePolicy(URL("https://speed.cloudflare.com/__down?bytes=65536"), 65_536)
         val head = "HTTP/1.1 200 OK\r\nContent-Length: 65536\r\n"
         assertEquals("unexpected_content_length", UmiraySessionAuth.validateResponseHeaders(head + "Content-Length: x\r\n\r\n", exact))

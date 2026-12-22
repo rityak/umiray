@@ -594,22 +594,20 @@ object UmiraySessionAuth {
         it.startsWith("cf-mitigated:", true) || it.startsWith("x-captcha", true)
     }
 
-    // Без чтения тела требуем сигнал загрузки приложения, одного text/html недостаточно.
+    // Без чтения тела требуем явный JSON/OAuth-признак ответа API, одного статуса или HTML недостаточно.
     internal fun serviceHeaderProblem(host: String, headers: String): String? {
-        if (host != "www.instagram.com" && host != "api.openai.com") return null
+        if (host != "graph.instagram.com" && host != "api.openai.com") return null
         val fields = headers.lineSequence().drop(1).map { it.lowercase() }.toList()
         val mime = fields.singleOrNull { it.startsWith("content-type:") }
             ?.substringAfter(':')?.substringBefore(';')?.trim()
         return when (host) {
-            "www.instagram.com" -> {
-                val script = fields.filter { it.startsWith("link:") }.any { line ->
-                    line.substringAfter(':').split(',').any { link ->
-                        val parts = link.split(';').map { it.trim() }
-                        parts.first().startsWith("<https://static.cdninstagram.com/") &&
-                            "rel=preload" in parts && "as=script" in parts
-                    }
+            "graph.instagram.com" -> {
+                if (mime != "application/json") return "unexpected_content_type"
+                val hasMetaOauth = fields.filter { it.startsWith("www-authenticate:") }.any { line ->
+                    val value = line.substringAfter(':')
+                    "oauth" in value && "facebook platform" in value
                 }
-                if (mime == "text/html" && script) null else "unverified_html"
+                if (hasMetaOauth) null else "unverified_instagram_api"
             }
             "api.openai.com" -> if (mime == "application/json") null else "unexpected_content_type"
             else -> null

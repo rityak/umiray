@@ -141,7 +141,7 @@ object UmiraySmartEngine {
     private const val URL_PING = "https://www.gstatic.com/generate_204"
     private const val URL_TG_STATIC_64K = "https://telegram.org/js/telegram-web-app.js"
     private const val URL_YOUTUBE = "https://www.youtube.com/generate_204"
-    private const val URL_INSTAGRAM = "https://www.instagram.com/"
+    private const val URL_INSTAGRAM = "https://graph.instagram.com/me"
     private const val URL_OPENAI_MODELS = "https://api.openai.com/v1/models"
     private const val URL_CLOUDFLARE = "https://cp.cloudflare.com/generate_204"
     private const val WINNER_BYTES = 4 * 1024 * 1024
@@ -1100,7 +1100,7 @@ object UmiraySmartEngine {
                         UmiraySessionAuth.httpsDetailedProbeViaProxy(
                             urlStr = URL_INSTAGRAM,
                             targetBytes = 0,
-                            expectedStatuses = 200..200,
+                            expectedStatuses = 400..400,
                             totalTimeoutMs = timeoutMs,
                             maxIdleTimeoutMs = maxIdleMs,
                             credsOverride = credsOverride,
