@@ -71,14 +71,24 @@ try {
     await page.goto("http://umi.test/?mobile=1");
     const button = page.locator(".umm-power-row");
     await button.waitFor();
+    const animations = await button.locator(".umm-orb-aura-conn").evaluate((layer) => ({
+      layer: getComputedStyle(layer).animationName,
+      glow: getComputedStyle(layer, "::before").animationName,
+    }));
+    assert.deepEqual(animations, { layer: "none", glow: "ummOrbAuraPulse" });
     await page.addStyleTag({ content: "* { animation: none !important; transition: none !important }" });
 
     const hero = page.locator(".umm-constellation");
-    for (const state of ["connected", "connecting", "disconnected"]) {
+    const auraStates = { connected: "on", connecting: "conn", disconnected: "idle" };
+    for (const [state, activeAura] of Object.entries(auraStates)) {
       await page.locator(".umm-shell").evaluate((el, value) => {
         el.dataset.state = value;
         el.dataset.viewMode = value === "disconnected" ? "hero-center" : "expanded";
       }, state);
+      const visibleAuras = await button.locator(".umm-orb-aura").evaluateAll((layers) =>
+        layers.filter((layer) => Number(getComputedStyle(layer).opacity) > 0).map((layer) => layer.className),
+      );
+      assert.deepEqual(visibleAuras, [`umm-orb-aura umm-orb-aura-${activeAura}`]);
       const heroBox = await hero.boundingBox();
       const orb = await button.boundingBox();
       const seam = heroBox.y + heroBox.height;
