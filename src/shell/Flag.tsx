@@ -15,7 +15,7 @@ export function flagOf(code: string) {
 export const FLAG_CODES: string[] = Object.keys(flags).filter((code) => /^[A-Z]{2}$/.test(code));
 
 /// The SVG alone at the 16×11 size used beside node names.
-export function FlagSvg({ code, className }: { code: string; className?: string }) {
+export const FlagSvg = memo(function FlagSvg({ code, className }: { code: string; className?: string }) {
   const Svg = flagOf(code);
   if (Svg === undefined) return null;
   return (
@@ -23,7 +23,7 @@ export function FlagSvg({ code, className }: { code: string; className?: string 
       className={`h-[11px] w-4 shrink-0 rounded-[1.5px] outline outline-1 -outline-offset-1 outline-[oklch(1_0_0/0.1)] ${className ?? ""}`}
     />
   );
-}
+});
 
 /**
  * Show the server country beside its name (D-084, D-085). SVG avoids Windows rendering flag

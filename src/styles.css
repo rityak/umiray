@@ -924,7 +924,7 @@
    * SCREENS 3 & 4: Unified Network Stage (seamless center <-> top transit)
    * ======================================================================== */
   .umm-network-stage {
-    --umm-orb-d: 120px;
+    --umm-orb-d: 120;
     --sat-d: 54px;
     --sat-dx: 108px;
     --umm-sat-cy: 27px;
@@ -938,14 +938,10 @@
     display: grid;
     grid-template-columns: minmax(0, 1fr);
     grid-template-rows: 0.88fr auto 1.12fr auto 0fr;
-    transition:
-      grid-template-rows 540ms cubic-bezier(0.22, 1, 0.36, 1),
-      --umm-orb-d 540ms cubic-bezier(0.22, 1, 0.36, 1),
-      --umm-orb-cy 540ms cubic-bezier(0.22, 1, 0.36, 1),
-      --umm-sat-cy 540ms cubic-bezier(0.22, 1, 0.36, 1);
+    transition: grid-template-rows 540ms cubic-bezier(0.22, 1, 0.36, 1);
   }
   .umm-shell[data-view-mode="expanded"] .umm-network-stage {
-    --umm-orb-d: 96px;
+    --umm-orb-d: 96;
     --umm-orb-cy: 72px;
     --umm-sat-cy: var(--umm-orb-cy);
     --const-h: 126px;
@@ -982,11 +978,20 @@
   /* Connector endpoints follow the circle edges throughout the transition. */
   .umm-link-line {
     position: absolute;
-    --rise: calc(var(--umm-orb-cy) - var(--umm-sat-cy));
+    /* Only these two leaves interpolate geometry. Inheriting it from the
+       grid would invalidate the entire server list on every frame. */
+    --line-orb-d: calc(var(--umm-orb-d) * 1px);
+    --line-orb-cy: var(--umm-orb-cy);
+    --line-sat-cy: var(--umm-sat-cy);
+    transition:
+      --line-orb-d 540ms cubic-bezier(0.22, 1, 0.36, 1),
+      --line-orb-cy 540ms cubic-bezier(0.22, 1, 0.36, 1),
+      --line-sat-cy 540ms cubic-bezier(0.22, 1, 0.36, 1);
+    --rise: calc(var(--line-orb-cy) - var(--line-sat-cy));
     --angle: atan2(var(--rise), var(--sat-dx));
     --sat-radius: calc(var(--sat-d) / 2);
-    --orb-radius: calc(var(--umm-orb-d) / 2);
-    top: calc(var(--umm-sat-cy) - 0.5px);
+    --orb-radius: calc(var(--line-orb-d) / 2);
+    top: calc(var(--line-sat-cy) - 0.5px);
     height: 1px;
     width: calc(hypot(var(--sat-dx), var(--rise)) - var(--sat-radius) - var(--orb-radius));
     z-index: 0;
@@ -1017,7 +1022,8 @@
   /* Satellite round quick buttons (AdBlock / RU напрямую / Direct) */
   .umm-sat {
     position: absolute;
-    top: calc(var(--umm-sat-cy) - var(--sat-d) / 2);
+    top: calc(var(--sat-d) / -2);
+    translate: 0 var(--umm-sat-cy);
     width: 96px;
     border: 0;
     background: transparent;
@@ -1031,7 +1037,8 @@
     font: inherit;
     color: var(--umm-muted);
     transform: translateX(-50%);
-    transition: color 240ms ease, transform 140ms cubic-bezier(0.22, 1, 0.36, 1);
+    transition: color 240ms ease, transform 140ms cubic-bezier(0.22, 1, 0.36, 1),
+      translate 540ms cubic-bezier(0.22, 1, 0.36, 1);
     -webkit-tap-highlight-color: transparent;
   }
   .umm-sat:active {
@@ -1098,9 +1105,11 @@
   .umm-power-row {
     position: absolute;
     left: 50%;
-    top: calc(var(--umm-orb-cy) - var(--umm-orb-d) / 2);
-    width: var(--umm-orb-d);
-    height: var(--umm-orb-d);
+    top: 0;
+    --orb-base: 120;
+    width: calc(var(--orb-base) * 1px);
+    height: calc(var(--orb-base) * 1px);
+    transition: transform 540ms cubic-bezier(0.22, 1, 0.36, 1);
     border-radius: 999px;
     padding: 0;
     border: 0;
@@ -1111,7 +1120,8 @@
     cursor: pointer;
     z-index: 2;
     overflow: visible;
-    transform: translateX(-50%);
+    transform: translate(-50%, calc(var(--umm-orb-cy) - 50%))
+      scale(calc(var(--umm-orb-d) / var(--orb-base)));
     -webkit-tap-highlight-color: transparent;
   }
 
@@ -2174,14 +2184,14 @@
   @media (max-height: 700px) {
     .umm-header { min-height: 54px; padding: 10px var(--umm-side) 4px; }
     .umm-network-stage {
-      --umm-orb-d: 108px;
+      --umm-orb-d: 108;
       --sat-d: 48px;
       --umm-sat-cy: 24px;
       --umm-orb-cy: 100px;
       --const-h: 158px;
     }
     .umm-shell[data-view-mode="expanded"] .umm-network-stage {
-      --umm-orb-d: 86px;
+      --umm-orb-d: 86;
       --umm-orb-cy: 64px;
       --const-h: 114px;
     }
@@ -2193,7 +2203,7 @@
     .umm-shell { --umm-side: 16px; }
     .umm-header-actions { gap: 2px; }
     .umm-network-stage {
-      --umm-orb-d: 106px;
+      --umm-orb-d: 106;
       --sat-d: 46px;
       --sat-dx: 92px;
       --umm-sat-cy: 23px;
@@ -2201,7 +2211,7 @@
       --const-h: 156px;
     }
     .umm-shell[data-view-mode="expanded"] .umm-network-stage {
-      --umm-orb-d: 84px;
+      --umm-orb-d: 84;
       --umm-orb-cy: 62px;
       --const-h: 112px;
     }
@@ -3259,21 +3269,21 @@
 }
 
 
-@property --umm-orb-d {
+@property --line-orb-d {
   syntax: "<length>";
-  inherits: true;
+  inherits: false;
   initial-value: 0px;
 }
 
-@property --umm-orb-cy {
+@property --line-orb-cy {
   syntax: "<length>";
-  inherits: true;
+  inherits: false;
   initial-value: 0px;
 }
 
-@property --umm-sat-cy {
+@property --line-sat-cy {
   syntax: "<length>";
-  inherits: true;
+  inherits: false;
   initial-value: 0px;
 }
 

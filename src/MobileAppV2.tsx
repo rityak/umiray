@@ -1242,11 +1242,12 @@ export default function MobileAppV2() {
   const handleTogglePower = async (e?: React.MouseEvent<HTMLElement>) => {
     if (e) {
       const rect = e.currentTarget.getBoundingClientRect();
+      const scale = e.currentTarget.offsetWidth / rect.width;
       const waveId = Date.now();
       setPowerWave({
         id: waveId,
-        x: e.clientX > 0 ? e.clientX - rect.left : rect.width * 0.5,
-        y: e.clientY > 0 ? e.clientY - rect.top : rect.height * 0.5,
+        x: (e.clientX > 0 ? e.clientX - rect.left : rect.width * 0.5) * scale,
+        y: (e.clientY > 0 ? e.clientY - rect.top : rect.height * 0.5) * scale,
       });
       window.setTimeout(() => {
         setPowerWave((prev) => (prev?.id === waveId ? null : prev));

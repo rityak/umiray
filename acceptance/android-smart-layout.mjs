@@ -141,6 +141,7 @@ try {
       }
       const orb = page.locator(".umm-power-row");
       const before = await orb.boundingBox();
+      const layoutWidth = await orb.evaluate((button) => button.offsetWidth);
       await orb.evaluate((button) => {
         const samples = [];
         window.powerButtonFrames = samples;
@@ -160,6 +161,14 @@ try {
       assert.ok(maxReverse < 1.5, `Кнопка сместилась вниз перед подъёмом: ${maxReverse.toFixed(2)} px`);
       const after = await orb.boundingBox();
       assert.ok(before.y - after.y > 40, "Кнопка не поднялась после подключения");
+      assert.ok(after.width < before.width, "Кнопка должна зрительно уменьшиться");
+      assert.equal(await orb.evaluate((button) => button.offsetWidth), layoutWidth,
+        "Изменение размера кнопки затрагивает раскладку вложенных слоёв");
+      const gridTransitions = await page.locator(".umm-network-stage").evaluate(
+        (grid) => getComputedStyle(grid).transitionProperty.split(",").map((name) => name.trim()),
+      );
+      assert.ok(!gridTransitions.some((name) => name.startsWith("--")),
+        "Анимация переменных на сетке затрагивает весь список серверов");
       await checkConnectors(page, true);
       await page.locator(".umm-icon-btn.is-stats").click();
       await page.locator(".umm-stats-view").waitFor();
