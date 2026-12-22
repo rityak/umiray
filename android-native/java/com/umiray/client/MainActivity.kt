@@ -1,16 +1,61 @@
 package com.umiray.client
 
+import android.content.pm.ActivityInfo
+import android.content.res.Configuration
 import android.graphics.Color
 import android.os.Bundle
+import android.view.Surface
 import androidx.activity.SystemBarStyle
 import androidx.activity.enableEdgeToEdge
 
 class MainActivity : TauriActivity() {
+  private var lockedOrientation: Int = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+
   override fun onCreate(savedInstanceState: Bundle?) {
     enableEdgeToEdge(
       statusBarStyle = SystemBarStyle.dark(Color.TRANSPARENT),
       navigationBarStyle = SystemBarStyle.dark(Color.TRANSPARENT),
     )
     super.onCreate(savedInstanceState)
+    val saved = savedInstanceState?.getInt(
+      KEY_LOCKED_ORIENTATION,
+      ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED,
+    ) ?: ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+    lockedOrientation = if (saved != ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED) {
+      saved
+    } else {
+      resolveLockedOrientation(
+        displayRotation = display?.rotation ?: Surface.ROTATION_0,
+        configOrientation = resources.configuration.orientation,
+      )
+    }
+    requestedOrientation = lockedOrientation
+  }
+
+  override fun onSaveInstanceState(outState: Bundle) {
+    super.onSaveInstanceState(outState)
+    if (lockedOrientation != ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED) {
+      outState.putInt(KEY_LOCKED_ORIENTATION, lockedOrientation)
+    }
+  }
+
+  companion object {
+    const val KEY_LOCKED_ORIENTATION = "umiray_locked_orientation"
+
+    fun resolveLockedOrientation(displayRotation: Int, configOrientation: Int): Int {
+      return when (configOrientation) {
+        Configuration.ORIENTATION_LANDSCAPE -> when (displayRotation) {
+          Surface.ROTATION_0, Surface.ROTATION_90 -> ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
+          Surface.ROTATION_180, Surface.ROTATION_270 -> ActivityInfo.SCREEN_ORIENTATION_REVERSE_LANDSCAPE
+          else -> ActivityInfo.SCREEN_ORIENTATION_LOCKED
+        }
+        Configuration.ORIENTATION_PORTRAIT -> when (displayRotation) {
+          Surface.ROTATION_0, Surface.ROTATION_270 -> ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+          Surface.ROTATION_180, Surface.ROTATION_90 -> ActivityInfo.SCREEN_ORIENTATION_REVERSE_PORTRAIT
+          else -> ActivityInfo.SCREEN_ORIENTATION_LOCKED
+        }
+        else -> ActivityInfo.SCREEN_ORIENTATION_LOCKED
+      }
+    }
   }
 }
