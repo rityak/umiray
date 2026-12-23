@@ -1042,7 +1042,9 @@ object UmirayDnsEngine {
                     for (domain in canaryDomains) {
                         val q = buildDnsAQuery(domain)
                         val t0 = System.nanoTime()
-                        val resp = exchangeRaw(cand, q, network, 1500, cancelToken)
+                        val resp = UmiraySmartEngine.trackProbeTraffic {
+                            exchangeRaw(cand, q, network, 1500, cancelToken)
+                        }
                         val dt = ((System.nanoTime() - t0) / 1_000_000L).coerceAtLeast(1L)
                         if (resp != null && DnsPacketCodec.validateResponse(q, resp).isValidProbeAnswer()) {
                             okCount++

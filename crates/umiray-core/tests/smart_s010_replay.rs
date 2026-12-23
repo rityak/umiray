@@ -3063,3 +3063,166 @@ fn post_connection_window_does_not_interrupt_switch_transaction() {
         }
     }
 }
+
+#[test]
+fn partial_progress_replay() {
+    use umiray_core::smart::{TrafficCounters, TrafficProgressSample};
+
+    let partial = [(0, 900), (2048, 900), (0, 900), (1024, 900)];
+    // Метка описывает прогресс приложения и задаётся независимо от счётчиков UID.
+    for (name, app_partial_stall, tail, expected_at) in [
+        ("partial-file", true, partial, Some(30_000)),
+        ("partial-screen-off", true, partial, Some(30_000)),
+        ("healthy-identical-uid", false, partial, Some(30_000)),
+        (
+            "masked-by-parallel-transfer",
+            true,
+            [(80_000, 900); 4],
+            None,
+        ),
+        ("chat", false, [(0, 900), (300, 0), (0, 0), (300, 0)], None),
+        ("idle", false, [(0, 0); 4], None),
+        (
+            "paused-download",
+            false,
+            [(0, 900), (0, 0), (80_000, 900), (1024, 900)],
+            None,
+        ),
+        ("doze", false, partial, None),
+        ("probe-between-samples", false, partial, None),
+        ("counter-reset", false, partial, None),
+        ("new-network", false, partial, None),
+        ("new-session", false, partial, None),
+        ("new-node", false, partial, None),
+        ("delayed", false, partial, None),
+        ("delayed-delivery", false, partial, None),
+        ("out-of-order", false, partial, None),
+        ("auto-check-off", false, partial, None),
+        ("ordinary", false, partial, None),
+        ("manual", false, partial, None),
+        ("full-stall", false, [(0, 900); 4], None),
+    ] {
+        let settings = SmartSettings {
+            check_depth: if name == "ordinary" {
+                CheckDepthSetting::Off
+            } else {
+                CheckDepthSetting::Always
+            },
+            auto_check_enabled: name != "auto-check-off",
+            auto_switch_enabled: true,
+            ..SmartSettings::default()
+        };
+        let mut engine =
+            connected_engine(settings, vec![node("n1"), node("n2")], NetworkKind::Wifi);
+        if name == "manual" {
+            engine.handle_event(SmartEvent::ManualModeChanged { manual_mode: true }, 400);
+        }
+        let mut rx = 10_000;
+        let mut tx = 10_000;
+        let mut signal = None;
+        let mut legacy_probe = false;
+        for (i, (drx, dtx)) in [(0, 0), (100_000, 1000), (90_000, 1000)]
+            .into_iter()
+            .chain(tail)
+            .enumerate()
+        {
+            let time = (i as u64) * 5_000;
+            if i == 3 {
+                match name {
+                    "counter-reset" => {
+                        rx = 0;
+                        tx = 0;
+                    }
+                    "new-network" => {
+                        engine.handle_event(
+                            SmartEvent::NetworkChanged {
+                                network: net(NetworkKind::Wifi, 2),
+                            },
+                            time,
+                        );
+                    }
+                    "new-session" => {
+                        engine.handle_event(
+                            SmartEvent::VpnConnected {
+                                session_gen: 2,
+                                active_node_id: Some("n1".into()),
+                                profile_revision: 10,
+                            },
+                            time,
+                        );
+                    }
+                    "new-node" => {
+                        engine.handle_event(
+                            SmartEvent::SyncNodes {
+                                nodes: vec![node("n1"), node("n2")],
+                                active_node_id: Some("n2".into()),
+                                profile_revision: 11,
+                            },
+                            time,
+                        );
+                    }
+                    _ => {}
+                }
+            }
+            rx += drx;
+            tx += dtx;
+            let elapsed_ms = match name {
+                "delayed" if i >= 3 => time + 12_000,
+                "out-of-order" if i == 4 => time - 6_000,
+                _ => time,
+            };
+            let commands = engine.handle_event(
+                SmartEvent::TrafficSample {
+                    counters: TrafficCounters {
+                        rx_bytes: rx,
+                        tx_bytes: tx,
+                        interactive: name != "partial-screen-off" && name != "doze",
+                        device_idle: name == "doze" && i >= 3,
+                        progress: Some(TrafficProgressSample {
+                            elapsed_ms,
+                            probe_epoch: u64::from(name == "probe-between-samples" && i >= 3),
+                            // Первый отсчёт после смены намеренно принадлежит прежнему контексту.
+                            session_gen: if name == "new-session" && i >= 4 {
+                                2
+                            } else {
+                                1
+                            },
+                            network_gen: if name == "new-network" && i >= 4 {
+                                2
+                            } else {
+                                1
+                            },
+                        }),
+                        ..TrafficCounters::default()
+                    },
+                },
+                1_000
+                    + time
+                    + if name == "delayed-delivery" && i >= 3 {
+                        12_000
+                    } else {
+                        0
+                    },
+            );
+            for command in commands {
+                match command {
+                    SmartCommand::PartialDegradationObserved => {
+                        assert!(signal.replace(time).is_none(), "{name}");
+                    }
+                    SmartCommand::RunProbe {
+                        node_id,
+                        target: ProbeTarget::Transfer64K,
+                        ..
+                    } if name == "full-stall" && node_id == "n1" => legacy_probe = true,
+                    SmartCommand::LogEvent { .. } if name == "full-stall" => {}
+                    other => panic!("{name}: unexpected command {other:?}"),
+                }
+            }
+        }
+        println!(
+            "{name},app_partial_stall={app_partial_stall},partial_at_ms={signal:?},legacy_probe={legacy_probe}"
+        );
+        assert_eq!(signal, expected_at, "{name}");
+        assert_eq!(legacy_probe, name == "full-stall", "{name}");
+    }
+}

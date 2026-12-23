@@ -13,6 +13,7 @@ use crate::smart::policy::{
     MAX_SLOW_TRANSFER_MS, PING_TIMEOUT_MS, SERVICE_TIMEOUT_MS, STALL_IDLE_MS,
     STALL_WATCH_CONSECUTIVE_TICKS, TRANSFER_64K_BYTES,
 };
+use crate::smart::progress::PartialProgress;
 use crate::smart::selection::{
     build_candidate_queue, evaluate_node, rank_evaluations, NodeEvaluation,
 };
@@ -205,6 +206,7 @@ pub struct SmartEngine {
     cooldown_until_ms: u64,
     backoff_until_ms: u64,
     progress_watch_enabled: bool,
+    partial_progress: PartialProgress,
     last_counters: Option<TrafficCounters>,
     stalled_traffic_ticks: u8,
     outstanding_traffic: bool,
@@ -257,6 +259,7 @@ impl SmartEngine {
             cooldown_until_ms: 0,
             backoff_until_ms: 0,
             progress_watch_enabled: false,
+            partial_progress: PartialProgress::default(),
             last_counters: None,
             stalled_traffic_ticks: 0,
             outstanding_traffic: false,
@@ -309,6 +312,7 @@ impl SmartEngine {
                 self.profile_revision = profile_revision;
                 self.active_node_id = active_node_id;
                 if changed {
+                    self.partial_progress = PartialProgress::default();
                     self.startup_transfer = None;
                     self.history.retain_nodes(&self.nodes);
                     self.cancel_inflight_if_needed(
@@ -323,6 +327,9 @@ impl SmartEngine {
                 let prev_gen = self.network.generation;
                 let prev_kind = self.network.kind;
                 let prev_wifi = self.unmetered_wifi();
+                if self.network != network {
+                    self.partial_progress = PartialProgress::default();
+                }
                 self.network = network;
                 let next_depth = self.effective_depth();
 
@@ -390,6 +397,7 @@ impl SmartEngine {
                 self.profile_revision = profile_revision;
                 self.active_node_id = active_node_id;
                 if !new_session && profile_changed {
+                    self.partial_progress = PartialProgress::default();
                     self.cancel_inflight_if_needed(
                         "изменился активный профиль VPN",
                         now_ms,
@@ -557,6 +565,9 @@ impl SmartEngine {
                 self.expire_phase(now_ms, &mut cmds);
                 self.sync_progress_watcher(&mut cmds);
             }
+        }
+        if !matches!(self.phase, Phase::Idle) {
+            self.partial_progress = PartialProgress::default();
         }
         cmds
     }
@@ -872,6 +883,7 @@ impl SmartEngine {
     }
 
     fn reset_traffic_watch(&mut self) {
+        self.partial_progress = PartialProgress::default();
         self.last_counters = None;
         self.stalled_traffic_ticks = 0;
         self.outstanding_traffic = false;
@@ -891,6 +903,16 @@ impl SmartEngine {
         ) {
             self.reset_traffic_watch();
             return;
+        }
+        let mut sample = counters;
+        sample.progress = sample.progress.filter(|p| {
+            matches!(self.phase, Phase::Idle)
+                && self.active_node_id.is_some()
+                && p.session_gen == self.session_gen
+                && p.network_gen == self.network.generation
+        });
+        if self.partial_progress.observe(sample, now_ms) {
+            cmds.push(SmartCommand::PartialDegradationObserved);
         }
         let Some(prev) = self.last_counters.replace(counters) else {
             return;

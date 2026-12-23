@@ -13,6 +13,24 @@ class SmartExecutorTest {
             .put("timeout_ms", 4200).put("target", JSONObject().put("kind", "ping"))
 
     @Test
+    fun probeEpochRejectsOverlapsAndChangesBetweenQuietSamples() {
+        val engine = UmiraySmartEngine
+        val before = engine.quietProbeEpoch()
+        assertNotNull(before)
+        engine.trackProbeTraffic {
+            assertNull(engine.quietProbeEpoch())
+            runCatching {
+                engine.trackProbeTraffic {
+                    assertNull(engine.quietProbeEpoch())
+                    error("probe cancelled")
+                }
+            }.onSuccess { fail("expected cancellation") }
+            assertNull(engine.quietProbeEpoch())
+        }
+        assertEquals(before!! + 4, engine.quietProbeEpoch())
+    }
+
+    @Test
     fun allUnsignedRevisionBoundariesSurviveAndroidJsonAndTimeout() {
         for (revision in listOf("9007199254740991", "9007199254740992", "9223372036854775807", "9223372036854775808", "18446744073709551615")) {
             val result = UmiraySmartEngine.failedObservation(JSONObject(command(revision).toString()), "ping_timeout")

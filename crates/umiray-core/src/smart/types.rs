@@ -350,6 +350,16 @@ pub struct TrafficCounters {
     pub interactive: bool,
     #[serde(default)]
     pub device_idle: bool,
+    #[serde(default)]
+    pub progress: Option<TrafficProgressSample>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrafficProgressSample {
+    pub elapsed_ms: u64,
+    pub probe_epoch: u64,
+    pub session_gen: u64,
+    pub network_gen: u64,
 }
 
 /// Причина запуска цикла подбора.
@@ -470,6 +480,7 @@ pub enum SmartEvent {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum SmartCommand {
+    PartialDegradationObserved,
     CancelInflightProbes {
         run_id: u64,
         reason: String,

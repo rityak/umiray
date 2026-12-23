@@ -4,6 +4,7 @@ import android.content.Context
 import android.net.TrafficStats
 import android.os.PowerManager
 import android.os.Process
+import android.os.SystemClock
 import android.util.Log
 import org.json.JSONArray
 import org.json.JSONObject
@@ -218,6 +219,33 @@ object UmiraySmartEngine {
     private val lastTrackedNetKind = java.util.concurrent.atomic.AtomicReference("none")
     private val cancelledRunId = AtomicLong(0L)
     private val activeSmartRun = AtomicBoolean(false)
+    private val probeTrafficLock = Any()
+    private var probeTrafficEpoch = 0L
+    private var activeTrafficProbes = 0
+
+    internal inline fun <T> trackProbeTraffic(block: () -> T): T {
+        beginProbeTraffic()
+        try {
+            return block()
+        } finally {
+            endProbeTraffic()
+        }
+    }
+
+    internal fun beginProbeTraffic() = synchronized(probeTrafficLock) {
+        probeTrafficEpoch++
+        activeTrafficProbes++
+    }
+
+    internal fun endProbeTraffic() = synchronized(probeTrafficLock) {
+        probeTrafficEpoch++
+        activeTrafficProbes--
+    }
+
+    internal fun quietProbeEpoch(): Long? = synchronized(probeTrafficLock) {
+        probeTrafficEpoch.takeIf { activeTrafficProbes == 0 }
+    }
+
     private val lastTrafficTx = AtomicLong(-1)
     private val lastTrafficRx = AtomicLong(-1)
     private val lastActiveConnections = AtomicInteger(0)
@@ -516,6 +544,7 @@ object UmiraySmartEngine {
      */
     fun feedTrafficSample(
         context: Context,
+        sessionGen: Long,
         isSessionAlive: () -> Boolean,
         onSwitched: (String, String) -> Unit,
     ) {
@@ -523,26 +552,37 @@ object UmiraySmartEngine {
         val pm = context.getSystemService(PowerManager::class.java)
         val interactive = pm?.isInteractive ?: true
         val deviceIdle = pm?.isDeviceIdleMode ?: false
+        val epoch = quietProbeEpoch()
+        val netGen = networkGenCounter.get()
+        val sampledAt = SystemClock.elapsedRealtime()
         val uid = Process.myUid()
-        val rx = TrafficStats.getUidRxBytes(uid).coerceAtLeast(0L)
-        val tx = TrafficStats.getUidTxBytes(uid).coerceAtLeast(0L)
+        val rawRx = TrafficStats.getUidRxBytes(uid)
+        val rawTx = TrafficStats.getUidTxBytes(uid)
+        val rx = rawRx.coerceAtLeast(0L)
+        val tx = rawTx.coerceAtLeast(0L)
         val prevTx = lastTrafficTx.getAndSet(tx)
         val prevRx = lastTrafficRx.getAndSet(rx)
         // Повторный локальный опрос нужен только при исходящем запросе или ожидании ответа.
         if (prevTx < 0 || tx - prevTx >= 512 || (lastActiveConnections.get() > 0 && rx == prevRx)) {
             lastActiveConnections.set(countActiveUserConnections())
         }
-        val ev = JSONObject()
-            .put("type", "traffic_sample")
-            .put(
-                "counters",
-                JSONObject()
-                    .put("rx_bytes", rx)
-                    .put("tx_bytes", tx)
-                    .put("active_connections", lastActiveConnections.get())
-                    .put("interactive", interactive)
-                    .put("device_idle", deviceIdle)
-            )
+        val counters = JSONObject()
+            .put("rx_bytes", rx)
+            .put("tx_bytes", tx)
+            .put("active_connections", lastActiveConnections.get())
+            .put("interactive", interactive)
+            .put("device_idle", deviceIdle)
+        if (epoch != null && epoch == quietProbeEpoch() && !activeSmartRun.get() &&
+            netGen == networkGenCounter.get() && isSessionAlive() &&
+            rawRx >= 0 && rawTx >= 0 && SystemClock.elapsedRealtime() - sampledAt <= 1_000L
+        ) {
+            counters.put("progress", JSONObject()
+                .put("elapsed_ms", sampledAt)
+                .put("probe_epoch", epoch)
+                .put("session_gen", sessionGen)
+                .put("network_gen", netGen))
+        }
+        val ev = JSONObject().put("type", "traffic_sample").put("counters", counters)
         val data = dispatchEventRaw(context, ev) ?: return
         val cmds = data.optJSONArray("commands") ?: return
         if (cmds.length() == 0) return
@@ -684,6 +724,9 @@ object UmiraySmartEngine {
                 "update_progress_watch" -> {
                     val enabled = c.optBoolean("enabled", false)
                     onProgressWatchChanged?.invoke(enabled)
+                }
+                "partial_degradation_observed" -> {
+                    if (BuildConfig.DEBUG) Log.d(TAG, "Smart: partial degradation observed")
                 }
                 "log_event" -> {
                     appendLog(
@@ -1687,6 +1730,7 @@ object UmiraySmartEngine {
         timeoutMs: Int = 4200,
         credsOverride: SessionCredentials? = null,
     ): Int? {
+        beginProbeTraffic()
         return try {
             val encTag = URLEncoder.encode(tag, "UTF-8")
             val encUrl = URLEncoder.encode(testUrl, "UTF-8")
@@ -1708,6 +1752,8 @@ object UmiraySmartEngine {
             if (delay > 0) delay else null
         } catch (_: Exception) {
             null
+        } finally {
+            endProbeTraffic()
         }
     }
 
@@ -1765,7 +1811,7 @@ object UmiraySmartEngine {
         try {
             UmirayNative.ensureInitialized(context)
             val req = JSONObject().put("node_ids", JSONArray(nodeIds))
-            val raw = UmirayNative.invoke("internal_ping_cold_warm", req.toString())
+            val raw = trackProbeTraffic { UmirayNative.invoke("internal_ping_cold_warm", req.toString()) }
             val env = JSONObject(raw)
             if (!env.optBoolean("ok", false)) return map
             val arr = env.optJSONArray("data") ?: return map

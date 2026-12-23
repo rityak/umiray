@@ -185,6 +185,7 @@ object UmiraySessionAuth {
                 runCatching { rawSock.close() }
             }, (deadline - System.nanoTime()).coerceAtLeast(1L), TimeUnit.NANOSECONDS)
         }
+        UmiraySmartEngine.beginProbeTraffic()
         return try {
             if (cancelToken?.isCancelled() == true) return null
             val cTimeout = minOf(connectTimeoutMs, remainingMs(connectTimeoutMs))
@@ -296,6 +297,7 @@ object UmiraySessionAuth {
                 rawSock.close()
             } catch (_: Exception) {
             }
+            UmiraySmartEngine.endProbeTraffic()
         }
     }
 
@@ -364,6 +366,7 @@ object UmiraySessionAuth {
         val deadlineNs = startNs + totalTimeoutMs.coerceAtLeast(1).toLong() * 1_000_000L
         val responsePolicy = responsePolicy(url, targetBytes)
 
+        UmiraySmartEngine.beginProbeTraffic()
         return try {
             // Во время блокирующего CONNECT/TLS/read смена сессии тоже должна прервать сокет.
             cancelTask = probeDeadlineExecutor.scheduleWithFixedDelay({
@@ -601,6 +604,7 @@ object UmiraySessionAuth {
                 try { rawSock.close() } catch (_: Exception) { }
                 unregister?.invoke()
             }
+            UmiraySmartEngine.endProbeTraffic()
         }
     }
 

@@ -9,6 +9,7 @@
 
 pub mod history;
 pub mod policy;
+mod progress;
 pub mod selection;
 pub mod session;
 pub mod shadow;
@@ -24,7 +25,7 @@ pub use types::{
     CheckDepthSetting, EffectiveCheckDepth, NetworkKind, NetworkState, NodeDescriptor,
     ProbeObservation, ProbeOutcome, ProbeTarget, SelectionTrigger, ServiceCheckConfig, ServiceKind,
     SmartCommand, SmartDecisionSummary, SmartEvent, SmartNodeView, SmartSettings, SmartStateView,
-    TrafficCounters,
+    TrafficCounters, TrafficProgressSample,
 };
 
 #[cfg(test)]
@@ -312,6 +313,7 @@ mod tests {
                     active_connections: 2,
                     interactive: true,
                     device_idle: false,
+                    progress: None,
                 },
             },
             400,
@@ -324,6 +326,7 @@ mod tests {
                     active_connections: 2,
                     interactive: true,
                     device_idle: false,
+                    progress: None,
                 },
             },
             500,
@@ -492,6 +495,7 @@ mod tests {
                         active_connections: 0,
                         interactive: false,
                         device_idle: true,
+                        progress: None,
                     },
                 },
                 1_000 * t,
@@ -508,6 +512,7 @@ mod tests {
                     active_connections: 2,
                     interactive: true,
                     device_idle: false,
+                    progress: None,
                 },
             },
             10_000,
@@ -520,6 +525,7 @@ mod tests {
                     active_connections: 2,
                     interactive: true,
                     device_idle: false,
+                    progress: None,
                 },
             },
             15_000,

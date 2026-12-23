@@ -629,6 +629,7 @@ class UmirayVpnService : VpnService(), PlatformInterface, CommandServerHandler {
                 try {
                     UmiraySmartEngine.feedTrafficSample(
                         context = applicationContext,
+                        sessionGen = gen,
                         isSessionAlive = { sessionGen.get() == gen && isRunning.get() },
                         onSwitched = { newId, newName ->
                             if (sessionGen.get() == gen && isRunning.get()) {
