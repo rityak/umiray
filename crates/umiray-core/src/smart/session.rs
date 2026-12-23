@@ -7,10 +7,11 @@
 
 use crate::smart::history::ObservationHistory;
 use crate::smart::policy::{
-    allows_auto_switch, allows_background_checks, allows_progress_watcher, compute_backoff_ms,
-    compute_policy, effective_depth, is_network_ready, ACTIVE_TX_PROGRESS_THRESHOLD_BYTES,
-    FAILOVER_COOLDOWN_MS, MAX_SLOW_256K_MS, MAX_SLOW_TRANSFER_MS, PING_TIMEOUT_MS,
-    SERVICE_TIMEOUT_MS, STALL_IDLE_MS, STALL_WATCH_CONSECUTIVE_TICKS, TRANSFER_64K_BYTES,
+    allows_auto_switch, allows_background_checks, allows_progress_watcher, classify_observation,
+    compute_backoff_ms, compute_policy, effective_depth, is_network_ready,
+    ACTIVE_TX_PROGRESS_THRESHOLD_BYTES, FAILOVER_COOLDOWN_MS, MAX_SLOW_256K_MS,
+    MAX_SLOW_TRANSFER_MS, PING_TIMEOUT_MS, SERVICE_TIMEOUT_MS, STALL_IDLE_MS,
+    STALL_WATCH_CONSECUTIVE_TICKS, TRANSFER_64K_BYTES,
 };
 use crate::smart::selection::{
     build_candidate_queue, evaluate_node, rank_evaluations, NodeEvaluation,
@@ -34,6 +35,7 @@ struct PendingProbe {
     node: NodeDescriptor,
     target: ProbeTarget,
     issued_at_ms: u64,
+    experiment_pair: bool,
 }
 
 impl PendingProbe {
@@ -436,7 +438,12 @@ impl SmartEngine {
                 node_id,
                 profile_revision,
             } => {
-                self.handle_smart_node_switch_confirmed(node_id, profile_revision, now_ms, &mut cmds);
+                self.handle_smart_node_switch_confirmed(
+                    node_id,
+                    profile_revision,
+                    now_ms,
+                    &mut cmds,
+                );
             }
             SmartEvent::CancelSelection { reason } => {
                 self.cancel_inflight_if_needed(&reason, now_ms, &mut cmds);
@@ -448,7 +455,22 @@ impl SmartEngine {
                 self.handle_traffic_sample(counters, now_ms, &mut cmds);
             }
             SmartEvent::ProbeResult { observation } => {
-                self.handle_probe_result(observation, now_ms, &mut cmds);
+                self.handle_probe_result(observation, false, now_ms, &mut cmds);
+            }
+            SmartEvent::ExperimentPairResult {
+                telegram,
+                cloudflare,
+                cloudflare_64k,
+                account_only,
+            } => {
+                self.handle_experiment_pair(
+                    telegram,
+                    cloudflare,
+                    cloudflare_64k,
+                    account_only,
+                    now_ms,
+                    &mut cmds,
+                );
             }
             SmartEvent::SwitchApplied {
                 run_id,
@@ -1115,7 +1137,14 @@ impl SmartEngine {
                 probe.target != ProbeTarget::WinnerSpeed
                     && now_ms.saturating_sub(probe.issued_at_ms) <= ACCOUNTING_WINDOW_MS
             })
-            .map(|probe| probe.target.expected_bytes() as u64)
+            .map(|probe| {
+                probe.target.expected_bytes() as u64
+                    + if probe.experiment_pair {
+                        ProbeTarget::ExperimentCloudflare192K.expected_bytes() as u64
+                    } else {
+                        0
+                    }
+            })
             .sum();
         self.history.can_spend_bytes(
             cost.saturating_add(pending_bytes),
@@ -1328,8 +1357,29 @@ impl SmartEngine {
                     cost += ProbeTarget::Transfer256K.expected_bytes() as u64;
                 }
             }
-            if self.can_spend(cost, now_ms) {
-                self.issue_probe(run_id, desc, ProbeTarget::Transfer64K, now_ms, cmds);
+            let experiment_pair = option_env!("UMIRAY_SMART_PAIR").filter(|variant| {
+                cfg!(all(target_os = "android", debug_assertions))
+                    && matches!(*variant, "parallel" | "sequential")
+                    && depth == EffectiveCheckDepth::Enhanced
+                    && trigger != SelectionTrigger::StallSuspected
+                    && mode == RunMode::StartupOrRefresh
+                    && self.settings.services().telegram
+            });
+            let experiment_pair = experiment_pair.filter(|_| {
+                self.can_spend(
+                    cost + ProbeTarget::ExperimentCloudflare192K.expected_bytes() as u64,
+                    now_ms,
+                )
+            });
+            if experiment_pair.is_some() || self.can_spend(cost, now_ms) {
+                self.issue_probe_with_pair(
+                    run_id,
+                    desc,
+                    ProbeTarget::Transfer64K,
+                    now_ms,
+                    cmds,
+                    experiment_pair,
+                );
                 return;
             }
             self.budget_limited = true;
@@ -1343,6 +1393,18 @@ impl SmartEngine {
         target: ProbeTarget,
         now_ms: u64,
         cmds: &mut Vec<SmartCommand>,
+    ) {
+        self.issue_probe_with_pair(run_id, node, target, now_ms, cmds, None);
+    }
+
+    fn issue_probe_with_pair(
+        &mut self,
+        run_id: u64,
+        node: NodeDescriptor,
+        target: ProbeTarget,
+        now_ms: u64,
+        cmds: &mut Vec<SmartCommand>,
+        experiment_pair: Option<&str>,
     ) {
         let attempt = self.alloc_attempt();
         let session_gen = self.session_gen;
@@ -1376,6 +1438,7 @@ impl SmartEngine {
                 node,
                 target,
                 issued_at_ms: now_ms,
+                experiment_pair: experiment_pair.is_some(),
             },
         );
         if target == ProbeTarget::VerifyActiveRoute {
@@ -1401,6 +1464,7 @@ impl SmartEngine {
                 timeout_ms,
                 max_idle_ms,
                 allow_slow_extension: target.is_heavy_transfer(),
+                experiment_pair: experiment_pair.map(str::to_owned),
             });
         }
     }
@@ -1409,10 +1473,11 @@ impl SmartEngine {
         &mut self,
         obs: ProbeObservation,
         verify: bool,
+        prepaid: bool,
         now_ms: u64,
     ) -> Option<ProbeOutcome> {
         let probe = self.pending_probes.get(&obs.attempt)?;
-        if !probe.matches(&obs, verify) {
+        if probe.experiment_pair != prepaid || !probe.matches(&obs, verify) {
             return None;
         }
         self.pending_probes.remove(&obs.attempt);
@@ -1423,16 +1488,96 @@ impl SmartEngine {
             || now_ms >= self.phase_deadline_ms
             || matches!(self.phase, Phase::RollingBack { .. })
         {
-            self.history
-                .record_probe_bytes(obs.target, obs.bytes_read as u64, now_ms);
+            if !prepaid {
+                self.history
+                    .record_probe_bytes(obs.target, obs.bytes_read as u64, now_ms);
+            }
             return None;
         }
-        Some(self.history.record(obs, now_ms))
+        if prepaid {
+            let outcome = classify_observation(&obs);
+            self.history.record_prepaid(obs, now_ms);
+            Some(outcome)
+        } else {
+            Some(self.history.record(obs, now_ms))
+        }
+    }
+
+    fn handle_experiment_pair(
+        &mut self,
+        telegram: ProbeObservation,
+        cloudflare: ProbeObservation,
+        cloudflare_64k: Option<ProbeObservation>,
+        account_only: bool,
+        now_ms: u64,
+        cmds: &mut Vec<SmartCommand>,
+    ) {
+        let telegram_target = ProbeTarget::Service {
+            service: ServiceKind::Telegram,
+        };
+        if telegram.target != telegram_target
+            || cloudflare.target != ProbeTarget::ExperimentCloudflare192K
+            || !self
+                .pending_probes
+                .get(&telegram.attempt)
+                .is_some_and(|probe| {
+                    probe.experiment_pair
+                        && [&telegram, &cloudflare].into_iter().all(|obs| {
+                            let mut identity = obs.clone();
+                            identity.target = ProbeTarget::Transfer64K;
+                            obs.attempt == telegram.attempt && probe.matches(&identity, false)
+                        })
+                })
+        {
+            return;
+        }
+
+        self.history.record_spent_bytes(
+            (telegram.bytes_read as u64).saturating_add(cloudflare.bytes_read as u64),
+            now_ms,
+        );
+        if account_only
+            || self.phase.run_id() != Some(telegram.run_id)
+            || telegram.session_gen != self.session_gen
+            || telegram.network_gen != self.network.generation
+            || self.profile_revision != self.run_profile_revision
+            || matches!(self.phase, Phase::RollingBack { .. })
+        {
+            self.pending_probes.remove(&telegram.attempt);
+            return;
+        }
+        let mut admission = telegram.clone();
+        if now_ms < self.phase_deadline_ms {
+            self.history.record_prepaid(telegram.clone(), now_ms);
+            self.history.record_prepaid(cloudflare.clone(), now_ms);
+            let cloudflare_prefix = cloudflare_64k.filter(|prefix| {
+                classify_observation(&cloudflare) == ProbeOutcome::Ready
+                    && cloudflare.http_status == Some(200)
+                    && prefix.attempt == cloudflare.attempt
+                    && self.pending_probes[&prefix.attempt].matches(prefix, false)
+                    && prefix.http_status == cloudflare.http_status
+                    && prefix.tls_ms == cloudflare.tls_ms
+                    && prefix.first_byte_ms == cloudflare.first_byte_ms
+                    && prefix.bytes_16k_ms == cloudflare.bytes_16k_ms
+                    && prefix.bytes_32k_ms == cloudflare.bytes_32k_ms
+                    && prefix.elapsed_ms <= cloudflare.elapsed_ms
+                    && prefix.max_idle_ms <= cloudflare.max_idle_ms
+                    && classify_observation(prefix) == ProbeOutcome::Ready
+            });
+            if let Some(prefix) = cloudflare_prefix {
+                admission = prefix;
+            } else if classify_observation(&telegram) != ProbeOutcome::Ready {
+                admission.verified = false;
+            }
+        }
+        admission.target = ProbeTarget::Transfer64K;
+        self.handle_probe_result(admission, true, now_ms, cmds);
     }
 
     fn handle_probe_result(
         &mut self,
         obs: ProbeObservation,
+        prepaid: bool,
         now_ms: u64,
         cmds: &mut Vec<SmartCommand>,
     ) {
@@ -1440,7 +1585,7 @@ impl SmartEngine {
         let run_id = obs.run_id;
         let attempt = obs.attempt;
         let target = obs.target;
-        let Some(outcome) = self.accept_observation(obs, false, now_ms) else {
+        let Some(outcome) = self.accept_observation(obs, false, prepaid, now_ms) else {
             self.expire_phase(now_ms, cmds);
             return;
         };
@@ -1765,7 +1910,18 @@ impl SmartEngine {
             }
             for &service in &services {
                 let target = ProbeTarget::Service { service };
-                if trigger == SelectionTrigger::ManualRefresh
+                let paired_this_run = service == ServiceKind::Telegram
+                    && self
+                        .history
+                        .latest(
+                            self.network.generation,
+                            &node.id,
+                            node.revision,
+                            ProbeTarget::ExperimentCloudflare192K,
+                            now_ms,
+                        )
+                        .is_some_and(|sample| sample.obs.run_id == run_id);
+                if (trigger == SelectionTrigger::ManualRefresh && !paired_this_run)
                     || self
                         .history
                         .latest(
@@ -1920,7 +2076,9 @@ impl SmartEngine {
                     || (self.run_trigger == Some(SelectionTrigger::Startup)
                         && self.network.kind != NetworkKind::Cellular
                         && current.latest_64k_outcome == Some(ProbeOutcome::Ready)))
-                && current.services_checked.saturating_sub(current.services_passed)
+                && current
+                    .services_checked
+                    .saturating_sub(current.services_passed)
                     <= best.services_checked.saturating_sub(best.services_passed)
             {
                 self.keep(current.node_id.clone(), "текущий рабочий выход сохранён");
@@ -2194,7 +2352,7 @@ impl SmartEngine {
         if obs.run_id != run_id || obs.node_id != node_id {
             return;
         }
-        let Some(outcome) = self.accept_observation(obs, true, now_ms) else {
+        let Some(outcome) = self.accept_observation(obs, true, false, now_ms) else {
             self.expire_phase(now_ms, cmds);
             return;
         };
@@ -2379,5 +2537,148 @@ impl SmartEngine {
                 delay / 1000
             ),
         });
+    }
+}
+
+#[cfg(test)]
+mod experiment_tests {
+    use super::*;
+
+    #[test]
+    fn experiment_reserves_and_charges_separate_bodies_without_double_confirmation() {
+        let cloudflare_target = ProbeTarget::ExperimentCloudflare192K;
+        assert_eq!(
+            serde_json::to_value(cloudflare_target).unwrap()["kind"],
+            "experiment-cloudflare192-k"
+        );
+        for variant in ["sequential", "parallel"] {
+            for (telegram_ok, cf_bytes, has_prefix, changes_network, account_only, ready) in [
+                (true, 196_608, true, false, false, 1),
+                (false, 196_608, true, false, false, 1),
+                (false, 196_608, false, false, false, 0),
+                (true, 196_608, false, false, false, 1),
+                (true, 16_384, false, false, false, 1),
+                (false, 16_384, true, false, false, 0),
+                (true, 16_384, false, true, false, 0),
+                (true, 196_608, true, false, true, 0),
+            ] {
+                let mut engine = SmartEngine::default();
+                let node = NodeDescriptor {
+                    id: "reserve".into(),
+                    revision: 1,
+                    compatible: true,
+                    is_ru: false,
+                };
+                engine.run_profile_revision = engine.profile_revision;
+                engine.phase = Phase::ProbingTransfer {
+                    run_id: 1,
+                    mode: RunMode::StartupOrRefresh,
+                    trigger: SelectionTrigger::ManualRefresh,
+                    depth: EffectiveCheckDepth::Enhanced,
+                    queue: VecDeque::new(),
+                };
+                let mut cmds = Vec::new();
+                engine.issue_probe_with_pair(
+                    1,
+                    node.clone(),
+                    ProbeTarget::Transfer64K,
+                    10,
+                    &mut cmds,
+                    Some(variant),
+                );
+                let SmartCommand::RunProbe { attempt, .. } = cmds[0] else {
+                    panic!()
+                };
+                let policy = compute_policy(&engine.settings, &engine.network, false, false);
+                assert!(engine.can_spend(policy.hourly_byte_budget - 262_144, 10));
+                assert!(!engine.can_spend(policy.hourly_byte_budget - 262_143, 10));
+                let sample = |target: ProbeTarget, bytes_read, verified| ProbeObservation {
+                    session_gen: 0,
+                    network_gen: 0,
+                    run_id: 1,
+                    node_id: node.id.clone(),
+                    node_revision: 1,
+                    attempt,
+                    target,
+                    verified,
+                    http_status: Some(200),
+                    bytes_read,
+                    target_bytes: target.expected_bytes(),
+                    tls_ms: Some(20),
+                    first_byte_ms: Some(100),
+                    bytes_16k_ms: Some(200),
+                    bytes_32k_ms: Some(300),
+                    body_window_bytes: None,
+                    body_window_us: None,
+                    elapsed_ms: 500,
+                    max_idle_ms: 0,
+                    failure_reason: None,
+                };
+                let telegram_bytes = if telegram_ok { 65_536 } else { 32768 };
+                let telegram = sample(
+                    ProbeTarget::Service {
+                        service: ServiceKind::Telegram,
+                    },
+                    telegram_bytes,
+                    telegram_ok,
+                );
+                let cloudflare = sample(cloudflare_target, cf_bytes, cf_bytes == 196_608);
+                let prefix = has_prefix.then(|| {
+                    let mut obs = sample(ProbeTarget::Transfer64K, 65_536, true);
+                    obs.elapsed_ms = 400;
+                    obs.body_window_bytes = Some(57_344);
+                    obs.body_window_us = Some(300_000);
+                    obs
+                });
+                if changes_network {
+                    engine.network.generation = 1;
+                }
+                let commands = engine.handle_event(
+                    SmartEvent::ExperimentPairResult {
+                        telegram: telegram.clone(),
+                        cloudflare: cloudflare.clone(),
+                        cloudflare_64k: prefix.clone(),
+                        account_only,
+                    },
+                    1000,
+                );
+                assert!(!commands
+                    .iter()
+                    .any(|cmd| matches!(cmd, SmartCommand::ApplyOutbound { .. })));
+                assert_eq!(
+                    engine.evaluation(&node, 1000, &[]).transfer_64k_ready_count,
+                    ready
+                );
+                assert_eq!(
+                    engine.evaluation(&node, 1000, &[]).transfer_256k_outcome,
+                    None
+                );
+                if ready == 1 {
+                    let admitted = engine
+                        .history
+                        .latest(0, &node.id, node.revision, ProbeTarget::Transfer64K, 1000)
+                        .unwrap();
+                    let from_prefix = cf_bytes == 196_608 && has_prefix;
+                    assert_eq!(admitted.obs.elapsed_ms, if from_prefix { 400 } else { 500 });
+                    assert_eq!(
+                        admitted.obs.body_window_bytes,
+                        from_prefix.then_some(57_344)
+                    );
+                }
+                engine.handle_event(
+                    SmartEvent::ExperimentPairResult {
+                        telegram,
+                        cloudflare,
+                        cloudflare_64k: prefix,
+                        account_only,
+                    },
+                    1001,
+                );
+                assert_eq!(
+                    engine.history.bytes_spent_last_hour(1001),
+                    (telegram_bytes + cf_bytes) as u64
+                );
+            }
+        }
     }
 }

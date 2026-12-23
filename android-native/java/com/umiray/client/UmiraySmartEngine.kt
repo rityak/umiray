@@ -13,6 +13,7 @@ import java.net.URLEncoder
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.CompletableFuture
 import java.util.concurrent.Callable
 import java.util.concurrent.ExecutorCompletionService
 import java.util.concurrent.Executors
@@ -91,6 +92,36 @@ data class TransferVerifyResult(
     val latencyMs: Int,
     val error: String? = null,
 )
+
+/** При истечении срока закрываем сокет второго запроса до возврата селектора. */
+internal fun <T> executeSmartPair(
+    parallel: Boolean,
+    executor: java.util.concurrent.Executor,
+    first: () -> T,
+    second: () -> T,
+    deadlineNs: Long = System.nanoTime() + TimeUnit.SECONDS.toNanos(5),
+    stopPeer: (CompletableFuture<T>) -> T = { error("Истёк срок парной пробы") },
+): Pair<T, T> {
+    if (!parallel) return first() to second()
+    val peer = CompletableFuture.supplyAsync({ second() }, executor)
+    val main = try {
+        first()
+    } catch (e: Throwable) {
+        peer.cancel(false)
+        stopPeer(peer)
+        throw e
+    }
+    val other = try {
+        peer.get((deadlineNs - System.nanoTime()).coerceAtLeast(0), TimeUnit.NANOSECONDS)
+    } catch (_: java.util.concurrent.TimeoutException) {
+        stopPeer(peer)
+    } catch (_: InterruptedException) {
+        val stopped = stopPeer(peer)
+        Thread.currentThread().interrupt()
+        stopped
+    }
+    return main to other
+}
 
 /** Чистая граница владения селектором; вызывающий держит общий probeLock. */
 internal data class SelectorProbeResult<T>(val value: T?, val verified: Boolean)
@@ -703,6 +734,17 @@ object UmiraySmartEngine {
         if (BuildConfig.DEBUG) Log.d("SmartBaseline", "event=run_start ns=${System.nanoTime()} run=$currentRun")
         val probes = ProbeQueue()
         if (BuildConfig.DEBUG) probes.onCancelled = { baselineProbeEvent(it, "future_cancelled") }
+        val executorClosing = java.util.concurrent.atomic.AtomicBoolean(false)
+        fun resultEvent(obs: JSONObject): JSONObject {
+            val pair = obs.optJSONObject("experiment_result")
+            if (pair != null) {
+                recordProbeObservation(context, pair.getJSONObject("telegram"))
+                recordProbeObservation(context, pair.getJSONObject("cloudflare"))
+                return pair
+            }
+            recordProbeObservation(context, obs)
+            return JSONObject().put("type", "probe_result").put("observation", obs)
+        }
         var firstReserveReported = false
         var confirmedReserveReported = false
         fun accept(data: JSONObject?) {
@@ -735,8 +777,7 @@ object UmiraySmartEngine {
                 if (pending.isEmpty()) {
                     // Только этот поток отправляет результаты в FFI и исполняет команды смены выхода.
                     val obs = probes.take()
-                    recordProbeObservation(context, obs)
-                    accept(dispatchEventRaw(context, JSONObject().put("type", "probe_result").put("observation", obs)))
+                    accept(dispatchEventRaw(context, resultEvent(obs)))
                     continue
                 }
                 val cmd = pending.removeFirst()
@@ -748,6 +789,16 @@ object UmiraySmartEngine {
                         handleSyncCommands(context, JSONArray().put(cmd))
                     "run_probe" -> {
                         if (BuildConfig.DEBUG) baselineProbeEvent(cmd, "submitted")
+                        if (BuildConfig.DEBUG && cmd.has("experiment_pair")) {
+                            probes.submitPair(cmd) {
+                                baselineProbeEvent(cmd, "started")
+                                executeExperimentPair(cmd, creds) {
+                                    executorClosing.get() || cancelled() ||
+                                        networkGenCounter.get() != cmd.optLong("network_gen")
+                                }
+                            }
+                            continue
+                        }
                         probes.submit(cmd) { ping ->
                             if (BuildConfig.DEBUG) baselineProbeEvent(cmd, "started")
                             val result = withBaselineProbe(cmd) {
@@ -757,7 +808,7 @@ object UmiraySmartEngine {
                                     else -> executeSingleProbe(context, cmd, creds, cancelled)
                                 }
                             }
-                            if (BuildConfig.DEBUG) {
+                            if (BuildConfig.DEBUG && !result.has("experiment_result")) {
                                 baselineProbeEvent(cmd, "worker_result",
                                     " bytes=${result.optInt("bytes_read")} cancelled=${cancelled() || Thread.currentThread().isInterrupted || result.optString("failure_reason") == "cancelled"} tls_ms=${result.opt("tls_ms")} first_byte_ms=${result.opt("first_byte_ms")} elapsed_ms=${result.optInt("elapsed_ms")}")
                             }
@@ -856,7 +907,10 @@ object UmiraySmartEngine {
             }
             throw IllegalStateException("Проверка Smart прервана", e)
         } finally {
-            probes.cancel()
+            executorClosing.set(true)
+            probes.cancel { result ->
+                dispatchEventRaw(context, resultEvent(result).put("account_only", true))
+            }
             activeSmartRun.set(false)
             if (latestState.length() > 0) {
                 recordSmartDecisionFromState(context, latestState)
@@ -942,7 +996,11 @@ object UmiraySmartEngine {
 
     /** Очередь одного запуска. /delay адресуется конкретному выходу и не занимает probe_sel. */
     internal class ProbeQueue(private val pingTimeoutMs: Long = 10_000) {
-        private data class Task(val cmd: JSONObject, val deadlineNs: Long?)
+        private data class Task(
+            val cmd: JSONObject,
+            val deadlineNs: Long?,
+            val pairResult: CompletableFuture<JSONObject>?,
+        )
 
         private val completed = LinkedBlockingQueue<Future<JSONObject>>()
         private val pings = ExecutorCompletionService(smartPingPool, completed)
@@ -958,7 +1016,15 @@ object UmiraySmartEngine {
             check(count < (if (ping) SMART_PING_LIMIT else 1)) { "Smart: превышен лимит одновременных проб" }
             val deadline = if (ping) System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(pingTimeoutMs) else null
             val future = (if (ping) pings else transfers).submit(Callable { probe(ping) })
-            tasks[future] = Task(cmd, deadline)
+            tasks[future] = Task(cmd, deadline, null)
+        }
+
+        fun submitPair(cmd: JSONObject, probe: () -> CompletableFuture<JSONObject>) {
+            check(tasks.values.none { it.deadlineNs == null }) { "Smart: уже выполняется передача" }
+            val result = CompletableFuture.supplyAsync(probe, transferPool)
+                .thenCompose { it }
+            tasks[result] = Task(cmd, null, result)
+            result.whenComplete { _, _ -> completed.add(result) }
         }
 
         fun take(): JSONObject {
@@ -987,9 +1053,13 @@ object UmiraySmartEngine {
             error("Smart: нет ожидаемых проб")
         }
 
-        fun cancel() {
+        fun cancel(accountPair: (JSONObject) -> Unit = {}) {
             tasks.forEach { (future, task) ->
-                if (future.cancel(true)) onCancelled?.invoke(task.cmd)
+                val pairResult = task.pairResult
+                if (pairResult != null) {
+                    // Рабочий поток сохраняет аренду и позднее возвращает фактический расход.
+                    pairResult.thenAccept { accountPair(it) }
+                } else if (future.cancel(true)) onCancelled?.invoke(task.cmd)
             }
             tasks.clear()
         }
@@ -1122,12 +1192,13 @@ object UmiraySmartEngine {
      * Выполняет пробу с монопольным владением `probe_sel` (под общим `probeLock` с `UmirayDnsEngine`),
      * проверкой выбранного выхода ДО и ПОСЛЕ пробы и обязательным восстановлением `probe_sel`.
      */
-    private fun runWithVerifiedProbeSelector(
+    private fun <T> withProbeSelector(
         cmd: JSONObject,
         targetTag: String,
         credsOverride: SessionCredentials?,
-        block: () -> DetailedProbeMetrics,
-    ): DetailedProbeMetrics {
+        canStart: () -> Boolean = { true },
+        block: () -> T,
+    ): SelectorProbeResult<T> {
         var acquiredNs = 0L
         var releasedNs = 0L
         val waitingNs = if (BuildConfig.DEBUG) System.nanoTime() else 0L
@@ -1135,14 +1206,13 @@ object UmiraySmartEngine {
             return synchronized(probeLock) {
                 if (BuildConfig.DEBUG) acquiredNs = System.nanoTime()
                 try {
-                    val result = verifiedSelectorProbe(
+                    if (!canStart()) return@synchronized SelectorProbeResult(null, false)
+                    verifiedSelectorProbe(
                         targetTag,
                         read = { getSelectedClashOutbound("probe_sel", credsOverride) },
                         select = { selectClashGroup("probe_sel", it, credsOverride) },
                         block = block,
                     )
-                    val metrics = result.value ?: DetailedProbeMetrics(false, null, 0, 0, null, null, null, null, 1, 0, "probe_sel_select_failed")
-                    if (result.verified) metrics else metrics.copy(verified = false, failureReason = "probe_sel_not_verified_or_restored")
                 } finally {
                     if (BuildConfig.DEBUG) releasedNs = System.nanoTime()
                 }
@@ -1154,11 +1224,104 @@ object UmiraySmartEngine {
         }
     }
 
-    private val baselineProbe = ThreadLocal<JSONObject>()
+    private fun runWithVerifiedProbeSelector(
+        cmd: JSONObject,
+        tag: String,
+        creds: SessionCredentials?,
+        block: () -> DetailedProbeMetrics,
+    ): DetailedProbeMetrics {
+        val result = withProbeSelector(cmd, tag, creds, block = block)
+        val metrics = result.value ?: DetailedProbeMetrics(false, null, 0, 0, null, null, null, null, 1, 0, "probe_sel_select_failed")
+        return if (result.verified) metrics else metrics.copy(verified = false, failureReason = "probe_sel_not_verified_or_restored")
+    }
 
-    private inline fun <T> withBaselineProbe(cmd: JSONObject, block: () -> T): T {
+    private val pairPeer = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "umiray-smart-pair").apply { isDaemon = true }
+    }
+
+    private fun executeExperimentPair(
+        cmd: JSONObject,
+        creds: SessionCredentials?,
+        cancelled: () -> Boolean,
+    ): CompletableFuture<JSONObject> {
+        val telegramTarget = JSONObject().put("kind", "service").put("service", "telegram")
+        val cloudflareTarget = JSONObject().put("kind", "experiment-cloudflare192-k")
+        val timeoutMs = cmd.getInt("timeout_ms")
+        val cloudflareBytes = 192 * 1024
+        val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs.toLong())
+        fun failed(bytes: Int, reason: String) =
+            DetailedProbeMetrics(false, null, 0, bytes, null, null, null, null, 1, 0, reason)
+        val peerToken = DnsCancelToken()
+        var latePeer: CompletableFuture<DetailedProbeMetrics>? = null
+        var cloudflarePrefix: DetailedProbeMetrics? = null
+        fun probe(url: String, bytes: Int, name: String): DetailedProbeMetrics {
+            val isCloudflare = bytes == cloudflareBytes
+            val stopped = { cancelled() || (isCloudflare && peerToken.isCancelled()) }
+            val remaining = TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime())
+            if (stopped() || remaining <= 0) return failed(bytes, "cancelled_or_budget_exceeded")
+            baselineProbeEvent(cmd, "pair_request_start", " goal=$name")
+            val metrics = withBaselineProbe(cmd, " goal=$name") {
+                UmiraySessionAuth.httpsDetailedProbeViaProxy(
+                    urlStr = url, targetBytes = bytes, expectedStatuses = 200..200,
+                    totalTimeoutMs = remaining.toInt(), maxIdleTimeoutMs = cmd.getInt("max_idle_ms"),
+                    credsOverride = creds, isCancelled = stopped,
+                    checkpointBytes = TRANSFER_64K_BYTES.takeIf { isCloudflare },
+                    onCheckpoint = {
+                        cloudflarePrefix = it
+                        baselineHttpPhase("body_64k")
+                    },
+                    cancelToken = peerToken.takeIf { isCloudflare },
+                )
+            }
+            baselineProbeEvent(cmd, "pair_request_end", " goal=$name bytes=${metrics.bytesRead} verified=${metrics.verified} tls_ms=${metrics.tlsMs} first_byte_ms=${metrics.firstByteMs} elapsed_ms=${metrics.elapsedMs}")
+            return metrics
+        }
+        fun telegram() = probe(URL_TG_STATIC_64K, TRANSFER_64K_BYTES, "telegram")
+        fun cloudflare() = probe("https://speed.cloudflare.com/__down?bytes=$cloudflareBytes", cloudflareBytes, "cloudflare")
+        val result = if (BuildConfig.DEBUG && !cancelled()) {
+            withProbeSelector(cmd, "node_${cmd.getString("node_id")}", creds,
+                canStart = { !cancelled() && System.nanoTime() < deadline }) {
+                executeSmartPair(
+                    cmd.getString("experiment_pair") == "parallel", pairPeer, ::telegram, ::cloudflare,
+                    deadlineNs = deadline + TimeUnit.SECONDS.toNanos(1),
+                    stopPeer = { pending ->
+                        peerToken.cancel()
+                        latePeer = pending
+                        failed(cloudflareBytes, "pair_peer_timeout")
+                    },
+                )
+            }
+        } else SelectorProbeResult(null, false)
+        fun response(cloudflare: DetailedProbeMetrics?): JSONObject {
+            val valid = result.verified && !cancelled() && !peerToken.isCancelled()
+            fun observation(target: JSONObject, metrics: DetailedProbeMetrics?, bytes: Int): JSONObject {
+                val sample = metrics ?: failed(bytes, "pair_not_started")
+                return metricsToObservationJson(cmd, target,
+                    if (valid) sample else sample.copy(verified = false, failureReason = "pair_cancelled_or_selector_unverified"))
+            }
+            baselineProbeEvent(cmd, "pair_result",
+                " variant=${cmd.optString("experiment_pair")} selector_verified=${result.verified} cancelled=${cancelled() || peerToken.isCancelled()}")
+            return JSONObject().put("experiment_result", JSONObject()
+                .put("type", "experiment_pair_result")
+                .put("telegram", observation(telegramTarget, result.value?.first, TRANSFER_64K_BYTES))
+                .put("cloudflare", observation(cloudflareTarget, cloudflare, cloudflareBytes))
+                .put("cloudflare_64k", if (valid && cloudflare?.verified == true) {
+                    cloudflarePrefix?.let {
+                        observation(JSONObject().put("kind", "transfer64-k"), it, TRANSFER_64K_BYTES)
+                    } ?: JSONObject.NULL
+                } else JSONObject.NULL))
+        }
+        // После закрытия сокета замок можно освободить. Счётчик берём из
+        // завершившегося чтения даже при отмене или запоздавшем потоке.
+        return latePeer?.thenApply { response(it) }
+            ?: CompletableFuture.completedFuture(response(result.value?.second))
+    }
+
+    private val baselineProbe = ThreadLocal<Pair<JSONObject, String>>()
+
+    private inline fun <T> withBaselineProbe(cmd: JSONObject, fields: String = "", block: () -> T): T {
         if (!BuildConfig.DEBUG) return block()
-        baselineProbe.set(cmd)
+        baselineProbe.set(cmd to fields)
         try {
             return block()
         } finally {
@@ -1167,7 +1330,7 @@ object UmiraySmartEngine {
     }
 
     internal fun baselineHttpPhase(phase: String, fields: String = "") {
-        if (BuildConfig.DEBUG) baselineProbe.get()?.let { baselineProbeEvent(it, phase, fields) }
+        if (BuildConfig.DEBUG) baselineProbe.get()?.let { (cmd, labels) -> baselineProbeEvent(cmd, phase, "$labels$fields") }
     }
 
     private fun baselineProbeEvent(cmd: JSONObject, event: String, fields: String = "") {

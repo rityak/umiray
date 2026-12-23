@@ -244,6 +244,8 @@ pub enum ProbeTarget {
     Transfer64K,
     /// Расширенная контрольная передача 256 КиБ (усиленный режим, защита от позднего обрыва).
     Transfer256K,
+    /// Самостоятельный результат Cloudflare внутри экспериментальной пары.
+    ExperimentCloudflare192K,
     /// Отдельный замер скорости выбранного выхода на безлимитном Wi-Fi.
     WinnerSpeed,
     /// Проверка выбранного сервиса у финалиста.
@@ -257,6 +259,7 @@ impl ProbeTarget {
         match self {
             Self::Ping => 0,
             Self::Transfer64K | Self::VerifyActiveRoute => 65_536,
+            Self::ExperimentCloudflare192K => 196_608,
             Self::Transfer256K => 262_144,
             Self::WinnerSpeed => 4 * 1024 * 1024,
             Self::Service {
@@ -416,6 +419,14 @@ pub enum SmartEvent {
     ProbeResult {
         observation: ProbeObservation,
     },
+    ExperimentPairResult {
+        telegram: ProbeObservation,
+        cloudflare: ProbeObservation,
+        #[serde(default)]
+        cloudflare_64k: Option<ProbeObservation>,
+        #[serde(default)]
+        account_only: bool,
+    },
     SwitchApplied {
         run_id: u64,
         node_id: String,
@@ -475,6 +486,8 @@ pub enum SmartCommand {
         timeout_ms: u32,
         max_idle_ms: u32,
         allow_slow_extension: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        experiment_pair: Option<String>,
     },
     ApplyOutbound {
         run_id: u64,

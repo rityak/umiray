@@ -90,6 +90,132 @@ class SmartExecutorTest {
         assertTrue(runCatching { queue.take() }.exceptionOrNull() is java.util.concurrent.ExecutionException)
     }
 
+    @Test(timeout = 5000)
+    fun bothPairOrdersKeepOneSelectorLeaseAndReturnSeparateResults() {
+        val executor = java.util.concurrent.Executors.newSingleThreadExecutor()
+        try {
+            for (parallel in listOf(false, true)) {
+                val started = CountDownLatch(2)
+                val firstDone = CountDownLatch(1)
+                var selected = "dns"
+                val start = System.nanoTime()
+                val result = verifiedSelectorProbe("candidate", { selected }, { selected = it; true }) {
+                    executeSmartPair(parallel, executor, {
+                        assertEquals("candidate", selected)
+                        started.countDown()
+                        if (parallel) assertTrue(started.await(1, TimeUnit.SECONDS))
+                        Thread.sleep(150)
+                        firstDone.countDown()
+                        65536
+                    }, {
+                        assertEquals("candidate", selected)
+                        if (!parallel) assertEquals(0L, firstDone.count)
+                        started.countDown()
+                        if (parallel) assertTrue(started.await(1, TimeUnit.SECONDS))
+                        Thread.sleep(250)
+                        16384
+                    })
+                }
+                println("smart_pair parallel=$parallel elapsed_ms=${TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start)}")
+                assertTrue(result.verified)
+                assertEquals(65536 to 16384, result.value)
+                assertEquals("dns", selected)
+            }
+        } finally {
+            executor.shutdownNow()
+        }
+    }
+
+    @Test(timeout = 5000)
+    fun dnsCannotAcquireSelectorBeforeCancelledPairRestoresIt() {
+        val executor = java.util.concurrent.Executors.newFixedThreadPool(2)
+        val pairStarted = CountDownLatch(2)
+        val networkChanged = CountDownLatch(1)
+        val dnsWaiting = CountDownLatch(1)
+        val dnsRead = CountDownLatch(1)
+        var selected = "dns"
+        try {
+            val dns = executor.submit {
+                assertTrue(pairStarted.await(1, TimeUnit.SECONDS))
+                dnsWaiting.countDown()
+                UmiraySmartEngine.withProbeLock {
+                    assertEquals("dns", selected)
+                    dnsRead.countDown()
+                }
+            }
+            val result = UmiraySmartEngine.withProbeLock {
+                verifiedSelectorProbe("candidate", { selected }, { selected = it; true }) {
+                    executeSmartPair(true, executor, {
+                        pairStarted.countDown()
+                        assertTrue(dnsWaiting.await(1, TimeUnit.SECONDS))
+                        assertEquals(1L, dnsRead.count)
+                        networkChanged.countDown()
+                        8192
+                    }, {
+                        pairStarted.countDown()
+                        assertTrue(networkChanged.await(1, TimeUnit.SECONDS))
+                        16384
+                    })
+                }
+            }
+            dns.get(1, TimeUnit.SECONDS)
+            assertEquals(8192 to 16384, result.value)
+            assertEquals(0L, dnsRead.count)
+        } finally {
+            executor.shutdownNow()
+        }
+    }
+
+    @Test(timeout = 5000)
+    fun cancellingQueueStillAccountsForLatePairExactlyOnce() {
+        val queue = UmiraySmartEngine.ProbeQueue()
+        val result = java.util.concurrent.CompletableFuture<JSONObject>()
+        val accounted = CountDownLatch(1)
+        val count = java.util.concurrent.atomic.AtomicInteger()
+        queue.submitPair(JSONObject()) { result }
+        queue.cancel { late ->
+            assertEquals(8192, late.getInt("bytes"))
+            count.incrementAndGet()
+            accounted.countDown()
+        }
+        queue.cancel { count.incrementAndGet() }
+        assertFalse(queue.isNotEmpty())
+        result.complete(JSONObject().put("bytes", 8192))
+        assertTrue(accounted.await(1, TimeUnit.SECONDS))
+        assertEquals(1, count.get())
+    }
+
+    @Test(timeout = 5000)
+    fun overduePeerIsStoppedBeforeRestoringSelector() {
+        val executor = java.util.concurrent.Executors.newSingleThreadExecutor()
+        val started = CountDownLatch(1)
+        val stopped = CountDownLatch(1)
+        var selected = "dns"
+        try {
+            val result = verifiedSelectorProbe("candidate", { selected }, {
+                if (it == "dns") assertEquals(0L, stopped.count)
+                selected = it
+                true
+            }) {
+                executeSmartPair(true, executor, {
+                    assertTrue(started.await(1, TimeUnit.SECONDS))
+                    8192
+                }, {
+                    started.countDown()
+                    assertTrue(stopped.await(1, TimeUnit.SECONDS))
+                    16384
+                }, deadlineNs = System.nanoTime(), stopPeer = {
+                    stopped.countDown()
+                    0
+                })
+            }
+            assertEquals(8192 to 0, result.value)
+            assertEquals("dns", selected)
+        } finally {
+            executor.shutdownNow()
+        }
+    }
+
     @Test
     fun selectorLeaseRestoresPreviousDnsSelectionAfterSuccessfulProbe() {
         var selected = "dns-current"

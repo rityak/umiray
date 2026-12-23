@@ -11,6 +11,22 @@ import org.junit.Test
 
 class UmiraySessionAuthTest {
     @Test
+    fun chunkedReadSplitsAtExactCheckpoint() {
+        val size = 192 * 1024
+        val wire = ("1\r\na\r\n%x\r\n".format(size - 1) + "a".repeat(size - 1) + "\r\n0\r\n\r\n")
+            .byteInputStream()
+        var bytes = 0
+        var sawCheckpoint = false
+        val result = UmiraySessionAuth.consumeChunkedBody(wire, size, true, 65_536) { _, count ->
+            bytes += count
+            if (bytes == 65_536) sawCheckpoint = true
+        }
+        assertTrue(result.complete)
+        assertTrue(sawCheckpoint)
+        assertEquals(size, bytes)
+    }
+
+    @Test
     fun serviceResponsesNeedEndpointEvidence() {
         for (code in listOf(200, 302, 403, 429, 451)) {
             assertTrue(UmiraySessionAuth.statusFailure(code, 204..204, emptySet()) != null)

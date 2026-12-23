@@ -318,6 +318,9 @@ object UmiraySessionAuth {
         proxyPortOverride: Int? = null,
         credsOverride: SessionCredentials? = null,
         isCancelled: () -> Boolean = { false },
+        checkpointBytes: Int? = null,
+        onCheckpoint: (DetailedProbeMetrics) -> Unit = {},
+        cancelToken: DnsCancelToken? = null,
     ): DetailedProbeMetrics {
         val startNs = System.nanoTime()
         if (BuildConfig.DEBUG) UmiraySmartEngine.baselineHttpPhase("https_start")
@@ -345,6 +348,7 @@ object UmiraySessionAuth {
         val proxyPort = proxyPortOverride ?: creds.probePort
 
         val rawSock = Socket()
+        val unregister = cancelToken?.register { rawSock.close() }
         var sslSock: SSLSocket? = null
         var deadlineTask: ScheduledFuture<*>? = null
         var cancelTask: ScheduledFuture<*>? = null
@@ -480,11 +484,19 @@ object UmiraySessionAuth {
                 val msNow = ((now - startNs) / 1_000_000L).toInt().coerceAtLeast(1)
                 if (bytes16kMs == null && bytesRead >= 16_384) bytes16kMs = msNow
                 if (bytes32kMs == null && bytesRead >= 32_768) bytes32kMs = msNow
+                if (bytesRead == checkpointBytes) {
+                    onCheckpoint(DetailedProbeMetrics(
+                        true, httpStatus, bytesRead, bytesRead, tlsMs, firstByteMs,
+                        bytes16kMs, bytes32kMs, msNow, maxIdleMs,
+                        bodyWindowBytes = bodyWindow.bytes.takeIf { bodyWindow.elapsedUs != null },
+                        bodyWindowUs = bodyWindow.elapsedUs,
+                    ))
+                }
             }
 
             val buf = ByteArray(8192)
             if (isChunked) {
-                val chunkResult = consumeChunkedBody(input, targetBytes, responsePolicy.exactLength) { chunk, n ->
+                val chunkResult = consumeChunkedBody(input, targetBytes, responsePolicy.exactLength, checkpointBytes) { chunk, n ->
                     if (bodyPrefix.size() < 256) bodyPrefix.write(chunk, 0, minOf(n, 256 - bodyPrefix.size()))
                     onChunk(n)
                     if (isCancelled()) throw java.io.InterruptedIOException()
@@ -500,7 +512,8 @@ object UmiraySessionAuth {
                     val remMs = remainingMs(deadlineNs)
                     if (remMs <= 0) break
                     sslSock.soTimeout = minOf(maxIdleTimeoutMs.coerceAtLeast(1), remMs).coerceAtLeast(1)
-                    val toRead = minOf(buf.size, targetBytes - bytesRead)
+                    val toRead = minOf(buf.size, targetBytes - bytesRead,
+                        checkpointBytes?.minus(bytesRead)?.takeIf { it > 0 } ?: buf.size)
                     val n = input.read(buf, 0, toRead)
                     if (n <= 0) break
                     if (bodyPrefix.size() < 256) bodyPrefix.write(buf, 0, minOf(n, 256 - bodyPrefix.size()))
@@ -581,12 +594,12 @@ object UmiraySessionAuth {
             cancelTask?.cancel(false)
             deadlineTask?.cancel(false)
             try {
+                if (cancelToken != null) rawSock.close()
                 sslSock?.close()
             } catch (_: Exception) {
-            }
-            try {
-                rawSock.close()
-            } catch (_: Exception) {
+            } finally {
+                try { rawSock.close() } catch (_: Exception) { }
+                unregister?.invoke()
             }
         }
     }
@@ -676,6 +689,7 @@ object UmiraySessionAuth {
         input: InputStream,
         targetBytes: Int,
         exact: Boolean,
+        checkpointBytes: Int? = null,
         onData: (ByteArray, Int) -> Unit,
     ): ChunkedReadResult {
         val buf = ByteArray(8192)
@@ -699,7 +713,8 @@ object UmiraySessionAuth {
             }
             var remaining = size.toInt()
             while (remaining > 0) {
-                val count = input.read(buf, 0, minOf(buf.size, remaining, if (exact) remaining else targetBytes - total))
+                val limit = checkpointBytes?.minus(total)?.takeIf { it > 0 } ?: buf.size
+                val count = input.read(buf, 0, minOf(buf.size, remaining, limit, targetBytes - total))
                 if (count < 0) return ChunkedReadResult(false, total, "chunked_body_eof")
                 if (count == 0) continue
                 onData(buf, count)
