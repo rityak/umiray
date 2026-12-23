@@ -392,7 +392,7 @@ impl SmartEngine {
                 self.history
                     .record_spent_bytes(observation.bytes_read as u64, now_ms);
                 if !self.connected
-                    && self.network.kind == NetworkKind::Cellular
+                    && matches!(self.network.kind, NetworkKind::Cellular | NetworkKind::Wifi)
                     && observation.network_gen == self.network.generation
                     && observation.target == ProbeTarget::Transfer64K
                     && matches!(
@@ -1005,8 +1005,8 @@ impl SmartEngine {
         // HTTPS-задержку всё ещё измеряем, но повторять тело 64 КиБ не нужно.
         if let Some((at, mut obs)) = self.startup_transfer.take() {
             if trigger == SelectionTrigger::Startup
-                && self.network.kind == NetworkKind::Cellular
-                && now_ms.saturating_sub(at) <= 10_000
+                && matches!(self.network.kind, NetworkKind::Cellular | NetworkKind::Wifi)
+                && now_ms.checked_sub(at).is_some_and(|age| age <= 10_000)
                 && obs.session_gen == self.session_gen
                 && obs.network_gen == self.network.generation
                 && self.active_node_id.as_ref() == Some(&obs.node_id)

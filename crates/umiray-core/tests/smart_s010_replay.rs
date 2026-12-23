@@ -2187,7 +2187,7 @@ fn faster_ru_reserve_is_last_among_confirmed_candidates() {
 }
 
 #[test]
-fn cellular_startup_reuses_only_fresh_verified_transfer_once_and_charges_it_once() {
+fn startup_reuses_only_fresh_verified_transfer_once_and_charges_it_once() {
     for case in [
         "fresh",
         "expired",
@@ -2199,12 +2199,17 @@ fn cellular_startup_reuses_only_fresh_verified_transfer_once_and_charges_it_once
         "refresh",
         "wrong-node",
         "wifi",
+        "ethernet",
+        "target",
+        "wifi-network-changed",
+        "wifi-cancelled",
     ] {
-        let kind = if case == "wifi" {
-            NetworkKind::Wifi
-        } else {
-            NetworkKind::Cellular
+        let kind = match case {
+            "wifi" | "wifi-network-changed" | "wifi-cancelled" => NetworkKind::Wifi,
+            "ethernet" => NetworkKind::Ethernet,
+            _ => NetworkKind::Cellular,
         };
+        let reuse = matches!(case, "fresh" | "wifi");
         let mut engine = connected_engine(
             SmartSettings {
                 check_depth: CheckDepthSetting::Off,
@@ -2225,10 +2230,27 @@ fn cellular_startup_reuses_only_fresh_verified_transfer_once_and_charges_it_once
             "unverified" => observation.verified = false,
             "short" => observation.bytes_read = 30000,
             "wrong-node" => observation.node_id = "other".into(),
+            "target" => observation.target = ProbeTarget::VerifyActiveRoute,
             _ => {}
         }
         let cost = observation.bytes_read as u64;
         engine.handle_event(SmartEvent::StartupTransfer { observation }, 400);
+        if case == "wifi-network-changed" {
+            engine.handle_event(
+                SmartEvent::NetworkChanged {
+                    network: NetworkState {
+                        kind,
+                        generation: 2,
+                        validated: true,
+                        ..Default::default()
+                    },
+                },
+                410,
+            );
+        }
+        if case == "wifi-cancelled" {
+            engine.handle_event(SmartEvent::VpnDisconnected, 410);
+        }
         engine.handle_event(
             SmartEvent::VpnConnected {
                 session_gen: 2,
@@ -2248,20 +2270,23 @@ fn cellular_startup_reuses_only_fresh_verified_transfer_once_and_charges_it_once
             .into();
         let mut transfers = 0;
         while let Some(cmd) = queue.pop_front() {
-            let obs = reply(&cmd, true);
+            let mut obs = reply(&cmd, true);
+            if case == "wifi-network-changed" {
+                obs.network_gen = 2;
+            }
             if obs.target == ProbeTarget::Transfer64K {
                 transfers += 1;
             }
             now += 500;
             queue.extend(probe_reply(&mut engine, obs, now));
         }
-        assert_eq!(transfers, u64::from(case != "fresh"), "{case}");
+        assert_eq!(transfers, u64::from(!reuse), "{case}");
         let state = engine.state_view(now);
         assert_eq!(state.bytes_spent_hour, cost + transfers * 65536, "{case}");
         assert_eq!(state.ranked_nodes[0].ready_count, 1, "{case}");
         assert_eq!(
             state.ranked_nodes[0].transfer_64k_ms,
-            Some(if case == "fresh" { 1200 } else { 500 }),
+            Some(if reuse { 1200 } else { 500 }),
             "{case}"
         );
         let mut next: VecDeque<_> = engine
@@ -2274,7 +2299,10 @@ fn cellular_startup_reuses_only_fresh_verified_transfer_once_and_charges_it_once
             .into();
         let mut repeated = 0;
         while let Some(cmd) = next.pop_front() {
-            let obs = reply(&cmd, true);
+            let mut obs = reply(&cmd, true);
+            if case == "wifi-network-changed" {
+                obs.network_gen = 2;
+            }
             repeated += usize::from(obs.target == ProbeTarget::Transfer64K);
             now += 500;
             next.extend(probe_reply(&mut engine, obs, now));

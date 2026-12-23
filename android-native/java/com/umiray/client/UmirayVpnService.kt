@@ -1108,7 +1108,7 @@ class UmirayVpnService : VpnService(), PlatformInterface, CommandServerHandler {
                     context = applicationContext,
                     targetTag = targetNodeTag,
                     credsOverride = creds,
-                    startupRevision = if (!isReload && physInfo?.networkKind == "cellular")
+                    startupRevision = if (!isReload && (physInfo?.networkKind == "cellular" || physInfo?.networkKind == "wifi"))
                         data.optString("active_node_revision", "").takeIf { it.toULongOrNull() != null }
                     else null,
                     isCancelled = { sessionGen.get() != gen || destroyed.get() || cancelTok.isCancelled() },
