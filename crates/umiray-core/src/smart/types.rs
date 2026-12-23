@@ -598,6 +598,8 @@ pub struct SmartNodeView {
 /// Публичный снимок состояния модуля Smart для FFI / Kotlin / React.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SmartStateView {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub startup_remaining_ms: Option<u64>,
     pub phase: String,
     pub phase_label: String,
     pub check_depth_setting: CheckDepthSetting,

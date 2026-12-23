@@ -167,6 +167,47 @@ class SmartExecutorTest {
     }
 
     @Test(timeout = 5000)
+    fun surveyDeadlineCancelsTransferAndReleasesSelectorForDnsWithBytes() {
+        val queue = UmiraySmartEngine.ProbeQueue()
+        val token = DnsCancelToken()
+        val started = CountDownLatch(1)
+        val stopped = CountDownLatch(1)
+        val accounted = CountDownLatch(1)
+        val dns = java.util.concurrent.Executors.newSingleThreadExecutor()
+        var selected = "dns"
+        val unregister = token.register { stopped.countDown() }
+        try {
+            val transfer = command().put("target", JSONObject().put("kind", "transfer64-k"))
+            queue.submit(transfer, token) {
+                val result = UmiraySmartEngine.withProbeLock {
+                    verifiedSelectorProbe("candidate", { selected }, { selected = it; true }) {
+                        started.countDown()
+                        check(stopped.await(2, TimeUnit.SECONDS))
+                        8192
+                    }
+                }
+                check(result.verified)
+                JSONObject().put("bytes_read", result.value)
+            }
+            assertTrue(started.await(1, TimeUnit.SECONDS))
+            val dnsSelection = dns.submit<String> { UmiraySmartEngine.withProbeLock { selected } }
+            assertNull(queue.takeUntil(System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(20)))
+            assertFalse(dnsSelection.isDone)
+            queue.cancel {
+                assertEquals(8192, it.getInt("bytes_read"))
+                accounted.countDown()
+            }
+            assertFalse(queue.isNotEmpty())
+            assertEquals("dns", dnsSelection.get(1, TimeUnit.SECONDS))
+            assertTrue(accounted.await(1, TimeUnit.SECONDS))
+        } finally {
+            token.cancel()
+            unregister()
+            dns.shutdownNow()
+        }
+    }
+
+    @Test(timeout = 5000)
     fun cancellingQueueStillAccountsForLatePairExactlyOnce() {
         val queue = UmiraySmartEngine.ProbeQueue()
         val result = java.util.concurrent.CompletableFuture<JSONObject>()

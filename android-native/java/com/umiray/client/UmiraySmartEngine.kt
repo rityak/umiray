@@ -747,9 +747,16 @@ object UmiraySmartEngine {
         }
         var firstReserveReported = false
         var confirmedReserveReported = false
+        var selectionDeadlineNs: Long? = null
+        fun updateDeadline() {
+            selectionDeadlineNs = latestState.optLong("startup_remaining_ms", -1)
+                .takeIf { it >= 0 }
+                ?.let { System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(it) }
+        }
         fun accept(data: JSONObject?) {
             check(data != null) { "Smart FFI не вернул результат" }
             latestState = data.optJSONObject("state") ?: latestState
+            updateDeadline()
             if (BuildConfig.DEBUG && !confirmedReserveReported) {
                 val ranked = latestState.optJSONArray("ranked_nodes")
                 val active = latestState.optString("active_node_id")
@@ -773,11 +780,13 @@ object UmiraySmartEngine {
         }
         try {
             latestState = getSmartState(context)
+            updateDeadline()
             while (pending.isNotEmpty() || probes.isNotEmpty()) {
                 if (pending.isEmpty()) {
                     // Только этот поток отправляет результаты в FFI и исполняет команды смены выхода.
-                    val obs = probes.take()
-                    accept(dispatchEventRaw(context, resultEvent(obs)))
+                    val obs = probes.takeUntil(selectionDeadlineNs)
+                    val event = if (obs == null) JSONObject().put("type", "tick") else resultEvent(obs)
+                    accept(dispatchEventRaw(context, event))
                     continue
                 }
                 val cmd = pending.removeFirst()
@@ -785,7 +794,13 @@ object UmiraySmartEngine {
                 if (runId > 0) currentRun = runId
                 val cancelled = { !alive() || (runId > 0 && cancelledRunId.get() >= runId) }
                 when (cmd.optString("type")) {
-                    "cancel_inflight_probes", "update_progress_watch", "log_event", "notify_recommendation", "report_failure" ->
+                    "cancel_inflight_probes" -> {
+                        handleSyncCommands(context, JSONArray().put(cmd))
+                        probes.cancel { result ->
+                            dispatchEventRaw(context, resultEvent(result).put("account_only", true))
+                        }
+                    }
+                    "update_progress_watch", "log_event", "notify_recommendation", "report_failure" ->
                         handleSyncCommands(context, JSONArray().put(cmd))
                     "run_probe" -> {
                         if (BuildConfig.DEBUG) baselineProbeEvent(cmd, "submitted")
@@ -799,13 +814,15 @@ object UmiraySmartEngine {
                             }
                             continue
                         }
-                        probes.submit(cmd) { ping ->
+                        val token = DnsCancelToken()
+                        val probeCancelled = { token.isCancelled() || cancelled() || networkGenCounter.get() != cmd.optLong("network_gen") }
+                        probes.submit(cmd, token) { ping ->
                             if (BuildConfig.DEBUG) baselineProbeEvent(cmd, "started")
                             val result = withBaselineProbe(cmd) {
                                 when {
-                                    cancelled() -> failedObservation(cmd, "cancelled")
-                                    ping -> executePingProbe(cmd, creds, cancelled)
-                                    else -> executeSingleProbe(context, cmd, creds, cancelled)
+                                    probeCancelled() -> failedObservation(cmd, "cancelled")
+                                    ping -> executePingProbe(cmd, creds, probeCancelled)
+                                    else -> executeSingleProbe(context, cmd, creds, token, probeCancelled)
                                 }
                             }
                             if (BuildConfig.DEBUG && !result.has("experiment_result")) {
@@ -999,40 +1016,55 @@ object UmiraySmartEngine {
         private data class Task(
             val cmd: JSONObject,
             val deadlineNs: Long?,
-            val pairResult: CompletableFuture<JSONObject>?,
+            val transferResult: CompletableFuture<JSONObject>?,
+            val cancelToken: DnsCancelToken?,
         )
 
         private val completed = LinkedBlockingQueue<Future<JSONObject>>()
         private val pings = ExecutorCompletionService(smartPingPool, completed)
-        private val transfers = ExecutorCompletionService(transferPool, completed)
         private val tasks = mutableMapOf<Future<JSONObject>, Task>()
         var onCancelled: ((JSONObject) -> Unit)? = null
 
         fun isNotEmpty() = tasks.isNotEmpty()
 
-        fun submit(cmd: JSONObject, probe: (Boolean) -> JSONObject) {
+        fun submit(cmd: JSONObject, probe: (Boolean) -> JSONObject) = submit(cmd, null, probe)
+
+        fun submit(cmd: JSONObject, token: DnsCancelToken?, probe: (Boolean) -> JSONObject) {
             val ping = cmd.getJSONObject("target").getString("kind") == "ping"
             val count = tasks.values.count { (it.deadlineNs != null) == ping }
             check(count < (if (ping) SMART_PING_LIMIT else 1)) { "Smart: превышен лимит одновременных проб" }
             val deadline = if (ping) System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(pingTimeoutMs) else null
-            val future = (if (ping) pings else transfers).submit(Callable { probe(ping) })
-            tasks[future] = Task(cmd, deadline, null)
+            if (ping) {
+                val future = pings.submit(Callable { probe(true) })
+                tasks[future] = Task(cmd, deadline, null, null)
+            } else {
+                trackTransfer(cmd, CompletableFuture.supplyAsync({ probe(false) }, transferPool), token)
+            }
         }
 
         fun submitPair(cmd: JSONObject, probe: () -> CompletableFuture<JSONObject>) {
             check(tasks.values.none { it.deadlineNs == null }) { "Smart: уже выполняется передача" }
             val result = CompletableFuture.supplyAsync(probe, transferPool)
                 .thenCompose { it }
-            tasks[result] = Task(cmd, null, result)
+            trackTransfer(cmd, result, null)
+        }
+
+        private fun trackTransfer(cmd: JSONObject, result: CompletableFuture<JSONObject>, token: DnsCancelToken?) {
+            tasks[result] = Task(cmd, null, result, token)
             result.whenComplete { _, _ -> completed.add(result) }
         }
 
-        fun take(): JSONObject {
+        fun take(): JSONObject = checkNotNull(takeUntil(null))
+
+        fun takeUntil(deadlineNs: Long?): JSONObject? {
             while (tasks.isNotEmpty()) {
                 val next = tasks.entries.filter { it.value.deadlineNs != null }.minByOrNull { it.value.deadlineNs!! }
-                val future = if (next == null) completed.take() else {
-                    val remaining = (next.value.deadlineNs!! - System.nanoTime()).coerceAtLeast(0)
+                val pingDeadline = next?.value?.deadlineNs
+                val deadline = listOfNotNull(deadlineNs, pingDeadline).minOrNull()
+                val future = if (deadline == null) completed.take() else {
+                    val remaining = (deadline - System.nanoTime()).coerceAtLeast(0)
                     completed.poll(remaining, TimeUnit.NANOSECONDS) ?: run {
+                        if (next == null || deadline == deadlineNs) return null
                         if (next.key.cancel(true)) {
                             onCancelled?.invoke(next.value.cmd)
                             tasks.remove(next.key)
@@ -1053,12 +1085,13 @@ object UmiraySmartEngine {
             error("Smart: нет ожидаемых проб")
         }
 
-        fun cancel(accountPair: (JSONObject) -> Unit = {}) {
+        fun cancel(accountTransfer: (JSONObject) -> Unit = {}) {
             tasks.forEach { (future, task) ->
-                val pairResult = task.pairResult
-                if (pairResult != null) {
+                val transferResult = task.transferResult
+                if (transferResult != null) {
+                    task.cancelToken?.cancel()
                     // Рабочий поток сохраняет аренду и позднее возвращает фактический расход.
-                    pairResult.thenAccept { accountPair(it) }
+                    transferResult.thenAccept { accountTransfer(it) }
                 } else if (future.cancel(true)) onCancelled?.invoke(task.cmd)
             }
             tasks.clear()
@@ -1228,9 +1261,10 @@ object UmiraySmartEngine {
         cmd: JSONObject,
         tag: String,
         creds: SessionCredentials?,
+        canStart: () -> Boolean,
         block: () -> DetailedProbeMetrics,
     ): DetailedProbeMetrics {
-        val result = withProbeSelector(cmd, tag, creds, block = block)
+        val result = withProbeSelector(cmd, tag, creds, canStart, block)
         val metrics = result.value ?: DetailedProbeMetrics(false, null, 0, 0, null, null, null, null, 1, 0, "probe_sel_select_failed")
         return if (result.verified) metrics else metrics.copy(verified = false, failureReason = "probe_sel_not_verified_or_restored")
     }
@@ -1341,6 +1375,7 @@ object UmiraySmartEngine {
         context: Context,
         cmd: JSONObject,
         credsOverride: SessionCredentials?,
+        token: DnsCancelToken,
         isCancelled: () -> Boolean,
     ): JSONObject {
         val nodeId = cmd.optString("node_id", "")
@@ -1364,7 +1399,7 @@ object UmiraySmartEngine {
         }
 
         val metrics: DetailedProbeMetrics = when (targetKind) {
-            "transfer64-k" -> runWithVerifiedProbeSelector(cmd, tag, credsOverride) {
+            "transfer64-k" -> runWithVerifiedProbeSelector(cmd, tag, credsOverride, { !isCancelled() }) {
                 UmiraySessionAuth.httpsDetailedProbeViaProxy(
                     urlStr = URL_VERIFY_64K,
                     targetBytes = TRANSFER_64K_BYTES,
@@ -1373,9 +1408,10 @@ object UmiraySmartEngine {
                     maxIdleTimeoutMs = maxIdleMs,
                     credsOverride = credsOverride,
                     isCancelled = isCancelled,
+                    cancelToken = token,
                 )
             }
-            "transfer256-k" -> runWithVerifiedProbeSelector(cmd, tag, credsOverride) {
+            "transfer256-k" -> runWithVerifiedProbeSelector(cmd, tag, credsOverride, { !isCancelled() }) {
                 UmiraySessionAuth.httpsDetailedProbeViaProxy(
                     urlStr = URL_SPEED_256K,
                     targetBytes = TRANSFER_256K_BYTES,
@@ -1384,12 +1420,13 @@ object UmiraySmartEngine {
                     maxIdleTimeoutMs = maxIdleMs,
                     credsOverride = credsOverride,
                     isCancelled = isCancelled,
+                    cancelToken = token,
                 )
             }
             "service" -> {
                 val svc = targetObj.optString("service", "")
                 when (svc) {
-                    "telegram" -> runWithVerifiedProbeSelector(cmd, tag, credsOverride) {
+                    "telegram" -> runWithVerifiedProbeSelector(cmd, tag, credsOverride, { !isCancelled() }) {
                         UmiraySessionAuth.httpsDetailedProbeViaProxy(
                             urlStr = URL_TG_STATIC_64K,
                             targetBytes = TRANSFER_64K_BYTES,
@@ -1398,9 +1435,10 @@ object UmiraySmartEngine {
                             maxIdleTimeoutMs = maxIdleMs,
                             credsOverride = credsOverride,
                             isCancelled = isCancelled,
+                            cancelToken = token,
                         )
                     }
-                    "youtube" -> runWithVerifiedProbeSelector(cmd, tag, credsOverride) {
+                    "youtube" -> runWithVerifiedProbeSelector(cmd, tag, credsOverride, { !isCancelled() }) {
                         UmiraySessionAuth.httpsDetailedProbeViaProxy(
                             urlStr = URL_YOUTUBE,
                             targetBytes = 0,
@@ -1409,9 +1447,10 @@ object UmiraySmartEngine {
                             maxIdleTimeoutMs = maxIdleMs,
                             credsOverride = credsOverride,
                             isCancelled = isCancelled,
+                            cancelToken = token,
                         )
                     }
-                    "instagram" -> runWithVerifiedProbeSelector(cmd, tag, credsOverride) {
+                    "instagram" -> runWithVerifiedProbeSelector(cmd, tag, credsOverride, { !isCancelled() }) {
                         UmiraySessionAuth.httpsDetailedProbeViaProxy(
                             urlStr = URL_INSTAGRAM,
                             targetBytes = 0,
@@ -1420,9 +1459,10 @@ object UmiraySmartEngine {
                             maxIdleTimeoutMs = maxIdleMs,
                             credsOverride = credsOverride,
                             isCancelled = isCancelled,
+                            cancelToken = token,
                         )
                     }
-                    "open-ai" -> runWithVerifiedProbeSelector(cmd, tag, credsOverride) {
+                    "open-ai" -> runWithVerifiedProbeSelector(cmd, tag, credsOverride, { !isCancelled() }) {
                         UmiraySessionAuth.httpsDetailedProbeViaProxy(
                             urlStr = URL_OPENAI_MODELS,
                             targetBytes = 0,
@@ -1431,9 +1471,10 @@ object UmiraySmartEngine {
                             maxIdleTimeoutMs = maxIdleMs,
                             credsOverride = credsOverride,
                             isCancelled = isCancelled,
+                            cancelToken = token,
                         )
                     }
-                    "cloudflare" -> runWithVerifiedProbeSelector(cmd, tag, credsOverride) {
+                    "cloudflare" -> runWithVerifiedProbeSelector(cmd, tag, credsOverride, { !isCancelled() }) {
                         UmiraySessionAuth.httpsDetailedProbeViaProxy(
                             urlStr = URL_CLOUDFLARE,
                             targetBytes = 0,
@@ -1442,6 +1483,7 @@ object UmiraySmartEngine {
                             maxIdleTimeoutMs = maxIdleMs,
                             credsOverride = credsOverride,
                             isCancelled = isCancelled,
+                            cancelToken = token,
                         )
                     }
                     else -> DetailedProbeMetrics(false, null, 0, 0, null, null, null, null, 1, 0, "unknown_service")

@@ -186,6 +186,8 @@ pub struct SmartEngine {
     next_attempt_id: u64,
     phase: Phase,
     phase_deadline_ms: u64,
+    startup_limit_ms: Option<u64>,
+    startup_deadline_ms: Option<u64>,
     run_profile_revision: u64,
     run_trigger: Option<SelectionTrigger>,
     checked_nodes: BTreeSet<String>,
@@ -230,6 +232,14 @@ impl SmartEngine {
             next_attempt_id: 1,
             phase: Phase::Idle,
             phase_deadline_ms: 0,
+            startup_limit_ms: option_env!("UMIRAY_SMART_STARTUP_WINDOW")
+                .filter(|_| cfg!(debug_assertions))
+                .and_then(|value| match value {
+                    "15" => Some(15_000),
+                    "30" => Some(30_000),
+                    _ => None,
+                }),
+            startup_deadline_ms: None,
             run_profile_revision: 0,
             run_trigger: None,
             checked_nodes: BTreeSet::new(),
@@ -593,13 +603,19 @@ impl SmartEngine {
                 ..
             } | Phase::PingOrdering { .. }
         );
-        for row in &mut ranked_nodes {
-            row.finalist = row.admitted
+        let bounded_survey = self.startup_deadline().is_some();
+        for (row, evaluation) in ranked_nodes.iter_mut().zip(&evals) {
+            let active = self.active_node_id.as_ref() == Some(&row.node_id);
+            let eligible = if bounded_survey && !active {
+                evaluation.is_confirmed_for_failover(depth)
+            } else {
+                row.admitted
+            };
+            row.finalist = eligible
                 && if collecting {
                     self.checked_nodes.contains(&row.node_id)
                 } else {
-                    self.finalists.contains(&row.node_id)
-                        || self.active_node_id.as_ref() == Some(&row.node_id)
+                    self.finalists.contains(&row.node_id) || active
                 };
         }
         if self.connected && self.unmetered_wifi() && !self.manual_mode {
@@ -629,6 +645,9 @@ impl SmartEngine {
 
         SmartStateView {
             phase: self.phase.name().to_string(),
+            startup_remaining_ms: self
+                .startup_deadline()
+                .map(|deadline| deadline.saturating_sub(now_ms)),
             phase_label: self.phase.label_ru().to_string(),
             check_depth_setting: self.settings.check_depth,
             effective_depth: depth,
@@ -773,11 +792,49 @@ impl SmartEngine {
         }
     }
 
+    fn startup_deadline(&self) -> Option<u64> {
+        match self.phase {
+            Phase::PingOrdering { .. }
+            | Phase::ProbingTransfer { .. }
+            | Phase::ConfirmingCandidate { .. }
+            | Phase::EnhancedChecks { .. } => self.startup_deadline_ms,
+            _ => None,
+        }
+    }
+
+    fn expire_startup(&mut self, now_ms: u64, cmds: &mut Vec<SmartCommand>) -> bool {
+        if !self
+            .startup_deadline()
+            .is_some_and(|deadline| now_ms >= deadline)
+        {
+            return false;
+        }
+        let reason = "истёк срок подбора после подключения";
+        self.end_session_run(reason, cmds);
+        self.ping_backlog.clear();
+        if let Some(active) = self.active_node_id.clone() {
+            self.finalists = self
+                .checked_evaluations(self.effective_depth(), now_ms)
+                .into_iter()
+                .filter(|candidate| {
+                    candidate.node_id != active
+                        && candidate.is_confirmed_for_failover(self.effective_depth())
+                })
+                .take(4)
+                .map(|candidate| candidate.node_id)
+                .collect();
+            self.keep(active, reason);
+            let run_id = self.alloc_run_id();
+            self.measure_winner(run_id, now_ms, cmds);
+        }
+        true
+    }
+
     fn expire_phase(&mut self, now_ms: u64, cmds: &mut Vec<SmartCommand>) {
         let Some(run_id) = self.phase.run_id() else {
             return;
         };
-        if now_ms < self.phase_deadline_ms {
+        if self.expire_startup(now_ms, cmds) || now_ms < self.phase_deadline_ms {
             return;
         }
         let reason = "истекло время ожидания исполнителя";
@@ -969,6 +1026,7 @@ impl SmartEngine {
         let run_id = self.alloc_run_id();
         self.run_profile_revision = self.profile_revision;
         self.run_trigger = Some(trigger);
+        self.startup_deadline_ms = None;
         self.checked_nodes.clear();
         self.extended_nodes.clear();
         self.budget_limited = false;
@@ -1014,6 +1072,8 @@ impl SmartEngine {
                     node.id == obs.node_id && node.revision == obs.node_revision
                 })
             {
+                self.startup_deadline_ms =
+                    self.startup_limit_ms.map(|limit| at.saturating_add(limit));
                 obs.run_id = run_id;
                 obs.attempt = self.alloc_attempt();
                 self.checked_nodes.insert(obs.node_id.clone());
@@ -1095,7 +1155,9 @@ impl SmartEngine {
             depth,
             queue,
         };
-        self.dispatch_next_transfer_probe(now_ms, cmds);
+        if !self.expire_startup(now_ms, cmds) {
+            self.dispatch_next_transfer_probe(now_ms, cmds);
+        }
     }
 
     fn evaluation(
@@ -1285,16 +1347,27 @@ impl SmartEngine {
         {
             if self.checked_nodes.len() >= 5 {
                 let ready = self.checked_evaluations(depth, now_ms);
-                if ready.iter().any(|e| {
-                    self.active_node_id.as_ref() == Some(&e.node_id)
-                        && e.latest_64k_outcome == Some(ProbeOutcome::Ready)
-                        && !e.is_ru
-                }) && ready
-                    .iter()
-                    .filter(|e| !e.is_ru && self.is_eligible(e, mode, depth))
-                    .count()
-                    >= 5
-                {
+                let full = if self.startup_deadline_ms.is_some() {
+                    ready
+                        .iter()
+                        .filter(|e| {
+                            self.active_node_id.as_ref() != Some(&e.node_id)
+                                && e.is_confirmed_for_failover(depth)
+                        })
+                        .count()
+                        >= 4
+                } else {
+                    ready.iter().any(|e| {
+                        self.active_node_id.as_ref() == Some(&e.node_id)
+                            && e.latest_64k_outcome == Some(ProbeOutcome::Ready)
+                            && !e.is_ru
+                    }) && ready
+                        .iter()
+                        .filter(|e| !e.is_ru && self.is_eligible(e, mode, depth))
+                        .count()
+                        >= 5
+                };
+                if full {
                     self.ping_backlog.clear();
                     self.start_enhanced_or_decide(
                         run_id,
@@ -1547,7 +1620,11 @@ impl SmartEngine {
             return;
         }
         let mut admission = telegram.clone();
-        if now_ms < self.phase_deadline_ms {
+        if now_ms < self.phase_deadline_ms
+            && !self
+                .startup_deadline()
+                .is_some_and(|deadline| now_ms >= deadline)
+        {
             self.history.record_prepaid(telegram.clone(), now_ms);
             self.history.record_prepaid(cloudflare.clone(), now_ms);
             let cloudflare_prefix = cloudflare_64k.filter(|prefix| {
@@ -1583,10 +1660,15 @@ impl SmartEngine {
     ) {
         let node_id = obs.node_id.clone();
         let run_id = obs.run_id;
+        if self.phase.run_id() == Some(run_id) {
+            self.expire_startup(now_ms, cmds);
+        }
         let attempt = obs.attempt;
         let target = obs.target;
         let Some(outcome) = self.accept_observation(obs, false, prepaid, now_ms) else {
-            self.expire_phase(now_ms, cmds);
+            if self.phase.run_id() == Some(run_id) {
+                self.expire_phase(now_ms, cmds);
+            }
             return;
         };
 

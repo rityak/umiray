@@ -2806,3 +2806,260 @@ fn smart_user_selected_measures_winner_speed_handles_abc_aba_and_exclusions() {
     e5.handle_event(SmartEvent::VpnDisconnected, t5 + 50);
     assert_eq!(e5.state_view(t5 + 50).phase, "idle");
 }
+
+fn post_connection_survey(nodes: usize, active_ms: u32) -> SmartEngine {
+    let mut engine = connected_engine(
+        SmartSettings {
+            check_depth: CheckDepthSetting::Off,
+            check_telegram: false,
+            check_youtube: false,
+            ..Default::default()
+        },
+        (0..nodes).map(|id| node(&format!("n{id}"))).collect(),
+        NetworkKind::Cellular,
+    );
+    engine.handle_event(SmartEvent::VpnDisconnected, 350);
+    let mut observation = obs_64k(0, "n0", 1, active_ms, 65_536, 0, true);
+    observation.session_gen = 2;
+    engine.handle_event(SmartEvent::StartupTransfer { observation }, 400);
+    engine.handle_event(
+        SmartEvent::VpnConnected {
+            session_gen: 2,
+            active_node_id: Some("n0".into()),
+            profile_revision: 10,
+        },
+        420,
+    );
+    engine
+}
+
+fn start_post_connection_survey(engine: &mut SmartEngine) -> Vec<SmartCommand> {
+    engine.handle_event(
+        SmartEvent::StartSelection {
+            trigger: SelectionTrigger::Startup,
+        },
+        500,
+    )
+}
+
+#[test]
+fn post_connection_window_profiles() {
+    for profile in ["fast", "slow", "failures", "budget"] {
+        let mut engine = post_connection_survey(8, 500);
+        let seed_bytes = if profile == "budget" {
+            let state = engine.state_view(450);
+            let bytes = state.bytes_budget_hour - state.bytes_spent_hour - 20_000;
+            engine.handle_event(SmartEvent::AccountTransfer { bytes }, 450);
+            bytes
+        } else {
+            0
+        };
+        let mut commands = start_post_connection_survey(&mut engine);
+        let deadline = engine
+            .state_view(500)
+            .startup_remaining_ms
+            .map(|ms| 500 + ms);
+        let mut scheduled = Vec::new();
+        let mut now = 500;
+        let mut first_b = None;
+        let mut late = None;
+        let mut expired = false;
+        loop {
+            for command in commands.drain(..) {
+                if let SmartCommand::RunProbe { .. } = command {
+                    let passed =
+                        profile != "failures" || reply(&command, true).target == ProbeTarget::Ping;
+                    let mut observation = reply(&command, passed);
+                    let duration = if observation.target == ProbeTarget::Ping {
+                        100
+                    } else if profile == "slow" {
+                        8_000
+                    } else if profile == "failures" {
+                        observation.bytes_read = 16_384;
+                        4_000
+                    } else {
+                        700
+                    };
+                    observation.elapsed_ms = duration;
+                    scheduled.push((now + u64::from(duration), observation));
+                } else if let SmartCommand::CancelInflightProbes { .. } = command {
+                    expired = true;
+                }
+            }
+            let state = engine.state_view(now);
+            if state.phase == "idle" {
+                assert_eq!(state.active_node_id.as_deref(), Some("n0"));
+                break;
+            }
+            let index = scheduled
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, (at, _))| *at)
+                .unwrap_or_else(|| panic!("{profile}, phase {}", state.phase))
+                .0;
+            let (at, observation) = scheduled.swap_remove(index);
+            if let Some(deadline) = deadline.filter(|deadline| at >= *deadline) {
+                now = deadline;
+                late = Some((at, observation));
+                commands = engine.handle_event(SmartEvent::Tick, now);
+            } else {
+                now = at;
+                commands = probe_reply(&mut engine, observation, now);
+                if first_b.is_none()
+                    && engine.state_view(now).ranked_nodes.iter().any(|row| {
+                        row.node_id != "n0"
+                            && row.ready_count >= 2
+                            && row.last_outcome == Some(umiray_core::smart::ProbeOutcome::Ready)
+                    })
+                {
+                    first_b = Some(now - 400);
+                }
+            }
+        }
+        let state = engine.state_view(now);
+        let spent = state.bytes_spent_hour - seed_bytes;
+        let reason = if first_b.is_some() {
+            "ready"
+        } else if expired {
+            "deadline"
+        } else if state.budget_limited {
+            "budget"
+        } else {
+            "failed_probes"
+        };
+        let settled_bytes = if let Some((at, observation)) = late {
+            let bytes = observation.bytes_read as u64;
+            assert!(probe_reply(&mut engine, observation.clone(), at).is_empty());
+            assert!(probe_reply(&mut engine, observation, at + 1).is_empty());
+            let after = engine.state_view(at + 1);
+            assert_eq!(after.bytes_spent_hour, state.bytes_spent_hour + bytes);
+            assert_eq!(after.ranked_nodes, state.ranked_nodes);
+            after.bytes_spent_hour - seed_bytes
+        } else {
+            spent
+        };
+        println!(
+            "{profile}: B={first_b:?}, reason={reason}, stop_ms={}, bytes_at_stop={spent}, bytes_after_late={}",
+            now - 400,
+            settled_bytes,
+        );
+        assert_eq!(
+            first_b.is_some(),
+            profile == "fast" || (profile == "slow" && deadline != Some(15_400))
+        );
+    }
+}
+
+#[test]
+fn post_connection_window_boundary_and_network_change() {
+    for (offset, network_change) in [(-1, false), (0, false), (1, false), (-1, true)] {
+        let mut engine = post_connection_survey(8, 500);
+        let mut cmds = start_post_connection_survey(&mut engine);
+        let Some(remaining) = engine.state_view(500).startup_remaining_ms else {
+            return;
+        };
+        let at = (500 + remaining).checked_add_signed(offset).unwrap();
+        let mut now = 500;
+        let transfer = loop {
+            let obs = reply(&cmds.remove(0), true);
+            if obs.target == ProbeTarget::Transfer64K {
+                if now + 20_000 < at && !network_change {
+                    now += 8_000;
+                    let mut preceding = obs;
+                    preceding.verified = false;
+                    preceding.bytes_read = 0;
+                    cmds.extend(probe_reply(&mut engine, preceding, now));
+                    continue;
+                }
+                break obs;
+            }
+            now += 100;
+            cmds.extend(probe_reply(&mut engine, obs, now));
+        };
+        if network_change {
+            engine.handle_event(
+                SmartEvent::NetworkChanged {
+                    network: net(NetworkKind::Wifi, 2),
+                },
+                at - 1,
+            );
+        }
+        let next = probe_reply(&mut engine, transfer, at);
+        let state = engine.state_view(at);
+        let accepted = offset < 0 && !network_change;
+        assert_eq!(
+            state
+                .ranked_nodes
+                .iter()
+                .any(|row| row.node_id != "n0" && row.ready_count == 1),
+            accepted
+        );
+        assert!(!state.ranked_nodes.iter().any(|row| row.node_id != "n0" && row.finalist));
+        assert_eq!(state.bytes_spent_hour, 131_072);
+        assert_eq!(
+            next.iter()
+                .any(|command| matches!(command, SmartCommand::CancelInflightProbes { .. })),
+            offset >= 0
+        );
+    }
+}
+
+#[test]
+fn post_connection_window_does_not_interrupt_switch_transaction() {
+    for verify_ok in [true, false] {
+        let mut engine = post_connection_survey(2, 8_100);
+        let mut commands = VecDeque::from(start_post_connection_survey(&mut engine));
+        let Some(remaining) = engine.state_view(500).startup_remaining_ms else {
+            return;
+        };
+        let deadline = 500 + remaining;
+        let mut at = deadline - 2_000;
+        let (run_id, node_id) = loop {
+            let cmd = commands.pop_front().unwrap();
+            match cmd {
+                SmartCommand::ApplyOutbound {
+                    run_id, node_id, ..
+                } => break (run_id, node_id),
+                SmartCommand::RunProbe { .. } => {
+                    at += 100;
+                    commands.extend(probe_reply(&mut engine, reply(&cmd, true), at));
+                }
+                _ => {}
+            }
+        };
+        assert!(engine.handle_event(SmartEvent::Tick, deadline).is_empty());
+        assert!(engine.can_apply(run_id, &node_id, deadline));
+        let verify = engine.handle_event(
+            SmartEvent::SwitchApplied {
+                run_id,
+                node_id: node_id.clone(),
+                success: true,
+                error: None,
+            },
+            deadline + 1,
+        );
+        assert!(engine
+            .handle_event(SmartEvent::Tick, deadline + 2)
+            .is_empty());
+        let next = engine.handle_event(
+            SmartEvent::PostSwitchVerifyResult {
+                run_id,
+                node_id,
+                observation: reply(&verify[0], verify_ok),
+            },
+            deadline + 3,
+        );
+        assert!(engine
+            .handle_event(SmartEvent::Tick, deadline + 4)
+            .is_empty());
+        if verify_ok {
+            assert!(next
+                .iter()
+                .any(|cmd| matches!(cmd, SmartCommand::PersistSelectedNode { .. })));
+        } else {
+            assert!(next
+                .iter()
+                .any(|cmd| matches!(cmd, SmartCommand::RollbackOutbound { .. })));
+        }
+    }
+}
