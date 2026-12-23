@@ -549,6 +549,120 @@ mod tests {
     }
 
     #[test]
+    fn passive_watch_repeats_without_pending_probes_and_preserves_selection() {
+        let settings = SmartSettings {
+            check_depth: CheckDepthSetting::Always,
+            ..SmartSettings::default()
+        };
+        let mut passive = SmartEngine::new(settings.clone());
+        passive.observe_stalls_only = true;
+        let mut standard = SmartEngine::new(settings);
+        for (now, event) in [
+            (
+                100,
+                SmartEvent::SyncNodes {
+                    nodes: vec![node("n1"), node("n2")],
+                    active_node_id: Some("n1".into()),
+                    profile_revision: 10,
+                },
+            ),
+            (
+                200,
+                SmartEvent::NetworkChanged {
+                    network: cell_net(1),
+                },
+            ),
+            (
+                300,
+                SmartEvent::VpnConnected {
+                    session_gen: 1,
+                    active_node_id: Some("n1".into()),
+                    profile_revision: 10,
+                },
+            ),
+            (
+                400,
+                SmartEvent::StartSelection {
+                    trigger: SelectionTrigger::Startup,
+                },
+            ),
+            (
+                500,
+                SmartEvent::ManualNodeSelected {
+                    node_id: "n2".into(),
+                    profile_revision: 11,
+                },
+            ),
+        ] {
+            assert_eq!(
+                passive.handle_event(event.clone(), now),
+                standard.handle_event(event, now)
+            );
+        }
+        let (mut now, mut rx, mut tx) = (500, 0, 0);
+        let mut sample = |delta_rx| {
+            now += 5_000;
+            rx += delta_rx;
+            tx += 900;
+            (
+                SmartEvent::TrafficSample {
+                    counters: TrafficCounters {
+                        rx_bytes: rx,
+                        tx_bytes: tx,
+                        interactive: true,
+                        device_idle: false,
+                        active_connections: 2,
+                        progress: Some(TrafficProgressSample {
+                            elapsed_ms: now,
+                            probe_epoch: 0,
+                            session_gen: 1,
+                            network_gen: 1,
+                        }),
+                    },
+                },
+                now,
+            )
+        };
+
+        for _ in 0..4 {
+            let mut observed = 0;
+            for delta_rx in [80_000, 80_000, 80_000, 0, 0, 2048, 0, 1024, 0, 0, 0] {
+                let (event, at) = sample(delta_rx);
+                for cmd in passive.handle_event(event, at) {
+                    assert_eq!(cmd, SmartCommand::PartialDegradationObserved);
+                    observed += 1;
+                }
+                assert!(passive.handle_event(SmartEvent::Tick, at + 1).is_empty());
+                assert_eq!(passive.state_view(at), standard.state_view(at));
+                assert!(passive.state_view(at).progress_watch_enabled);
+            }
+            assert_eq!(observed, 1);
+        }
+
+        for event in [
+            SmartEvent::NetworkChanged {
+                network: wifi_net(2),
+            },
+            SmartEvent::StartSelection {
+                trigger: SelectionTrigger::ManualRefresh,
+            },
+            SmartEvent::NetworkChanged {
+                network: cell_net(3),
+            },
+            SmartEvent::StartSelection {
+                trigger: SelectionTrigger::InitialVerifyFailed,
+            },
+        ] {
+            now += 100;
+            assert_eq!(
+                passive.handle_event(event.clone(), now),
+                standard.handle_event(event, now)
+            );
+            assert_eq!(passive.state_view(now), standard.state_view(now));
+        }
+    }
+
+    #[test]
     fn post_switch_verify_failure_and_revision_conflict_trigger_rollback() {
         let mut e = SmartEngine::new(SmartSettings {
             check_depth: CheckDepthSetting::Off,

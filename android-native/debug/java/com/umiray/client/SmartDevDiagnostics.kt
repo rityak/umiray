@@ -478,6 +478,7 @@ internal class SmartDevDiagStore(
  * В release-сборке заменяется пустой заглушкой из `src/release/java`.
  */
 object SmartDevDiagnostics {
+    private const val JOURNAL_ENABLED = true
     @Volatile
     private var store: SmartDevDiagStore? = null
 
@@ -506,6 +507,7 @@ object SmartDevDiagnostics {
     }
 
     fun initProcess(context: Context, reason: String = "service_create") {
+        if (!JOURNAL_ENABLED) return
         synchronized(this) {
             val existing = store
             if (existing == null) {
@@ -530,6 +532,7 @@ object SmartDevDiagnostics {
         metered: Boolean,
         routeChanged: Boolean,
     ) {
+        if (!JOURNAL_ENABLED) return
         val s = ensureStore(context)
         s.enqueue(
             kind = "network_change",
@@ -551,6 +554,7 @@ object SmartDevDiagnostics {
         nodeId: String? = null,
         errorCategory: String? = null,
     ) {
+        if (!JOURNAL_ENABLED) return
         val s = ensureStore(context)
         s.enqueue(
             kind = "vpn_state",
@@ -564,6 +568,7 @@ object SmartDevDiagnostics {
     }
 
     fun recordUiVisibility(context: Context, visible: Boolean) {
+        if (!JOURNAL_ENABLED) return
         uiVisible = visible
         val s = ensureStore(context)
         val (interactive, idle, save) = readPowerState(context)
@@ -591,6 +596,7 @@ object SmartDevDiagnostics {
         autoCheck: Boolean,
         activeNodeId: String?,
     ) {
+        if (!JOURNAL_ENABLED) return
         val s = ensureStore(context)
         val (interactive, idle, save) = readPowerState(context)
         s.enqueue(
@@ -635,6 +641,7 @@ object SmartDevDiagnostics {
         errorCategory: String?,
         cached: Boolean = false,
     ) {
+        if (!JOURNAL_ENABLED) return
         val s = ensureStore(context)
         s.enqueue(
             kind = "probe_result",
@@ -678,6 +685,7 @@ object SmartDevDiagnostics {
         candidatesChecked: Int,
         candidatesAdmitted: Int,
     ) {
+        if (!JOURNAL_ENABLED) return
         val s = ensureStore(context)
         val (interactive, idle, save) = readPowerState(context)
         s.enqueue(
@@ -716,6 +724,7 @@ object SmartDevDiagnostics {
         errorCategory: String? = null,
         elapsedMs: Int? = null,
     ) {
+        if (!JOURNAL_ENABLED) return
         val s = ensureStore(context)
         s.enqueue(
             kind = "switch_phase",
@@ -741,6 +750,7 @@ object SmartDevDiagnostics {
         bytesRead: Int,
         elapsedMs: Int,
     ) {
+        if (!JOURNAL_ENABLED) return
         val s = ensureStore(context)
         s.enqueue(
             kind = "recovery_verified",
@@ -767,6 +777,7 @@ object SmartDevDiagnostics {
         elapsedMs: Int,
         count: Int,
     ) {
+        if (!JOURNAL_ENABLED) return
         val s = ensureStore(context)
         val safeScope = if (scope == "proxy") "proxy" else "direct"
         s.enqueue(
@@ -786,10 +797,10 @@ object SmartDevDiagnostics {
     }
 
     fun flush() {
-        store?.flush()
+        if (JOURNAL_ENABLED) store?.flush()
     }
 
     fun clear(context: Context) {
-        ensureStore(context).clear()
+        if (JOURNAL_ENABLED) ensureStore(context).clear()
     }
 }

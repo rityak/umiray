@@ -212,6 +212,8 @@ pub struct SmartEngine {
     partial_progress: PartialProgress,
     last_counters: Option<TrafficCounters>,
     stalled_traffic_ticks: u8,
+    #[cfg(test)]
+    pub(super) observe_stalls_only: bool,
     outstanding_traffic: bool,
     last_decision: SmartDecisionSummary,
 }
@@ -265,6 +267,8 @@ impl SmartEngine {
             partial_progress: PartialProgress::default(),
             last_counters: None,
             stalled_traffic_ticks: 0,
+            #[cfg(test)]
+            observe_stalls_only: false,
             outstanding_traffic: false,
             last_decision: SmartDecisionSummary::Idle,
         }
@@ -983,6 +987,14 @@ impl SmartEngine {
         {
             self.stalled_traffic_ticks = 0;
             self.outstanding_traffic = false;
+            #[cfg(test)]
+            if self.observe_stalls_only {
+                return;
+            }
+            #[cfg(all(target_os = "android", debug_assertions))]
+            if option_env!("UMIRAY_SMART_OBSERVE_ONLY") == Some("1") {
+                return;
+            }
             cmds.push(SmartCommand::LogEvent {
                 category: "smart".to_string(),
                 message: format!(
