@@ -700,10 +700,33 @@ object UmiraySmartEngine {
             initialCommands.optJSONObject(it)?.optLong("run_id", 0L) ?: 0L
         } ?: 0L
         var applied: JSONObject? = null
+        if (BuildConfig.DEBUG) Log.d("SmartBaseline", "event=run_start ns=${System.nanoTime()} run=$currentRun")
         val probes = ProbeQueue()
+        if (BuildConfig.DEBUG) probes.onCancelled = { baselineProbeEvent(it, "future_cancelled") }
+        var firstReserveReported = false
+        var confirmedReserveReported = false
         fun accept(data: JSONObject?) {
             check(data != null) { "Smart FFI не вернул результат" }
             latestState = data.optJSONObject("state") ?: latestState
+            if (BuildConfig.DEBUG && !confirmedReserveReported) {
+                val ranked = latestState.optJSONArray("ranked_nodes")
+                val active = latestState.optString("active_node_id")
+                if (active.isNotBlank() && ranked != null) {
+                    for (i in 0 until ranked.length()) {
+                        val row = ranked.getJSONObject(i)
+                        if (row.optString("node_id") == active || !row.optBoolean("admitted")) continue
+                        if (!firstReserveReported) {
+                            firstReserveReported = true
+                            Log.d("SmartBaseline", "event=reserve_admitted ns=${System.nanoTime()} run=$currentRun")
+                        }
+                        if (!confirmedReserveReported && row.optInt("ready_count") >= 2 &&
+                            row.optString("last_outcome") == "ready") {
+                            confirmedReserveReported = true
+                            Log.d("SmartBaseline", "event=reserve_two_ready ns=${System.nanoTime()} run=$currentRun")
+                        }
+                    }
+                }
+            }
             enqueueCommands(pending, data.optJSONArray("commands"))
         }
         try {
@@ -723,11 +746,22 @@ object UmiraySmartEngine {
                 when (cmd.optString("type")) {
                     "cancel_inflight_probes", "update_progress_watch", "log_event", "notify_recommendation", "report_failure" ->
                         handleSyncCommands(context, JSONArray().put(cmd))
-                    "run_probe" -> probes.submit(cmd) { ping ->
-                        when {
-                            cancelled() -> failedObservation(cmd, "cancelled")
-                            ping -> executePingProbe(cmd, creds, cancelled)
-                            else -> executeSingleProbe(context, cmd, creds, cancelled)
+                    "run_probe" -> {
+                        if (BuildConfig.DEBUG) baselineProbeEvent(cmd, "submitted")
+                        probes.submit(cmd) { ping ->
+                            if (BuildConfig.DEBUG) baselineProbeEvent(cmd, "started")
+                            val result = withBaselineProbe(cmd) {
+                                when {
+                                    cancelled() -> failedObservation(cmd, "cancelled")
+                                    ping -> executePingProbe(cmd, creds, cancelled)
+                                    else -> executeSingleProbe(context, cmd, creds, cancelled)
+                                }
+                            }
+                            if (BuildConfig.DEBUG) {
+                                baselineProbeEvent(cmd, "worker_result",
+                                    " bytes=${result.optInt("bytes_read")} cancelled=${cancelled() || Thread.currentThread().isInterrupted || result.optString("failure_reason") == "cancelled"} tls_ms=${result.opt("tls_ms")} first_byte_ms=${result.opt("first_byte_ms")} elapsed_ms=${result.optInt("elapsed_ms")}")
+                            }
+                            result
                         }
                     }
                     "apply_outbound" -> withSwitchLock {
@@ -757,7 +791,7 @@ object UmiraySmartEngine {
                     "verify_active_route" -> {
                         val nodeId = cmd.getString("node_id")
                         val obs = if (cancelled()) failedObservation(cmd, "cancelled", "verify-active-route")
-                            else executeVerifyActiveRoute(cmd, creds, cancelled)
+                            else withBaselineProbe(cmd) { executeVerifyActiveRoute(cmd, creds, cancelled) }
                         recordProbeObservation(context, obs)
                         val vOk = obs.optBoolean("verified", false)
                         SmartDevDiagnostics.recordSwitchPhase(
@@ -784,6 +818,7 @@ object UmiraySmartEngine {
                         if (res.optBoolean("ok")) {
                             // Успех FFI уже атомарно перевёл автомат через PersistResult.
                             applied = null
+                            if (BuildConfig.DEBUG) baselineProbeEvent(cmd, "persist_ok")
                             SmartDevDiagnostics.recordSwitchPhase(context, sGen, nGen, runId, "persist_ok", fromNode, nodeId)
                             accept(res.getJSONObject("data"))
                             if (alive()) onSwitched(nodeId, lookupNodeLabel(context, nodeId))
@@ -807,8 +842,10 @@ object UmiraySmartEngine {
                     }
                 }
             }
+            if (BuildConfig.DEBUG) Log.d("SmartBaseline", "event=run_complete ns=${System.nanoTime()} run=$currentRun")
             latestState
         } catch (e: Exception) {
+            if (BuildConfig.DEBUG) Log.d("SmartBaseline", "event=run_failed ns=${System.nanoTime()} run=$currentRun")
             appendLog(context, "error", "Smart: исполнитель прерван (${e.javaClass.simpleName})")
             val recovery = dispatchEventRaw(context, JSONObject().put("type", "executor_failed")
                 .put("run_id", currentRun).put("error", "android_executor_failed"))
@@ -911,6 +948,7 @@ object UmiraySmartEngine {
         private val pings = ExecutorCompletionService(smartPingPool, completed)
         private val transfers = ExecutorCompletionService(transferPool, completed)
         private val tasks = mutableMapOf<Future<JSONObject>, Task>()
+        var onCancelled: ((JSONObject) -> Unit)? = null
 
         fun isNotEmpty() = tasks.isNotEmpty()
 
@@ -930,6 +968,7 @@ object UmiraySmartEngine {
                     val remaining = (next.value.deadlineNs!! - System.nanoTime()).coerceAtLeast(0)
                     completed.poll(remaining, TimeUnit.NANOSECONDS) ?: run {
                         if (next.key.cancel(true)) {
+                            onCancelled?.invoke(next.value.cmd)
                             tasks.remove(next.key)
                             return failedObservation(next.value.cmd, "ping_timeout")
                         }
@@ -949,7 +988,9 @@ object UmiraySmartEngine {
         }
 
         fun cancel() {
-            tasks.keys.forEach { it.cancel(true) }
+            tasks.forEach { (future, task) ->
+                if (future.cancel(true)) onCancelled?.invoke(task.cmd)
+            }
             tasks.clear()
         }
     }
@@ -1082,20 +1123,55 @@ object UmiraySmartEngine {
      * проверкой выбранного выхода ДО и ПОСЛЕ пробы и обязательным восстановлением `probe_sel`.
      */
     private fun runWithVerifiedProbeSelector(
+        cmd: JSONObject,
         targetTag: String,
         credsOverride: SessionCredentials?,
         block: () -> DetailedProbeMetrics,
     ): DetailedProbeMetrics {
-        return synchronized(probeLock) {
-            val result = verifiedSelectorProbe(
-                targetTag,
-                read = { getSelectedClashOutbound("probe_sel", credsOverride) },
-                select = { selectClashGroup("probe_sel", it, credsOverride) },
-                block = block,
-            )
-            val metrics = result.value ?: DetailedProbeMetrics(false, null, 0, 0, null, null, null, null, 1, 0, "probe_sel_select_failed")
-            if (result.verified) metrics else metrics.copy(verified = false, failureReason = "probe_sel_not_verified_or_restored")
+        var acquiredNs = 0L
+        var releasedNs = 0L
+        val waitingNs = if (BuildConfig.DEBUG) System.nanoTime() else 0L
+        try {
+            return synchronized(probeLock) {
+                if (BuildConfig.DEBUG) acquiredNs = System.nanoTime()
+                try {
+                    val result = verifiedSelectorProbe(
+                        targetTag,
+                        read = { getSelectedClashOutbound("probe_sel", credsOverride) },
+                        select = { selectClashGroup("probe_sel", it, credsOverride) },
+                        block = block,
+                    )
+                    val metrics = result.value ?: DetailedProbeMetrics(false, null, 0, 0, null, null, null, null, 1, 0, "probe_sel_select_failed")
+                    if (result.verified) metrics else metrics.copy(verified = false, failureReason = "probe_sel_not_verified_or_restored")
+                } finally {
+                    if (BuildConfig.DEBUG) releasedNs = System.nanoTime()
+                }
+            }
+        } finally {
+            if (BuildConfig.DEBUG && acquiredNs != 0L) {
+                baselineProbeEvent(cmd, "selector", " waiting_ns=$waitingNs acquired_ns=$acquiredNs released_ns=$releasedNs")
+            }
         }
+    }
+
+    private val baselineProbe = ThreadLocal<JSONObject>()
+
+    private inline fun <T> withBaselineProbe(cmd: JSONObject, block: () -> T): T {
+        if (!BuildConfig.DEBUG) return block()
+        baselineProbe.set(cmd)
+        try {
+            return block()
+        } finally {
+            baselineProbe.remove()
+        }
+    }
+
+    internal fun baselineHttpPhase(phase: String, fields: String = "") {
+        if (BuildConfig.DEBUG) baselineProbe.get()?.let { baselineProbeEvent(it, phase, fields) }
+    }
+
+    private fun baselineProbeEvent(cmd: JSONObject, event: String, fields: String = "") {
+        Log.d("SmartBaseline", "event=$event ns=${System.nanoTime()} session=${cmd.optLong("session_gen")} run=${cmd.optLong("run_id")} attempt=${cmd.optLong("attempt")}$fields")
     }
 
     private fun executeSingleProbe(
@@ -1125,7 +1201,7 @@ object UmiraySmartEngine {
         }
 
         val metrics: DetailedProbeMetrics = when (targetKind) {
-            "transfer64-k" -> runWithVerifiedProbeSelector(tag, credsOverride) {
+            "transfer64-k" -> runWithVerifiedProbeSelector(cmd, tag, credsOverride) {
                 UmiraySessionAuth.httpsDetailedProbeViaProxy(
                     urlStr = URL_VERIFY_64K,
                     targetBytes = TRANSFER_64K_BYTES,
@@ -1136,7 +1212,7 @@ object UmiraySmartEngine {
                     isCancelled = isCancelled,
                 )
             }
-            "transfer256-k" -> runWithVerifiedProbeSelector(tag, credsOverride) {
+            "transfer256-k" -> runWithVerifiedProbeSelector(cmd, tag, credsOverride) {
                 UmiraySessionAuth.httpsDetailedProbeViaProxy(
                     urlStr = URL_SPEED_256K,
                     targetBytes = TRANSFER_256K_BYTES,
@@ -1150,7 +1226,7 @@ object UmiraySmartEngine {
             "service" -> {
                 val svc = targetObj.optString("service", "")
                 when (svc) {
-                    "telegram" -> runWithVerifiedProbeSelector(tag, credsOverride) {
+                    "telegram" -> runWithVerifiedProbeSelector(cmd, tag, credsOverride) {
                         UmiraySessionAuth.httpsDetailedProbeViaProxy(
                             urlStr = URL_TG_STATIC_64K,
                             targetBytes = TRANSFER_64K_BYTES,
@@ -1161,7 +1237,7 @@ object UmiraySmartEngine {
                             isCancelled = isCancelled,
                         )
                     }
-                    "youtube" -> runWithVerifiedProbeSelector(tag, credsOverride) {
+                    "youtube" -> runWithVerifiedProbeSelector(cmd, tag, credsOverride) {
                         UmiraySessionAuth.httpsDetailedProbeViaProxy(
                             urlStr = URL_YOUTUBE,
                             targetBytes = 0,
@@ -1172,7 +1248,7 @@ object UmiraySmartEngine {
                             isCancelled = isCancelled,
                         )
                     }
-                    "instagram" -> runWithVerifiedProbeSelector(tag, credsOverride) {
+                    "instagram" -> runWithVerifiedProbeSelector(cmd, tag, credsOverride) {
                         UmiraySessionAuth.httpsDetailedProbeViaProxy(
                             urlStr = URL_INSTAGRAM,
                             targetBytes = 0,
@@ -1183,7 +1259,7 @@ object UmiraySmartEngine {
                             isCancelled = isCancelled,
                         )
                     }
-                    "open-ai" -> runWithVerifiedProbeSelector(tag, credsOverride) {
+                    "open-ai" -> runWithVerifiedProbeSelector(cmd, tag, credsOverride) {
                         UmiraySessionAuth.httpsDetailedProbeViaProxy(
                             urlStr = URL_OPENAI_MODELS,
                             targetBytes = 0,
@@ -1194,7 +1270,7 @@ object UmiraySmartEngine {
                             isCancelled = isCancelled,
                         )
                     }
-                    "cloudflare" -> runWithVerifiedProbeSelector(tag, credsOverride) {
+                    "cloudflare" -> runWithVerifiedProbeSelector(cmd, tag, credsOverride) {
                         UmiraySessionAuth.httpsDetailedProbeViaProxy(
                             urlStr = URL_CLOUDFLARE,
                             targetBytes = 0,

@@ -1317,6 +1317,9 @@ export default function MobileAppV2() {
       return;
     }
 
+    if (import.meta.env.VITE_SMART_BASELINE === "1") {
+      (window as Window & { UmirayBaselineTap?: { mark(): void } }).UmirayBaselineTap?.mark();
+    }
     if (mode === "smart") {
       await runSmartSelection(true, "stale");
     } else {

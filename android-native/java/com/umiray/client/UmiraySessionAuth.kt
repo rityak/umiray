@@ -320,6 +320,7 @@ object UmiraySessionAuth {
         isCancelled: () -> Boolean = { false },
     ): DetailedProbeMetrics {
         val startNs = System.nanoTime()
+        if (BuildConfig.DEBUG) UmiraySmartEngine.baselineHttpPhase("https_start")
         fun sinceStartMs(): Int = ((System.nanoTime() - startNs) / 1_000_000L).toInt().coerceAtLeast(1)
 
         val creds = credsOverride ?: active.get()
@@ -414,6 +415,7 @@ object UmiraySessionAuth {
                 return DetailedProbeMetrics(false, null, 0, targetBytes, sinceStartMs(), null, null, null, sinceStartMs(), 0, "tls_hostname_mismatch")
             }
             tlsMs = sinceStartMs()
+            if (BuildConfig.DEBUG) UmiraySmartEngine.baselineHttpPhase("tls_ready")
             lastProgressNs = System.nanoTime()
 
             val reqOut = sslSock.outputStream
@@ -426,6 +428,7 @@ object UmiraySessionAuth {
             }
             reqOut.write(req.toByteArray(Charsets.US_ASCII))
             reqOut.flush()
+            if (BuildConfig.DEBUG) UmiraySmartEngine.baselineHttpPhase("get_flushed")
 
             val input = BufferedInputStream(sslSock.inputStream)
             val respHeaders = readHeaderBlock(input)
@@ -433,6 +436,7 @@ object UmiraySessionAuth {
             val statusLine = respHeaders.lineSequence().firstOrNull() ?: ""
             val statusCode = statusLine.split(' ').getOrNull(1)?.toIntOrNull()
             httpStatus = statusCode
+            if (BuildConfig.DEBUG) UmiraySmartEngine.baselineHttpPhase("headers_ready")
 
             val statusFailure = if ((targetBytes == 0 || host == "telegram.org") && hasChallenge(respHeaders)) "challenge"
                 else statusFailure(statusCode, expectedStatuses, extraAllowedStatuses)
@@ -468,7 +472,10 @@ object UmiraySessionAuth {
                 val gapMs = ((now - lastProgressNs) / 1_000_000L).toInt().coerceAtLeast(0)
                 if (gapMs > maxIdleMs) maxIdleMs = gapMs
                 lastProgressNs = now
-                if (firstByteMs == null) firstByteMs = ((now - startNs) / 1_000_000L).toInt().coerceAtLeast(1)
+                if (firstByteMs == null) {
+                    firstByteMs = ((now - startNs) / 1_000_000L).toInt().coerceAtLeast(1)
+                    if (BuildConfig.DEBUG) UmiraySmartEngine.baselineHttpPhase("first_body_read")
+                }
                 bytesRead += n
                 val msNow = ((now - startNs) / 1_000_000L).toInt().coerceAtLeast(1)
                 if (bytes16kMs == null && bytesRead >= 16_384) bytes16kMs = msNow
@@ -568,6 +575,9 @@ object UmiraySessionAuth {
                 failureReason = if (isCancelled()) "cancelled" else if (expired) "budget_exceeded" else e.javaClass.simpleName,
             )
         } finally {
+            if (BuildConfig.DEBUG) UmiraySmartEngine.baselineHttpPhase(
+                "https_end", " bytes=$bytesRead cancelled=${isCancelled() || Thread.currentThread().isInterrupted}",
+            )
             cancelTask?.cancel(false)
             deadlineTask?.cancel(false)
             try {

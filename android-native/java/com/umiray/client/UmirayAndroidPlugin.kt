@@ -174,6 +174,12 @@ class UmirayAndroidPlugin(private val activity: Activity) : Plugin(activity) {
         }
     }
 
+    override fun load(webView: android.webkit.WebView) {
+        if (BuildConfig.DEBUG) {
+            webView.addJavascriptInterface(SmartBaselineTap(), "UmirayBaselineTap")
+        }
+    }
+
     @Command
     fun connectVpn(invoke: Invoke) {
         val prepareIntent = VpnService.prepare(activity)
