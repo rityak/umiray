@@ -2358,8 +2358,12 @@ vless://11111111-2222-3333-4444-555555555552@node2.example.com:80?security=none&
     }
 
     fn smart_profile() -> MobileRuntime {
+        smart_profile_with_extra_node(false)
+    }
+
+    fn smart_profile_with_extra_node(extra_node: bool) -> MobileRuntime {
         let mut rt = MobileRuntime::open_in_memory(PathBuf::from("/tmp/nonexistent-rulesets")).unwrap();
-        let args = json!({
+        let mut args = json!({
             "expected_revision": rt.snapshot().revision.0,
             "source_id": "s1", "source_name": "S1",
             "raw_payload": concat!(
@@ -2367,6 +2371,10 @@ vless://11111111-2222-3333-4444-555555555552@node2.example.com:80?security=none&
                 "vless://11111111-2222-3333-4444-555555555552@b.example:443?security=tls#B",
             )
         });
+        if extra_node {
+            args["raw_payload"] = json!(format!("{}\nvless://11111111-2222-3333-4444-555555555553@c.example:443?security=tls#C",
+                args["raw_payload"].as_str().unwrap()));
+        }
         rt.dispatch_inner("import_subscription", &args.to_string()).unwrap();
         rt
     }
@@ -2396,6 +2404,10 @@ vless://11111111-2222-3333-4444-555555555552@node2.example.com:80?security=none&
 
     // Вместо прямого вызова автомата передаём исполнителю те же JSON-команды, что на Android.
     fn ready_to_commit(rt: &mut MobileRuntime) -> Value {
+        switch_command_at(rt, "persist_selected_node")
+    }
+
+    fn switch_command_at(rt: &mut MobileRuntime, stop_at: &str) -> Value {
         let active = rt.active_node_id().unwrap();
         let revision = rt.snapshot().revision.0;
         smart_event(rt, json!({"type": "network_changed",
@@ -2403,36 +2415,88 @@ vless://11111111-2222-3333-4444-555555555552@node2.example.com:80?security=none&
         smart_event(rt, json!({"type": "vpn_connected", "session_gen": 1,
             "active_node_id": active, "profile_revision": revision}));
         let mut reply = smart_event(rt, json!({"type":"start_selection","trigger":"initial-verify-failed"}));
-        for expected in ["run_probe", "run_probe", "apply_outbound", "verify_active_route"] {
+        for expected in ["run_probe", "run_probe", "apply_outbound", "verify_active_route", "persist_selected_node"] {
             let cmd = reply["commands"].as_array().unwrap().iter()
                 .find(|cmd| cmd["type"] == expected).unwrap_or_else(|| panic!("{expected}: {reply}"));
             assert_ne!(cmd["node_id"], active);
+            if expected == stop_at {
+                return cmd.clone();
+            }
             if expected == "apply_outbound" {
                 assert_eq!(rt.dispatch_inner("internal_smart_can_apply", &cmd.to_string()).unwrap(), true);
                 reply = smart_event(rt, json!({"type":"switch_applied", "node_id":cmd["node_id"],
                     "run_id":cmd["run_id"], "success":true}));
                 continue;
             }
-            assert!(cmd["node_revision"].is_string());
-            let mut obs = cmd.clone();
-            obs["verified"] = json!(true);
-            obs["http_status"] = json!(200);
-            obs["elapsed_ms"] = json!(900);
-            obs["max_idle_ms"] = json!(150);
-            obs["target_bytes"] = json!(65536);
-            obs["bytes_read"] = json!(65536);
-            let event = if expected == "verify_active_route" {
-                obs["target"] = json!({"kind":"verify-active-route"});
-                json!({"type":"post_switch_verify_result","run_id":cmd["run_id"],
-                    "node_id":cmd["node_id"],"observation":obs})
-            } else {
-                json!({"type":"probe_result","observation":obs})
-            };
-            reply = smart_event(rt, event);
+            reply = smart_event(rt, successful_transfer_event(cmd));
         }
-        let cmd = reply["commands"][0].clone();
-        assert_eq!(cmd["type"], "persist_selected_node", "{reply}");
-        cmd
+        panic!("unknown switch phase: {stop_at}");
+    }
+
+    fn successful_transfer_event(cmd: &Value) -> Value {
+        assert!(cmd["node_revision"].is_string());
+        let mut obs = cmd.clone();
+        obs["verified"] = json!(true);
+        obs["http_status"] = json!(200);
+        obs["elapsed_ms"] = json!(900);
+        obs["max_idle_ms"] = json!(150);
+        obs["target_bytes"] = json!(65536);
+        obs["bytes_read"] = json!(65536);
+        if cmd["type"] == "verify_active_route" {
+            obs["target"] = json!({"kind":"verify-active-route"});
+            json!({"type":"post_switch_verify_result","run_id":cmd["run_id"],
+                "node_id":cmd["node_id"],"observation":obs})
+        } else {
+            json!({"type":"probe_result","observation":obs})
+        }
+    }
+
+    #[test]
+    fn t027_manual_target_survives_late_switch_commands() {
+        for phase in ["apply_outbound", "verify_active_route", "persist_selected_node"] {
+            let mut rt = smart_profile_with_extra_node(true);
+            let original = rt.active_node_id().unwrap();
+            let pending = switch_command_at(&mut rt, phase);
+            let chosen = rt.doc.nodes.iter()
+                .find(|node| node.id != original && pending["node_id"] != node.id)
+                .unwrap().id.clone();
+            let select = json!({"expected_revision": rt.doc.revision.0,
+                "target": {"kind":"node", "node_id":chosen}});
+            rt.dispatch_inner("select_target", &select.to_string()).unwrap();
+            let revision = rt.doc.revision.0;
+            let manual = smart_event(&mut rt, json!({"type":"manual_node_selected",
+                "node_id":chosen, "profile_revision":revision}));
+            assert_eq!(manual["state"]["active_node_id"], chosen);
+            let rollback = manual["commands"].as_array().unwrap().iter()
+                .find(|cmd| cmd["type"] == "rollback_outbound").unwrap();
+            assert_eq!(rollback["to_node_id"], chosen);
+            assert_eq!(rollback["expected_revision"], revision);
+            assert_eq!(rt.dispatch_inner("internal_smart_can_rollback", &rollback.to_string()).unwrap(), true);
+            let late_event = match phase {
+                "apply_outbound" => json!({"type":"switch_applied", "node_id":pending["node_id"],
+                    "run_id":pending["run_id"], "success":true}),
+                "verify_active_route" => successful_transfer_event(&pending),
+                _ => json!({"type":"persist_result", "node_id":pending["node_id"],
+                    "run_id":pending["run_id"], "success":true, "new_revision":revision + 1}),
+            };
+            let late = smart_event(&mut rt, late_event);
+            assert_eq!(late["commands"], json!([]));
+            assert_eq!(late["state"]["active_node_id"], chosen);
+            if phase == "apply_outbound" {
+                assert_eq!(rt.dispatch_inner("internal_smart_can_apply", &pending.to_string()).unwrap(), false);
+            }
+            assert!(rt.dispatch_inner("internal_smart_persist", &json!({
+                "run_id":pending["run_id"], "node_id":pending["node_id"],
+                "expected_revision":revision
+            }).to_string()).is_err());
+            let restored = smart_event(&mut rt, json!({"type":"rollback_result",
+                "run_id":rollback["run_id"], "restored_node_id":chosen, "success":true}));
+            assert_eq!(restored["state"]["last_decision"]["kind"], "rolled-back");
+            assert_eq!(restored["state"]["active_node_id"], chosen);
+            assert_eq!(rt.active_node_id().as_deref(), Some(chosen.as_str()));
+            assert_eq!(rt.doc.revision.0, revision);
+            assert_eq!(rt.store.load_profile().unwrap(), rt.doc);
+        }
     }
 
     #[test]
