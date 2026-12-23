@@ -132,6 +132,21 @@ impl ServiceCheckConfig {
     }
 }
 
+pub(super) fn experiment_pair_variant() -> Option<&'static str> {
+    option_env!("UMIRAY_SMART_PAIR").filter(|variant| {
+        cfg!(all(target_os = "android", debug_assertions))
+            && matches!(*variant, "parallel" | "sequential")
+    })
+}
+
+fn default_check_youtube() -> bool {
+    experiment_pair_variant().is_none()
+}
+
+fn default_check_cloudflare() -> bool {
+    experiment_pair_variant().is_some()
+}
+
 /// Конфигурация модуля Smart с полной обратной совместимостью с `smart_settings.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SmartSettings {
@@ -148,13 +163,13 @@ pub struct SmartSettings {
     pub keep_high_ping: bool,
     #[serde(default = "default_true")]
     pub check_telegram: bool,
-    #[serde(default = "default_true")]
+    #[serde(default = "default_check_youtube")]
     pub check_youtube: bool,
     #[serde(default)]
     pub check_instagram: bool,
     #[serde(default)]
     pub check_openai: bool,
-    #[serde(default)]
+    #[serde(default = "default_check_cloudflare")]
     pub check_cloudflare: bool,
     #[serde(default = "default_true")]
     pub sub_auto_update_enabled: bool,
@@ -183,10 +198,10 @@ impl Default for SmartSettings {
             auto_switch_enabled: true,
             keep_high_ping: true,
             check_telegram: true,
-            check_youtube: true,
+            check_youtube: default_check_youtube(),
             check_instagram: false,
             check_openai: false,
-            check_cloudflare: false,
+            check_cloudflare: default_check_cloudflare(),
             sub_auto_update_enabled: true,
             sub_auto_update_hours: default_sub_hours(),
         }
@@ -600,6 +615,8 @@ pub struct SmartNodeView {
     pub ig_ok: Option<bool>,
     pub openai_ok: Option<bool>,
     pub cf_ok: Option<bool>,
+    #[serde(default)]
+    pub cf_download_ok: bool,
     pub admitted: bool,
     /// Прошёл контрольную передачу и вошёл в последнюю выборку Smart.
     #[serde(default)]

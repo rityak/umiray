@@ -11,6 +11,7 @@ export interface ServiceCheckStatus {
   igOk: boolean | null;
   openaiOk: boolean | null;
   cfOk: boolean | null;
+  cfDownloadOk?: boolean;
 }
 
 export interface SmartPoolItem {
@@ -24,6 +25,7 @@ export interface SmartPoolItem {
   igOk: boolean | null;
   openaiOk: boolean | null;
   cfOk: boolean | null;
+  cfDownloadOk?: boolean;
   kbps: number | null;
   transferMs: number | null;
   outcome: "ready" | "slow" | "stalled" | "incomplete" | "invalid" | null;
@@ -173,6 +175,7 @@ export function restoreSmartPoolView(params: {
         igOk: nv.ig_ok ?? null,
         openaiOk: nv.openai_ok ?? null,
         cfOk: nv.cf_ok ?? null,
+        cfDownloadOk: connected && smartState.connected && nv.cf_download_ok === true,
       };
       serviceChecks[nv.node_id] = checks;
       const dead =

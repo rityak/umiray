@@ -1220,6 +1220,7 @@ export interface SmartNodeView {
   ig_ok: boolean | null;
   openai_ok: boolean | null;
   cf_ok: boolean | null;
+  cf_download_ok?: boolean;
   admitted: boolean;
   finalist?: boolean;
 }

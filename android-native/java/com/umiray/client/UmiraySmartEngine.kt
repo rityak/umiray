@@ -859,13 +859,14 @@ object UmiraySmartEngine {
                         }
                         val token = DnsCancelToken()
                         val probeCancelled = { token.isCancelled() || cancelled() || networkGenCounter.get() != cmd.optLong("network_gen") }
+                        val submittedNs = System.nanoTime()
                         probes.submit(cmd, token) { ping ->
                             if (BuildConfig.DEBUG) baselineProbeEvent(cmd, "started")
                             val result = withBaselineProbe(cmd) {
                                 when {
                                     probeCancelled() -> failedObservation(cmd, "cancelled")
                                     ping -> executePingProbe(cmd, creds, probeCancelled)
-                                    else -> executeSingleProbe(context, cmd, creds, token, probeCancelled)
+                                    else -> executeSingleProbe(context, cmd, creds, token, probeCancelled, submittedNs)
                                 }
                             }
                             if (BuildConfig.DEBUG && !result.has("experiment_result")) {
@@ -1420,6 +1421,7 @@ object UmiraySmartEngine {
         credsOverride: SessionCredentials?,
         token: DnsCancelToken,
         isCancelled: () -> Boolean,
+        submittedNs: Long,
     ): JSONObject {
         val nodeId = cmd.optString("node_id", "")
         val targetObj = cmd.getJSONObject("target")
@@ -1467,68 +1469,32 @@ object UmiraySmartEngine {
                 )
             }
             "service" -> {
-                val svc = targetObj.optString("service", "")
-                when (svc) {
-                    "telegram" -> runWithVerifiedProbeSelector(cmd, tag, credsOverride, { !isCancelled() }) {
-                        UmiraySessionAuth.httpsDetailedProbeViaProxy(
-                            urlStr = URL_TG_STATIC_64K,
-                            targetBytes = TRANSFER_64K_BYTES,
-                            expectedStatuses = 200..200,
-                            totalTimeoutMs = timeoutMs,
-                            maxIdleTimeoutMs = maxIdleMs,
-                            credsOverride = credsOverride,
-                            isCancelled = isCancelled,
-                            cancelToken = token,
-                        )
+                val deadlineNs = submittedNs + TimeUnit.MILLISECONDS.toNanos(timeoutMs.toLong())
+                fun canStart() = !isCancelled() && System.nanoTime() < deadlineNs
+                fun serviceProbe(url: String, bytes: Int, status: Int) =
+                    runWithVerifiedProbeSelector(cmd, tag, credsOverride, ::canStart) {
+                        val remainingMs = TimeUnit.NANOSECONDS.toMillis(deadlineNs - System.nanoTime()).toInt()
+                        if (remainingMs <= 0) {
+                            DetailedProbeMetrics(false, null, 0, bytes, null, null, null, null, 1, 0, "budget_exceeded")
+                        } else {
+                            UmiraySessionAuth.httpsDetailedProbeViaProxy(
+                                urlStr = url,
+                                targetBytes = bytes,
+                                expectedStatuses = status..status,
+                                totalTimeoutMs = remainingMs,
+                                maxIdleTimeoutMs = maxIdleMs,
+                                credsOverride = credsOverride,
+                                isCancelled = isCancelled,
+                                cancelToken = token,
+                            )
+                        }
                     }
-                    "youtube" -> runWithVerifiedProbeSelector(cmd, tag, credsOverride, { !isCancelled() }) {
-                        UmiraySessionAuth.httpsDetailedProbeViaProxy(
-                            urlStr = URL_YOUTUBE,
-                            targetBytes = 0,
-                            expectedStatuses = 204..204,
-                            totalTimeoutMs = timeoutMs,
-                            maxIdleTimeoutMs = maxIdleMs,
-                            credsOverride = credsOverride,
-                            isCancelled = isCancelled,
-                            cancelToken = token,
-                        )
-                    }
-                    "instagram" -> runWithVerifiedProbeSelector(cmd, tag, credsOverride, { !isCancelled() }) {
-                        UmiraySessionAuth.httpsDetailedProbeViaProxy(
-                            urlStr = URL_INSTAGRAM,
-                            targetBytes = 0,
-                            expectedStatuses = 400..400,
-                            totalTimeoutMs = timeoutMs,
-                            maxIdleTimeoutMs = maxIdleMs,
-                            credsOverride = credsOverride,
-                            isCancelled = isCancelled,
-                            cancelToken = token,
-                        )
-                    }
-                    "open-ai" -> runWithVerifiedProbeSelector(cmd, tag, credsOverride, { !isCancelled() }) {
-                        UmiraySessionAuth.httpsDetailedProbeViaProxy(
-                            urlStr = URL_OPENAI_MODELS,
-                            targetBytes = 0,
-                            expectedStatuses = 401..401,
-                            totalTimeoutMs = timeoutMs,
-                            maxIdleTimeoutMs = maxIdleMs,
-                            credsOverride = credsOverride,
-                            isCancelled = isCancelled,
-                            cancelToken = token,
-                        )
-                    }
-                    "cloudflare" -> runWithVerifiedProbeSelector(cmd, tag, credsOverride, { !isCancelled() }) {
-                        UmiraySessionAuth.httpsDetailedProbeViaProxy(
-                            urlStr = URL_CLOUDFLARE,
-                            targetBytes = 0,
-                            expectedStatuses = 204..204,
-                            totalTimeoutMs = timeoutMs,
-                            maxIdleTimeoutMs = maxIdleMs,
-                            credsOverride = credsOverride,
-                            isCancelled = isCancelled,
-                            cancelToken = token,
-                        )
-                    }
+                when (targetObj.optString("service", "")) {
+                    "telegram" -> serviceProbe(URL_TG_STATIC_64K, TRANSFER_64K_BYTES, 200)
+                    "youtube" -> serviceProbe(URL_YOUTUBE, 0, 204)
+                    "instagram" -> serviceProbe(URL_INSTAGRAM, 0, 400)
+                    "open-ai" -> serviceProbe(URL_OPENAI_MODELS, 0, 401)
+                    "cloudflare" -> serviceProbe(URL_CLOUDFLARE, 0, 204)
                     else -> DetailedProbeMetrics(false, null, 0, 0, null, null, null, null, 1, 0, "unknown_service")
                 }
             }

@@ -5,6 +5,7 @@ import type { Entry } from "../i18n";
  * `locales.test.ts` checks that every key used in code is here and nothing here is unused.
  */
 const ru: Record<string, Entry> = {
+  "Cloudflare · download": "Cloudflare · загрузка",
   "Disconnect {engine} before switching to {next}.":
     "Сначала отключите {engine}, затем выберите {next}.",
   "Disconnect qd before updating it.": "Перед обновлением отключите QD.",

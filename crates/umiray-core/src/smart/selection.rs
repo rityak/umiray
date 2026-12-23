@@ -39,6 +39,7 @@ pub struct NodeEvaluation {
     pub ig_ok: Option<bool>,
     pub openai_ok: Option<bool>,
     pub cf_ok: Option<bool>,
+    pub cf_download_ok: bool,
 }
 
 impl NodeEvaluation {
@@ -111,6 +112,7 @@ impl NodeEvaluation {
             ig_ok: self.ig_ok,
             openai_ok: self.openai_ok,
             cf_ok: self.cf_ok,
+            cf_download_ok: self.cf_download_ok,
             admitted: self.is_admitted_for_startup(depth),
             finalist: false,
         }
@@ -278,7 +280,16 @@ pub fn evaluate_node(
     let mut openai_ok = None;
     let mut cf_ok = None;
 
+    let cf_download_ok = enabled_services.contains(&ServiceKind::Cloudflare)
+        && history.has_cloudflare_download(network_gen, desc, now_ms);
+    let mut services_total = 0;
     for &svc in enabled_services {
+        if svc == ServiceKind::Cloudflare && cf_download_ok {
+            continue;
+        }
+        let counts_for_ranking =
+            svc != ServiceKind::Youtube || super::types::experiment_pair_variant().is_none();
+        services_total += u8::from(counts_for_ranking);
         let res = history.latest(
             network_gen,
             &desc.id,
@@ -297,7 +308,7 @@ pub fn evaluate_node(
                 None
             }
         });
-        if let Some(ok) = ok_opt {
+        if let Some(ok) = ok_opt.filter(|_| counts_for_ranking) {
             services_checked = services_checked.saturating_add(1);
             if ok {
                 services_passed = services_passed.saturating_add(1);
@@ -327,13 +338,14 @@ pub fn evaluate_node(
             .filter(|e| matches!(e.outcome, ProbeOutcome::Ready | ProbeOutcome::Slow))
             .map(|e| e.obs.elapsed_ms),
         services_passed,
-        services_total: enabled_services.len() as u8,
+        services_total,
         services_checked,
         tg_ok,
         yt_ok,
         ig_ok,
         openai_ok,
         cf_ok,
+        cf_download_ok,
     }
 }
 

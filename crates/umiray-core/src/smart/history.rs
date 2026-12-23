@@ -27,6 +27,7 @@ pub struct StoredObservation {
     pub observed_at_ms: u64,
     pub outcome: ProbeOutcome,
     pub obs: ProbeObservation,
+    cloudflare_download: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -43,15 +44,30 @@ impl ObservationHistory {
 
     /// Записывает наблюдение и учитывает фактически переданные байты в часовом бюджете.
     pub fn record(&mut self, obs: ProbeObservation, now_ms: u64) -> ProbeOutcome {
-        self.store(obs, now_ms, true)
+        self.store(obs, now_ms, true, true)
     }
 
     /// Проверка запуска уже вошла в бюджет до публикации VPN.
     pub(super) fn record_prepaid(&mut self, obs: ProbeObservation, now_ms: u64) {
-        self.store(obs, now_ms, false);
+        self.store(obs, now_ms, false, true);
     }
 
-    fn store(&mut self, obs: ProbeObservation, now_ms: u64, charge: bool) -> ProbeOutcome {
+    /// Результат допуска пары может представлять тело Telegram.
+    pub(super) fn record_pair_admission(
+        &mut self,
+        obs: ProbeObservation,
+        now_ms: u64,
+    ) -> ProbeOutcome {
+        self.store(obs, now_ms, false, false)
+    }
+
+    fn store(
+        &mut self,
+        obs: ProbeObservation,
+        now_ms: u64,
+        charge: bool,
+        use_download: bool,
+    ) -> ProbeOutcome {
         let outcome = classify_observation(&obs);
         let key = HistoryKey {
             network_gen: obs.network_gen,
@@ -70,6 +86,7 @@ impl ObservationHistory {
             StoredObservation {
                 observed_at_ms: now_ms,
                 outcome,
+                cloudflare_download: use_download,
                 obs,
             },
         );
@@ -145,6 +162,32 @@ impl ObservationHistory {
             .next()
     }
 
+    pub(super) fn has_cloudflare_download(
+        &self,
+        network_gen: u64,
+        node: &NodeDescriptor,
+        now_ms: u64,
+    ) -> bool {
+        [
+            ProbeTarget::Transfer64K,
+            ProbeTarget::Transfer256K,
+            ProbeTarget::ExperimentCloudflare192K,
+            ProbeTarget::VerifyActiveRoute,
+            ProbeTarget::WinnerSpeed,
+        ]
+        .into_iter()
+        .filter_map(|target| {
+            self.recent(network_gen, &node.id, node.revision, target, now_ms)
+                .into_iter()
+                .find(|entry| entry.cloudflare_download)
+        })
+        .max_by_key(|entry| entry.obs.attempt)
+        .is_some_and(|entry| {
+            entry.obs.http_status == Some(200)
+                && matches!(entry.outcome, ProbeOutcome::Ready | ProbeOutcome::Slow)
+        })
+    }
+
     /// Сколько байт служебных проб потрачено за последний скользящий час.
     pub fn bytes_spent_last_hour(&mut self, now_ms: u64) -> u64 {
         self.prune_byte_ledger(now_ms);
@@ -198,6 +241,48 @@ impl ObservationHistory {
 mod tests {
     use super::*;
     use crate::smart::types::ServiceKind;
+
+    #[test]
+    fn cloudflare_download_expires_and_is_bound_to_node_revision_network_and_session() {
+        let mut history = ObservationHistory::new();
+        let node = NodeDescriptor {
+            id: "a".into(),
+            revision: 1,
+            compatible: true,
+            is_ru: false,
+        };
+        let mut transfer = sample(1, "a", 1, ProbeTarget::Transfer64K, 700);
+        history.record_prepaid(transfer.clone(), 100);
+        assert!(history.has_cloudflare_download(1, &node, 100 + OBSERVATION_TTL_MS));
+        assert!(!history.has_cloudflare_download(1, &node, 101 + OBSERVATION_TTL_MS));
+        assert!(!history.has_cloudflare_download(2, &node, 100));
+        assert!(!history.has_cloudflare_download(
+            1,
+            &NodeDescriptor {
+                revision: 2,
+                ..node.clone()
+            },
+            100,
+        ));
+        assert!(!history.has_cloudflare_download(
+            1,
+            &NodeDescriptor {
+                id: "b".into(),
+                ..node.clone()
+            },
+            100,
+        ));
+        transfer.attempt += 1;
+        transfer.target = ProbeTarget::Transfer256K;
+        transfer.target_bytes = transfer.target.expected_bytes();
+        history.record(transfer, 101);
+        assert!(!history.has_cloudflare_download(1, &node, 101));
+
+        history.record(sample(1, "a", 3, ProbeTarget::Transfer64K, 700), 102);
+        assert!(history.has_cloudflare_download(1, &node, 102));
+        history.clear_samples();
+        assert!(!history.has_cloudflare_download(1, &node, 102));
+    }
 
     fn sample(
         net: u64,

@@ -61,8 +61,8 @@ function fill(text: string, vars?: Vars): string {
 }
 
 /// Translate. `{name}` placeholders are filled from `vars`.
-export function t(text: string, vars?: Vars): string {
-  const entry = lang === "ru" ? ru[text] : undefined;
+export function t(text: string, vars?: Vars, language: Lang = lang): string {
+  const entry = language === "ru" ? ru[text] : undefined;
   return fill(typeof entry === "string" ? entry : text, vars);
 }
 

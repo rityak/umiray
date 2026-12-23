@@ -18,12 +18,14 @@ use crate::smart::selection::{
     build_candidate_queue, evaluate_node, rank_evaluations, NodeEvaluation,
 };
 use crate::smart::types::{
-    EffectiveCheckDepth, NetworkKind, NetworkState, NodeDescriptor, ProbeObservation, ProbeOutcome,
-    ProbeTarget, SelectionTrigger, ServiceKind, SmartCommand, SmartDecisionSummary, SmartEvent,
-    SmartSettings, SmartStateView, TrafficCounters,
+    experiment_pair_variant, EffectiveCheckDepth, NetworkKind, NetworkState, NodeDescriptor,
+    ProbeObservation, ProbeOutcome, ProbeTarget, SelectionTrigger, ServiceKind, SmartCommand,
+    SmartDecisionSummary, SmartEvent, SmartSettings, SmartStateView, TrafficCounters,
 };
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
+const OPTIONAL_SERVICE_WINDOW_MS: u64 = 12_000;
+const PROBE_RESULT_GRACE_MS: u64 = 2_000;
 const EXECUTOR_TIMEOUT_MS: u64 = 15_000;
 const ROLLBACK_TIMEOUT_MS: u64 = 45_000;
 const ACCOUNTING_WINDOW_MS: u64 = 3_600_000;
@@ -81,6 +83,7 @@ enum Phase {
         mode: RunMode,
         depth: EffectiveCheckDepth,
         pending_probes: VecDeque<(NodeDescriptor, ProbeTarget)>,
+        service_deadline_ms: Option<u64>,
         remaining_queue: VecDeque<NodeDescriptor>,
     },
     /// Вторая контрольная проверка 64 КиБ для резервного кандидата перед автосменой.
@@ -326,6 +329,7 @@ impl SmartEngine {
                 let prev_depth = self.effective_depth();
                 let prev_gen = self.network.generation;
                 let prev_kind = self.network.kind;
+                let key_changed = self.network.key != network.key;
                 let prev_wifi = self.unmetered_wifi();
                 if self.network != network {
                     self.partial_progress = PartialProgress::default();
@@ -336,7 +340,10 @@ impl SmartEngine {
                 let gen_changed = self.network.generation != prev_gen;
                 let kind_changed = self.network.kind != prev_kind;
 
-                if gen_changed {
+                if key_changed || kind_changed {
+                    self.history.clear_samples();
+                }
+                if gen_changed || key_changed || kind_changed {
                     self.startup_transfer = None;
                     self.history
                         .purge_before_network_gen(self.network.generation);
@@ -357,6 +364,7 @@ impl SmartEngine {
                         self.last_decision = SmartDecisionSummary::WaitForNetwork;
                     }
                 } else if gen_changed
+                    || key_changed
                     || prev_depth != next_depth
                     || kind_changed
                     || (prev_wifi && !self.unmetered_wifi())
@@ -616,6 +624,7 @@ impl SmartEngine {
         );
         let bounded_survey = self.startup_deadline().is_some();
         for (row, evaluation) in ranked_nodes.iter_mut().zip(&evals) {
+            row.cf_download_ok &= self.connected;
             let active = self.active_node_id.as_ref() == Some(&row.node_id);
             let eligible = if bounded_survey && !active {
                 evaluation.is_confirmed_for_failover(depth)
@@ -851,6 +860,18 @@ impl SmartEngine {
         let reason = "истекло время ожидания исполнителя";
         match self.phase {
             Phase::MeasuringWinner { .. } => self.end_session_run(reason, cmds),
+            Phase::EnhancedChecks {
+                service_deadline_ms: Some(_),
+                mode,
+                depth,
+                ref mut remaining_queue,
+                ..
+            } => {
+                let queue = std::mem::take(remaining_queue);
+                self.end_session_run(reason, cmds);
+                let replacement = self.alloc_run_id();
+                self.finalize_decision(replacement, mode, depth, queue, now_ms, cmds);
+            }
             Phase::PingOrdering {
                 trigger,
                 depth,
@@ -1452,13 +1473,12 @@ impl SmartEngine {
                     cost += ProbeTarget::Transfer256K.expected_bytes() as u64;
                 }
             }
-            let experiment_pair = option_env!("UMIRAY_SMART_PAIR").filter(|variant| {
-                cfg!(all(target_os = "android", debug_assertions))
-                    && matches!(*variant, "parallel" | "sequential")
-                    && depth == EffectiveCheckDepth::Enhanced
+            let experiment_pair = experiment_pair_variant().filter(|_| {
+                depth == EffectiveCheckDepth::Enhanced
                     && trigger != SelectionTrigger::StallSuspected
                     && mode == RunMode::StartupOrRefresh
-                    && self.settings.services().telegram
+                    && self.settings.check_telegram
+                    && self.settings.check_cloudflare
             });
             let experiment_pair = experiment_pair.filter(|_| {
                 self.can_spend(
@@ -1512,6 +1532,26 @@ impl SmartEngine {
             _ if target.is_heavy_transfer() => MAX_SLOW_TRANSFER_MS,
             _ => SERVICE_TIMEOUT_MS,
         };
+        let timeout_ms = match (&self.phase, target) {
+            (
+                Phase::EnhancedChecks {
+                    service_deadline_ms: Some(deadline),
+                    ..
+                },
+                ProbeTarget::Service { service },
+            ) => {
+                let deadline = (*deadline).min(self.startup_deadline_ms.unwrap_or(u64::MAX));
+                let remaining =
+                    deadline.saturating_sub(now_ms.saturating_add(PROBE_RESULT_GRACE_MS)) as u32;
+                let limit = if service == ServiceKind::Youtube {
+                    PING_TIMEOUT_MS
+                } else {
+                    timeout_ms
+                };
+                limit.min(remaining)
+            }
+            _ => timeout_ms,
+        };
         let max_idle_ms = if target == ProbeTarget::Ping {
             PING_TIMEOUT_MS
         } else {
@@ -1519,7 +1559,8 @@ impl SmartEngine {
         };
         // Дополнительный /delay не должен менять срок уже идущей загрузки.
         if target != ProbeTarget::Ping {
-            self.phase_deadline_ms = now_ms.saturating_add(u64::from(timeout_ms) + 2_000);
+            self.phase_deadline_ms =
+                now_ms.saturating_add(u64::from(timeout_ms) + PROBE_RESULT_GRACE_MS);
         } else if matches!(self.phase, Phase::PingOrdering { .. }) {
             // При пополнении очереди отсчитываем срок от последней выданной пробы.
             self.phase_deadline_ms = now_ms.saturating_add(EXECUTOR_TIMEOUT_MS);
@@ -1590,9 +1631,7 @@ impl SmartEngine {
             return None;
         }
         if prepaid {
-            let outcome = classify_observation(&obs);
-            self.history.record_prepaid(obs, now_ms);
-            Some(outcome)
+            Some(self.history.record_pair_admission(obs, now_ms))
         } else {
             Some(self.history.record(obs, now_ms))
         }
@@ -1785,6 +1824,7 @@ impl SmartEngine {
                                 mode,
                                 depth,
                                 pending_probes: VecDeque::new(),
+                                service_deadline_ms: None,
                                 remaining_queue,
                             };
                             self.issue_probe(run_id, desc, ProbeTarget::Transfer256K, now_ms, cmds);
@@ -1992,6 +2032,7 @@ impl SmartEngine {
             && (self.require_extended || survey || self.consecutive_active_failures >= 2);
 
         let mut pending = VecDeque::new();
+        let mut service_probes = VecDeque::new();
         for (index, candidate) in finalists.into_iter().enumerate() {
             let Some(node) = self.nodes.iter().find(|n| n.id == candidate.node_id) else {
                 continue;
@@ -2013,6 +2054,10 @@ impl SmartEngine {
                 }
             }
             for &service in &services {
+                if service == ServiceKind::Youtube && !survey && experiment_pair_variant().is_some()
+                {
+                    continue;
+                }
                 let target = ProbeTarget::Service { service };
                 let paired_this_run = service == ServiceKind::Telegram
                     && self
@@ -2037,16 +2082,18 @@ impl SmartEngine {
                         )
                         .is_none()
                 {
-                    pending.push_back((node.clone(), target));
+                    service_probes.push_back((node.clone(), target));
                 }
             }
         }
 
+        pending.append(&mut service_probes);
         self.phase = Phase::EnhancedChecks {
             run_id,
             mode,
             depth,
             pending_probes: pending,
+            service_deadline_ms: None,
             remaining_queue,
         };
         self.dispatch_next_enhanced_probe(now_ms, cmds);
@@ -2058,6 +2105,7 @@ impl SmartEngine {
             mode,
             depth,
             pending_probes,
+            service_deadline_ms,
             remaining_queue,
         } = &mut self.phase
         {
@@ -2067,6 +2115,27 @@ impl SmartEngine {
                 self.finalize_decision(run_id, mode, depth, remaining_queue, now_ms, cmds);
                 return;
             };
+            if target
+                == (ProbeTarget::Service {
+                    service: ServiceKind::Cloudflare,
+                })
+                && self
+                    .history
+                    .has_cloudflare_download(self.network.generation, &desc, now_ms)
+            {
+                continue;
+            }
+            if matches!(target, ProbeTarget::Service { .. })
+                && (service_deadline_ms.is_some() || experiment_pair_variant().is_some())
+            {
+                let deadline = *service_deadline_ms
+                    .get_or_insert_with(|| now_ms.saturating_add(OPTIONAL_SERVICE_WINDOW_MS));
+                let deadline = deadline.min(self.startup_deadline_ms.unwrap_or(u64::MAX));
+                if deadline.saturating_sub(now_ms) <= PROBE_RESULT_GRACE_MS {
+                    pending_probes.clear();
+                    continue;
+                }
+            }
             let reserve = if self.switch_authorized() {
                 self.switch_check_cost()
             } else {
@@ -2649,6 +2718,131 @@ mod experiment_tests {
     use super::*;
 
     #[test]
+    fn finalist_reuses_cloudflare_download_and_still_requests_youtube_separately() {
+        let mut engine = SmartEngine::default();
+        let node = NodeDescriptor {
+            id: "finalist".into(),
+            revision: 1,
+            compatible: true,
+            is_ru: false,
+        };
+        let cloudflare = ProbeTarget::Service {
+            service: ServiceKind::Cloudflare,
+        };
+        let youtube = ProbeTarget::Service {
+            service: ServiceKind::Youtube,
+        };
+        let mut commands = Vec::new();
+        engine.issue_probe(1, node.clone(), ProbeTarget::Transfer64K, 0, &mut commands);
+        let SmartCommand::RunProbe { attempt, .. } = commands[0] else {
+            panic!()
+        };
+        let transfer = ProbeObservation {
+            session_gen: 0,
+            network_gen: 0,
+            run_id: 1,
+            node_id: node.id.clone(),
+            node_revision: 1,
+            attempt,
+            target: ProbeTarget::Transfer64K,
+            verified: true,
+            http_status: Some(200),
+            bytes_read: TRANSFER_64K_BYTES,
+            target_bytes: TRANSFER_64K_BYTES,
+            tls_ms: None,
+            first_byte_ms: None,
+            bytes_16k_ms: None,
+            bytes_32k_ms: None,
+            body_window_bytes: None,
+            body_window_us: None,
+            elapsed_ms: 500,
+            max_idle_ms: 0,
+            failure_reason: None,
+        };
+        engine.history.record(transfer, 500);
+        engine.pending_probes.clear();
+        engine.phase = Phase::EnhancedChecks {
+            run_id: 1,
+            mode: RunMode::StartupOrRefresh,
+            depth: EffectiveCheckDepth::Enhanced,
+            pending_probes: [(node.clone(), cloudflare), (node.clone(), youtube)].into(),
+            service_deadline_ms: None,
+            remaining_queue: VecDeque::new(),
+        };
+        commands.clear();
+        engine.dispatch_next_enhanced_probe(500, &mut commands);
+        assert!(
+            matches!(commands.as_slice(), [SmartCommand::RunProbe { target, .. }] if *target == youtube)
+        );
+        let result =
+            engine.evaluation(&node, 500, &[ServiceKind::Cloudflare, ServiceKind::Youtube]);
+        assert!(result.cf_download_ok);
+        assert_eq!(result.cf_ok, None);
+        assert_eq!(result.yt_ok, None);
+        assert_eq!(result.services_checked, 0);
+        assert_eq!(result.services_passed, 0);
+        assert_eq!(
+            engine.history.bytes_spent_last_hour(500),
+            TRANSFER_64K_BYTES as u64
+        );
+    }
+
+    #[test]
+    fn optional_service_starts_only_with_time_left_in_shared_window() {
+        let node = NodeDescriptor {
+            id: "finalist".into(),
+            revision: 1,
+            compatible: true,
+            is_ru: false,
+        };
+        let youtube = ProbeTarget::Service {
+            service: ServiceKind::Youtube,
+        };
+        for time_left in [2_500, 2_000] {
+            let mut engine = SmartEngine::default();
+            engine.phase = Phase::EnhancedChecks {
+                run_id: 1,
+                mode: RunMode::StartupOrRefresh,
+                depth: EffectiveCheckDepth::Enhanced,
+                pending_probes: [(node.clone(), youtube)].into(),
+                service_deadline_ms: Some(12_000),
+                remaining_queue: VecDeque::new(),
+            };
+            let mut commands = Vec::new();
+            engine.dispatch_next_enhanced_probe(12_000 - time_left, &mut commands);
+            if time_left == 2_500 {
+                assert!(matches!(commands.as_slice(), [SmartCommand::RunProbe {
+                    target, timeout_ms: 500, ..
+                }] if *target == youtube));
+            } else {
+                assert!(!commands
+                    .iter()
+                    .any(|command| matches!(command, SmartCommand::RunProbe { .. })));
+                assert_eq!(
+                    engine
+                        .evaluation(&node, 12_000, &[ServiceKind::Youtube])
+                        .yt_ok,
+                    None
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn explicit_service_settings_override_pair_defaults() {
+        let defaults: SmartSettings = serde_json::from_str("{}").unwrap();
+        assert_eq!(defaults, SmartSettings::default());
+        let explicit: SmartSettings = serde_json::from_str(
+            r#"{"check_telegram":false,"check_youtube":true,"check_cloudflare":false}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            explicit.services().enabled_services(),
+            vec![ServiceKind::Youtube]
+        );
+    }
+
+    #[test]
     fn experiment_reserves_and_charges_separate_bodies_without_double_confirmation() {
         let cloudflare_target = ProbeTarget::ExperimentCloudflare192K;
         assert_eq!(
@@ -2757,6 +2951,14 @@ mod experiment_tests {
                     engine.evaluation(&node, 1000, &[]).transfer_256k_outcome,
                     None
                 );
+                let evaluation = engine.evaluation(&node, 1000, &[ServiceKind::Cloudflare]);
+                assert_eq!(
+                    evaluation.cf_download_ok,
+                    cf_bytes == 196_608 && !changes_network && !account_only,
+                );
+                assert_eq!(evaluation.services_passed, 0);
+                assert_eq!(evaluation.services_checked, 0);
+                assert!(!engine.evaluation(&node, 1000, &[]).cf_download_ok);
                 if ready == 1 {
                     let admitted = engine
                         .history

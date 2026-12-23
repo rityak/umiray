@@ -40,6 +40,7 @@ import {
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useToast } from "rootik";
+import { t } from "./i18n";
 import {
   type AppCategoryId,
   groupAppsForPicker,
@@ -205,9 +206,9 @@ function PowerUMark() {
   );
 }
 
-type OkServiceId = "telegram" | "youtube" | "instagram" | "openai" | "cloudflare";
+type OkServiceId = "telegram" | "youtube" | "instagram" | "openai" | "cloudflare" | "cloudflare-download";
 
-const OK_SERVICE_LABELS: Record<OkServiceId, string> = {
+const OK_SERVICE_LABELS: Record<Exclude<OkServiceId, "cloudflare-download">, string> = {
   telegram: "Telegram",
   youtube: "YouTube",
   instagram: "Instagram",
@@ -223,6 +224,7 @@ function getFreshOkServices(
     igOk: boolean | null;
     openaiOk: boolean | null;
     cfOk: boolean | null;
+    cfDownloadOk?: boolean;
   },
 ): OkServiceId[] {
   const out: OkServiceId[] = [];
@@ -230,7 +232,10 @@ function getFreshOkServices(
   if (settings.check_youtube && checks.ytOk === true) out.push("youtube");
   if (settings.check_instagram && checks.igOk === true) out.push("instagram");
   if (settings.check_openai && checks.openaiOk === true) out.push("openai");
-  if (settings.check_cloudflare && checks.cfOk === true) out.push("cloudflare");
+  if (settings.check_cloudflare) {
+    if (checks.cfDownloadOk) out.push("cloudflare-download");
+    else if (checks.cfOk === true) out.push("cloudflare");
+  }
   return out;
 }
 
@@ -239,7 +244,9 @@ function ServiceMiniBadges({ services }: { services: OkServiceId[] }) {
   return (
     <span className="umm-svc-icons" aria-label="Доступные сервисы">
       {services.map((id) => {
-        const label = `${OK_SERVICE_LABELS[id]} · проба успешна`;
+        const label = id === "cloudflare-download"
+          ? t("Cloudflare · download", undefined, "ru")
+          : `${OK_SERVICE_LABELS[id]} · проба успешна`;
         return (
           <span key={id} className="umm-svc-ic is-ok" title={label} role="img" aria-label={label}>
             {id === "telegram" && (
@@ -265,7 +272,7 @@ function ServiceMiniBadges({ services }: { services: OkServiceId[] }) {
                 <circle cx="12" cy="12.8" r="2.6" />
               </svg>
             )}
-            {id === "cloudflare" && (
+            {(id === "cloudflare" || id === "cloudflare-download") && (
               <svg width="14.5" height="14.5" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
                 <path d="M19.35 10.04A7.49 7.49 0 0 0 12 4C9.11 4 6.6 5.64 5.35 8.04A5.994 5.994 0 0 0 0 14c0 3.31 2.69 6 6 6h13c2.76 0 5-2.24 5-5 0-2.64-2.05-4.78-4.65-4.96Z" />
               </svg>

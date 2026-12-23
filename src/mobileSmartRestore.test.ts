@@ -79,6 +79,23 @@ describe("restoreSmartPoolView", () => {
     expect(restore(false).rows.map(n => n.id)).toEqual(["9", "0", "1", "2", "3"]);
   });
 
+  it("показывает загрузку Cloudflare только у её узла в живой сессии", () => {
+    const ranked_nodes = nodes.map(({ id }) => ({
+      node_id: id, ping_ms: 50, speed_kbps: null, transfer_64k_ms: 480,
+      transfer_256k_ms: null, ready_count: 2, sample_count: 2, services_passed: 0, services_total: 0,
+      last_outcome: "ready" as const, tg_ok: null, yt_ok: null, ig_ok: null, openai_ok: null,
+      cf_ok: null, cf_download_ok: id === "n-fi", admitted: true, finalist: true,
+    }));
+    const restore = (connected: boolean) => restoreSmartPoolView({
+      smartState: makeSmartState({ ranked_nodes }), cache: null,
+      compatNodes: nodes, activeNodeId: "n-fi", connected, helpers,
+    });
+    const live = restore(true).serviceChecks;
+    expect(live["n-fi"]).toMatchObject({ cfOk: null, cfDownloadOk: true, ytOk: null });
+    expect(live["n-de"].cfDownloadOk).toBe(false);
+    expect(restore(false).serviceChecks["n-fi"]?.cfDownloadOk).not.toBe(true);
+  });
+
   it("показывает скорость только у активного проверенного выхода Wi-Fi", () => {
     const smartState = makeSmartState({
       ranked_nodes: nodes.map(({ id }) => ({
