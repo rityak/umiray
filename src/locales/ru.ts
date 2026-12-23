@@ -5,6 +5,10 @@ import type { Entry } from "../i18n";
  * `locales.test.ts` checks that every key used in code is here and nothing here is unused.
  */
 const ru: Record<string, Entry> = {
+  "Time to first byte of a repeat request on the same HTTPS connection":
+    "До первого байта повторного запроса на том же HTTPS-соединении",
+  "Repeat HTTPS request, {ms} ms": "Повторный HTTPS-запрос, {ms} мс",
+  "Repeat {ms} ms": "Повтор {ms} мс",
   "Cloudflare · download": "Cloudflare · загрузка",
   "Disconnect {engine} before switching to {next}.":
     "Сначала отключите {engine}, затем выберите {next}.",

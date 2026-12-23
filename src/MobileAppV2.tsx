@@ -2500,7 +2500,15 @@ export default function MobileAppV2() {
                                           </>
                                         ) : (
                                           <>
-                                            {typeof item.ping === "number" && (
+                                            {typeof item.repeatFirstByteMs === "number" ? (
+                                              <span
+                                                className={item.repeatFirstByteMs < 85 ? "umm-ping-good" : "umm-ping-warn"}
+                                                title={t("Time to first byte of a repeat request on the same HTTPS connection", undefined, "ru")}
+                                                aria-label={t("Repeat HTTPS request, {ms} ms", { ms: item.repeatFirstByteMs }, "ru")}
+                                              >
+                                                {t("Repeat {ms} ms", { ms: item.repeatFirstByteMs }, "ru")}
+                                              </span>
+                                            ) : typeof item.ping === "number" && (
                                               <span className={item.ping < 85 ? "umm-ping-good" : "umm-ping-warn"}>
                                                 HTTPS {item.ping} мс
                                               </span>

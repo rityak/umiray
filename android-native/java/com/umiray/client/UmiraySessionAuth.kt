@@ -59,6 +59,7 @@ data class DetailedProbeMetrics(
     val failureReason: String? = null,
     val bodyWindowBytes: Int? = null,
     val bodyWindowUs: Long? = null,
+    val repeatFirstByteMs: Int? = null,
 )
 
 internal class BodyWindowAccumulator {
@@ -323,6 +324,7 @@ object UmiraySessionAuth {
         checkpointBytes: Int? = null,
         onCheckpoint: (DetailedProbeMetrics) -> Unit = {},
         cancelToken: DnsCancelToken? = null,
+        canRepeat204: () -> Boolean = { false },
     ): DetailedProbeMetrics {
         val startNs = System.nanoTime()
         if (BuildConfig.DEBUG) UmiraySmartEngine.baselineHttpPhase("https_start")
@@ -426,19 +428,21 @@ object UmiraySessionAuth {
             lastProgressNs = System.nanoTime()
 
             val reqOut = sslSock.outputStream
+            val repeat = targetBytes == 0 && expectedStatuses == (204..204) && canRepeat204()
             val req = buildString {
                 append("GET $path HTTP/1.1\r\n")
                 append("Host: $host\r\n")
                 append("Accept-Encoding: identity\r\n")
                 append("Cache-Control: no-cache\r\n")
-                append("Connection: close\r\n\r\n")
+                append(if (repeat) "Connection: keep-alive\r\n\r\n" else "Connection: close\r\n\r\n")
             }
             reqOut.write(req.toByteArray(Charsets.US_ASCII))
             reqOut.flush()
             if (BuildConfig.DEBUG) UmiraySmartEngine.baselineHttpPhase("get_flushed")
 
             val input = BufferedInputStream(sslSock.inputStream)
-            val respHeaders = readHeaderBlock(input)
+            var coldFirstByteMs: Int? = null
+            val respHeaders = readHeaderBlock(input) { coldFirstByteMs = sinceStartMs() }
                 ?: return DetailedProbeMetrics(false, null, 0, targetBytes, tlsMs, null, null, null, sinceStartMs(), 0, "headers_eof")
             val statusLine = respHeaders.lineSequence().firstOrNull() ?: ""
             val statusCode = statusLine.split(' ').getOrNull(1)?.toIntOrNull()
@@ -463,7 +467,37 @@ object UmiraySessionAuth {
                     System.nanoTime() >= deadlineNs -> "budget_exceeded"
                     else -> null
                 }
-                return DetailedProbeMetrics(reason == null, statusCode, 0, 0, tlsMs, sinceStartMs(), null, null, sinceStartMs(), 0, reason)
+                val coldElapsedMs = sinceStartMs()
+                // Повторяем только 204 без тела, через тот же TLS-поток и без переподключения.
+                val repeatMs = if (reason == null && repeat) {
+                    try {
+                        if (isReusable204(respHeaders) && input.available() == 0 &&
+                            !isCancelled() && System.nanoTime() < deadlineNs && canRepeat204()
+                        ) {
+                            sslSock.soTimeout = minOf(750, socketTimeout(deadlineNs, maxIdleTimeoutMs))
+                            val repeatStartNs = System.nanoTime()
+                            reqOut.write(req.toByteArray(Charsets.US_ASCII))
+                            reqOut.flush()
+                            var measuredMs: Int? = null
+                            val headers = readHeaderBlock(input) {
+                                measuredMs = ((System.nanoTime() - repeatStartNs) / 1_000_000L)
+                                    .toInt().coerceAtLeast(1)
+                            }
+                            measuredMs.takeIf {
+                                headers != null && isReusable204(headers) && !hasChallenge(headers) &&
+                                    input.available() == 0 && !isCancelled() &&
+                                    System.nanoTime() < deadlineNs && canRepeat204()
+                            }
+                        } else null
+                    } catch (_: java.io.IOException) {
+                        null
+                    }
+                } else null
+                val finalReason = if (isCancelled()) "cancelled" else reason
+                return DetailedProbeMetrics(
+                    finalReason == null, statusCode, 0, 0, tlsMs, coldFirstByteMs,
+                    null, null, coldElapsedMs, 0, finalReason, repeatFirstByteMs = repeatMs,
+                )
             }
 
             val isChunked = respHeaders.lineSequence().any {
@@ -736,12 +770,30 @@ object UmiraySessionAuth {
     private fun socketTimeout(deadlineNs: Long, idleMs: Int): Int =
         minOf(idleMs.coerceAtLeast(1), remainingMs(deadlineNs)).coerceAtLeast(1)
 
-    private fun readHeaderBlock(input: InputStream): String? {
+    internal fun isReusable204(headers: String): Boolean {
+        val lines = headers.removeSuffix("\r\n\r\n").split("\r\n")
+        if (!Regex("HTTP/1\\.1 204(?: [ -~]*)?").matches(lines.first())) return false
+        return lines.drop(1).all { line ->
+            val colon = line.indexOf(':')
+            if (colon <= 0 || !Regex("[!#$%&'*+.^_`|~0-9A-Za-z-]+").matches(line.substring(0, colon))) {
+                return@all false
+            }
+            when (line.substring(0, colon).lowercase(java.util.Locale.ROOT)) {
+                "content-length", "transfer-encoding", "upgrade", "trailer" -> false
+                "connection", "proxy-connection" -> line.substring(colon + 1).split(',')
+                    .all { it.trim().equals("keep-alive", ignoreCase = true) }
+                else -> line.substring(colon + 1).all { it == '\t' || it in ' '..'~' }
+            }
+        }
+    }
+
+    private fun readHeaderBlock(input: InputStream, onFirstByte: () -> Unit = {}): String? {
         val baos = ByteArrayOutputStream()
         var state = 0
         while (baos.size() < 16384) {
             val b = input.read()
             if (b == -1) return null
+            if (baos.size() == 0) onFirstByte()
             baos.write(b)
             state = when {
                 state == 0 && b == '\r'.code -> 1

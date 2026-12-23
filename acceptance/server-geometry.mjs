@@ -36,10 +36,12 @@ try {
               </span></div>` : ""}
             </div>
             <div class="umm-sr-right">
-              <span class="umm-sr-ping-row">
-                ${!smart && !i ? '<svg class="umm-check" width="15" height="15"></svg>' : ""}
+              ${smart ? `<span class="umm-ping-warn" title="До первого байта повторного запроса на том же HTTPS-соединении">
+                ${i % 2 ? "HTTPS" : "Повтор"} 1234 мс
+              </span>` : `<span class="umm-sr-ping-row">
+                ${!i ? '<svg class="umm-check" width="15" height="15"></svg>' : ""}
                 <span>HTTPS 1234 мс</span>
-              </span>
+              </span>`}
               ${hasSpeed ? '<span class="umm-speed">≈ 123,4 Мбит/с · 4 МиБ</span>' : ""}
             </div>
           </button>`;
@@ -60,7 +62,7 @@ try {
       const name = row.querySelector(".umm-sr-name");
       const sub = row.querySelector(".umm-sr-sub");
       const icons = [...row.querySelectorAll(".umm-svc-ic")].map(rect);
-      const ping = row.querySelector(".umm-sr-ping-row");
+      const ping = row.querySelector(".umm-sr-ping-row, .umm-ping-warn");
       const speed = row.querySelector(".umm-speed");
       const full = name.scrollWidth > name.clientWidth + 1;
       const flagR = rect(flag);
@@ -76,7 +78,7 @@ try {
       );
       const hasAnyProto = /vless|trojan|vmess|socks|hysteria|64 КиБ/i.test(row.textContent || "");
       const noBottomOk = (icons.length > 0 || Boolean(speed)) === row.classList.contains("has-bottom");
-      const metrics = [...row.querySelectorAll(".umm-sr-ping-row, .umm-speed")].map(rect);
+      const metrics = [...row.querySelectorAll(".umm-sr-ping-row, .umm-ping-warn, .umm-speed")].map(rect);
       return {
         box, nameR, flagR, icons, metrics, full,
         ellipsisOk: !full || getComputedStyle(name).textOverflow === "ellipsis",

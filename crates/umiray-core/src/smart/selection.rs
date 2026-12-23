@@ -96,6 +96,7 @@ impl NodeEvaluation {
 
     pub fn to_view(&self, depth: EffectiveCheckDepth) -> SmartNodeView {
         SmartNodeView {
+            repeat_first_byte_ms: None,
             node_id: self.node_id.clone(),
             ping_ms: self.ping_ms,
             transfer_64k_ms: self.transfer_64k_score_ms,

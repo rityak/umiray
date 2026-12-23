@@ -79,6 +79,24 @@ describe("restoreSmartPoolView", () => {
     expect(restore(false).rows.map(n => n.id)).toEqual(["9", "0", "1", "2", "3"]);
   });
 
+  it("привязывает повтор к строке финалиста независимо от скорости", () => {
+    const ranked_nodes = nodes.map(({ id }) => ({
+      node_id: id, ping_ms: 420, speed_kbps: null, transfer_64k_ms: 480,
+      transfer_256k_ms: null, ready_count: 2, sample_count: 2, services_passed: 0, services_total: 0,
+      last_outcome: "ready" as const, tg_ok: null, yt_ok: null, ig_ok: null, openai_ok: null,
+      cf_ok: null, admitted: true, finalist: true,
+      repeat_first_byte_ms: id === "n-fi" ? 37 : null,
+    }));
+    const restore = (activeNodeId: string, connected = true) => restoreSmartPoolView({
+      smartState: makeSmartState({ ranked_nodes, active_node_id: activeNodeId }), cache: null,
+      compatNodes: nodes, activeNodeId, connected, helpers,
+    }).rows;
+    expect(restore("n-fi")[0]).toMatchObject({ id: "n-fi", repeatFirstByteMs: 37, kbps: null });
+    expect(restore("n-de")[0]).toMatchObject({ id: "n-de", repeatFirstByteMs: null, ping: 420, kbps: null });
+    expect(restore("n-de").find(row => row.id === "n-fi")?.repeatFirstByteMs).toBe(37);
+    expect(restore("n-fi", false).every(row => row.repeatFirstByteMs == null)).toBe(true);
+  });
+
   it("показывает загрузку Cloudflare только у её узла в живой сессии", () => {
     const ranked_nodes = nodes.map(({ id }) => ({
       node_id: id, ping_ms: 50, speed_kbps: null, transfer_64k_ms: 480,

@@ -637,6 +637,29 @@ impl SmartEngine {
                 } else {
                     self.finalists.contains(&row.node_id) || active
                 };
+            if self.connected && row.finalist && !self.manual_mode {
+                if let Some(node) = self.nodes.iter().find(|node| node.id == row.node_id) {
+                    row.repeat_first_byte_ms = [ServiceKind::Youtube, ServiceKind::Cloudflare]
+                        .into_iter()
+                        .filter(|service| enabled_services.contains(service))
+                        .filter_map(|service| {
+                            self.history.latest(
+                                self.network.generation,
+                                &node.id,
+                                node.revision,
+                                ProbeTarget::Service { service },
+                                now_ms,
+                            )
+                        })
+                        .filter(|entry| {
+                            entry.obs.http_status == Some(204)
+                                && matches!(entry.outcome, ProbeOutcome::Ready | ProbeOutcome::Slow)
+                        })
+                        .max_by_key(|entry| entry.obs.attempt)
+                        .and_then(|entry| entry.obs.repeat_first_byte_ms)
+                        .filter(|ms| *ms > 0);
+                }
+            }
         }
         if self.connected && self.unmetered_wifi() && !self.manual_mode {
             if let Some(row) = ranked_nodes
@@ -2751,6 +2774,7 @@ mod experiment_tests {
             target_bytes: TRANSFER_64K_BYTES,
             tls_ms: None,
             first_byte_ms: None,
+            repeat_first_byte_ms: None,
             bytes_16k_ms: None,
             bytes_32k_ms: None,
             body_window_bytes: None,
@@ -2759,7 +2783,7 @@ mod experiment_tests {
             max_idle_ms: 0,
             failure_reason: None,
         };
-        engine.history.record(transfer, 500);
+        engine.history.record(transfer.clone(), 500);
         engine.pending_probes.clear();
         engine.phase = Phase::EnhancedChecks {
             run_id: 1,
@@ -2781,6 +2805,43 @@ mod experiment_tests {
         assert_eq!(result.yt_ok, None);
         assert_eq!(result.services_checked, 0);
         assert_eq!(result.services_passed, 0);
+
+        engine.nodes.push(node.clone());
+        engine.network.kind = NetworkKind::Wifi;
+        engine.network.validated = true;
+        engine.connected = true;
+        engine.finalists.insert(node.id.clone());
+        engine.history.record(
+            ProbeObservation {
+                target: youtube,
+                http_status: Some(204),
+                bytes_read: 0,
+                target_bytes: 0,
+                first_byte_ms: Some(300),
+                repeat_first_byte_ms: Some(40),
+                ..transfer.clone()
+            },
+            500,
+        );
+        let repeat = |engine: &mut SmartEngine, now| {
+            engine.state_view(now).ranked_nodes[0].repeat_first_byte_ms
+        };
+        assert_eq!(repeat(&mut engine, 500), Some(40));
+        engine.finalists.clear();
+        assert_eq!(repeat(&mut engine, 500), None);
+        engine.finalists.insert(node.id);
+        engine.network.generation += 1;
+        assert_eq!(repeat(&mut engine, 500), None);
+        engine.network.generation -= 1;
+        engine.history.record_prepaid(
+            ProbeObservation {
+                attempt: attempt + 1,
+                ..transfer
+            },
+            600,
+        );
+        assert_eq!(repeat(&mut engine, 600_501), None);
+
         assert_eq!(
             engine.history.bytes_spent_last_hour(500),
             TRANSFER_64K_BYTES as u64
@@ -2904,6 +2965,7 @@ mod experiment_tests {
                     target_bytes: target.expected_bytes(),
                     tls_ms: Some(20),
                     first_byte_ms: Some(100),
+                    repeat_first_byte_ms: None,
                     bytes_16k_ms: Some(200),
                     bytes_32k_ms: Some(300),
                     body_window_bytes: None,

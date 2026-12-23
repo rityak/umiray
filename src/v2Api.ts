@@ -1204,6 +1204,7 @@ export interface SmartPingEntry {
 }
 
 export interface SmartNodeView {
+  repeat_first_byte_ms?: number | null;
   node_id: string;
   ping_ms: number | null;
   transfer_64k_ms: number | null;

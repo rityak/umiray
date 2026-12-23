@@ -11,6 +11,22 @@ import org.junit.Test
 
 class UmiraySessionAuthTest {
     @Test
+    fun onlyUnambiguousPersistent204AllowsRepeat() {
+        val ok = "HTTP/1.1 204 No Content\r\n"
+        assertTrue(UmiraySessionAuth.isReusable204(ok + "\r\n"))
+        assertTrue(UmiraySessionAuth.isReusable204(ok + "Connection: Keep-Alive\r\n\r\n"))
+        for (header in listOf(
+            "Connection: Keep-Alive, CLOSE", "Proxy-Connection: close",
+            "Content-Length: 0", "Transfer-Encoding: chunked", "Upgrade: h2c",
+            " Connection: close", "Connection : close",
+        )) {
+            assertFalse(header, UmiraySessionAuth.isReusable204(ok + header + "\r\n\r\n"))
+        }
+        assertFalse(UmiraySessionAuth.isReusable204("HTTP/1.0 204 No Content\r\n\r\n"))
+        assertFalse(UmiraySessionAuth.isReusable204("HTTP/1.1 200 OK\r\n\r\n"))
+    }
+
+    @Test
     fun chunkedReadSplitsAtExactCheckpoint() {
         val size = 192 * 1024
         val wire = ("1\r\na\r\n%x\r\n".format(size - 1) + "a".repeat(size - 1) + "\r\n0\r\n\r\n")

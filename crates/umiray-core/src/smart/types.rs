@@ -338,6 +338,8 @@ pub struct ProbeObservation {
     #[serde(default)]
     pub first_byte_ms: Option<u32>,
     #[serde(default)]
+    pub repeat_first_byte_ms: Option<u32>,
+    #[serde(default)]
     pub bytes_16k_ms: Option<u32>,
     #[serde(default)]
     pub bytes_32k_ms: Option<u32>,
@@ -598,6 +600,8 @@ pub enum SmartDecisionSummary {
 /// Статус одного узла в снимке Smart для отображения в UI (без дублирования расчётов в React).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SmartNodeView {
+    #[serde(default)]
+    pub repeat_first_byte_ms: Option<u32>,
     pub node_id: String,
     pub ping_ms: Option<u32>,
     pub transfer_64k_ms: Option<u32>,

@@ -1471,6 +1471,13 @@ object UmiraySmartEngine {
             "service" -> {
                 val deadlineNs = submittedNs + TimeUnit.MILLISECONDS.toNanos(timeoutMs.toLong())
                 fun canStart() = !isCancelled() && System.nanoTime() < deadlineNs
+                val networkKey = lastTrackedNetKey.get()
+                fun canRepeat(): Boolean =
+                    canStart() && networkGenCounter.get() == cmd.optLong("network_gen") &&
+                        UmirayNetworkHelper.findValidatedPhysicalNetwork(context)?.let {
+                            it.isValidated && !it.isMetered && it.networkKey == networkKey &&
+                                (it.networkKind == "wifi" || it.networkKind == "ethernet")
+                        } == true
                 fun serviceProbe(url: String, bytes: Int, status: Int) =
                     runWithVerifiedProbeSelector(cmd, tag, credsOverride, ::canStart) {
                         val remainingMs = TimeUnit.NANOSECONDS.toMillis(deadlineNs - System.nanoTime()).toInt()
@@ -1486,6 +1493,7 @@ object UmiraySmartEngine {
                                 credsOverride = credsOverride,
                                 isCancelled = isCancelled,
                                 cancelToken = token,
+                                canRepeat204 = ::canRepeat,
                             )
                         }
                     }
@@ -1571,6 +1579,7 @@ object UmiraySmartEngine {
         .put("target_bytes", m.targetBytes)
         .put("tls_ms", m.tlsMs ?: JSONObject.NULL)
         .put("first_byte_ms", m.firstByteMs ?: JSONObject.NULL)
+        .put("repeat_first_byte_ms", m.repeatFirstByteMs?.takeIf { m.verified } ?: JSONObject.NULL)
         .put("bytes_16k_ms", m.bytes16kMs ?: JSONObject.NULL)
         .put("bytes_32k_ms", m.bytes32kMs ?: JSONObject.NULL)
         .put("body_window_bytes", m.bodyWindowBytes ?: JSONObject.NULL)

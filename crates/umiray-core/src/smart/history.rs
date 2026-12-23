@@ -305,6 +305,7 @@ mod tests {
             target_bytes: target.expected_bytes(),
             tls_ms: Some(100),
             first_byte_ms: Some(200),
+            repeat_first_byte_ms: None,
             bytes_16k_ms: Some(400),
             bytes_32k_ms: Some(600),
             body_window_bytes: None,

@@ -15,6 +15,7 @@ export interface ServiceCheckStatus {
 }
 
 export interface SmartPoolItem {
+  repeatFirstByteMs?: number | null;
   id: string;
   name: string;
   flag: string | null;
@@ -190,6 +191,7 @@ export function restoreSmartPoolView(params: {
         flag: helpers.extractFlag(rawName),
         proto: helpers.getProto(meta),
         ping: nv.ping_ms,
+        repeatFirstByteMs: connected && smartState.connected ? nv.repeat_first_byte_ms : null,
         ...checks,
         kbps: rate,
         transferMs: nv.transfer_64k_ms,
