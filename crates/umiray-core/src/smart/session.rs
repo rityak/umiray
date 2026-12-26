@@ -13,7 +13,7 @@ use crate::smart::policy::{
     MAX_SLOW_TRANSFER_MS, PING_TIMEOUT_MS, SERVICE_TIMEOUT_MS, STALL_IDLE_MS,
     STALL_WATCH_CONSECUTIVE_TICKS, TRANSFER_64K_BYTES,
 };
-use crate::smart::progress::PartialProgress;
+use crate::smart::progress::{HealthyRoute, PartialProgress};
 use crate::smart::selection::{
     build_candidate_queue, evaluate_node, rank_evaluations, NodeEvaluation,
 };
@@ -24,6 +24,7 @@ use crate::smart::types::{
 };
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
+const PARTIAL_RECHECK_MS: u64 = 300_000;
 const OPTIONAL_SERVICE_WINDOW_MS: u64 = 12_000;
 const PROBE_RESULT_GRACE_MS: u64 = 2_000;
 const EXECUTOR_TIMEOUT_MS: u64 = 15_000;
@@ -210,6 +211,9 @@ pub struct SmartEngine {
     backoff_until_ms: u64,
     progress_watch_enabled: bool,
     partial_progress: PartialProgress,
+    healthy_route: HealthyRoute,
+    next_partial_check_ms: u64,
+    slow_active_bulk: bool,
     last_counters: Option<TrafficCounters>,
     stalled_traffic_ticks: u8,
     #[cfg(test)]
@@ -265,6 +269,9 @@ impl SmartEngine {
             backoff_until_ms: 0,
             progress_watch_enabled: false,
             partial_progress: PartialProgress::default(),
+            healthy_route: HealthyRoute::default(),
+            next_partial_check_ms: 0,
+            slow_active_bulk: false,
             last_counters: None,
             stalled_traffic_ticks: 0,
             #[cfg(test)]
@@ -319,6 +326,7 @@ impl SmartEngine {
                 self.profile_revision = profile_revision;
                 self.active_node_id = active_node_id;
                 if changed {
+                    self.healthy_route = HealthyRoute::default();
                     self.partial_progress = PartialProgress::default();
                     self.startup_transfer = None;
                     self.history.retain_nodes(&self.nodes);
@@ -336,6 +344,7 @@ impl SmartEngine {
                 let key_changed = self.network.key != network.key;
                 let prev_wifi = self.unmetered_wifi();
                 if self.network != network {
+                    self.healthy_route = HealthyRoute::default();
                     self.partial_progress = PartialProgress::default();
                 }
                 self.network = network;
@@ -357,6 +366,7 @@ impl SmartEngine {
                     self.consecutive_active_failures = 0;
                     self.mass_failure_streak = 0;
                     self.backoff_until_ms = 0;
+                    self.next_partial_check_ms = 0;
                     self.reset_traffic_watch();
                 }
 
@@ -400,6 +410,7 @@ impl SmartEngine {
                     || self.active_node_id != active_node_id;
                 if new_session {
                     self.end_session_run("новая сессия VPN", &mut cmds);
+                    self.next_partial_check_ms = 0;
                     self.history.clear_samples();
                     self.consecutive_active_failures = 0;
                     self.reset_traffic_watch();
@@ -409,6 +420,7 @@ impl SmartEngine {
                 self.profile_revision = profile_revision;
                 self.active_node_id = active_node_id;
                 if !new_session && profile_changed {
+                    self.healthy_route = HealthyRoute::default();
                     self.partial_progress = PartialProgress::default();
                     self.cancel_inflight_if_needed(
                         "изменился активный профиль VPN",
@@ -931,6 +943,7 @@ impl SmartEngine {
     }
 
     fn reset_traffic_watch(&mut self) {
+        self.healthy_route = HealthyRoute::default();
         self.partial_progress = PartialProgress::default();
         self.last_counters = None;
         self.stalled_traffic_ticks = 0;
@@ -959,7 +972,8 @@ impl SmartEngine {
                 && p.session_gen == self.session_gen
                 && p.network_gen == self.network.generation
         });
-        if self.partial_progress.observe(sample, now_ms) {
+        let partial = self.partial_progress.observe(sample, now_ms);
+        if partial {
             cmds.push(SmartCommand::PartialDegradationObserved);
         }
         let Some(prev) = self.last_counters.replace(counters) else {
@@ -967,6 +981,17 @@ impl SmartEngine {
         };
         let rx_delta = counters.rx_bytes.saturating_sub(prev.rx_bytes);
         let tx_delta = counters.tx_bytes.saturating_sub(prev.tx_bytes);
+        // После реального возобновления передачи новое зависание проверяем сразу.
+        // Не принимаем трафик собственных проб за прогресс приложения.
+        if rx_delta >= TRANSFER_64K_BYTES as u64
+            && sample.progress.zip(prev.progress).is_some_and(|(new, old)| {
+                new.probe_epoch == old.probe_epoch
+                    && new.session_gen == old.session_gen
+                    && new.network_gen == old.network_gen
+            })
+        {
+            self.healthy_route = HealthyRoute::default();
+        }
         let active_request = tx_delta >= ACTIVE_TX_PROGRESS_THRESHOLD_BYTES
             || (counters.active_connections > 0 && (tx_delta > 0 || self.outstanding_traffic));
         self.outstanding_traffic = !counters.device_idle
@@ -975,13 +1000,21 @@ impl SmartEngine {
             && counters.tx_bytes >= prev.tx_bytes
             && active_request
             && rx_delta == 0;
-        if !self.outstanding_traffic {
-            self.stalled_traffic_ticks = 0;
-            return;
-        }
-
-        self.stalled_traffic_ticks = self.stalled_traffic_ticks.saturating_add(1);
-        if self.stalled_traffic_ticks >= STALL_WATCH_CONSECUTIVE_TICKS
+        self.stalled_traffic_ticks = if self.outstanding_traffic {
+            self.stalled_traffic_ticks.saturating_add(1)
+        } else {
+            0
+        };
+        let stalled = self.stalled_traffic_ticks >= STALL_WATCH_CONSECUTIVE_TICKS;
+        // При таком приросте TX Android заново опрашивает пользовательские соединения.
+        // Сами счётчики не доказывают, что приложение ждёт ответ.
+        let recheck = partial
+            && counters.active_connections > 0
+            && tx_delta >= ACTIVE_TX_PROGRESS_THRESHOLD_BYTES
+            && now_ms >= self.next_partial_check_ms
+            && now_ms >= self.cooldown_until_ms;
+        if (stalled || recheck)
+            && !self.healthy_route.waiting(now_ms)
             && matches!(self.phase, Phase::Idle)
             && now_ms >= self.backoff_until_ms
         {
@@ -995,10 +1028,13 @@ impl SmartEngine {
             if option_env!("UMIRAY_SMART_OBSERVE_ONLY") == Some("1") {
                 return;
             }
+            if !stalled {
+                self.next_partial_check_ms = now_ms.saturating_add(PARTIAL_RECHECK_MS);
+            }
             cmds.push(SmartCommand::LogEvent {
                 category: "smart".to_string(),
                 message: format!(
-                    "подозрение на зависание передачи (tx_delta={tx_delta}, rx_delta=0, conns={}) — запускаем проверку текущего выхода",
+                    "подозрение на деградацию передачи (tx_delta={tx_delta}, rx_delta={rx_delta}, conns={}) — запускаем проверку текущего выхода",
                     counters.active_connections
                 ),
             });
@@ -1031,6 +1067,7 @@ impl SmartEngine {
         if is_bg {
             if !matches!(self.phase, Phase::Idle)
                 || now_ms < self.backoff_until_ms
+                || self.healthy_route.waiting(now_ms)
                 || !allows_background_checks(
                     &self.settings,
                     &self.network,
@@ -1104,11 +1141,15 @@ impl SmartEngine {
         let run_id = self.alloc_run_id();
         self.run_profile_revision = self.profile_revision;
         self.run_trigger = Some(trigger);
+        if !is_bg {
+            self.healthy_route = HealthyRoute::default();
+        }
         self.startup_deadline_ms = None;
         self.checked_nodes.clear();
         self.extended_nodes.clear();
         self.budget_limited = false;
         self.require_extended = trigger == SelectionTrigger::StallSuspected;
+        self.slow_active_bulk = false;
         self.pending_probes
             .retain(|_, probe| now_ms.saturating_sub(probe.issued_at_ms) <= ACCOUNTING_WINDOW_MS);
 
@@ -1251,6 +1292,25 @@ impl SmartEngine {
             now_ms,
             services,
         )
+    }
+
+    /// Разовая пара A/B не меняет рейтинг. Резервируем оба тела даже при отмене
+    /// второй пробы и оставляем место для проверки переключения и отката.
+    pub fn reserve_service_comparison(&mut self, service: ServiceKind, now_ms: u64) -> bool {
+        if !self.connected
+            || !matches!(self.phase, Phase::Idle)
+            || !self.settings.services().enabled_services().contains(&service)
+        {
+            return false;
+        }
+        let cost = 2 * (ProbeTarget::Service { service }).expected_bytes() as u64;
+        if cost > 0 {
+            if !self.can_spend(cost + self.switch_check_cost(), now_ms) {
+                return false;
+            }
+            self.history.record_spent_bytes(cost, now_ms);
+        }
+        true
     }
 
     fn switch_check_cost(&self) -> u64 {
@@ -1837,6 +1897,11 @@ impl SmartEngine {
                     if outcome == ProbeOutcome::Ready {
                         self.consecutive_active_failures = 0;
                         if trigger == SelectionTrigger::StallSuspected {
+                            if self.healthy_route.bulk_is_fresh(now_ms) {
+                                self.healthy_route.confirmed(now_ms, false);
+                                self.keep(node_id, "передача подтверждена, большая проверка ещё актуальна");
+                                return;
+                            }
                             if !self.can_spend(
                                 ProbeTarget::Transfer256K.expected_bytes() as u64,
                                 now_ms,
@@ -1869,6 +1934,7 @@ impl SmartEngine {
                         return;
                     }
 
+                    self.healthy_route = HealthyRoute::default();
                     self.consecutive_active_failures =
                         self.consecutive_active_failures.saturating_add(1);
                     self.require_extended |=
@@ -1975,14 +2041,17 @@ impl SmartEngine {
                 remaining_queue,
                 ..
             } if self.active_node_id.as_ref() == Some(&node_id) => {
-                if matches!(outcome, ProbeOutcome::Ready | ProbeOutcome::Slow) {
+                if outcome == ProbeOutcome::Ready {
                     self.consecutive_active_failures = 0;
+                    self.healthy_route.confirmed(now_ms, true);
                     self.keep(
                         node_id,
                         "текущий сервер прошёл увеличенную контрольную передачу",
                     );
                     return;
                 }
+                // Если A всё ещё передаёт данные, такой же медленный B не улучшит связь.
+                self.slow_active_bulk = outcome == ProbeOutcome::Slow;
                 self.consecutive_active_failures =
                     self.consecutive_active_failures.saturating_add(1);
                 if self.consecutive_active_failures < 2 {
@@ -2214,10 +2283,9 @@ impl SmartEngine {
             && (depth == EffectiveCheckDepth::Basic
                 || !self.require_extended
                 || (self.extended_nodes.contains(&eval.node_id)
-                    && matches!(
-                        eval.transfer_256k_outcome,
-                        Some(ProbeOutcome::Ready | ProbeOutcome::Slow)
-                    )))
+                    && (eval.transfer_256k_outcome == Some(ProbeOutcome::Ready)
+                        || (!self.slow_active_bulk
+                            && eval.transfer_256k_outcome == Some(ProbeOutcome::Slow)))))
     }
 
     fn active_is_close(current: &NodeEvaluation, best: &NodeEvaluation) -> bool {
@@ -2625,6 +2693,7 @@ impl SmartEngine {
         {
             self.profile_revision = revision;
             self.active_node_id = Some(candidate_id.clone());
+            self.healthy_route = HealthyRoute::default();
             self.consecutive_active_failures = 0;
             self.mass_failure_streak = 0;
             self.backoff_until_ms = 0;
@@ -2751,6 +2820,26 @@ impl SmartEngine {
 #[cfg(test)]
 mod experiment_tests {
     use super::*;
+
+    #[test]
+    fn comparison_reserves_two_bodies_and_protects_recovery() {
+        let mut engine = SmartEngine::default();
+        engine.connected = true;
+        engine.active_node_id = Some("a".into());
+        engine.settings.check_telegram = true;
+        engine.settings.check_youtube = true;
+        engine.settings.check_instagram = false;
+        assert!(!engine.reserve_service_comparison(ServiceKind::Instagram, 1));
+        assert!(engine.reserve_service_comparison(ServiceKind::Youtube, 1));
+        assert_eq!(engine.history.bytes_spent_last_hour(1), 0);
+        assert!(engine.reserve_service_comparison(ServiceKind::Telegram, 2));
+        assert_eq!(engine.history.bytes_spent_last_hour(2), 131_072);
+        let budget = engine.state_view(3).bytes_budget_hour;
+        engine.history.record_spent_bytes(budget - 262_144, 3);
+        assert!(!engine.reserve_service_comparison(ServiceKind::Telegram, 4));
+        assert!(engine.can_spend(engine.switch_check_cost(), 4));
+        assert!(engine.reserve_service_comparison(ServiceKind::Telegram, ACCOUNTING_WINDOW_MS + 5));
+    }
 
     #[test]
     fn finalist_reuses_cloudflare_download_and_still_requests_youtube_separately() {

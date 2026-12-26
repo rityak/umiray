@@ -94,6 +94,29 @@ class UmirayConfigPatcherTest {
     private val adguard = DnsCandidate("adguard-doh", "AdGuard 94.140.14.14", "https", "94.140.14.14", 443, "/dns-query", isAdblock = true)
 
     @Test
+    fun exposesEffectiveDirectDnsEndpointForReloadComparison() {
+        val input = AndroidConfigPatchInput(
+            sampleBaseConfig(false, false), false, false, emptyList(), "self",
+            yandex, cf, null, null, "session", "probe", "password",
+        )
+        val original = UmirayConfigPatcher.patchConfig(input)
+        val renamed = yandex.copy(id = "wifi-dns", label = "Wi-Fi DNS", path = "/ignored-for-udp")
+        val changed = yandex.copy(port = 5353)
+
+        assertEquals(DirectDnsEndpoint("udp", yandex.host, 53, null), original.directDnsEndpoint)
+        assertEquals(original.directDnsEndpoint, DirectDnsEndpoint.from(renamed))
+        assertFalse(original.directDnsEndpoint == DirectDnsEndpoint.from(changed))
+
+        val alternateDoh = cf.copy(path = "/alternate")
+        val patchedDoh = UmirayConfigPatcher.patchConfig(input.copy(directWinner = alternateDoh))
+        val servers = JSONObject(patchedDoh.configJson).getJSONObject("dns").getJSONArray("servers")
+        assertEquals(DirectDnsEndpoint("https", cf.host, 443, "/alternate"), patchedDoh.directDnsEndpoint)
+        assertEquals("/alternate", servers.getJSONObject(1).getString("path"))
+        assertFalse(DirectDnsEndpoint.from(cf) == patchedDoh.directDnsEndpoint)
+        assertEquals(null, UmirayConfigPatcher.patchConfig(input.copy(directWinner = adguard)).directDnsEndpoint)
+    }
+
+    @Test
     fun verifiesLiveSelectorEvenWhenDomainOrDefaultWouldGoDirect() {
         for (direct in listOf(false, true)) {
             val base = JSONObject(sampleBaseConfig(direct, true))

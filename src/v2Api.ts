@@ -301,6 +301,25 @@ export interface ImportSubscriptionParams {
   rawPayload: string;
 }
 
+export interface ClipboardImportPreview {
+  kind: "url" | "nodes" | "invalid";
+  added: number;
+  existing: number;
+}
+
+export interface ClipboardNodesImportParams {
+  expectedRevision: number;
+  sourceId: string;
+  sourceName: string;
+  rawPayload: string;
+}
+
+export interface ClipboardNodesImportResult {
+  snapshot: ServiceSnapshot;
+  added: number;
+  existing: number;
+}
+
 export function isTauriRuntime(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 }
@@ -504,6 +523,21 @@ export async function importSubscription(
     sourceId: params.sourceId,
     sourceName: params.sourceName,
     sourceUrl: params.sourceUrl,
+    rawPayload: params.rawPayload,
+  });
+}
+
+export async function previewClipboardImport(rawPayload: string): Promise<ClipboardImportPreview> {
+  return invoke<ClipboardImportPreview>("preview_clipboard_import", { rawPayload });
+}
+
+export async function importClipboardNodes(
+  params: ClipboardNodesImportParams,
+): Promise<ClipboardNodesImportResult> {
+  return invoke<ClipboardNodesImportResult>("import_clipboard_nodes", {
+    expectedRevision: params.expectedRevision,
+    sourceId: params.sourceId,
+    sourceName: params.sourceName,
     rawPayload: params.rawPayload,
   });
 }
@@ -891,8 +925,20 @@ export async function windowClose(): Promise<void> {
   if (isTauriRuntime()) await invoke("window_close");
 }
 
-export async function openVpnSettings(): Promise<void> {
-  if (isTauriRuntime()) await invoke("open_vpn_settings");
+export type AndroidSystemSettingsSection = "notifications" | "battery" | "vpn" | "autostart";
+export type AndroidSystemSettingsState = Record<AndroidSystemSettingsSection, boolean | null>;
+export type AndroidSystemSettingsResult = "opened" | "app_details" | "unavailable";
+
+export async function getAndroidSystemSettings(): Promise<AndroidSystemSettingsState | null> {
+  return isTauriRuntime() ? invoke("get_android_system_settings") : null;
+}
+
+export async function openAndroidSystemSettings(
+  section: AndroidSystemSettingsSection,
+): Promise<AndroidSystemSettingsResult> {
+  if (!isTauriRuntime()) return "unavailable";
+  if (section === "vpn") return invoke("open_vpn_settings");
+  return invoke("open_android_system_settings", { section });
 }
 
 export interface MobileRoutingState {
@@ -1154,7 +1200,7 @@ export async function scanQrCode(): Promise<QrScanResult> {
   return invoke<QrScanResult>("scan_qr_code");
 }
 
-export async function readClipboard(): Promise<string> {
+export async function readClipboard(options: { automatic?: boolean } = {}): Promise<string> {
   if (!isTauriRuntime()) {
     try {
       return await navigator.clipboard.readText();
@@ -1162,7 +1208,7 @@ export async function readClipboard(): Promise<string> {
       return "";
     }
   }
-  return invoke<string>("read_clipboard");
+  return invoke<string>("read_clipboard", { automatic: options.automatic ?? false });
 }
 
 export async function copyToClipboard(text: string): Promise<boolean> {
@@ -1489,4 +1535,15 @@ export async function patchManual(config: ManualConfig, changes: Changes): Promi
   previewOverrides.set(engine, next);
   bumpRev();
   return structuredClone(previewState.snapshot);
+}
+
+export interface ServiceMeasurement {
+  ok: boolean;
+  ms: number;
+}
+
+export function compareSmartService(service: string, active: string, reserve: string) {
+  return invoke<{ service: string; active: ServiceMeasurement; reserve: ServiceMeasurement }>(
+    "compare_smart_service", { service, active, reserve },
+  );
 }

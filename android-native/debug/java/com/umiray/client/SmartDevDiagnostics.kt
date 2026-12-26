@@ -132,6 +132,15 @@ internal class SmartDevDiagStore(
         }
     }
 
+    fun recordTunnelReload(sessionGen: Long, netGen: Long, reason: String) {
+        enqueue(
+            kind = "tunnel_reload",
+            sessionGen = sessionGen,
+            netGen = netGen,
+            fields = mapOf("reason" to sanitizeTunnelReloadReason(reason)),
+        )
+    }
+
     fun flush(timeoutMs: Long = 2000L): Boolean {
         if (!started.get()) return true
         val latch = CountDownLatch(1)
@@ -373,6 +382,7 @@ internal class SmartDevDiagStore(
             "rollback_req", "rollback_ok", "rollback_fail",
         )
         private val ALLOWED_DNS_OUTCOMES = setOf("ok", "empty", "stale", "cancelled", "fallback", "deferred")
+        private val ALLOWED_TUNNEL_RELOAD_REASONS = setOf("apply_dns", "service_request", "core_request")
 
         internal fun safeToken(raw: String?, allowed: Set<String>, fallback: String): String {
             val clean = raw?.trim()?.lowercase().orEmpty()
@@ -435,6 +445,7 @@ internal class SmartDevDiagStore(
         internal fun sanitizeDecision(raw: String?): String = safeToken(raw, ALLOWED_DECISIONS, "other")
         internal fun sanitizeSwitchPhase(raw: String?): String = safeToken(raw, ALLOWED_SWITCH_PHASES, "apply_fail")
         internal fun sanitizeDnsOutcome(raw: String?): String = safeToken(raw, ALLOWED_DNS_OUTCOMES, "empty")
+        internal fun sanitizeTunnelReloadReason(raw: String?): String = safeToken(raw, ALLOWED_TUNNEL_RELOAD_REASONS, "other")
 
         internal fun sanitizeTarget(raw: String?): String {
             val clean = raw?.trim()?.lowercase().orEmpty()
@@ -565,6 +576,11 @@ object SmartDevDiagnostics {
                 "err_cat" to SmartDevDiagStore.sanitizeErrorCategory(errorCategory),
             ),
         )
+    }
+
+    fun recordTunnelReload(context: Context, sessionGen: Long, netGen: Long, reason: String) {
+        if (!JOURNAL_ENABLED) return
+        ensureStore(context).recordTunnelReload(sessionGen, netGen, reason)
     }
 
     fun recordUiVisibility(context: Context, visible: Boolean) {

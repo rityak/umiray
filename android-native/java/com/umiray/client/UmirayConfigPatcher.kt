@@ -33,7 +33,21 @@ data class AndroidConfigPatchOutput(
     val appliedProxyDnsLabel: String,
     val appliedDirectDnsLabel: String,
     val adblockDnsDegraded: Boolean,
+    val directDnsEndpoint: DirectDnsEndpoint?,
 )
+
+data class DirectDnsEndpoint(val type: String, val host: String, val port: Int, val path: String?) {
+    companion object {
+        fun from(candidate: DnsCandidate?): DirectDnsEndpoint? {
+            if (candidate == null || candidate.isAdblock || candidate.host.isBlank()) return null
+            return when (candidate.type) {
+                "udp" -> DirectDnsEndpoint(candidate.type, candidate.host, candidate.port, null)
+                "https" -> DirectDnsEndpoint(candidate.type, candidate.host, candidate.port, candidate.path)
+                else -> null
+            }
+        }
+    }
+}
 
 object UmirayConfigPatcher {
 
@@ -134,9 +148,7 @@ object UmirayConfigPatcher {
             input.proxyWinnerGeneral?.takeIf { !it.isAdblock && it.type == "https" && it.host.isNotBlank() }
         }
 
-        val chosenDirectDns: DnsCandidate? = input.directWinner?.takeIf {
-            !it.isAdblock && (it.type == "udp" || it.type == "https") && it.host.isNotBlank()
-        }
+        val chosenDirectDns = DirectDnsEndpoint.from(input.directWinner)
 
         var appliedProxyLabel = "1.1.1.1"
         var appliedDirectLabel = "local"
@@ -157,19 +169,14 @@ object UmirayConfigPatcher {
                     if (chosenDirectDns != null) {
                         srv.put("type", chosenDirectDns.type)
                         srv.put("server", chosenDirectDns.host)
-                        if (chosenDirectDns.type == "udp") {
+                        if (chosenDirectDns.type == "udp" || chosenDirectDns.port != 443) {
                             srv.put("server_port", chosenDirectDns.port)
-                            srv.remove("path")
                         } else {
-                            if (chosenDirectDns.port != 443) {
-                                srv.put("server_port", chosenDirectDns.port)
-                            } else {
-                                srv.remove("server_port")
-                            }
-                            srv.put("path", chosenDirectDns.path)
+                            srv.remove("server_port")
                         }
+                        srv.put("path", chosenDirectDns.path)
                         srv.remove("detour")
-                        appliedDirectLabel = chosenDirectDns.label.ifBlank { chosenDirectDns.host }
+                        appliedDirectLabel = input.directWinner?.label.orEmpty().ifBlank { chosenDirectDns.host }
                     } else {
                         srv.put("type", "local")
                         appliedDirectLabel = "local"
@@ -352,6 +359,7 @@ object UmirayConfigPatcher {
             appliedProxyDnsLabel = appliedProxyLabel,
             appliedDirectDnsLabel = appliedDirectLabel,
             adblockDnsDegraded = adblockDnsDegraded,
+            directDnsEndpoint = chosenDirectDns,
         )
     }
 

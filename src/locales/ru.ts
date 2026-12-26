@@ -1438,6 +1438,57 @@ const ru: Record<string, Entry> = {
   "Protection active": "Защита активна",
   Unavailable: "Недоступно",
   "Confirm permanent Kill Switch": "Подтвердите постоянный Kill Switch",
+  "Android system settings": "Системные настройки Android",
+  Allowed: "Разрешено",
+  Blocked: "Заблокировано",
+  "In Android settings, open Apps → Umiray → Notifications.":
+    "В настройках Android откройте «Приложения → Umiray → Уведомления».",
+  "Battery optimization": "Оптимизация батареи",
+  "Umiray is exempt": "Для Umiray есть исключение",
+  "Optimization is on. Android may stop Umiray in the background.":
+    "Оптимизация включена. Android может остановить Umiray в фоне.",
+  "In Android settings, find battery optimization and check the setting for Umiray.":
+    "В настройках Android найдите раздел оптимизации батареи и проверьте настройки Umiray.",
+  "Always-on VPN": "Постоянная VPN",
+  "Umiray is selected": "Выбран Umiray",
+  "Umiray is not selected": "Umiray не выбран",
+  "In Android settings, find VPN and open the settings for Umiray.":
+    "В настройках Android найдите раздел VPN и откройте настройки Umiray.",
+  Autostart: "Автозапуск",
+  "In Android settings, open Apps → Umiray. Check if your phone has an autostart setting.":
+    "В настройках Android откройте «Приложения → Umiray» и проверьте, есть ли настройка автозапуска.",
+  "Check manually": "Проверьте вручную",
+  "Add profile": "Добавить профиль",
+  "Paste from clipboard": "Из буфера",
+  "QR code": "QR-код",
+  "Clipboard is empty": "Буфер обмена пуст",
+  "Pasted: {badge}": "Вставлено: {badge}",
+  "Pasted from clipboard": "Вставлено из буфера",
+  "Could not read the clipboard": "Не удалось прочитать буфер обмена",
+  "QR code recognized: {badge}": "QR распознан: {badge}",
+  "QR code recognized": "QR-код распознан",
+  "Servers added: {count}": "Добавлено серверов: {count}",
+  "Nodes added: +{added} ({existing} already present)": "Добавлено узлов: +{added} ({existing} уже были)",
+  "Nodes added: +{added}": "Добавлено узлов: +{added}",
+  "Servers added": "Серверы добавлены",
+  "Could not add the profile": "Не удалось добавить профиль",
+  "Subscription · URL": "Подписка · URL",
+  "{protocol} · link": "{protocol} · ссылка",
+  "Links: {count}": "Ссылок: {count}",
+  "Imported links": "Импорт ссылок",
+  "Configuration / list": "Конфиг / список",
+  "response in {ms} ms": "ответ за {ms} мс",
+  "check failed": "проверка не прошла",
+  "Checking {service}…": "Проверяем {service}…",
+  "{service} · Primary — {primary}. Reserve — {reserve}.": "{service} · Основной — {primary}. Резерв — {reserve}.",
+  "Smart is busy or has reached its traffic limit. Try again later.":
+    "Smart занят или достиг лимита трафика. Попробуйте позже.",
+  "Comparison interrupted. Check your connection and try again.":
+    "Сравнение прервано. Проверьте подключение и повторите.",
+  "Compare without switching": "Сравнить без переключения",
+  "Primary — {primary}. Reserve — {reserve}. Select a service to run one check.":
+    "Основной — {primary}. Резерв — {reserve}. Нажмите на сервис для разовой проверки.",
+  "Compare {service}": "Сравнить {service}",
 };
 
 export default ru;

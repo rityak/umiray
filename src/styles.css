@@ -2604,7 +2604,24 @@
     flex: 1 1 0%;
     min-width: 0;
   }
-  .umm-setting-row:last-child { border-bottom: 0; }
+  .umm-setting-row:last-child,
+  .umm-system-setting:has(+ .umm-system-setting-instruction) { border-bottom: 0; }
+  .umm-system-setting-text { flex: 1 1 0%; min-width: 0; }
+  .umm-system-setting > svg { flex: none; }
+  .umm-system-indicator {
+    flex: none;
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: var(--umm-muted);
+  }
+  .umm-system-indicator.is-allowed { background: var(--umm-green); }
+  .umm-system-indicator.is-restricted { background: var(--umm-danger); }
+  .umm-system-setting-instruction:not(:empty) {
+    white-space: normal;
+    overflow: visible;
+    overflow-wrap: break-word;
+  }
   .umm-link, .umm-link-btn {
     border: 0;
     background: transparent;

@@ -3,6 +3,7 @@ import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { ToastProvider } from "rootik";
 import { describe, expect, it, vi } from "vitest";
+import { t } from "./i18n";
 import MobileAppV2 from "./MobileAppV2";
 import * as api from "./v2Api";
 
@@ -11,6 +12,11 @@ vi.mock("./v2Api", async (load) => {
   return {
     ...actual,
     appMeta: vi.fn(),
+    readClipboard: vi.fn(),
+    previewClipboardImport: vi.fn(),
+    importClipboardNodes: vi.fn(),
+    fetchSubscriptionUrl: vi.fn(),
+    scanQrCode: vi.fn(),
     initialSnapshot: vi.fn(),
     listNodes: vi.fn(),
     listSources: vi.fn(),
@@ -26,6 +32,7 @@ vi.mock("./v2Api", async (load) => {
     getVpnStats: vi.fn(),
     getTrafficStats: vi.fn(),
     runSmartSelection: vi.fn(),
+    compareSmartService: vi.fn(),
     selectTarget: vi.fn(),
     switchActiveProxy: vi.fn(),
     setSmartManualMode: vi.fn(),
@@ -272,6 +279,45 @@ describe("MobileAppV2 cache restore & inline stats", () => {
       vi.unstubAllGlobals();
     }
     expect(disconnect).toHaveBeenCalled();
+  });
+
+  it.each([true, false])("one-off comparison requires a live reserve (live=%s)", async live => {
+    vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+    const { cache, smartState } = setupConnectedMocks();
+    cache.updated_at_ms = Date.now();
+    for (const row of cache.nodes) row.checked_at_ms = cache.updated_at_ms;
+    if (live) smartState.ranked_nodes = cache.nodes.map(row => ({
+      ...row, finalist: true, transfer_64k_ms: row.transfer_64k_ms ?? null,
+      transfer_256k_ms: null, ready_count: 2, sample_count: 2,
+      services_passed: 1, services_total: 2,
+    }));
+    const compare = vi.mocked(api.compareSmartService).mockClear();
+    compare.mockResolvedValue({
+      service: "telegram", active: { ok: false, ms: 500 }, reserve: { ok: true, ms: 97 },
+    });
+    const el = document.createElement("div");
+    const root = createRoot(el);
+    try {
+      await act(async () => { root.render(<ToastProvider><MobileAppV2 /></ToastProvider>); });
+      const settings = Array.from(el.querySelectorAll<HTMLButtonElement>(".umm-b-tab"))
+        .find(button => button.textContent === t("Settings", undefined, "ru"))!;
+      await act(async () => settings.click());
+      const button = el.querySelector<HTMLButtonElement>(`[aria-label="${t("Compare {service}", { service: "Telegram" }, "ru")}"]`);
+      expect(Boolean(button)).toBe(live);
+      expect(compare).not.toHaveBeenCalled();
+      if (button) {
+        await act(async () => button.click());
+        expect(compare).toHaveBeenCalledWith("telegram", "n-fi", "n-de");
+        expect(el.textContent).toContain(t("{service} · Primary — {primary}. Reserve — {reserve}.", {
+          service: "Telegram",
+          primary: t("check failed", undefined, "ru"),
+          reserve: t("response in {ms} ms", { ms: 97 }, "ru"),
+        }, "ru"));
+      }
+    } finally {
+      await act(async () => root.unmount());
+      vi.unstubAllGlobals();
+    }
   });
 
   it("скрывает все отключённые проверки даже при наличии кэша", async () => {
@@ -748,4 +794,185 @@ describe("MobileAppV2 cache restore & inline stats", () => {
       vi.unstubAllGlobals();
     }
   });
+});
+
+describe("Clipboard autofill", () => {
+  const url = "https://example.org/subscription";
+  const uri = "vless://example.org#Clipboard";
+
+  function enterText(field: HTMLTextAreaElement, value: string) {
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(field, value);
+    field.dispatchEvent(new Event("input", { bubbles: true }));
+  }
+
+  async function withAddSheet(
+    run: (controls: {
+      el: HTMLDivElement;
+      open: () => Promise<void>;
+      close: () => Promise<void>;
+      input: () => HTMLTextAreaElement;
+      name: () => HTMLInputElement;
+    }) => Promise<void>,
+  ) {
+    setupConnectedMocks();
+    vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+    const el = document.createElement("div");
+    document.body.append(el);
+    const root = createRoot(el);
+    const open = async () => {
+      await act(async () => {
+        el.querySelector<HTMLButtonElement>(`[aria-label="${t("Add profile", undefined, "ru")}"]`)!.click();
+      });
+    };
+    const close = async () => {
+      await act(async () => {
+        el.querySelector<HTMLButtonElement>(`.umm-sheet-add [aria-label="${t("Close", undefined, "ru")}"]`)!.click();
+      });
+    };
+    try {
+      await act(async () => {
+        root.render(<ToastProvider><MobileAppV2 /></ToastProvider>);
+      });
+      await run({
+        el, open, close,
+        input: () => el.querySelector<HTMLTextAreaElement>(".umm-sheet-add textarea")!,
+        name: () => el.querySelector<HTMLInputElement>(".umm-sheet-add input")!,
+      });
+    } finally {
+      await act(async () => root.unmount());
+      el.remove();
+      vi.unstubAllGlobals();
+    }
+  }
+
+  it("reads on explicit open and fills again after the clipboard changes", async () => {
+    const read = vi.mocked(api.readClipboard).mockReset().mockResolvedValue(url);
+    const preview = vi.mocked(api.previewClipboardImport).mockReset()
+      .mockResolvedValue({ kind: "url", added: 1, existing: 0 });
+    await withAddSheet(async ({ open, close, input, name }) => {
+      expect(read).not.toHaveBeenCalled();
+      await open();
+      await act(async () => vi.waitFor(() => expect(preview).toHaveBeenCalledWith(url)));
+      expect(read).toHaveBeenCalledExactlyOnceWith({ automatic: true });
+      expect(input().value).toBe(url);
+      expect(name().value).toBe("example.org");
+
+      await close();
+      await open();
+      expect(input().value).toBe("");
+      expect(name().value).toBe("");
+
+      await close();
+      read.mockResolvedValueOnce("plain text");
+      await open();
+      expect(input().value).toBe("");
+      await close();
+
+      preview.mockClear();
+      await open();
+      await act(async () => vi.waitFor(() => expect(preview).toHaveBeenCalledExactlyOnceWith(url)));
+      expect(input().value).toBe(url);
+    });
+  });
+
+  it("skips duplicates and leaves the manual paste action available", async () => {
+    const read = vi.mocked(api.readClipboard).mockReset().mockResolvedValue(uri);
+    const preview = vi.mocked(api.previewClipboardImport).mockReset()
+      .mockResolvedValue({ kind: "nodes", added: 0, existing: 1 });
+    await withAddSheet(async ({ el, open, input }) => {
+      await open();
+      await act(async () => vi.waitFor(() => expect(preview).toHaveBeenCalledExactlyOnceWith(uri)));
+      expect(input().value).toBe("");
+      await act(async () => el.querySelector<HTMLButtonElement>(".umm-add-tile")!.click());
+      expect(read).toHaveBeenLastCalledWith();
+      expect(input().value).toBe(uri);
+    });
+  });
+
+  it("keeps edited input as a draft and clears the suggested name", async () => {
+    const read = vi.mocked(api.readClipboard).mockReset().mockResolvedValue(uri);
+    const preview = vi.mocked(api.previewClipboardImport).mockReset()
+      .mockResolvedValue({ kind: "nodes", added: 1, existing: 0 });
+    await withAddSheet(async ({ open, close, input, name }) => {
+      await open();
+      await act(async () => vi.waitFor(() => expect(preview).toHaveBeenCalledExactlyOnceWith(uri)));
+      expect(name().value).toBe("Clipboard");
+      await act(async () => enterText(input(), url));
+      await close();
+      await open();
+      expect(input().value).toBe(url);
+      expect(name().value).toBe("");
+      expect(read).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  it("submits a mixed node list through the deduplicating import", async () => {
+    const list = `${uri}\nss://example.net`;
+    const preview = vi.mocked(api.previewClipboardImport).mockReset()
+      .mockResolvedValue({ kind: "nodes", added: 1, existing: 1 });
+    vi.mocked(api.readClipboard).mockReset().mockResolvedValue(list);
+    const result = setupConnectedMocks().connectedSnap;
+    const commit = vi.mocked(api.importClipboardNodes).mockReset()
+      .mockResolvedValue({ snapshot: result, added: 1, existing: 1 });
+    await withAddSheet(async ({ el, open }) => {
+      await open();
+      await act(async () => vi.waitFor(() => expect(preview).toHaveBeenCalledExactlyOnceWith(list)));
+      await act(async () => el.querySelector<HTMLButtonElement>(".umm-sheet-add .umm-cta-btn")!.click());
+      expect(commit).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+        expectedRevision: result.revision,
+        sourceName: t("Imported links", undefined, "ru"),
+        rawPayload: list,
+      }));
+      expect(el.querySelector(".umm-sheet-add")).toBeNull();
+    });
+  });
+
+  it("fetches new subscription URLs through the regular subscription path", async () => {
+    const preview = vi.mocked(api.previewClipboardImport).mockReset()
+      .mockResolvedValue({ kind: "url", added: 1, existing: 0 });
+    vi.mocked(api.readClipboard).mockReset().mockResolvedValue(url);
+    const snapshot = setupConnectedMocks().connectedSnap;
+    const fetch = vi.mocked(api.fetchSubscriptionUrl).mockReset()
+      .mockResolvedValue({ snapshot, added: 2, updated: 0, removed: 0, not_modified: false, transport: "direct" });
+    await withAddSheet(async ({ el, open }) => {
+      await open();
+      await act(async () => vi.waitFor(() => expect(preview).toHaveBeenCalledExactlyOnceWith(url)));
+      await act(async () => el.querySelector<HTMLButtonElement>(".umm-sheet-add .umm-cta-btn")!.click());
+      expect(fetch).toHaveBeenCalledExactlyOnceWith(snapshot.revision, expect.any(String), "example.org", url);
+      expect(el.querySelector(".umm-sheet-add")).toBeNull();
+    });
+  });
+
+  it.each(["close", "qr", "paste", "type"])(
+    "%s invalidates pending autofill",
+    async (action) => {
+      let resolvePreview: (value: api.ClipboardImportPreview) => void = () => {};
+      const preview = vi.mocked(api.previewClipboardImport).mockReset().mockImplementation(
+        () => new Promise((resolve) => { resolvePreview = resolve; }),
+      );
+      vi.mocked(api.readClipboard).mockReset().mockResolvedValueOnce(uri).mockResolvedValue(url);
+      vi.mocked(api.scanQrCode).mockReset().mockResolvedValue({ cancelled: false, text: url });
+      await withAddSheet(async ({ el, open, close, input }) => {
+        await open();
+        await act(async () => vi.waitFor(() => expect(preview).toHaveBeenCalledExactlyOnceWith(uri)));
+        if (action === "close") {
+          await close();
+        } else if (action === "type") {
+          await act(async () => {
+            enterText(input(), url);
+          });
+        } else {
+          const button = Array.from(el.querySelectorAll<HTMLButtonElement>(".umm-add-tile"))
+            .find((tile) => tile.textContent === (action === "qr" ? t("QR code", undefined, "ru") : t("Paste from clipboard", undefined, "ru")))!;
+          await act(async () => button.click());
+        }
+        await act(async () => resolvePreview({ kind: "nodes", added: 1, existing: 0 }));
+        if (action === "close") {
+          expect(input()).toBeNull();
+        } else {
+          expect(input().value).toBe(url);
+        }
+      });
+    },
+  );
 });

@@ -145,6 +145,31 @@ async fn import_subscription(
 }
 
 #[tauri::command]
+async fn preview_clipboard_import(
+    bridge: State<'_, AndroidBridge<tauri::Wry>>,
+    raw_payload: String,
+) -> Result<Value, String> {
+    call_core(&bridge, "preview_clipboard_import", json!({ "raw_payload": raw_payload }))
+        .await.map_err(|_| "Не удалось проверить содержимое буфера обмена".to_string())
+}
+
+#[tauri::command]
+async fn import_clipboard_nodes(
+    bridge: State<'_, AndroidBridge<tauri::Wry>>,
+    expected_revision: u64,
+    source_id: String,
+    source_name: String,
+    raw_payload: String,
+) -> Result<Value, String> {
+    call_core(&bridge, "import_clipboard_nodes", json!({
+        "expected_revision": expected_revision,
+        "source_id": source_id,
+        "source_name": source_name,
+        "raw_payload": raw_payload,
+    })).await.map_err(|_| "Не удалось импортировать содержимое буфера обмена".to_string())
+}
+
+#[tauri::command]
 async fn fetch_subscription_url(
     bridge: State<'_, AndroidBridge<tauri::Wry>>,
     expected_revision: u64,
@@ -357,6 +382,26 @@ async fn open_vpn_settings(bridge: State<'_, AndroidBridge<tauri::Wry>>) -> Resu
 }
 
 #[tauri::command]
+async fn get_android_system_settings(
+    bridge: State<'_, AndroidBridge<tauri::Wry>>,
+) -> Result<Value, String> {
+    call_plugin_json(&bridge, "getAndroidSystemSettings", json!({})).await
+}
+
+#[tauri::command]
+async fn open_android_system_settings(
+    bridge: State<'_, AndroidBridge<tauri::Wry>>,
+    section: String,
+) -> Result<Value, String> {
+    call_plugin_json(
+        &bridge,
+        "openAndroidSystemSettings",
+        json!({ "section": section }),
+    )
+    .await
+}
+
+#[tauri::command]
 async fn measure_nodes_speed(
     bridge: State<'_, AndroidBridge<tauri::Wry>>,
     node_ids: Vec<String>,
@@ -456,8 +501,12 @@ async fn scan_qr_code(bridge: State<'_, AndroidBridge<tauri::Wry>>) -> Result<Va
 }
 
 #[tauri::command]
-async fn read_clipboard(bridge: State<'_, AndroidBridge<tauri::Wry>>) -> Result<Value, String> {
-    call_plugin_json(&bridge, "readClipboard", json!({})).await
+async fn read_clipboard(
+    bridge: State<'_, AndroidBridge<tauri::Wry>>,
+    automatic: Option<bool>,
+) -> Result<Value, String> {
+    call_plugin_json(&bridge, "readClipboard", json!({ "automatic": automatic.unwrap_or(false) }))
+        .await.map_err(|_| "Не удалось прочитать буфер обмена".to_string())
 }
 
 #[tauri::command]
@@ -502,6 +551,20 @@ async fn run_smart_selection(
         &bridge,
         "runSmartSelection",
         json!({ "trigger": trigger.unwrap_or_else(|| "startup".to_string()) }),
+    ).await
+}
+
+#[tauri::command]
+async fn compare_smart_service(
+    bridge: State<'_, AndroidBridge<tauri::Wry>>,
+    service: String,
+    active: String,
+    reserve: String,
+) -> Result<Value, String> {
+    call_plugin_json(
+        &bridge,
+        "compareSmartService",
+        json!({ "service": service, "active": active, "reserve": reserve }),
     ).await
 }
 
@@ -617,6 +680,8 @@ pub fn run() {
             list_nodes,
             list_sources,
             import_subscription,
+            preview_clipboard_import,
+            import_clipboard_nodes,
             fetch_subscription_url,
             refresh_subscription,
             refresh_all_subscriptions,
@@ -634,6 +699,8 @@ pub fn run() {
             connect_vpn,
             disconnect_vpn,
             open_vpn_settings,
+            get_android_system_settings,
+            open_android_system_settings,
             measure_nodes_speed,
             get_mobile_routing,
             set_mobile_routing,
@@ -652,6 +719,7 @@ pub fn run() {
             set_smart_settings,
             smart_probe_ping,
             run_smart_selection,
+            compare_smart_service,
             get_smart_state,
             set_smart_manual_mode,
             notify_manual_node_selected,

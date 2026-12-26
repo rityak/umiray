@@ -3235,3 +3235,254 @@ fn partial_progress_replay() {
         assert_eq!(legacy_probe, name == "full-stall", "{name}");
     }
 }
+
+#[test]
+fn weak_flow_checks_active_route_only_with_fresh_user_demand() {
+    use umiray_core::smart::{TrafficCounters, TrafficProgressSample};
+    for (name, tail, connections, last_tx, expect_probe) in [
+        ("trickle", [1024; 4], 1, 900, true),
+        ("bursts", [0, 2048, 0, 1024], 1, 900, true),
+        ("modest-drop", [5000; 4], 1, 900, false),
+        ("no-user", [1024; 4], 0, 900, false),
+        ("stale-count", [1024; 4], 1, 0, false),
+        ("recovered", [1024, 1024, 1024, 80000], 1, 900, false),
+    ] {
+        let mut engine = connected_engine(
+            SmartSettings {
+                check_depth: CheckDepthSetting::Always,
+                ..SmartSettings::default()
+            },
+            vec![node("a"), node("b")],
+            NetworkKind::Cellular,
+        );
+        let (mut rx, mut tx) = (0, 0);
+        // Новый период хорошей передачи после проверки не отменяет лимит в пять минут.
+        for start in [1000, 51000, 301000] {
+            let mut probes = 0;
+            for (i, delta) in [0, 100000, 100000].into_iter().chain(tail).enumerate() {
+                let t = start + i as u64 * 5000;
+                rx += delta;
+                tx += if i == 6 { last_tx } else { 900 };
+                let commands = engine.handle_event(
+                    SmartEvent::TrafficSample {
+                        counters: TrafficCounters {
+                            rx_bytes: rx,
+                            tx_bytes: tx,
+                            interactive: true,
+                            device_idle: false,
+                            active_connections: connections,
+                            progress: Some(TrafficProgressSample {
+                                elapsed_ms: t,
+                                probe_epoch: start,
+                                session_gen: 1,
+                                network_gen: 1,
+                            }),
+                        },
+                    },
+                    t,
+                );
+                for cmd in commands {
+                    match &cmd {
+                        SmartCommand::PartialDegradationObserved
+                        | SmartCommand::LogEvent { .. } => {}
+                        SmartCommand::RunProbe {
+                            node_id,
+                            target: ProbeTarget::Transfer64K,
+                            ..
+                        } => {
+                            assert_eq!((i, node_id.as_str()), (6, "a"), "{name}");
+                            probes += 1;
+                            let bulk = probe_reply(&mut engine, reply(&cmd, true), t + 700);
+                            assert!(matches!(bulk.as_slice(), [SmartCommand::RunProbe {
+                                target: ProbeTarget::Transfer256K, node_id, ..
+                            }] if node_id == "a"));
+                            assert!(probe_reply(&mut engine, reply(&bulk[0], true), t + 1400)
+                                .is_empty());
+                        }
+                        other => panic!("{name}: {other:?}"),
+                    }
+                }
+            }
+            assert_eq!(
+                probes,
+                i32::from(expect_probe && start != 51000),
+                "{name} at {start}"
+            );
+        }
+    }
+}
+
+#[test]
+fn slow_bulk_needs_a_repeat_and_a_faster_reserve() {
+    for (second_slow, reserve_slow, switch) in [
+        (false, false, false),
+        (true, true, false),
+        (true, false, true),
+    ] {
+        let mut engine = connected_engine(
+            SmartSettings {
+                check_depth: CheckDepthSetting::Always,
+                check_telegram: false,
+                check_youtube: false,
+                check_cloudflare: false,
+                ..SmartSettings::default()
+            },
+            vec![node("a"), node("b")],
+            NetworkKind::Cellular,
+        );
+        let mut now = 500;
+        let mut pending = VecDeque::from(engine.handle_event(
+            SmartEvent::StartSelection {
+                trigger: SelectionTrigger::StallSuspected,
+            },
+            now,
+        ));
+        let (mut active_bulk, mut reserve_bulk, mut applied) = (0, 0, false);
+        while let Some(cmd) = pending.pop_front() {
+            match &cmd {
+                SmartCommand::RunProbe {
+                    node_id, target, ..
+                } => {
+                    let mut obs = reply(&cmd, true);
+                    if *target == ProbeTarget::Transfer256K {
+                        let slow = if node_id == "a" {
+                            active_bulk += 1;
+                            active_bulk == 1 || second_slow
+                        } else {
+                            reserve_bulk += 1;
+                            reserve_slow
+                        };
+                        if slow {
+                            obs.elapsed_ms = 20000;
+                        }
+                    }
+                    now += u64::from(obs.elapsed_ms);
+                    pending.extend(probe_reply(&mut engine, obs, now));
+                }
+                SmartCommand::ApplyOutbound { node_id, .. } => {
+                    assert_eq!(node_id, "b");
+                    applied = true;
+                }
+                SmartCommand::LogEvent { .. } if reserve_slow => {}
+                other => panic!("unexpected command {other:?}"),
+            }
+        }
+        assert_eq!(
+            (active_bulk, reserve_bulk, applied),
+            (2, i32::from(second_slow), switch)
+        );
+    }
+}
+
+#[test]
+fn repeated_stall_reuses_bulk_but_real_progress_rearms_detection() {
+    use umiray_core::smart::{TrafficCounters, TrafficProgressSample};
+    let mut engine = connected_engine(
+        SmartSettings {
+            check_depth: CheckDepthSetting::Always,
+            ..SmartSettings::default()
+        },
+        vec![node("a"), node("b")],
+        NetworkKind::Cellular,
+    );
+    let sample = |engine: &mut SmartEngine, t: u64, rx, epoch| {
+        engine.handle_event(
+            SmartEvent::TrafficSample {
+                counters: TrafficCounters {
+                    rx_bytes: rx,
+                    tx_bytes: t,
+                    interactive: true,
+                    active_connections: 1,
+                    device_idle: false,
+                    progress: Some(TrafficProgressSample {
+                        elapsed_ms: t,
+                        probe_epoch: epoch,
+                        session_gen: 1,
+                        network_gen: 1,
+                    }),
+                },
+            },
+            t,
+        )
+    };
+    let respond = |engine: &mut SmartEngine, cmds: Vec<SmartCommand>, t: u64, expect_bulk| {
+        let probe = cmds
+            .iter()
+            .find(|c| matches!(c, SmartCommand::RunProbe { .. }))
+            .unwrap();
+        let follow = probe_reply(engine, reply(probe, true), t + 750);
+        if expect_bulk {
+            assert!(matches!(
+                follow.as_slice(),
+                [SmartCommand::RunProbe {
+                    target: ProbeTarget::Transfer256K,
+                    ..
+                }]
+            ));
+            assert!(probe_reply(engine, reply(&follow[0], true), t + 1500).is_empty());
+        } else {
+            assert!(follow.is_empty());
+        }
+    };
+    assert!(sample(&mut engine, 5000, 0, 0).is_empty());
+    assert!(sample(&mut engine, 10000, 0, 0).is_empty());
+    let first = sample(&mut engine, 15000, 0, 0);
+    respond(&mut engine, first, 15000, true);
+    // Поступили байты собственных проверок, пользовательский поток по-прежнему стоит.
+    for t in (20000..=75000).step_by(5000) {
+        assert!(sample(&mut engine, t, 327680, 4).is_empty());
+    }
+    let repeat = sample(&mut engine, 80000, 327680, 4);
+    respond(&mut engine, repeat, 80000, false);
+    assert!(sample(&mut engine, 85000, 393216, 6).is_empty());
+    assert!(sample(&mut engine, 90000, 524288, 6).is_empty());
+    assert!(sample(&mut engine, 95000, 524288, 6).is_empty());
+    let again = sample(&mut engine, 100000, 524288, 6);
+    respond(&mut engine, again, 100000, true);
+}
+
+#[test]
+fn healthy_route_limit_does_not_follow_network_or_prevent_manual_refresh() {
+    for manual in [true, false] {
+        let mut engine = connected_engine(
+            SmartSettings {
+                check_depth: CheckDepthSetting::Always,
+                ..SmartSettings::default()
+            },
+            vec![node("a"), node("b")],
+            NetworkKind::Cellular,
+        );
+        let start = SmartEvent::StartSelection {
+            trigger: SelectionTrigger::StallSuspected,
+        };
+        let probe = engine.handle_event(start.clone(), 500);
+        let bulk = probe_reply(&mut engine, reply(&probe[0], true), 1200);
+        probe_reply(&mut engine, reply(&bulk[0], true), 2000);
+        assert!(engine.handle_event(start.clone(), 3000).is_empty());
+        assert!(engine
+            .handle_event(
+                SmartEvent::StartSelection {
+                    trigger: SelectionTrigger::BackgroundTick,
+                },
+                4000
+            )
+            .is_empty());
+        let next = if manual {
+            SmartEvent::StartSelection {
+                trigger: SelectionTrigger::ManualRefresh,
+            }
+        } else {
+            engine.handle_event(
+                SmartEvent::NetworkChanged {
+                    network: net(NetworkKind::Cellular, 2),
+                },
+                5000,
+            );
+            start
+        };
+        assert!(engine
+            .handle_event(next, 6000)
+            .iter()
+            .any(|c| matches!(c, SmartCommand::RunProbe { .. })));
+    }
+}

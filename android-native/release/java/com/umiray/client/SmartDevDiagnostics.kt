@@ -26,6 +26,8 @@ object SmartDevDiagnostics {
         errorCategory: String? = null,
     ) {}
 
+    fun recordTunnelReload(context: Context, sessionGen: Long, netGen: Long, reason: String) {}
+
     fun recordUiVisibility(context: Context, visible: Boolean) {}
 
     fun recordSmartStart(

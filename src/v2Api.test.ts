@@ -1,5 +1,8 @@
-import { describe, expect, it } from "vitest";
-import { toCompatibilityReport } from "./v2Api";
+import { invoke } from "@tauri-apps/api/core";
+import { describe, expect, it, vi } from "vitest";
+import { importClipboardNodes, previewClipboardImport, readClipboard, toCompatibilityReport } from "./v2Api";
+
+vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
 
 describe("Отчёт совместимости из Tauri", () => {
   const payload = {
@@ -30,5 +33,29 @@ describe("Отчёт совместимости из Tauri", () => {
     expect(report.compatible).toBe(false);
     expect(report.incompatible_nodes).toBe(0);
     expect(report.warnings).toContain("Пустая группа");
+  });
+});
+
+describe("Android clipboard API contracts", () => {
+  it("передаёт preview payload без преобразования", async () => {
+    vi.stubGlobal("window", { __TAURI_INTERNALS__: {} });
+    vi.mocked(invoke).mockResolvedValueOnce({ kind: "nodes", added: 2, existing: 1 });
+    await expect(previewClipboardImport("vless://secret")).resolves.toEqual({
+      kind: "nodes", added: 2, existing: 1,
+    });
+    expect(invoke).toHaveBeenLastCalledWith("preview_clipboard_import", { rawPayload: "vless://secret" });
+  });
+
+  it("передаёт импорт с camelCase Tauri полями и поддерживает automatic read", async () => {
+    vi.stubGlobal("window", { __TAURI_INTERNALS__: {} });
+    vi.mocked(invoke).mockResolvedValueOnce({ snapshot: {}, added: 1, existing: 0 });
+    const params = { expectedRevision: 7, sourceId: "clipboard", sourceName: "Буфер", rawPayload: "vless://secret" };
+    await importClipboardNodes(params);
+    expect(invoke).toHaveBeenLastCalledWith("import_clipboard_nodes", {
+      expectedRevision: 7, sourceId: "clipboard", sourceName: "Буфер", rawPayload: "vless://secret",
+    });
+    vi.mocked(invoke).mockResolvedValueOnce("safe text");
+    await expect(readClipboard({ automatic: true })).resolves.toBe("safe text");
+    expect(invoke).toHaveBeenLastCalledWith("read_clipboard", { automatic: true });
   });
 });

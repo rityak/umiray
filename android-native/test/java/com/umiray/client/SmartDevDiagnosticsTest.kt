@@ -13,6 +13,47 @@ class SmartDevDiagnosticsTest {
     private fun tempDir(): File = Files.createTempDirectory("umiray-diag-test").toFile()
 
     @Test
+    fun tunnelReloadReasonIsAllowlistedAndNeverKeepsInputText() {
+        assertEquals("apply_dns", SmartDevDiagStore.sanitizeTunnelReloadReason("apply_dns"))
+        assertEquals("service_request", SmartDevDiagStore.sanitizeTunnelReloadReason("service_request"))
+        assertEquals("core_request", SmartDevDiagStore.sanitizeTunnelReloadReason("core_request"))
+        assertEquals("other", SmartDevDiagStore.sanitizeTunnelReloadReason("vless://secret?token=hidden"))
+    }
+
+    @Test
+    fun tunnelReloadEventSerializesGenerationsAndRedactsUnknownReason() {
+        val dir = tempDir()
+        try {
+            val store = SmartDevDiagStore(
+                dir = dir,
+                bootIdProvider = { "boot1111" },
+                wallClockMs = { 1_700_000_000_000L },
+                monoClockMs = { 100L },
+            )
+            store.start("service_create")
+            store.recordTunnelReload(42L, 7L, "apply_dns")
+            store.recordTunnelReload(43L, 8L, "vless://secret?token=hidden")
+            assertTrue(store.flush())
+
+            val raw = dir.listFiles()!!.filter { it.name.endsWith(".jsonl") }
+                .flatMap { it.readLines() }.map { JSONObject(it) }
+            val reloads = raw.filter { it.optString("kind") == "tunnel_reload" }
+            assertEquals(2, reloads.size)
+            assertEquals(42L, reloads[0].getLong("session_gen"))
+            assertEquals(7L, reloads[0].getLong("net_gen"))
+            assertEquals("apply_dns", reloads[0].getString("reason"))
+            assertEquals(43L, reloads[1].getLong("session_gen"))
+            assertEquals(8L, reloads[1].getLong("net_gen"))
+            assertEquals("other", reloads[1].getString("reason"))
+            val serialized = reloads.joinToString("\n") { it.toString() }
+            assertFalse(serialized.contains("vless://"))
+            assertFalse(serialized.contains("token=hidden"))
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
     fun aliasesAndHashStripRawNodeIdsAndSecrets() {
         val dir = tempDir()
         try {

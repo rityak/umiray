@@ -1,8 +1,12 @@
 package com.umiray.client
 
 import android.app.Activity
+import android.app.NotificationManager
+import android.content.ActivityNotFoundException
 import android.content.ClipData
+import android.content.ClipDescription
 import android.content.ClipboardManager
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ApplicationInfo
@@ -10,12 +14,15 @@ import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.net.TrafficStats
+import android.net.Uri
 import android.net.VpnService
 import android.os.Build
 import android.os.Process
+import android.os.PowerManager
 import android.provider.Settings
 import android.util.Base64
 import androidx.activity.result.ActivityResult
+import androidx.appcompat.app.AppCompatActivity
 import app.tauri.annotation.ActivityCallback
 import app.tauri.annotation.Command
 import app.tauri.annotation.InvokeArg
@@ -29,6 +36,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.lang.ref.WeakReference
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 
@@ -65,6 +73,13 @@ class SmartSettingsArgs {
 }
 
 @InvokeArg
+class CompareServiceArgs {
+    var service: String = ""
+    var active: String = ""
+    var reserve: String = ""
+}
+
+@InvokeArg
 class SmartRunArgs {
     var trigger: String = "startup"
 }
@@ -92,6 +107,16 @@ class ClipboardWriteArgs {
 }
 
 @InvokeArg
+class ClipboardReadArgs {
+    var automatic: Boolean = false
+}
+
+@InvokeArg
+class SystemSettingsArgs {
+    var section: String = ""
+}
+
+@InvokeArg
 class ProbeDnsArgs {
     var force: Boolean = true
     var include_proxy: Boolean = true
@@ -109,6 +134,7 @@ class UmirayAndroidPlugin(private val activity: Activity) : Plugin(activity) {
         Thread(r, "umiray-plugin").apply { isDaemon = true }
     }
     private val iconCache = ConcurrentHashMap<String, String>()
+    private var webViewRef: WeakReference<android.webkit.WebView>? = null
 
     private fun encodeAppIcon(pm: PackageManager, app: ApplicationInfo): String {
         iconCache[app.packageName]?.let { return it }
@@ -175,9 +201,17 @@ class UmirayAndroidPlugin(private val activity: Activity) : Plugin(activity) {
     }
 
     override fun load(webView: android.webkit.WebView) {
+        webViewRef = WeakReference(webView)
         if (BuildConfig.DEBUG) {
             webView.addJavascriptInterface(SmartBaselineTap(), "UmirayBaselineTap")
         }
+    }
+
+    override fun onResume(activity: AppCompatActivity) {
+        webViewRef?.get()?.evaluateJavascript(
+            "window.dispatchEvent(new Event('umiray:android-resume'))",
+            null,
+        )
     }
 
     @Command
@@ -243,19 +277,82 @@ class UmirayAndroidPlugin(private val activity: Activity) : Plugin(activity) {
     }
 
     @Command
+    fun getAndroidSystemSettings(invoke: Invoke) {
+        val notifications = runCatching {
+            activity.getSystemService(NotificationManager::class.java)?.areNotificationsEnabled()
+        }.getOrNull()
+        val batteryExempt = runCatching {
+            activity.getSystemService(PowerManager::class.java)
+                ?.isIgnoringBatteryOptimizations(activity.packageName)
+        }.getOrNull()
+        val alwaysOn = runCatching { UmirayVpnService.systemAlwaysOn() }.getOrNull()
+
+        resolveSystemSettings(invoke, JSONObject()
+            .put("notifications", notifications ?: JSONObject.NULL)
+            .put("battery", batteryExempt ?: JSONObject.NULL)
+            .put("vpn", alwaysOn ?: JSONObject.NULL)
+            .put("autostart", JSONObject.NULL))
+    }
+
+    @Command
     fun openVpnSettings(invoke: Invoke) {
-        try {
-            val intent = Intent(Settings.ACTION_VPN_SETTINGS)
-                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            activity.startActivity(intent)
-            invoke.resolve(JSObject().put("raw_json", """{"ok":true,"data":null}"""))
-        } catch (e: Exception) {
-            val err = JSONObject()
-                .put("ok", false)
-                .put("error", e.message ?: e.javaClass.simpleName)
-                .toString()
-            invoke.resolve(JSObject().put("raw_json", err))
+        openSystemSettingsScreen(invoke, Intent(Settings.ACTION_VPN_SETTINGS))
+    }
+
+    @Command
+    fun openAndroidSystemSettings(invoke: Invoke) {
+        val target = when (invoke.parseArgs(SystemSettingsArgs::class.java).section) {
+            "notifications" -> Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+                .putExtra(Settings.EXTRA_APP_PACKAGE, activity.packageName)
+            "battery" -> Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
+            "autostart" -> xiaomiAutostartIntent()
+            else -> {
+                invoke.reject("Unknown Android settings section")
+                return
+            }
         }
+        openSystemSettingsScreen(invoke, target)
+    }
+
+    private fun xiaomiAutostartIntent(): Intent? {
+        val xiaomi = listOf(Build.MANUFACTURER, Build.BRAND).any {
+            it.equals("xiaomi", ignoreCase = true) || it.equals("redmi", ignoreCase = true)
+        }
+        return if (xiaomi) Intent().setComponent(ComponentName(
+            "com.miui.securitycenter",
+            "com.miui.permcenter.autostart.AutoStartManagementActivity",
+        )) else null
+    }
+
+    private fun openSystemSettingsScreen(invoke: Invoke, target: Intent?) {
+        val details = Intent(
+            Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+            Uri.fromParts("package", activity.packageName, null),
+        )
+        activity.runOnUiThread {
+            val result = when {
+                target != null && launchSettingsScreen(target) -> "opened"
+                launchSettingsScreen(details) -> "app_details"
+                else -> "unavailable"
+            }
+            resolveSystemSettings(invoke, result)
+        }
+    }
+
+    private fun launchSettingsScreen(target: Intent): Boolean {
+        return try {
+            activity.startActivity(target.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            true
+        } catch (_: ActivityNotFoundException) {
+            false
+        } catch (_: SecurityException) {
+            false
+        }
+    }
+
+    private fun resolveSystemSettings(invoke: Invoke, data: Any) {
+        val envelope = JSONObject().put("ok", true).put("data", data)
+        invoke.resolve(JSObject().put("raw_json", envelope.toString()))
     }
 
     /** Мгновенное чтение системного счётчика трафика UID и живого оверлея сессии (0 записи на диск). */
@@ -510,21 +607,40 @@ class UmirayAndroidPlugin(private val activity: Activity) : Plugin(activity) {
     /** Надёжное чтение текста из системного буфера обмена Android (без логирования секретов). */
     @Command
     fun readClipboard(invoke: Invoke) {
+        val args = try {
+            invoke.parseArgs(ClipboardReadArgs::class.java)
+        } catch (_: Exception) {
+            invoke.resolve(JSObject().put("raw_json", """{"ok":false,"error":"clipboard_unavailable"}"""))
+            return
+        }
         activity.runOnUiThread {
             try {
                 val cm = activity.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                // Automatic reads inspect metadata first. This avoids getPrimaryClip() and
+                // Android's access toast when the clipboard is empty or non-text.
+                val description = cm?.primaryClipDescription
+                if (args.automatic && (cm?.hasPrimaryClip() != true ||
+                        description?.hasMimeType(ClipDescription.MIMETYPE_TEXT_PLAIN) != true)) {
+                    invoke.resolve(JSObject().put("raw_json", """{"ok":true,"data":""}"""))
+                    return@runOnUiThread
+                }
                 val clip = cm?.primaryClip
-                val text = if (clip != null && clip.itemCount > 0) {
-                    clip.getItemAt(0).coerceToText(activity)?.toString() ?: ""
+                val item = clip?.takeIf { it.itemCount > 0 }?.getItemAt(0)
+                val text = if (!args.automatic) {
+                    item?.coerceToText(activity)?.toString() ?: ""
                 } else {
-                    ""
+                    val itemText = item?.text
+                    // Bound the CharSequence before making a String copy, then bound UTF-8 bytes.
+                    if (itemText == null || itemText.length > 512 * 1024) "" else {
+                        itemText.toString().takeIf { it.toByteArray(Charsets.UTF_8).size <= 512 * 1024 } ?: ""
+                    }
                 }
                 val raw = JSONObject().put("ok", true).put("data", text).toString()
                 invoke.resolve(JSObject().put("raw_json", raw))
-            } catch (e: Exception) {
+            } catch (_: Exception) {
                 val err = JSONObject()
                     .put("ok", false)
-                    .put("error", e.message ?: e.javaClass.simpleName)
+                    .put("error", "clipboard_unavailable")
                     .toString()
                 invoke.resolve(JSObject().put("raw_json", err))
             }
@@ -632,6 +748,22 @@ class UmirayAndroidPlugin(private val activity: Activity) : Plugin(activity) {
                 val err = JSONObject().put("ok", false).put("error", e.message ?: e.javaClass.simpleName).toString()
                 invoke.resolve(JSObject().put("raw_json", err))
             }
+        }
+    }
+
+    @Command
+    fun compareSmartService(invoke: Invoke) {
+        val args = invoke.parseArgs(CompareServiceArgs::class.java)
+        executor.execute {
+            val result = try {
+                val data = UmiraySmartEngine.compareService(activity.applicationContext, args.service, args.active, args.reserve)
+                JSONObject().put("ok", true).put("data", data)
+            } catch (_: UmiraySmartEngine.ComparisonDenied) {
+                JSONObject().put("ok", false).put("error", "comparison_denied")
+            } catch (_: Exception) {
+                JSONObject().put("ok", false).put("error", "Сравнение прервано. Проверьте подключение и повторите.")
+            }
+            invoke.resolve(JSObject().put("raw_json", result.toString()))
         }
     }
 
@@ -778,6 +910,7 @@ class UmirayAndroidPlugin(private val activity: Activity) : Plugin(activity) {
                 val net = phys?.network
                 val key = phys?.networkKey ?: ""
                 val kind = phys?.networkKind ?: ""
+                val directGeneration = UmiraySessionAuth.current()?.generation
                 fun sameNetwork() = key.isNotBlank() &&
                     UmirayNetworkHelper.findValidatedPhysicalNetwork(activity.applicationContext)?.networkKey == key
                 val before = UmirayDnsEngine.loadState(activity.applicationContext)
@@ -790,7 +923,10 @@ class UmirayAndroidPlugin(private val activity: Activity) : Plugin(activity) {
                         net,
                         key,
                         if (args.force) "manual" else "auto",
-                        isStillCurrentNetwork = ::sameNetwork,
+                        isStillCurrentNetwork = {
+                            sameNetwork() && (directGeneration == null ||
+                                UmirayVpnService.isPublishedSession(directGeneration))
+                        },
                         networkKind = kind,
                     )
                 }
@@ -819,11 +955,7 @@ class UmirayAndroidPlugin(private val activity: Activity) : Plugin(activity) {
                         )
                     }
                 }
-                // Если победитель DNS изменился при работающем VPN:
-                // - изменение Proxy DNS применяем мгновенно к релею без reload tun0;
-                // - изменение Direct DNS применяем через ACTION_APPLY_DNS.
-                val directChanged = UmirayDnsEngine.validDirectWinner(state, key, kind)?.id !=
-                    UmirayDnsEngine.validDirectWinner(before, key, kind)?.id
+                // Proxy DNS обновляется в релей. Служба отдельно сверяет Direct DNS с туннелем.
                 val proxyChanged = state.proxyBest?.candidate?.id != before.proxyBest?.candidate?.id ||
                     state.proxyAdblockBest?.candidate?.id != before.proxyAdblockBest?.candidate?.id ||
                     state.proxyFallback?.candidate?.id != before.proxyFallback?.candidate?.id ||
@@ -832,10 +964,8 @@ class UmirayAndroidPlugin(private val activity: Activity) : Plugin(activity) {
                     if (proxyChanged) {
                         UmirayVpnService.refreshRelayChainFromCache()
                     }
-                    if (directChanged) {
-                        val reloadIntent = Intent(activity, UmirayVpnService::class.java)
-                            .setAction(UmirayVpnService.ACTION_APPLY_DNS)
-                        activity.startService(reloadIntent)
+                    if (wantDirect && directGeneration != null) {
+                        UmirayVpnService.applyDirectDnsFromCache(directGeneration, key)
                     }
                 }
                 val raw = JSONObject().put("ok", true).put("data", state.toJson()).toString()

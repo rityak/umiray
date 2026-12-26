@@ -246,9 +246,7 @@ object UmiraySmartEngine {
         probeTrafficEpoch.takeIf { activeTrafficProbes == 0 }
     }
 
-    private val lastTrafficTx = AtomicLong(-1)
-    private val lastTrafficRx = AtomicLong(-1)
-    private val lastActiveConnections = AtomicInteger(0)
+    private val trafficGate = SmartTrafficGate()
 
     @Volatile
     var onProgressWatchChanged: ((Boolean) -> Unit)? = null
@@ -275,9 +273,7 @@ object UmiraySmartEngine {
     /** Сбрасывает глобальный флаг аварийной отмены при старте новой VPN-сессии. */
     fun resetCancelBarrier() {
         cancelledRunId.set(0L)
-        lastTrafficTx.set(-1)
-        lastTrafficRx.set(-1)
-        lastActiveConnections.set(0)
+        trafficGate.reset()
     }
 
     fun scrub(text: String): String {
@@ -560,16 +556,13 @@ object UmiraySmartEngine {
         val rawTx = TrafficStats.getUidTxBytes(uid)
         val rx = rawRx.coerceAtLeast(0L)
         val tx = rawTx.coerceAtLeast(0L)
-        val prevTx = lastTrafficTx.getAndSet(tx)
-        val prevRx = lastTrafficRx.getAndSet(rx)
-        // Повторный локальный опрос нужен только при исходящем запросе или ожидании ответа.
-        if (prevTx < 0 || tx - prevTx >= 512 || (lastActiveConnections.get() > 0 && rx == prevRx)) {
-            lastActiveConnections.set(countActiveUserConnections())
-        }
+        val connections = if (trafficGate.needsConnections(rawRx, rawTx, deviceIdle)) {
+            countActiveUserConnections()
+        } else 0
         val counters = JSONObject()
             .put("rx_bytes", rx)
             .put("tx_bytes", tx)
-            .put("active_connections", lastActiveConnections.get())
+            .put("active_connections", connections)
             .put("interactive", interactive)
             .put("device_idle", deviceIdle)
         if (epoch != null && epoch == quietProbeEpoch() && !activeSmartRun.get() &&
@@ -690,6 +683,7 @@ object UmiraySmartEngine {
         return try {
             UmirayNative.ensureInitialized(context)
             val req = JSONObject().put("event", event)
+            if (event.optString("type") == "traffic_sample") req.put("commands_only", true)
             val env = JSONObject(UmirayNative.invoke("smart_dispatch_event", req.toString()))
             if (env.optBoolean("ok", false)) env.optJSONObject("data") else null
         } catch (e: Exception) {
@@ -843,7 +837,8 @@ object UmiraySmartEngine {
                             dispatchEventRaw(context, resultEvent(result).put("account_only", true))
                         }
                     }
-                    "update_progress_watch", "log_event", "notify_recommendation", "report_failure" ->
+                    "update_progress_watch", "partial_degradation_observed", "log_event",
+                    "notify_recommendation", "report_failure" ->
                         handleSyncCommands(context, JSONArray().put(cmd))
                     "run_probe" -> {
                         if (BuildConfig.DEBUG) baselineProbeEvent(cmd, "submitted")
@@ -1415,6 +1410,45 @@ object UmiraySmartEngine {
         Log.d("SmartBaseline", "event=$event ns=${System.nanoTime()} session=${cmd.optLong("session_gen")} run=${cmd.optLong("run_id")} attempt=${cmd.optLong("attempt")}$fields")
     }
 
+    class ComparisonDenied : Exception()
+
+    private val comparison = SmartComparison()
+
+    fun compareService(context: Context, service: String, active: String, reserve: String): JSONObject {
+        val creds = checkNotNull(UmiraySessionAuth.current())
+        val gen = networkGenCounter.get()
+        fun cancelled() = !UmirayVpnService.isPublishedSession(creds.generation) ||
+            networkGenCounter.get() != gen || activeSmartRun.get()
+        return comparison.run(service, active, reserve, state = {
+            check(!cancelled())
+            val network = checkNotNull(UmirayNetworkHelper.findValidatedPhysicalNetwork(context))
+            check(network.isValidated && network.networkKey == lastTrackedNetKey.get())
+            check(getSelectedClashOutbound("smart_auto", creds) == "node_$active")
+            getSmartState(context).also {
+                check(it.getLong("network_generation") == gen && it.getLong("session_generation") == creds.generation)
+                check(!cancelled())
+            }
+        }, enabled = {
+            val settings = loadSettings(context)
+            when (service) {
+                "telegram" -> settings.checkTelegram
+                "youtube" -> settings.checkYoutube
+                "instagram" -> settings.checkInstagram
+                "open-ai" -> settings.checkOpenAi
+                "cloudflare" -> settings.checkCloudflare
+                else -> false
+            }
+        }) { id ->
+            if (id == active &&
+                !nativePermission("internal_smart_reserve_comparison", JSONObject().put("service", service))
+            ) throw ComparisonDenied()
+            val cmd = JSONObject().put("node_id", id).put("network_gen", gen)
+                .put("target", JSONObject().put("kind", "service").put("service", service))
+                .put("timeout_ms", 6000).put("max_idle_ms", 3000)
+            executeSingleProbe(context, cmd, creds, DnsCancelToken(), ::cancelled, System.nanoTime(), false)
+        }
+    }
+
     private fun executeSingleProbe(
         context: Context,
         cmd: JSONObject,
@@ -1422,6 +1456,7 @@ object UmiraySmartEngine {
         token: DnsCancelToken,
         isCancelled: () -> Boolean,
         submittedNs: Long,
+        allowRepeat: Boolean = true,
     ): JSONObject {
         val nodeId = cmd.optString("node_id", "")
         val targetObj = cmd.getJSONObject("target")
@@ -1473,7 +1508,7 @@ object UmiraySmartEngine {
                 fun canStart() = !isCancelled() && System.nanoTime() < deadlineNs
                 val networkKey = lastTrackedNetKey.get()
                 fun canRepeat(): Boolean =
-                    canStart() && networkGenCounter.get() == cmd.optLong("network_gen") &&
+                    allowRepeat && canStart() && networkGenCounter.get() == cmd.optLong("network_gen") &&
                         UmirayNetworkHelper.findValidatedPhysicalNetwork(context)?.let {
                             it.isValidated && !it.isMetered && it.networkKey == networkKey &&
                                 (it.networkKind == "wifi" || it.networkKind == "ethernet")

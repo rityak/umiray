@@ -8,7 +8,7 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -19,7 +19,9 @@ use umiray_core::domain::{
     DnsAuthority, DnsPolicy, EngineKind, ProfileDocument, Revision, RouteProfile, Rule, RuleAction,
     RuleMatcher, Source, SourceKind, SubscriptionUserinfo,
 };
-use umiray_core::parser::{parse_untrusted_payload, reconcile_source_nodes};
+use umiray_core::parser::{
+    compute_node_fingerprint, parse_untrusted_payload, reconcile_source_nodes, ParsedNode,
+};
 use umiray_core::presets::{build_builtin_route_profile, builtin_presets, BuiltinPresetInfo};
 use umiray_core::redaction::RedactedProtocolConfig;
 use umiray_core::settings::{
@@ -39,10 +41,29 @@ use umiray_core::verify::sha256_hex;
 use umiray_core::view::{
     ConnectionState, NodePingResult, RedactedNodeView, RedactedSourceView, ServiceSnapshot,
 };
+use url::Url;
 
 const MAX_PING_BATCH: usize = 24;
+const MAX_CLIPBOARD_BYTES: usize = 512 * 1024;
 const PING_TIMEOUT: Duration = Duration::from_millis(1800);
 const DEFAULT_ANDROID_MIXED_PORT: u16 = 2080;
+
+fn normalized_subscription_url(raw: &str) -> Option<Url> {
+    let raw = raw.trim();
+    let (scheme, address) = raw.split_once("://")?;
+    if !(scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http"))
+        || raw.chars().any(|ch| ch.is_whitespace() || ch.is_control())
+        || raw.contains('\\')
+        || address.starts_with('/')
+    {
+        return None;
+    }
+
+    let mut url = Url::parse(raw).ok()?;
+    url.host_str()?;
+    url.set_fragment(None);
+    Some(url)
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MobileRoutingState {
@@ -478,6 +499,85 @@ impl MobileRuntime {
             .collect()
     }
 
+    fn partition_clipboard_nodes(&self, raw: &str) -> Option<(Vec<ParsedNode>, usize)> {
+        if raw.len() > MAX_CLIPBOARD_BYTES {
+            return None;
+        }
+        let mut nodes = parse_untrusted_payload(raw).ok()?.nodes;
+        if nodes.is_empty() {
+            return None;
+        }
+
+        let known: BTreeSet<_> = self
+            .doc
+            .nodes
+            .iter()
+            .map(|node| {
+                node.external_key
+                    .clone()
+                    .unwrap_or_else(|| compute_node_fingerprint(&node.protocol))
+            })
+            .collect();
+        let mut seen = BTreeSet::new();
+        let mut existing = 0;
+        nodes.retain(|node| {
+            if !seen.insert(node.fingerprint.clone()) {
+                return false;
+            }
+            if known.contains(&node.fingerprint) {
+                existing += 1;
+                return false;
+            }
+            true
+        });
+        Some((nodes, existing))
+    }
+
+    fn has_subscription_url(&self, url: &Url) -> bool {
+        self.doc.sources.iter().any(|source| {
+            source
+                .url
+                .as_deref()
+                .and_then(normalized_subscription_url)
+                .as_ref()
+                == Some(url)
+        })
+    }
+
+    fn preview_clipboard_import(&self, raw: &str) -> Value {
+        let (kind, added, existing) = if raw.len() > MAX_CLIPBOARD_BYTES {
+            ("invalid", 0, 0)
+        } else if let Some(url) = normalized_subscription_url(raw) {
+            let existing = usize::from(self.has_subscription_url(&url));
+            ("url", 1 - existing, existing)
+        } else if let Some((nodes, existing)) = self.partition_clipboard_nodes(raw) {
+            ("nodes", nodes.len(), existing)
+        } else {
+            ("invalid", 0, 0)
+        };
+        json!({ "kind": kind, "added": added, "existing": existing })
+    }
+
+    fn import_clipboard_nodes(
+        &mut self,
+        expected: Revision,
+        source_id: String,
+        source_name: String,
+        raw: &str,
+    ) -> Result<Value, String> {
+        let (nodes, existing) = self.partition_clipboard_nodes(raw)
+            .ok_or("в буфере обмена не найдено поддерживаемых узлов")?;
+        let added = nodes.len();
+        if added > 0 {
+            if self.doc.sources.iter().any(|source| source.id == source_id) {
+                return Err("источник с таким идентификатором уже существует".into());
+            }
+            self.save_parsed_subscription(expected, source_id, source_name, None, &nodes, None)
+                .map_err(|_| "не удалось сохранить узлы из буфера обмена")?;
+        }
+        Ok(json!({ "snapshot": self.snapshot(), "added": added, "existing": existing }))
+    }
+
     fn apply_parsed_subscription(
         &mut self,
         expected: Revision,
@@ -493,6 +593,25 @@ impl MobileRuntime {
             return Err("в подписке не найдено ни одного поддерживаемого узла".to_string());
         }
 
+        self.save_parsed_subscription(
+            expected,
+            source_id,
+            source_name,
+            source_url,
+            &parsed.nodes,
+            etag,
+        )
+    }
+
+    fn save_parsed_subscription(
+        &mut self,
+        expected: Revision,
+        source_id: String,
+        source_name: String,
+        source_url: Option<String>,
+        nodes: &[ParsedNode],
+        etag: Option<String>,
+    ) -> Result<(usize, usize, usize), String> {
         let mut next_doc = self.doc.clone();
         let kind = if source_url.as_deref().is_some_and(|u| !u.trim().is_empty()) {
             SourceKind::SubscriptionUrl
@@ -542,7 +661,7 @@ impl MobileRuntime {
         let plan = reconcile_source_nodes(
             &source_id,
             &existing_source_nodes,
-            &parsed.nodes,
+            nodes,
             active_node_id.as_deref(),
         );
         let removed_count = plan.removed_ids.len();
@@ -574,8 +693,12 @@ impl MobileRuntime {
             }
         }
 
+        let next_revision = self
+            .store
+            .save_profile(expected, next_doc.clone(), "android", "import_subscription")
+            .map_err(|error| error.to_string())?;
+        next_doc.revision = next_revision;
         self.doc = next_doc;
-        self.persist(expected, "import_subscription")?;
         Ok((plan.added_count, plan.updated_count, removed_count))
     }
 
@@ -887,11 +1010,17 @@ impl MobileRuntime {
         }
         let a: Args = serde_json::from_value(args.clone()).map_err(|e| e.to_string())?;
         let rev = self.check_revision(a.expected_revision)?;
+        let url = a.url.trim();
+        if !self.doc.sources.iter().any(|source| source.id == a.source_id)
+            && normalized_subscription_url(url).is_some_and(|url| self.has_subscription_url(&url))
+        {
+            return Err("эта подписка уже добавлена".into());
+        }
         Ok(PreparedSubscriptionFetch {
             expected_revision: rev,
             source_id: a.source_id,
             source_name: a.source_name,
-            url: a.url,
+            url: url.to_owned(),
             etag: None,
             active_proxy_port: self.active_proxy_port(),
             proxy_auth: self.active_proxy_auth(),
@@ -1474,6 +1603,23 @@ impl MobileRuntime {
             "initial_snapshot" => Ok(serde_json::to_value(self.snapshot()).map_err(|e| e.to_string())?),
             "list_nodes" => Ok(serde_json::to_value(self.list_nodes()).map_err(|e| e.to_string())?),
             "list_sources" => Ok(serde_json::to_value(self.list_sources()).map_err(|e| e.to_string())?),
+            "preview_clipboard_import" => {
+                let raw = args["raw_payload"].as_str().ok_or("нет текста буфера обмена")?;
+                Ok(self.preview_clipboard_import(raw))
+            }
+            "import_clipboard_nodes" => {
+                #[derive(Deserialize)]
+                struct Args {
+                    expected_revision: u64,
+                    source_id: String,
+                    source_name: String,
+                    raw_payload: String,
+                }
+                let a: Args = serde_json::from_value(args)
+                    .map_err(|_| "некорректные аргументы импорта из буфера обмена")?;
+                let rev = self.check_revision(a.expected_revision)?;
+                self.import_clipboard_nodes(rev, a.source_id, a.source_name, &a.raw_payload)
+            }
             "import_subscription" => {
                 #[derive(Deserialize)]
                 struct Args {
@@ -1920,6 +2066,12 @@ impl MobileRuntime {
                     "device_model": eff.device_model,
                 }))
             }
+            "internal_smart_reserve_comparison" => {
+                let service = serde_json::from_value(args["service"].clone())
+                    .map_err(|_| "неизвестный сервис Smart")?;
+                let now = self.now_monotonic_ms();
+                Ok(json!(self.smart.reserve_service_comparison(service, now)))
+            }
             "internal_smart_can_apply" => {
                 let run = args["run_id"].as_u64().ok_or("нет run_id")?;
                 let node = args["node_id"].as_str().ok_or("нет node_id")?;
@@ -1995,6 +2147,8 @@ impl MobileRuntime {
                 struct Args {
                     event: SmartEvent,
                     #[serde(default)]
+                    commands_only: bool,
+                    #[serde(default)]
                     now_ms: Option<u64>,
                 }
                 let a: Args = serde_json::from_value(args).map_err(|e| e.to_string())?;
@@ -2017,7 +2171,12 @@ impl MobileRuntime {
                 // Выдаём отмену и откат исполнителю только на командном пути.
                 // Опрос smart_get_state не изменяет ревизию незавершённой операции.
                 let mut commands = self.sync_smart_nodes(now_ms);
+                let compact = a.commands_only && matches!(a.event, SmartEvent::TrafficSample { .. });
                 commands.extend(self.smart.handle_event(a.event, now_ms));
+                if compact {
+                    // Наблюдатель читает только команды. Рейтинг нужен окну и исполнителю проб.
+                    return Ok(json!({ "commands": commands }));
+                }
                 let state = self.smart.state_view(now_ms);
                 Ok(json!({
                     "commands": commands,
@@ -2069,6 +2228,158 @@ impl MobileRuntime {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const CLIPBOARD_URI: &str =
+        "trojan://clipboard-secret-one@example.com:443#First";
+    const CLIPBOARD_URI_OTHER: &str =
+        "trojan://clipboard-secret-two@example.com:443#Second";
+
+    fn clipboard_args(revision: Revision, source_id: &str, raw: &str) -> String {
+        json!({
+            "expected_revision": revision.0,
+            "source_id": source_id,
+            "source_name": "From clipboard",
+            "raw_payload": raw,
+        })
+        .to_string()
+    }
+
+    fn preview_clipboard(rt: &mut MobileRuntime, raw: &str) -> Value {
+        rt.dispatch_inner(
+            "preview_clipboard_import",
+            &json!({ "raw_payload": raw }).to_string(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn clipboard_preview_validates_formats_without_disclosing_or_writing_data() {
+        let mut rt = MobileRuntime::open_in_memory(PathBuf::from("/tmp/nonexistent-rulesets"))
+            .expect("open in memory");
+        let revision = rt.snapshot().revision;
+        let changes = rt.store.recent_changes(10).unwrap().len();
+        let encoded = BASE64.encode(CLIPBOARD_URI);
+        for raw in [
+            CLIPBOARD_URI,
+            &encoded,
+            "proxies:\n  - {name: sample, type: trojan, server: example.com, port: 443, password: clipboard-secret}",
+            r#"{"outbounds":[{"type":"trojan","tag":"sample","server":"example.com","server_port":443,"password":"clipboard-secret"}]}"#,
+        ] {
+            assert_eq!(preview_clipboard(&mut rt, raw), json!({ "kind": "nodes", "added": 1, "existing": 0 }));
+        }
+        assert_eq!(
+            preview_clipboard(&mut rt, " https://example.com/sub?token=clipboard-secret "),
+            json!({ "kind": "url", "added": 1, "existing": 0 })
+        );
+
+        let oversized = format!("{CLIPBOARD_URI}\n#{}", "я".repeat(MAX_CLIPBOARD_BYTES / 2));
+        for raw in [
+            "",
+            "clipboard-secret",
+            "trojan://",
+            "https://",
+            "http:///example.com",
+            "https://example.com/token\nhttps://second.example.com",
+            r#"{"outbounds":[{"type":"direct"}]}"#,
+            &oversized,
+        ] {
+            assert_eq!(preview_clipboard(&mut rt, raw), json!({ "kind": "invalid", "added": 0, "existing": 0 }));
+        }
+        assert_eq!(rt.snapshot().revision, revision);
+        assert_eq!(rt.store.current_revision().unwrap(), revision);
+        assert_eq!(rt.store.recent_changes(10).unwrap().len(), changes);
+    }
+
+    #[test]
+    fn clipboard_import_filters_renamed_and_repeated_nodes_and_rechecks_revision() {
+        let mut rt = MobileRuntime::open_in_memory(PathBuf::from("/tmp/nonexistent-rulesets"))
+            .expect("open in memory");
+        let initial_revision = rt.snapshot().revision;
+        rt.dispatch_inner(
+            "import_subscription",
+            &clipboard_args(initial_revision, "manual", CLIPBOARD_URI),
+        )
+        .unwrap();
+        let revision = rt.snapshot().revision;
+        let renamed = CLIPBOARD_URI.replace("#First", "#Renamed");
+        let raw = format!("{renamed}\n{CLIPBOARD_URI_OTHER}\n{CLIPBOARD_URI_OTHER}");
+        assert_eq!(
+            preview_clipboard(&mut rt, &raw),
+            json!({ "kind": "nodes", "added": 1, "existing": 1 })
+        );
+        assert!(rt.dispatch_inner("import_clipboard_nodes", &clipboard_args(initial_revision, "clipboard", &raw)).is_err());
+        assert!(rt.dispatch_inner("import_clipboard_nodes", &clipboard_args(revision, "manual", &raw)).is_err());
+        assert!(rt.dispatch_inner("import_clipboard_nodes", &clipboard_args(revision, "invalid", "clipboard-secret")).is_err());
+        assert_eq!(rt.snapshot().revision, revision);
+        assert_eq!(rt.doc.nodes.len(), 1);
+
+        let result = rt.dispatch_inner("import_clipboard_nodes", &clipboard_args(revision, "clipboard", &raw)).unwrap();
+        assert_eq!(result["added"], 1);
+        assert_eq!(result["existing"], 1);
+        assert_eq!(result["snapshot"]["nodes_count"], 2);
+        assert!(!result.to_string().contains("clipboard-secret"));
+        assert_eq!(rt.doc.nodes[0].display_name, "First");
+        assert_eq!(rt.doc.nodes[1].source_id, "clipboard");
+        let saved_revision = rt.snapshot().revision;
+        let repeated = rt.dispatch_inner("import_clipboard_nodes", &clipboard_args(saved_revision, "repeat", &raw)).unwrap();
+        assert_eq!(repeated["added"], 0);
+        assert_eq!(repeated["existing"], 2);
+        assert_eq!(rt.snapshot().revision, saved_revision);
+        assert_eq!(rt.doc.sources.len(), 2);
+        assert!(rt.store.recent_changes(10).unwrap().iter().all(|change| !change.summary.contains("clipboard-secret")));
+    }
+
+    #[test]
+    fn clipboard_import_does_not_change_runtime_when_store_rejects_write() {
+        let mut rt = MobileRuntime::open_in_memory(PathBuf::from("/tmp/nonexistent-rulesets"))
+            .expect("open in memory");
+        let revision = rt.snapshot().revision;
+        rt.store.save_profile(revision, rt.doc.clone(), "test", "concurrent change").unwrap();
+
+        let reply = rt.dispatch_json("import_clipboard_nodes", &clipboard_args(revision, "clipboard", CLIPBOARD_URI));
+        assert_eq!(serde_json::from_str::<Value>(&reply).unwrap()["ok"], false);
+        assert!(!reply.contains("clipboard-secret-one"));
+        assert_eq!(rt.snapshot().revision, revision);
+        assert!(rt.doc.nodes.is_empty());
+        assert!(rt.doc.sources.is_empty());
+    }
+
+    #[test]
+    fn clipboard_duplicate_url_fails_before_network_and_preserves_refresh() {
+        let mut rt = MobileRuntime::open_in_memory(PathBuf::from("/tmp/nonexistent-rulesets"))
+            .expect("open in memory");
+        let url = "https://example.com/sub?token=clipboard-secret";
+        rt.apply_parsed_subscription(
+            rt.snapshot().revision,
+            "saved".to_string(),
+            "Saved".to_string(),
+            Some(url.to_string()),
+            CLIPBOARD_URI,
+            Some("etag-1".to_string()),
+        )
+        .unwrap();
+        let revision = rt.snapshot().revision;
+        let variant = " HTTPS://EXAMPLE.COM:443/sub?token=clipboard-secret#label ";
+        assert_eq!(
+            preview_clipboard(&mut rt, variant),
+            json!({ "kind": "url", "added": 0, "existing": 1 })
+        );
+        let duplicate = json!({
+            "expected_revision": revision.0, "source_id": "new", "source_name": "New", "url": variant,
+        });
+        assert_eq!(
+            rt.dispatch_inner("fetch_subscription_url", &duplicate.to_string()).unwrap_err(),
+            "эта подписка уже добавлена"
+        );
+        assert_eq!(rt.store.current_revision().unwrap(), revision);
+        assert_eq!(rt.doc.sources.len(), 1);
+        let mut update = duplicate;
+        update["source_id"] = json!("saved");
+        assert!(rt.prepare_fetch_subscription_url(&update).is_ok());
+        let refresh = rt.prepare_refresh_subscription(&update).unwrap();
+        assert_eq!(refresh.url, url);
+        assert_eq!(refresh.etag.as_deref(), Some("etag-1"));
+    }
 
     #[test]
     fn mobile_runtime_imports_compiles_singbox_tun_and_tracks_connection() {
@@ -2400,6 +2711,52 @@ vless://11111111-2222-3333-4444-555555555552@node2.example.com:80?security=none&
 
     fn smart_event(rt: &mut MobileRuntime, event: Value) -> Value {
         rt.dispatch_inner("smart_dispatch_event", &json!({ "event": event }).to_string()).unwrap()
+    }
+
+    #[test]
+    fn t027_comparison_accounts_without_switch_or_ranking() {
+        let mut rt = smart_profile();
+        let active = rt.active_node_id().unwrap();
+        let revision = rt.snapshot().revision.0;
+        smart_event(&mut rt, json!({"type":"network_changed",
+            "network":{"kind":"cellular","generation":1,"validated":true}}));
+        smart_event(&mut rt, json!({"type":"vpn_connected", "session_gen":1,
+            "active_node_id":active, "profile_revision":revision}));
+        let before = rt.dispatch_inner("smart_get_state", "{}").unwrap();
+        let op = "internal_smart_reserve_comparison";
+        assert!(rt.dispatch_inner(op, r#"{"service":"custom"}"#).is_err());
+        assert_eq!(rt.dispatch_inner(op, r#"{"service":"telegram"}"#).unwrap(), true);
+        let after = rt.dispatch_inner("smart_get_state", "{}").unwrap();
+        assert_eq!(after["bytes_spent_hour"], 131_072);
+        for key in ["ranked_nodes", "active_node_id", "run_id", "phase"] {
+            assert_eq!(before[key], after[key]);
+        }
+        assert_eq!(rt.snapshot().revision.0, revision);
+    }
+
+    #[test]
+    fn t027_compact_traffic_reply_preserves_commands_and_full_state() {
+        let mut rt = smart_profile();
+        let active = rt.active_node_id().unwrap();
+        let revision = rt.snapshot().revision.0;
+        smart_event(&mut rt, json!({"type":"network_changed",
+            "network":{"kind":"cellular","generation":1,"validated":true}}));
+        smart_event(&mut rt, json!({"type":"vpn_connected", "session_gen":1,
+            "active_node_id":active, "profile_revision":revision}));
+        for i in 1..=3 {
+            let input = json!({"event":{"type":"traffic_sample","counters":{
+                "rx_bytes":0, "tx_bytes":900*i, "active_connections":1}},
+                "commands_only":true, "now_ms":i*5000});
+            let out = rt.dispatch_inner("smart_dispatch_event", &input.to_string()).unwrap();
+            assert!(out.get("state").is_none());
+            assert_eq!(out["commands"].as_array().unwrap().iter()
+                .any(|c| c["type"] == "run_probe"), i == 3);
+        }
+        let state = rt.dispatch_inner("smart_get_state", "{}").unwrap();
+        assert_eq!(state["ranked_nodes"].as_array().unwrap().len(), 2);
+        let out = smart_event(&mut rt, json!({"type":"traffic_sample",
+            "counters":{"rx_bytes":1,"tx_bytes":3000}}));
+        assert!(out.get("state").is_some());
     }
 
     // Вместо прямого вызова автомата передаём исполнителю те же JSON-команды, что на Android.

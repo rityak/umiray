@@ -46,7 +46,7 @@ impl PartialProgress {
         }
         let rx = current.rx_bytes - previous.rx_bytes;
         let tx = current.tx_bytes - previous.tx_bytes;
-        let rx_per_window = rx.saturating_mul(5_000) / elapsed;
+        let rx_per_window = (rx.saturating_mul(5_000) / elapsed).max(u64::from(rx > 0));
 
         if rx_per_window >= ACTIVE_RX {
             if let Some(active_rx) = self.active_rx {
@@ -60,7 +60,7 @@ impl PartialProgress {
         if let Some((at, rate)) = self.baseline {
             if sample.elapsed_ms - at <= BASELINE_AGE_MS && rx_per_window <= rate / 8 {
                 self.weak.rotate_left(1);
-                self.weak[3] = Some((rx, tx >= REQUEST_TX));
+                self.weak[3] = Some((rx_per_window, tx >= REQUEST_TX));
                 let requests = self
                     .weak
                     .iter()
@@ -70,7 +70,9 @@ impl PartialProgress {
                 if !self.reported
                     && self.weak[0].is_some()
                     && requests >= 3
-                    && self.weak.iter().flatten().any(|(rx, _)| *rx == 0)
+                    // Без пауз нужна более сильная просадка во всех четырёх окнах.
+                    && (self.weak.iter().flatten().any(|(rx, _)| *rx == 0)
+                        || self.weak.iter().flatten().all(|(rx, _)| *rx <= rate / 32))
                     && self.weak.iter().flatten().any(|(rx, _)| *rx > 0)
                 {
                     self.reported = true;
@@ -82,5 +84,37 @@ impl PartialProgress {
         self.weak = [None; 4];
         self.reported = false;
         false
+    }
+}
+
+
+/// Пауза относится только к серии подозрений, опровергнутых проверкой того же выхода.
+#[derive(Debug, Clone, Default)]
+pub(super) struct HealthyRoute {
+    next_check: u64,
+    next_bulk: u64,
+    confirmations: u8,
+}
+
+impl HealthyRoute {
+    pub fn confirmed(&mut self, now: u64, bulk: bool) {
+        let delay = match self.confirmations {
+            0 => 60_000,
+            1 => 120_000,
+            _ => 300_000,
+        };
+        self.confirmations = self.confirmations.saturating_add(1);
+        self.next_check = now.saturating_add(delay);
+        if bulk {
+            self.next_bulk = now.saturating_add(super::policy::OBSERVATION_TTL_MS);
+        }
+    }
+
+    pub fn waiting(&self, now: u64) -> bool {
+        now < self.next_check
+    }
+
+    pub fn bulk_is_fresh(&self, now: u64) -> bool {
+        now < self.next_bulk
     }
 }

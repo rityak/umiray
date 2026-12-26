@@ -40,6 +40,7 @@ import {
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useToast } from "rootik";
+import AndroidSystemSettings from "./AndroidSystemSettings";
 import { t } from "./i18n";
 import {
   type AppCategoryId,
@@ -54,6 +55,12 @@ import {
   restoreSmartPoolView,
 } from "./mobileSmartRestore";
 import { FlagSvg } from "./shell/Flag";
+import {
+  clipboardPayloadHash,
+  detectClipboardPayload,
+  detectSubscriptionInput,
+  stripLeadingFlag,
+} from "./sources/clipboardDetect";
 import * as splash from "./splash";
 import {
   type AdvancedEngineSettings,
@@ -81,6 +88,7 @@ import {
   getSmartState,
   getTrafficStats,
   getVpnStats,
+  importClipboardNodes,
   importSubscription,
   initialSnapshot,
   type InstalledAppInfo,
@@ -93,8 +101,8 @@ import {
   type MobileDnsState,
   type MobileRoutingState,
   type MobileSmartSettings,
-  openVpnSettings,
   probeDns,
+  previewClipboardImport,
   readClipboard,
   type RedactedNodeView,
   type RedactedSourceView,
@@ -119,6 +127,7 @@ import {
   type VpnSettings,
   type VpnStatsSnapshot,
 } from "./v2Api";
+import { SmartComparison } from "./SmartComparison";
 import { formatProbeRate } from "./smartSurvey";
 
 type BottomTab = "network" | "routes" | "settings";
@@ -346,10 +355,6 @@ function renderCategoryIcon(id: RouteCatIcon) {
   }
 }
 
-function stripLeadingFlag(text: string): string {
-  return text.replace(/^[\s\u{1F1E6}-\u{1F1FF}]+/u, "").trim() || text;
-}
-
 function extractFlagCode(name: string): string | null {
   const chars = Array.from(name);
   for (let i = 0; i + 1 < chars.length; i++) {
@@ -440,49 +445,6 @@ function buildWavePath(points: number[]): { line: string; area: string } {
   const last = pts[pts.length - 1];
   d += ` T ${last[0].toFixed(1)} ${last[1].toFixed(1)}`;
   return { line: d, area: `${d} L ${w} ${h} L 0 ${h} Z` };
-}
-
-function detectSubscriptionInput(raw: string): {
-  kind: "empty" | "url" | "uri" | "uris" | "raw";
-  badge: string;
-  suggestedName: string;
-} {
-  const trimmed = raw.trim();
-  if (!trimmed) return { kind: "empty", badge: "", suggestedName: "" };
-  const lines = trimmed
-    .split(/\r?\n/)
-    .map((l) => l.trim())
-    .filter(Boolean);
-  if (lines.length === 1 && /^https?:\/\//i.test(lines[0])) {
-    let host = "Подписка";
-    try {
-      host = new URL(lines[0]).hostname.replace(/^www\./, "") || "Подписка";
-    } catch {
-      host = "Подписка";
-    }
-    return { kind: "url", badge: "Подписка · URL", suggestedName: host };
-  }
-  const uriRe = /^(vless|vmess|trojan|ss|hysteria2|hy2|tuic|wg):\/\//i;
-  const uriLines = lines.filter((l) => uriRe.test(l));
-  if (uriLines.length > 0 && uriLines.length === lines.length) {
-    if (uriLines.length === 1) {
-      const m = uriLines[0].match(uriRe);
-      const proto = (m?.[1] ?? "VPN").toUpperCase().replace("HY2", "HYSTERIA2");
-      let suggested = proto;
-      const hashIdx = uriLines[0].lastIndexOf("#");
-      if (hashIdx > 0 && hashIdx + 1 < uriLines[0].length) {
-        try {
-          const decoded = stripLeadingFlag(decodeURIComponent(uriLines[0].slice(hashIdx + 1)).trim());
-          if (decoded) suggested = decoded;
-        } catch {
-          // keep proto fallback
-        }
-      }
-      return { kind: "uri", badge: `${proto} · ссылка`, suggestedName: suggested };
-    }
-    return { kind: "uris", badge: `Ссылок: ${uriLines.length}`, suggestedName: "Импорт ссылок" };
-  }
-  return { kind: "raw", badge: "Конфиг / список", suggestedName: "Подписка" };
 }
 
 // Android WebView увеличивает глифы независимо от размеров CSS-сетки.
@@ -615,6 +577,10 @@ export default function MobileAppV2() {
   const [sheetHelpOpen, setSheetHelpOpen] = useState(false);
   const [subName, setSubName] = useState("");
   const [subInput, setSubInput] = useState("");
+  const addInputRequest = useRef(0);
+  const lastAutoConsumedClipboardHash = useRef<string | null>(null);
+  const autoInput = useRef(false);
+  const autoName = useRef(false);
   const [busyImport, setBusyImport] = useState(false);
 
   const [activeCatSheet, setActiveCatSheet] = useState<string | null>(null);
@@ -966,6 +932,10 @@ export default function MobileAppV2() {
       poolMeta: restored.meta,
     };
   }, [compatNodes, smartState, poolCache, activeNode?.id, connected, smartPhase, manualPing, mode, nodeMetaHelpers]);
+
+  const comparisonActive = smartPool.find(item => item.id === smartState?.active_node_id);
+  const comparisonReserve = smartPool.find(item => item.id !== smartState?.active_node_id &&
+    !item.dead && item.stage === "done" && (item.outcome === "ready" || item.outcome === "slow"));
 
   const showServices = !poolMeta.stale && !poolMeta.networkChanged &&
     (smartSettings.check_telegram || smartSettings.check_youtube || smartSettings.check_instagram ||
@@ -1483,52 +1453,112 @@ export default function MobileAppV2() {
 
   const detectedInput = useMemo(() => detectSubscriptionInput(subInput), [subInput]);
 
+  const openAddSheet = () => {
+    setSheetAddOpen(true);
+    if (sheetAddOpen || subInput.trim() || busyImport) return;
+    const request = ++addInputRequest.current;
+    void (async () => {
+      try {
+        const text = await readClipboard({ automatic: true });
+        if (request !== addInputRequest.current) return;
+        const detected = detectClipboardPayload(text);
+        if (!detected) {
+          lastAutoConsumedClipboardHash.current = null;
+          return;
+        }
+        const hash = await clipboardPayloadHash(text);
+        if (request !== addInputRequest.current || hash === lastAutoConsumedClipboardHash.current) return;
+        const preview = await previewClipboardImport(text.trim());
+        if (request !== addInputRequest.current) return;
+        lastAutoConsumedClipboardHash.current = hash;
+        if (preview.kind === "invalid" || preview.added === 0) return;
+        autoInput.current = true;
+        setSubInput(text.trim());
+        if (!subName.trim()) {
+          autoName.current = true;
+          setSubName(detected.suggestedName);
+        }
+      } catch {
+        // The native error may contain clipboard data.
+      }
+    })();
+  };
+
+  const closeAddSheet = () => {
+    ++addInputRequest.current;
+    if (autoInput.current) setSubInput("");
+    if (autoName.current) setSubName("");
+    autoInput.current = false;
+    autoName.current = false;
+    setSheetAddOpen(false);
+  };
+
+  const applyExplicitInput = (text: string) => {
+    autoInput.current = false;
+    setSubInput(text);
+    const detected = detectSubscriptionInput(text);
+    if (autoName.current || !subName.trim()) {
+      autoName.current = false;
+      setSubName(detected.suggestedName);
+    }
+    return detected.badge;
+  };
+
   const handlePasteClipboard = async () => {
+    const request = ++addInputRequest.current;
     try {
-      const txt = (await readClipboard()).trim();
-      if (!txt) {
-        notifyErr("Буфер обмена пуст");
+      const text = (await readClipboard()).trim();
+      if (request !== addInputRequest.current) return;
+      if (!text) {
+        notifyErr(t("Clipboard is empty", undefined, "ru"));
         return;
       }
-      setSubInput(txt);
-      const det = detectSubscriptionInput(txt);
-      if (!subName.trim() && det.suggestedName) {
-        setSubName(det.suggestedName);
-      }
-      notifyOk(det.badge ? `Вставлено: ${det.badge}` : "Вставлено из буфера");
-    } catch (e) {
-      notifyErr(String(e));
+      const badge = applyExplicitInput(text);
+      notifyOk(badge ? t("Pasted: {badge}", { badge }, "ru") : t("Pasted from clipboard", undefined, "ru"));
+    } catch {
+      if (request === addInputRequest.current) notifyErr(t("Could not read the clipboard", undefined, "ru"));
     }
   };
 
   const handleScanQr = async () => {
+    const request = ++addInputRequest.current;
     try {
       const res = await scanQrCode();
-      if (res.cancelled || !res.text) return;
-      const txt = res.text.trim();
-      setSubInput(txt);
-      const det = detectSubscriptionInput(txt);
-      if (!subName.trim() && det.suggestedName) {
-        setSubName(det.suggestedName);
-      }
-      notifyOk(det.badge ? `QR распознан: ${det.badge}` : "QR-код распознан");
+      if (request !== addInputRequest.current || res.cancelled || !res.text) return;
+      const badge = applyExplicitInput(res.text.trim());
+      notifyOk(badge ? t("QR code recognized: {badge}", { badge }, "ru") : t("QR code recognized", undefined, "ru"));
     } catch (e) {
-      notifyErr(String(e));
+      if (request === addInputRequest.current) notifyErr(String(e));
     }
   };
 
   const handleImportSource = async () => {
     const raw = subInput.trim();
     if (!raw) return;
+    const isAutoInput = autoInput.current;
+    ++addInputRequest.current;
     setBusyImport(true);
     try {
       const srcId = `src-${Date.now()}`;
       const det = detectSubscriptionInput(raw);
-      const name = subName.trim() || det.suggestedName || "Подписка";
+      const name = subName.trim() || det.suggestedName || t("Subscription", undefined, "ru");
       if (det.kind === "url") {
         const res = await fetchSubscriptionUrl(rev, srcId, name, raw);
         setSnapshot(res.snapshot);
-        notifyOk(`Добавлено серверов: ${res.added}`);
+        notifyOk(t("Servers added: {count}", { count: res.added }, "ru"));
+      } else if (isAutoInput) {
+        const res = await importClipboardNodes({
+          expectedRevision: rev,
+          sourceId: srcId,
+          sourceName: name,
+          rawPayload: raw,
+        });
+        setSnapshot(res.snapshot);
+        if (res.added > 0) {
+          notifyOk(res.existing > 0
+            ? t("Nodes added: +{added} ({existing} already present)", { added: res.added, existing: res.existing }, "ru")
+            : t("Nodes added: +{added}", { added: res.added }, "ru"));
+        }
       } else {
         const next = await importSubscription({
           expectedRevision: rev,
@@ -1538,17 +1568,17 @@ export default function MobileAppV2() {
           rawPayload: raw,
         });
         setSnapshot(next);
-        notifyOk("Серверы добавлены");
+        notifyOk(t("Servers added", undefined, "ru"));
       }
       setSubName("");
       setSubInput("");
-      setSheetAddOpen(false);
+      closeAddSheet();
       setShowStatsPanel(false);
       setConfirmResetStats(false);
       setManualPing(null);
       await loadAll();
-    } catch (e) {
-      notifyErr(String(e));
+    } catch {
+      notifyErr(t("Could not add the profile", undefined, "ru"));
     } finally {
       setBusyImport(false);
     }
@@ -1863,9 +1893,9 @@ export default function MobileAppV2() {
                   onClick={() => {
                     setShowStatsPanel(false);
                     setConfirmResetStats(false);
-                    setSheetAddOpen(true);
+                    openAddSheet();
                   }}
-                  aria-label="Добавить профиль"
+                  aria-label={t("Add profile", undefined, "ru")}
                 >
                   <Plus size={25} strokeWidth={1.9} />
                 </button>
@@ -2144,8 +2174,8 @@ export default function MobileAppV2() {
                 <button
                   type="button"
                   className="umm-empty-orb"
-                  onClick={() => setSheetAddOpen(true)}
-                  aria-label="Добавить профиль"
+                  onClick={openAddSheet}
+                  aria-label={t("Add profile", undefined, "ru")}
                 >
                   <Plus size={44} strokeWidth={2.3} />
                 </button>
@@ -2378,7 +2408,7 @@ export default function MobileAppV2() {
                             <button
                               type="button"
                               className="umm-placeholder"
-                              onClick={() => setSheetAddOpen(true)}
+                              onClick={openAddSheet}
                             >
                               <div className="umm-ph-ico">
                                 <Plus size={30} strokeWidth={2} aria-hidden="true" />
@@ -2534,7 +2564,7 @@ export default function MobileAppV2() {
                           <button
                             type="button"
                             className="umm-placeholder"
-                            onClick={() => setSheetAddOpen(true)}
+                            onClick={openAddSheet}
                           >
                             <div className="umm-ph-ico">
                               <Plus size={30} strokeWidth={2} aria-hidden="true" />
@@ -2935,6 +2965,17 @@ export default function MobileAppV2() {
                 </div>
               </div>
 
+              {connected && !smartPhase && smartState?.phase === "idle" && showServices &&
+                poolMeta.source === "live" && comparisonActive && comparisonReserve && (
+                  <SmartComparison
+                    key={JSON.stringify([smartState.session_generation, smartState.network_generation,
+                      smartState.run_id, comparisonActive.id, comparisonReserve.id, smartSettings])}
+                    settings={smartSettings}
+                    active={comparisonActive}
+                    reserve={comparisonReserve}
+                  />
+                )}
+
               <button
                 type="button"
                 className="umm-setting-row"
@@ -3162,20 +3203,7 @@ export default function MobileAppV2() {
               )}
             </div>
 
-            <div>
-              <div className="umm-group-label">Система</div>
-              <button
-                type="button"
-                className="umm-setting-row"
-                onClick={() => void openVpnSettings().catch((e) => notifyErr(String(e)))}
-              >
-                <div>
-                  <div className="umm-sr-name">Always-on VPN</div>
-                  <div className="umm-sr-meta">Системные настройки VPN Android</div>
-                </div>
-                <span className="umm-link">Открыть ОС</span>
-              </button>
-            </div>
+            <AndroidSystemSettings />
 
             {vpnSettings && (
               <div>
@@ -3384,7 +3412,7 @@ export default function MobileAppV2() {
 
       {/* BOTTOM SHEET 1: Add Profile / Subscription / URI / QR (exact 02-add-sheet.png) */}
       {sheetAddOpen && (
-        <div className="umm-sheet-backdrop" onClick={() => setSheetAddOpen(false)}>
+        <div className="umm-sheet-backdrop" onClick={closeAddSheet}>
           <div className="umm-sheet umm-sheet-add" onClick={(e) => e.stopPropagation()}>
             <div className="umm-sheet-grab" />
             <div className="umm-sheet-head">
@@ -3392,8 +3420,8 @@ export default function MobileAppV2() {
               <button
                 type="button"
                 className="umm-plus-ghost"
-                onClick={() => setSheetAddOpen(false)}
-                aria-label="Закрыть"
+                onClick={closeAddSheet}
+                aria-label={t("Close", undefined, "ru")}
               >
                 <X size={20} strokeWidth={1.9} />
               </button>
@@ -3409,7 +3437,7 @@ export default function MobileAppV2() {
                   <span className="umm-add-tile-ico">
                     <Clipboard size={19} strokeWidth={1.9} />
                   </span>
-                  <span>Из буфера</span>
+                  <span>{t("Paste from clipboard", undefined, "ru")}</span>
                 </button>
                 <button
                   type="button"
@@ -3419,7 +3447,7 @@ export default function MobileAppV2() {
                   <span className="umm-add-tile-ico">
                     <ScanQrCode size={19} strokeWidth={1.9} />
                   </span>
-                  <span>QR-код</span>
+                  <span>{t("QR code", undefined, "ru")}</span>
                 </button>
               </div>
 
@@ -3437,7 +3465,15 @@ export default function MobileAppV2() {
                   className="umm-input umm-textarea umm-mono"
                   placeholder="https://vpn.example/sub/••••••"
                   value={subInput}
-                  onChange={(e) => setSubInput(e.target.value)}
+                  onChange={(e) => {
+                    ++addInputRequest.current;
+                    autoInput.current = false;
+                    if (!e.target.value.trim() && autoName.current) {
+                      autoName.current = false;
+                      setSubName("");
+                    }
+                    setSubInput(e.target.value);
+                  }}
                 />
               </div>
 
@@ -3450,7 +3486,11 @@ export default function MobileAppV2() {
                   className="umm-input"
                   placeholder={detectedInput.suggestedName || "Домашний"}
                   value={subName}
-                  onChange={(e) => setSubName(e.target.value)}
+                  onChange={(e) => {
+                    ++addInputRequest.current;
+                    autoName.current = false;
+                    setSubName(e.target.value);
+                  }}
                 />
               </div>
 
@@ -3518,7 +3558,7 @@ export default function MobileAppV2() {
                 className="umm-cta-btn"
                 onClick={() => {
                   setSheetHelpOpen(false);
-                  setSheetAddOpen(true);
+                  openAddSheet();
                 }}
               >
                 Добавить профиль

@@ -11,6 +11,8 @@ import android.net.LinkProperties
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
+import android.net.TrafficStats
+import android.os.PowerManager
 import android.net.VpnService
 import android.os.Build
 import android.os.ParcelFileDescriptor
@@ -74,7 +76,6 @@ class UmirayVpnService : VpnService(), PlatformInterface, CommandServerHandler {
         const val ACTION_START = "com.umiray.client.action.START_VPN"
         const val ACTION_STOP = "com.umiray.client.action.STOP_VPN"
         const val ACTION_RELOAD_SMART = "com.umiray.client.action.RELOAD_SMART"
-        const val ACTION_APPLY_DNS = "com.umiray.client.action.APPLY_DNS"
 
 
         val isRunning = AtomicBoolean(false)
@@ -108,8 +109,16 @@ class UmirayVpnService : VpnService(), PlatformInterface, CommandServerHandler {
         @Volatile
         private var activeServiceInstance: UmirayVpnService? = null
 
+        // Android exposes Always-on for the live service, without access to secure settings.
+        fun systemAlwaysOn(): Boolean? =
+            activeServiceInstance?.takeUnless { it.destroyed.get() }?.isAlwaysOn()
+
         fun refreshRelayChainFromCache() {
             activeServiceInstance?.refreshRelayFromSavedDnsState()
+        }
+
+        fun applyDirectDnsFromCache(generation: Long, networkKey: String) {
+            activeServiceInstance?.queueDirectDnsApply(generation, networkKey)
         }
 
         fun onManualNodeSwitched(nodeId: String, label: String) {
@@ -155,6 +164,7 @@ class UmirayVpnService : VpnService(), PlatformInterface, CommandServerHandler {
         val useConnectionOwnerLookup: Boolean,
         val appliedProxyDnsLabel: String,
         val appliedDirectDnsLabel: String,
+        val directDnsEndpoint: DirectDnsEndpoint?,
         val networkKey: String,
     )
 
@@ -453,18 +463,6 @@ class UmirayVpnService : VpnService(), PlatformInterface, CommandServerHandler {
             return START_STICKY
         }
 
-        if (action == ACTION_APPLY_DNS) {
-            if (isRunning.get() && !destroyed.get()) {
-                val expectedGen = sessionGen.get()
-                worker.execute {
-                    if (isRunning.get() && !destroyed.get() && sessionGen.get() == expectedGen) {
-                        startOrReloadTunnelInternal(isReload = true)
-                    }
-                }
-            }
-            return START_STICKY
-        }
-
         // Android 14+ требует вызвать startForeground сразу при старте foreground service.
         explicitStopRequested.set(false)
         promoteForeground("Подключение...")
@@ -473,7 +471,7 @@ class UmirayVpnService : VpnService(), PlatformInterface, CommandServerHandler {
         worker.execute {
             try {
                 if (queuedGen == sessionGen.get() && !destroyed.get()) {
-                    startOrReloadTunnelInternal(isReload = isRunning.get())
+                    startOrReloadTunnelInternal(isReload = isRunning.get(), reloadReason = "service_request")
                 }
             } finally {
                 request?.countDown()
@@ -584,10 +582,18 @@ class UmirayVpnService : VpnService(), PlatformInterface, CommandServerHandler {
             return
         }
         val periodMin = settings.intervalMin.toLong().coerceIn(1L, 60L)
+        val uid = Process.myUid()
+        val pm = getSystemService(PowerManager::class.java)
+        var lastSent = TrafficStats.getUidTxBytes(uid)
         bgTask = bgScheduler.scheduleWithFixedDelay(
             {
                 if (sessionGen.get() != gen || !isRunning.get()) return@scheduleWithFixedDelay
                 try {
+                    val sent = TrafficStats.getUidTxBytes(uid)
+                    if (!SmartTrafficGate.allowScheduled(lastSent, sent, pm?.isDeviceIdleMode == true)) {
+                        return@scheduleWithFixedDelay
+                    }
+                    // Начинаем следующее окно после запроса, чтобы не считать его собственные байты.
                     UmiraySmartEngine.runSmartSelection(
                         context = applicationContext,
                         trigger = "background-tick",
@@ -600,6 +606,8 @@ class UmirayVpnService : VpnService(), PlatformInterface, CommandServerHandler {
                     )
                 } catch (_: Exception) {
                     Log.w(TAG, "Ошибка фоновой проверки Smart, повтор по расписанию")
+                } finally {
+                    lastSent = TrafficStats.getUidTxBytes(uid)
                 }
             },
             periodMin,
@@ -682,10 +690,12 @@ class UmirayVpnService : VpnService(), PlatformInterface, CommandServerHandler {
                 if (lastNetworkKey != netKey) return@execute
                 val beforeState = UmirayDnsEngine.loadState(applicationContext)
                 if (!force && !UmirayDnsEngine.needsDirectRefresh(beforeState, netKey, netKind)) {
+                    if (reason == "network_change") {
+                        queueDirectDnsApply(gen, netKey, refreshProxyOnNetworkChange = true)
+                    }
                     return@execute
                 }
-                val beforeWinner = UmirayDnsEngine.validDirectWinner(beforeState, netKey, netKind)?.id
-                val updated = UmirayDnsEngine.probeDirectDns(
+                UmirayDnsEngine.probeDirectDns(
                     context = applicationContext,
                     network = network,
                     networkKey = netKey,
@@ -698,21 +708,35 @@ class UmirayVpnService : VpnService(), PlatformInterface, CommandServerHandler {
                             !destroyed.get()
                     },
                 )
-                val afterWinner = UmirayDnsEngine.validDirectWinner(updated, netKey, netKind)?.id
-                if (sessionGen.get() == gen && lastNetworkKey == netKey && isRunning.get() && !destroyed.get()) {
-                    if (afterWinner != null && afterWinner != beforeWinner) {
-                        val reloadIntent = Intent(applicationContext, UmirayVpnService::class.java)
-                            .setAction(ACTION_APPLY_DNS)
-                        startService(reloadIntent)
-                    } else if (reason == "network_change") {
-                        val curNode = currentActiveNodeId
-                        if (curNode.isNotBlank()) {
-                            scheduleProxyDnsRefresh(gen, netKey, curNode, "network_change")
-                        }
-                    }
-                }
+                queueDirectDnsApply(gen, netKey, refreshProxyOnNetworkChange = reason == "network_change")
             } catch (_: Exception) {
             }
+        }
+    }
+
+    private fun queueDirectDnsApply(gen: Long, netKey: String, refreshProxyOnNetworkChange: Boolean = false) {
+        if (netKey.isBlank() || !isPublishedSession(gen)) return
+        try {
+            worker.execute {
+                if (!isPublishedSession(gen) || lastNetworkKey != netKey) return@execute
+                val physical = UmirayNetworkHelper.findValidatedPhysicalNetwork(applicationContext) ?: return@execute
+                if (physical.networkKey != netKey || !physical.isValidated) return@execute
+                val state = UmirayDnsEngine.loadState(applicationContext)
+                val winner = UmirayDnsEngine.validDirectWinner(state, netKey, physical.networkKind)
+                val endpoint = DirectDnsEndpoint.from(winner)
+                val applied = synchronized(statePublishLock) { lastGood } ?: return@execute
+                if (!isPublishedSession(gen) || lastNetworkKey != netKey) return@execute
+
+                // Compare with the running configuration. A fresh profile can select the same
+                // endpoint already in use, or a cached profile can select a different one.
+                if (endpoint != null && endpoint != applied.directDnsEndpoint) {
+                    startOrReloadTunnelInternal(isReload = true, reloadReason = "apply_dns")
+                } else if (refreshProxyOnNetworkChange && currentActiveNodeId.isNotBlank()) {
+                    scheduleProxyDnsRefresh(gen, netKey, currentActiveNodeId, "network_change")
+                }
+            }
+        } catch (_: java.util.concurrent.RejectedExecutionException) {
+            // The session was destroyed before the request could enter the worker.
         }
     }
 
@@ -949,11 +973,22 @@ class UmirayVpnService : VpnService(), PlatformInterface, CommandServerHandler {
         return sb.toString()
     }
 
-    private fun startOrReloadTunnelInternal(isReload: Boolean) {
+    private fun startOrReloadTunnelInternal(
+        isReload: Boolean,
+        reloadReason: String = "service_request",
+    ) {
         if (destroyed.get()) return
         val (prevGood, gen) = UmiraySmartEngine.withSwitchLock {
             val prev = if (isReload && isRunning.get()) lastGood else null
             prev to advanceGeneration()
+        }
+        if (isReload) {
+            SmartDevDiagnostics.recordTunnelReload(
+                applicationContext,
+                sessionGen = gen,
+                netGen = UmiraySmartEngine.currentNetworkGeneration(),
+                reason = reloadReason,
+            )
         }
         cancelProgressWatcher()
         cancelBackgroundSmartMonitor()
@@ -1218,6 +1253,7 @@ class UmirayVpnService : VpnService(), PlatformInterface, CommandServerHandler {
                     useConnectionOwnerLookup = patched.useConnectionOwnerLookup,
                     appliedProxyDnsLabel = patched.appliedProxyDnsLabel,
                     appliedDirectDnsLabel = patched.appliedDirectDnsLabel,
+                    directDnsEndpoint = patched.directDnsEndpoint,
                     networkKey = curNetKey,
                 )
             }
@@ -1485,7 +1521,7 @@ class UmirayVpnService : VpnService(), PlatformInterface, CommandServerHandler {
     }
 
     override fun serviceReload() {
-        worker.execute { startOrReloadTunnelInternal(isReload = isRunning.get()) }
+        worker.execute { startOrReloadTunnelInternal(isReload = isRunning.get(), reloadReason = "core_request") }
     }
 
     override fun getSystemProxyStatus(): SystemProxyStatus = SystemProxyStatus()
@@ -1727,11 +1763,8 @@ class UmirayVpnService : VpnService(), PlatformInterface, CommandServerHandler {
                     if (sessionGen.get() != monitorGen || lastNetworkKey != newKey || destroyed.get()) return@schedule
                     val savedDns = UmirayDnsEngine.loadState(applicationContext)
                     if (!UmirayDnsEngine.needsDirectRefresh(savedDns, newKey, newKind)) {
-                        // Wi-Fi -> LTE -> Wi-Fi: профиль свежий, переподбор Direct не нужен.
-                        val curNode = currentActiveNodeId
-                        if (curNode.isNotBlank() && isRunning.get() && !destroyed.get()) {
-                            scheduleProxyDnsRefresh(monitorGen, newKey, curNode, "network_change")
-                        }
+                        // Применяем сохранённый профиль без новой гонки Direct DNS.
+                        queueDirectDnsApply(monitorGen, newKey, refreshProxyOnNetworkChange = true)
                         return@schedule
                     }
                     scheduleDirectDnsRefresh(monitorGen, chosen.network, newKey, newKind, "network_change")
