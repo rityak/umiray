@@ -138,31 +138,31 @@ const CHECK_DEPTH_META: Record<
   { label: string; hint: string }
 > = {
   auto: {
-    label: "Авто",
-    hint: "На мобильной сети действует строгая проверка, на Wi-Fi и Ethernet — обычная.",
+    label: t("Auto", undefined, "ru"),
+    hint: t("Uses strict checks on mobile data and standard checks on Wi-Fi and Ethernet.", undefined, "ru"),
   },
   always: {
-    label: "Строгая",
-    hint: "Дополнительно проверяем выбранные сервисы и загружаем 256 КиБ через лучший сервер.",
+    label: t("Strict", undefined, "ru"),
+    hint: t("Additionally checks selected services and downloads 256 KiB through the best server.", undefined, "ru"),
   },
   off: {
-    label: "Обычная",
-    hint: "Выбираем по задержке и загрузке 64 КиБ. У лучших проверяем выбранные сервисы.",
+    label: t("Standard", undefined, "ru"),
+    hint: t("Ranks by latency and a 64 KiB download. Selected services are checked on the best servers.", undefined, "ru"),
   },
 };
 
 function networkKindLabel(kind: SmartStateView["network_kind"]): string {
   switch (kind) {
     case "cellular":
-      return "Мобильная сеть";
+      return t("Mobile network", undefined, "ru");
     case "wifi":
       return "Wi-Fi";
     case "ethernet":
       return "Ethernet";
     case "none":
-      return "Нет сети";
+      return t("No network", undefined, "ru");
     default:
-      return "Сеть";
+      return t("Network", undefined, "ru");
   }
 }
 
@@ -171,9 +171,9 @@ function statsReasonLabel(reason: string): string {
     case "auto":
       return "Smart";
     case "manual":
-      return "вручную";
+      return t("manual", undefined, "ru");
     default:
-      return "старт";
+      return t("start", undefined, "ru");
   }
 }
 
@@ -251,11 +251,11 @@ function getFreshOkServices(
 function ServiceMiniBadges({ services }: { services: OkServiceId[] }) {
   if (services.length === 0) return null;
   return (
-    <span className="umm-svc-icons" aria-label="Доступные сервисы">
+    <span className="umm-svc-icons" aria-label={t("Available services", undefined, "ru")}>
       {services.map((id) => {
         const label = id === "cloudflare-download"
           ? t("Cloudflare · download", undefined, "ru")
-          : `${OK_SERVICE_LABELS[id]} · проба успешна`;
+          : t("{service} · probe passed", { service: OK_SERVICE_LABELS[id] }, "ru");
         return (
           <span key={id} className="umm-svc-ic is-ok" title={label} role="img" aria-label={label}>
             {id === "telegram" && (
@@ -315,17 +315,17 @@ const ROUTE_CATEGORIES: ReadonlyArray<{
   title: string;
   desc: string;
 }> = [
-  { id: "ai", title: "Нейросети", desc: "OpenAI, Claude, Gemini, Copilot и ещё 22" },
-  { id: "streaming", title: "Стриминг", desc: "YouTube, Twitch, Netflix, Spotify, Kick и ещё 18" },
-  { id: "messengers", title: "Мессенджеры", desc: "Telegram, Discord, WhatsApp, Signal, Viber и ещё 2" },
-  { id: "social", title: "Соцсети", desc: "Instagram, Facebook, X, TikTok, Reddit, LinkedIn и ещё 11" },
-  { id: "games", title: "Игры", desc: "Steam, Epic Games, Battle.net, EA, Riot и ещё 22" },
-  { id: "geoblock", title: "Закрытое для России", desc: "Notion, Canva, JetBrains, Adobe, Netflix, Spotify" },
-  { id: "dev", title: "Разработка", desc: "npm, GitHub, GitLab, Cursor, Windsurf и ещё 27" },
-  { id: "work", title: "Работа", desc: "Notion, Slack, Zoom, Google Meet, Figma и ещё 23" },
-  { id: "finance", title: "Финансы", desc: "PayPal, Wise, Revolut, Stripe, Payoneer" },
-  { id: "shopping", title: "Покупки", desc: "Amazon, eBay, Etsy, IKEA, Nike и ещё 6" },
-  { id: "travel", title: "Путешествия", desc: "Booking, Airbnb, Expedia, Tripadvisor, Skyscanner" },
+  { id: "ai", title: t("AI", undefined, "ru"), desc: t("OpenAI, Claude, Gemini, Copilot and 22 more", undefined, "ru") },
+  { id: "streaming", title: t("Streaming", undefined, "ru"), desc: t("YouTube, Twitch, Netflix, Spotify, Kick and 18 more", undefined, "ru") },
+  { id: "messengers", title: t("Messengers", undefined, "ru"), desc: t("Telegram, Discord, WhatsApp, Signal, Viber and 2 more", undefined, "ru") },
+  { id: "social", title: t("Social", undefined, "ru"), desc: t("Instagram, Facebook, X, TikTok, Reddit, LinkedIn and 11 more", undefined, "ru") },
+  { id: "games", title: t("Games", undefined, "ru"), desc: t("Steam, Epic Games, Battle.net, EA, Riot and 22 more", undefined, "ru") },
+  { id: "geoblock", title: t("Blocked in Russia", undefined, "ru"), desc: "Notion, Canva, JetBrains, Adobe, Netflix, Spotify" },
+  { id: "dev", title: t("Development", undefined, "ru"), desc: t("npm, GitHub, GitLab, Cursor, Windsurf and 27 more", undefined, "ru") },
+  { id: "work", title: t("Work", undefined, "ru"), desc: t("Notion, Slack, Zoom, Google Meet, Figma and 23 more", undefined, "ru") },
+  { id: "finance", title: t("Finance", undefined, "ru"), desc: "PayPal, Wise, Revolut, Stripe, Payoneer" },
+  { id: "shopping", title: t("Shopping", undefined, "ru"), desc: t("Amazon, eBay, Etsy, IKEA, Nike and 6 more", undefined, "ru") },
+  { id: "travel", title: t("Travel", undefined, "ru"), desc: "Booking, Airbnb, Expedia, Tripadvisor, Skyscanner" },
 ];
 
 function renderCategoryIcon(id: RouteCatIcon) {
@@ -414,20 +414,20 @@ function getNodeTransport(node: RedactedNodeView): string | null {
 function unsupportedSingBoxReason(node: RedactedNodeView): string | null {
   const proto = getNodeProtocol(node).toLowerCase();
   const tr = getNodeTransport(node)?.toLowerCase() ?? null;
-  if (tr === "xhttp") return "xhttp несовместим";
+  if (tr === "xhttp") return t("xhttp incompatible", undefined, "ru");
   if (["amneziawg", "qd", "snell", "mieru", "ssr"].includes(proto)) {
-    return `${proto} несовместим`;
+    return t("{proto} incompatible", { proto }, "ru");
   }
   return null;
 }
 
 function formatRate(bytesPerSec: number): string {
-  if (bytesPerSec <= 10) return "0 Б/с";
+  if (bytesPerSec <= 10) return t("0 B/s", undefined, "ru");
   const mbps = (bytesPerSec * 8) / 1_000_000;
-  if (mbps >= 1) return `${mbps.toFixed(1).replace(".", ",")} Мбит/с`;
+  if (mbps >= 1) return t("{rate} Mbps", { rate: mbps.toFixed(1).replace(".", ",") }, "ru");
   const kbps = bytesPerSec / 1024;
-  if (kbps >= 1) return `${kbps.toFixed(0)} КБ/с`;
-  return `${Math.round(bytesPerSec)} Б/с`;
+  if (kbps >= 1) return t("{rate} KB/s", { rate: kbps.toFixed(0) }, "ru");
+  return t("{rate} B/s", { rate: Math.round(bytesPerSec) }, "ru");
 }
 
 function buildWavePath(points: number[]): { line: string; area: string } {
@@ -485,7 +485,7 @@ function PowerButton({ connected, onToggle }: { connected: boolean; onToggle: ()
       type="button"
       className="umm-power-row"
       onClick={press}
-      aria-label={connected ? "Отключить VPN" : "Подключить VPN"}
+      aria-label={connected ? t("Disconnect VPN", undefined, "ru") : t("Connect VPN", undefined, "ru")}
     >
       <span className="umm-orb-aura umm-orb-aura-idle" aria-hidden="true" />
       <span className="umm-orb-aura umm-orb-aura-conn" aria-hidden="true" />
@@ -800,8 +800,8 @@ export default function MobileAppV2() {
       lastStatsRef.current = null;
       connectedSinceRef.current = 0;
       paintWave(waveHistoryRef.current);
-      if (spdDownRef.current) spdDownRef.current.textContent = "↓ 0 Б/с";
-      if (spdUpRef.current) spdUpRef.current.textContent = "↑ 0 Б/с";
+      if (spdDownRef.current) spdDownRef.current.textContent = t("↓ 0 B/s", undefined, "ru");
+      if (spdUpRef.current) spdUpRef.current.textContent = t("↑ 0 B/s", undefined, "ru");
       if (sessionBytesRef.current) sessionBytesRef.current.textContent = "";
       if (timerRef.current) timerRef.current.textContent = "";
       return;
@@ -1006,7 +1006,7 @@ export default function MobileAppV2() {
     }
     for (const n of nodes) {
       const sid = n.source_id ?? "local";
-      if (!byId.has(sid)) byId.set(sid, { id: sid, name: "Серверы", nodes: [] });
+      if (!byId.has(sid)) byId.set(sid, { id: sid, name: t("Servers", undefined, "ru"), nodes: [] });
       byId.get(sid)!.nodes.push(n);
     }
     for (const g of byId.values()) {
@@ -1074,7 +1074,7 @@ export default function MobileAppV2() {
   const runSmartSelection = useCallback(
     async (connectWinner: boolean, refreshSubsMode: "none" | "stale" | "force" = "none") => {
       if (compatNodes.length === 0) {
-        notifyErr("Сначала добавьте подписку кнопкой +");
+        notifyErr(t("Add a subscription using the + button first", undefined, "ru"));
         return;
       }
       if (smartPhase || modePending.current || disconnecting) return;
@@ -1087,14 +1087,14 @@ export default function MobileAppV2() {
 
       try {
         if (refreshSubsMode === "force") {
-          setSmartPhase("обновление подписок…");
+          setSmartPhase(t("updating subscriptions…", undefined, "ru"));
           await refreshSubsAndReloadNodes(false);
         }
 
         if (request !== smartRequest.current) return;
         let tunnelUp = connected;
         if (connectWinner && !tunnelUp) {
-          setSmartPhase("запуск ядра…");
+          setSmartPhase(t("starting core…", undefined, "ru"));
           const bootSnap = await connectVpn(true, false);
           if (request !== smartRequest.current) return;
           setSnapshot(bootSnap);
@@ -1112,11 +1112,11 @@ export default function MobileAppV2() {
         }
 
         if (!tunnelUp) {
-          notifyErr("Включите VPN, чтобы выполнить проверку передачи через серверы");
+          notifyErr(t("Connect VPN to run the transfer check through servers", undefined, "ru"));
           return;
         }
 
-        setSmartPhase("умный подбор…");
+        setSmartPhase(t("smart selection…", undefined, "ru"));
         let polling = false;
         pollId = window.setInterval(() => {
           if (polling || document.visibilityState !== "visible") return;
@@ -1145,9 +1145,9 @@ export default function MobileAppV2() {
         } else if (dec.kind === "backoff") {
           notifyErr(dec.reason);
         } else if (dec.kind === "rolled-back") {
-          notifyErr(`Откат к прежнему серверу: ${dec.reason}`);
+          notifyErr(t("Rolled back to previous server: {reason}", { reason: dec.reason }, "ru"));
         } else if (dec.kind === "wait-for-network") {
-          notifyErr("Нет активной сети для проверки серверов");
+          notifyErr(t("No active network to check servers", undefined, "ru"));
         }
         getDnsState().then(setDnsState).catch(() => {});
         // Смена ревизии подписок во время проверки отменила бы подбор.
@@ -1186,7 +1186,7 @@ export default function MobileAppV2() {
       for (const e of pingEntries) pingMap[e.node_id] = e.warm_ms;
       setManualPing({ generation: smartState?.network_generation ?? 0, values: pingMap });
       getSmartPoolCache().then(setPoolCache).catch(() => {});
-      notifyOk("Подписки и пинги обновлены");
+      notifyOk(t("Subscriptions and pings updated", undefined, "ru"));
     } catch (e) {
       notifyErr(String(e));
     } finally {
@@ -1221,7 +1221,7 @@ export default function MobileAppV2() {
       if (connected && fresh.session_started_at_ms > 0) {
         connectedSinceRef.current = fresh.session_started_at_ms;
       }
-      notifyOk("Статистика сброшена");
+      notifyOk(t("Statistics reset", undefined, "ru"));
     } catch (e) {
       notifyErr(String(e));
     }
@@ -1243,7 +1243,7 @@ export default function MobileAppV2() {
       const next = await probeDns(true, false, "direct");
       setDnsState(next);
       const best = next.direct_ranked[0];
-      notifyOk(best ? `Direct DNS: ${best.label} (${best.latency_ms} мс)` : "Direct DNS проверен");
+      notifyOk(best ? t("Direct DNS: {label} ({ms} ms)", { label: best.label, ms: best.latency_ms }, "ru") : t("Direct DNS checked", undefined, "ru"));
     } catch (e) {
       notifyErr(String(e));
     } finally {
@@ -1254,7 +1254,7 @@ export default function MobileAppV2() {
   const handleProbeProxyDns = async () => {
     if (busyProbeProxyDns) return;
     if (!connected) {
-      notifyErr("Сначала подключите VPN, чтобы подобрать Proxy DNS через туннель");
+      notifyErr(t("Connect VPN first to select Proxy DNS through the tunnel", undefined, "ru"));
       return;
     }
     setBusyProbeProxyDns(true);
@@ -1262,7 +1262,7 @@ export default function MobileAppV2() {
       const next = await probeDns(true, true, "proxy");
       setDnsState(next);
       const best = next.proxy_best ?? next.proxy_ranked[0];
-      notifyOk(best ? `Proxy DNS: ${best.label} (${best.latency_ms} мс)` : "Proxy DNS проверен");
+      notifyOk(best ? t("Proxy DNS: {label} ({ms} ms)", { label: best.label, ms: best.latency_ms }, "ru") : t("Proxy DNS checked", undefined, "ru"));
     } catch (e) {
       notifyErr(String(e));
     } finally {
@@ -1422,7 +1422,7 @@ export default function MobileAppV2() {
     try {
       await clearAppLogs();
       setLogsData({ app_logs: [], core_logs: [] });
-      notifyOk("Логи очищены");
+      notifyOk(t("Logs cleared", undefined, "ru"));
     } catch (e) {
       notifyErr(String(e));
     }
@@ -1598,9 +1598,9 @@ export default function MobileAppV2() {
       }
       await loadAll();
       if (res.failed.length > 0) {
-        notifyErr(`Ошибки: ${res.failed.join("; ")}`);
+        notifyErr(t("Errors: {errors}", { errors: res.failed.join("; ") }, "ru"));
       } else {
-        notifyOk(`Обновлено: ${res.refreshed}`);
+        notifyOk(t("Updated: {count}", { count: res.refreshed }, "ru"));
       }
     } catch (e) {
       try {
@@ -1610,7 +1610,7 @@ export default function MobileAppV2() {
         const retry = await refreshAllSubscriptions(extractRevision(latest.revision));
         setSnapshot(retry.snapshot);
         await loadAll();
-        notifyOk(`Обновлено после ретеста DNS: ${retry.refreshed}`);
+        notifyOk(t("Updated after DNS retest: {count}", { count: retry.refreshed }, "ru"));
       } catch {
         notifyErr(String(e));
       }
@@ -1627,7 +1627,7 @@ export default function MobileAppV2() {
       setConfirmResetStats(false);
       setManualPing(null);
       await loadAll();
-      notifyOk("Подписка удалена");
+      notifyOk(t("Subscription deleted", undefined, "ru"));
     } catch (e) {
       notifyErr(String(e));
     }
@@ -1740,15 +1740,15 @@ export default function MobileAppV2() {
   };
 
   const categoryValueLabel = (val: string | null | undefined): string => {
-    if (!val) return routing.default_direct ? "Напрямую" : "Не задано";
-    if (val === "direct") return "Напрямую (Direct)";
-    if (val === "smart") return routing.default_direct ? "Через VPN (умный)" : "Умный (авто)";
+    if (!val) return routing.default_direct ? t("Direct", undefined, "ru") : t("Not set", undefined, "ru");
+    if (val === "direct") return t("Direct (bypass)", undefined, "ru");
+    if (val === "smart") return routing.default_direct ? t("Via VPN (smart)", undefined, "ru") : t("Smart (auto)", undefined, "ru");
     if (val.startsWith("node:")) {
       const nid = val.slice(5);
       const found = nodes.find((n) => n.id === nid);
-      return found ? stripLeadingFlag(found.display_name ?? found.name ?? nid) : "Сервер";
+      return found ? stripLeadingFlag(found.display_name ?? found.name ?? nid) : t("Server", undefined, "ru");
     }
-    return "Не задано";
+    return t("Not set", undefined, "ru");
   };
 
   const activeFlag = activeNode ? extractFlagCode(activeNode.display_name ?? activeNode.name ?? "") : null;
@@ -1870,7 +1870,7 @@ export default function MobileAppV2() {
                     type="button"
                     className={`umm-icon-btn is-stats ${showStatsPanel ? "is-active" : ""}`}
                     onClick={handleToggleStatsPanel}
-                    aria-label={showStatsPanel ? "Вернуться к серверам" : "Статистика подключений"}
+                    aria-label={showStatsPanel ? t("Back to servers", undefined, "ru") : t("Connection statistics", undefined, "ru")}
                     aria-pressed={showStatsPanel}
                   >
                     <BarChart3 size={22} strokeWidth={1.9} />
@@ -1882,7 +1882,7 @@ export default function MobileAppV2() {
                     disabled={connecting || disconnecting || manualProbing || !!smartPhase}
                     className={`umm-icon-btn is-refresh ${connecting || manualProbing || smartPhase ? "is-spinning" : ""}`}
                     onClick={handleHeaderRefresh}
-                    aria-label="Обновить серверы"
+                    aria-label={t("Refresh servers", undefined, "ru")}
                   >
                     <RefreshCw size={21} strokeWidth={1.9} />
                   </button>
@@ -1910,7 +1910,7 @@ export default function MobileAppV2() {
             /* SCREEN 5: Full-height frameless statistics */
             <div className="umm-stats-view">
               <div className="umm-stats-topbar">
-                <h1 className="umm-stats-title">Статистика</h1>
+                <h1 className="umm-stats-title">{t("Statistics", undefined, "ru")}</h1>
                 <button
                   type="button"
                   className="umm-stats-back"
@@ -1920,7 +1920,7 @@ export default function MobileAppV2() {
                   }}
                 >
                   <ArrowLeft size={16} strokeWidth={2.1} />
-                  <span>К серверам</span>
+                  <span>{t("To servers", undefined, "ru")}</span>
                 </button>
               </div>
 
@@ -1944,7 +1944,7 @@ export default function MobileAppV2() {
                       <div className="umm-stats-session-head">
                         <span className="umm-stats-dot-label">
                           <span className={`umm-stats-dot ${isLive ? "is-live" : ""}`} aria-hidden="true" />
-                          <span>{isLive ? "Текущая сессия" : "Последняя сессия"}</span>
+                          <span>{isLive ? t("Current session", undefined, "ru") : t("Last session", undefined, "ru")}</span>
                         </span>
                         {isLive && sessLabel && (
                           <span className="umm-stats-srv-pill">
@@ -1974,7 +1974,7 @@ export default function MobileAppV2() {
                             </div>
                           </div>
 
-                          <div className="umm-stats-split-bar" aria-label="Соотношение входящего и исходящего трафика">
+                          <div className="umm-stats-split-bar" aria-label={t("Inbound and outbound traffic ratio", undefined, "ru")}>
                             {sessTotal > 0 && (
                               <>
                                 <div className="umm-stats-bar-rx" style={{ width: `${rxPct}%` }} />
@@ -1990,7 +1990,7 @@ export default function MobileAppV2() {
                         </>
                       ) : (
                         <div className="umm-stat-empty">
-                          Подключите VPN — время и трафик начнут считаться автоматически
+                          {t("Connect VPN to start tracking time and traffic automatically", undefined, "ru")}
                         </div>
                       )}
                     </section>
@@ -1998,25 +1998,25 @@ export default function MobileAppV2() {
                 })()}
 
                 <section className="umm-stats-alltime">
-                  <h2 className="umm-stats-section-title">За всё время</h2>
+                  <h2 className="umm-stats-section-title">{t("All time", undefined, "ru")}</h2>
                   <div className="umm-stats-kv-list">
                     <div className="umm-stats-kv">
-                      <span className="umm-stats-k">Время в сети</span>
+                      <span className="umm-stats-k">{t("Time online", undefined, "ru")}</span>
                       <span className="umm-stats-v">{formatDurationStats(vpnStats.total_connected_ms)}</span>
                     </div>
                     <div className="umm-stats-kv">
-                      <span className="umm-stats-k">Трафик</span>
+                      <span className="umm-stats-k">{t("Traffic", undefined, "ru")}</span>
                       <span className="umm-stats-v">
                         {formatBytesRu(vpnStats.total_rx_bytes + vpnStats.total_tx_bytes)}
                       </span>
                     </div>
                     <div className="umm-stats-kv">
-                      <span className="umm-stats-k">Подключения</span>
+                      <span className="umm-stats-k">{t("Connections", undefined, "ru")}</span>
                       <span className="umm-stats-v">{vpnStats.total_sessions}</span>
                     </div>
                   </div>
                   <div className="umm-stats-note">
-                    Автосмен Smart · {vpnStats.total_auto_switches}
+                    {t("Smart auto-switches ·", undefined, "ru")} {vpnStats.total_auto_switches}
                   </div>
                 </section>
 
@@ -2025,7 +2025,7 @@ export default function MobileAppV2() {
                 <section className="umm-stats-servers">
                   <div className="umm-stats-servers-head">
                     <h2 className="umm-stats-section-title">
-                      {statsRecentView ? "Недавние" : "По серверам"}
+                      {statsRecentView ? t("Recent", undefined, "ru") : t("By server", undefined, "ru")}
                     </h2>
                     <button
                       type="button"
@@ -2035,12 +2035,12 @@ export default function MobileAppV2() {
                         setExpandedStatKey(null);
                       }}
                     >
-                      {statsRecentView ? "По серверам" : "Недавние"}
+                      {statsRecentView ? t("By server", undefined, "ru") : t("Recent", undefined, "ru")}
                     </button>
                   </div>
 
                   {vpnStats.recent_servers.length === 0 ? (
-                    <div className="umm-stat-empty">История подключений пока пуста</div>
+                    <div className="umm-stat-empty">{t("Connection history is empty", undefined, "ru")}</div>
                   ) : statsRecentView ? (
                     <div className="umm-stat-history">
                       {vpnStats.recent_servers.map((entry, idx) => {
@@ -2068,7 +2068,7 @@ export default function MobileAppV2() {
                                   {entry.active ? (
                                     <div className="umm-stat-now">
                                       <span className="umm-stat-now-dot" aria-hidden="true" />
-                                      <span>Сейчас</span>
+                                      <span>{t("Now", undefined, "ru")}</span>
                                     </div>
                                   ) : (
                                     <div className="umm-stats-note" style={{ marginTop: 0 }}>
@@ -2089,7 +2089,7 @@ export default function MobileAppV2() {
                               <div className="umm-stat-srv-details">
                                 <span>↓ {formatBytesRu(entry.rx_bytes)}</span>
                                 <span>↑ {formatBytesRu(entry.tx_bytes)}</span>
-                                <span>{entry.active ? "активная сессия" : statsReasonLabel(entry.reason)}</span>
+                                <span>{entry.active ? t("active session", undefined, "ru") : statsReasonLabel(entry.reason)}</span>
                               </div>
                             )}
                           </div>
@@ -2123,7 +2123,7 @@ export default function MobileAppV2() {
                                   {entry.active && (
                                     <div className="umm-stat-now">
                                       <span className="umm-stat-now-dot" aria-hidden="true" />
-                                      <span>Сейчас</span>
+                                      <span>{t("Now", undefined, "ru")}</span>
                                     </div>
                                   )}
                                 </div>
@@ -2140,7 +2140,7 @@ export default function MobileAppV2() {
                               <div className="umm-stat-srv-details">
                                 <span>↓ {formatBytesRu(entry.rx_bytes)}</span>
                                 <span>↑ {formatBytesRu(entry.tx_bytes)}</span>
-                                <span>Сессий: {entry.sessions}</span>
+                                <span>{t("Sessions:", undefined, "ru")} {entry.sessions}</span>
                                 {!entry.active && entry.last_ended_at_ms > 0 && (
                                   <span>{formatRelativeAge(entry.last_ended_at_ms)}</span>
                                 )}
@@ -2161,7 +2161,7 @@ export default function MobileAppV2() {
                   >
                     <Trash2 size={14} />
                     <span>
-                      {confirmResetStats ? "Подтвердить сброс статистики" : "Сбросить статистику"}
+                      {confirmResetStats ? t("Confirm stats reset", undefined, "ru") : t("Reset statistics", undefined, "ru")}
                     </span>
                   </button>
                 </div>
@@ -2179,11 +2179,11 @@ export default function MobileAppV2() {
                 >
                   <Plus size={44} strokeWidth={2.3} />
                 </button>
-                <h1 className="umm-empty-title">Добавить профиль</h1>
+                <h1 className="umm-empty-title">{t("Add profile", undefined, "ru")}</h1>
                 <p className="umm-empty-sub">
-                  Понадобится ссылка на подписку,
+                  {t("You will need a subscription link,", undefined, "ru")}
                   <br />
-                  ключ или QR-код
+                  {t("key, or QR code", undefined, "ru")}
                 </p>
               </div>
               <button
@@ -2191,7 +2191,7 @@ export default function MobileAppV2() {
                 className="umm-empty-help-link"
                 onClick={() => setSheetHelpOpen(true)}
               >
-                Где взять профиль?
+                {t("Where do I get a profile?", undefined, "ru")}
               </button>
             </div>
           ) : (
@@ -2254,7 +2254,7 @@ export default function MobileAppV2() {
                           <RouteOff size={22} strokeWidth={1.85} />
                         )}
                       </span>
-                      <span className="umm-sat-label">RU напрямую</span>
+                      <span className="umm-sat-label">{t("RU direct", undefined, "ru")}</span>
                     </button>
                   )}
 
@@ -2264,11 +2264,11 @@ export default function MobileAppV2() {
                 <div className="umm-hero-caption">
                   <div className="umm-hero-status">
                     {disconnecting ? (
-                      <span className="umm-hero-title is-subtle">Отключение…</span>
+                      <span className="umm-hero-title is-subtle">{t("Disconnecting…", undefined, "ru")}</span>
                     ) : connecting ? (
                       <>
-                        <span className="umm-hero-title">Подключение…</span>
-                        <span className="umm-hero-sub">{smartPhase ?? "запуск туннеля…"}</span>
+                        <span className="umm-hero-title">{t("Connecting…", undefined, "ru")}</span>
+                        <span className="umm-hero-sub">{smartPhase ?? t("starting tunnel…", undefined, "ru")}</span>
                       </>
                     ) : connected && activeNode ? (
                       <>
@@ -2288,9 +2288,9 @@ export default function MobileAppV2() {
                         </span>
                       </>
                     ) : connected ? (
-                      <span className="umm-hero-title">Подключено</span>
+                      <span className="umm-hero-title">{t("Connected status", undefined, "ru")}</span>
                     ) : (
-                      <span className="umm-hero-title">Подключить</span>
+                      <span className="umm-hero-title">{t("Connect", undefined, "ru")}</span>
                     )}
                   </div>
                   {lastError && <div className="umm-error-line">{lastError}</div>}
@@ -2306,7 +2306,7 @@ export default function MobileAppV2() {
                     onClick={() => handleSetConnectMode(mode === "smart" ? "manual" : "smart")}
                   >
                     <span className="umm-mode-title">
-                      {mode === "smart" ? "Умный подбор" : "Ручной выбор"}
+                      {mode === "smart" ? t("Smart selection", undefined, "ru") : t("Manual selection", undefined, "ru")}
                     </span>
                     <span className="umm-mode-dots" aria-hidden="true">
                       <span className={`umm-mode-dot ${mode === "smart" ? "is-on" : ""}`} />
@@ -2322,7 +2322,7 @@ export default function MobileAppV2() {
                     <span className="umm-flip-arrows">
                       <ArrowLeftRight size={16} strokeWidth={2.2} />
                     </span>
-                    <span className="umm-flip-text">{mode === "smart" ? "Ручной" : "Умный"}</span>
+                    <span className="umm-flip-text">{mode === "smart" ? t("Manual", undefined, "ru") : t("Smart", undefined, "ru")}</span>
                   </button>
                 </div>
 
@@ -2355,8 +2355,8 @@ export default function MobileAppV2() {
                         {compatNodes.length > 0 && (
                           <div className="umm-traffic">
                             <div className="umm-speeds">
-                              <span className="umm-spd-main" ref={spdDownRef}>↓ 0 Б/с</span>
-                              <span className="umm-spd-sub" ref={spdUpRef}>↑ 0 Б/с</span>
+                              <span className="umm-spd-main" ref={spdDownRef}>{t("↓ 0 B/s", undefined, "ru")}</span>
+                              <span className="umm-spd-sub" ref={spdUpRef}>{t("↑ 0 B/s", undefined, "ru")}</span>
                               {inlineSmartPhase ? (
                                 <span className="umm-phase-inline" title={inlineSmartPhase} aria-label={inlineSmartPhase}>
                                   {inlineSmartPhase}
@@ -2387,16 +2387,16 @@ export default function MobileAppV2() {
                               <div className="umm-cache-bar">
                                 <span className="umm-cache-text">
                                   {poolMeta.source === "active-only"
-                                    ? "Активный сервер · подбор ещё не запускался"
+                                    ? t("Active server · selection has not run yet", undefined, "ru")
                                     : poolMeta.networkChanged
-                                      ? `Другая сеть${poolMeta.updatedAtMs > 0 ? ` · проверено ${formatRelativeAge(poolMeta.updatedAtMs)}` : ""}`
-                                      : `Проверено ${formatRelativeAge(poolMeta.updatedAtMs)}`}
+                                      ? t("Different network{suffix}", { suffix: poolMeta.updatedAtMs > 0 ? t(" · checked {age}", { age: formatRelativeAge(poolMeta.updatedAtMs) }, "ru") : "" }, "ru")
+                                      : t("Checked {age}", { age: formatRelativeAge(poolMeta.updatedAtMs) }, "ru")}
                                 </span>
                                 <button
                                   type="button"
                                   disabled={connecting || disconnecting || !!smartPhase}
                                   className="umm-cache-action"
-                                  aria-label={poolMeta.source === "active-only" ? "Подобрать серверы" : "Обновить подбор"}
+                                  aria-label={poolMeta.source === "active-only" ? t("Select servers", undefined, "ru") : t("Refresh selection", undefined, "ru")}
                                   onClick={() => void runSmartSelection(connected, "none")}
                                 >
                                   <RefreshCw size={21} strokeWidth={2.6} aria-hidden="true" />
@@ -2413,13 +2413,13 @@ export default function MobileAppV2() {
                               <div className="umm-ph-ico">
                                 <Plus size={30} strokeWidth={2} aria-hidden="true" />
                               </div>
-                              <div className="umm-ph-title">Добавьте подписку или ключ</div>
+                              <div className="umm-ph-title">{t("Add a subscription or key", undefined, "ru")}</div>
                               <div className="umm-ph-sub">
-                                Вставьте ссылку или отсканируйте QR-код
+                                {t("Paste a link or scan a QR code", undefined, "ru")}
                               </div>
                             </button>
                           ) : smartPool.length === 0 && smartPhase ? (
-                            <div className="umm-empty">Ожидаем первые результаты…</div>
+                            <div className="umm-empty">{t("Waiting for first results…", undefined, "ru")}</div>
                           ) : smartPool.length === 0 ? (
                             <button
                               type="button"
@@ -2432,15 +2432,15 @@ export default function MobileAppV2() {
                               </div>
                               <div className="umm-ph-title">
                                 {connected
-                                  ? "Туннель активен"
+                                  ? t("Tunnel active", undefined, "ru")
                                   : summary.checked > 0
-                                    ? "Повторить проверку"
-                                    : "Готов к подбору"}
+                                    ? t("Repeat check", undefined, "ru")
+                                    : t("Ready to select", undefined, "ru")}
                               </div>
                               <div className="umm-ph-sub">
                                 {connected
-                                  ? `Нажмите, чтобы проверить ${compatNodes.length} серверов и подобрать самый быстрый`
-                                  : "Нажмите, чтобы подключиться и подобрать сервер"}
+                                  ? t("Tap to check {count} servers and pick the fastest", { count: compatNodes.length }, "ru")
+                                  : t("Tap to connect and pick a server", undefined, "ru")}
                               </div>
                             </button>
                           ) : (() => {
@@ -2452,14 +2452,14 @@ export default function MobileAppV2() {
                                   : [];
                               const deadText = item.dead
                                 ? item.outcome === "stalled"
-                                  ? "зависание передачи"
+                                  ? t("transfer stall", undefined, "ru")
                                   : item.outcome === "incomplete"
-                                    ? "неполная передача"
-                                    : "нет ответа"
+                                    ? t("incomplete transfer", undefined, "ru")
+                                    : t("no response", undefined, "ru")
                                 : null;
                               const probingText =
                                 !item.dead && item.stage === "probing"
-                                  ? smartPhase ?? "проверка передачи…"
+                                  ? smartPhase ?? t("checking transfer…", undefined, "ru")
                                   : null;
                               const hasLeftSub = okServices.length > 0 || deadText !== null || probingText !== null;
                               const hasRightSub =
@@ -2517,16 +2517,16 @@ export default function MobileAppV2() {
                                       <div className="umm-sr-right">
                                         {item.dead ? (
                                           <span className="umm-ping-bad">
-                                            {item.outcome === "stalled" ? "обрыв" : "сбой"}
+                                            {item.outcome === "stalled" ? t("dropped", undefined, "ru") : t("failed", undefined, "ru")}
                                           </span>
                                         ) : item.stage === "probing" ? (
                                           <>
                                             {typeof item.ping === "number" && (
                                               <span className={item.ping < 120 ? "umm-ping-good" : "umm-ping-warn"}>
-                                                HTTPS {item.ping} мс
+                                                HTTPS {item.ping} {t("ms", undefined, "ru")}
                                               </span>
                                             )}
-                                            <span className="umm-stage">тест…</span>
+                                            <span className="umm-stage">{t("testing…", undefined, "ru")}</span>
                                           </>
                                         ) : (
                                           <>
@@ -2540,11 +2540,11 @@ export default function MobileAppV2() {
                                               </span>
                                             ) : typeof item.ping === "number" && (
                                               <span className={item.ping < 85 ? "umm-ping-good" : "umm-ping-warn"}>
-                                                HTTPS {item.ping} мс
+                                                HTTPS {item.ping} {t("ms", undefined, "ru")}
                                               </span>
                                             )}
                                             {typeof item.kbps === "number" && (
-                                              <span className="umm-speed">{formatProbeRate(item.kbps)} · 4 МиБ</span>
+                                              <span className="umm-speed">{formatProbeRate(item.kbps)} {t("· 4 MiB", undefined, "ru")}</span>
                                             )}
                                           </>
                                         )}
@@ -2569,9 +2569,9 @@ export default function MobileAppV2() {
                             <div className="umm-ph-ico">
                               <Plus size={30} strokeWidth={2} aria-hidden="true" />
                             </div>
-                            <div className="umm-ph-title">Нет серверов</div>
+                            <div className="umm-ph-title">{t("No servers", undefined, "ru")}</div>
                             <div className="umm-ph-sub">
-                              Нажмите, чтобы добавить подписку или ключ
+                              {t("Tap to add a subscription or key", undefined, "ru")}
                             </div>
                           </button>
                         ) : (
@@ -2642,11 +2642,11 @@ export default function MobileAppV2() {
                                                     : "umm-ping-warn"
                                               }
                                             >
-                                              {typeof lat === "number" ? `HTTPS ${lat} мс` : "—"}
+                                              {typeof lat === "number" ? t("HTTPS {ms} ms", { ms: lat }, "ru") : "—"}
                                             </span>
                                           </span>
                                           {typeof spd === "number" && (
-                                            <span className="umm-speed">{formatProbeRate(spd)} · 4 МиБ</span>
+                                            <span className="umm-speed">{formatProbeRate(spd)} {t("· 4 MiB", undefined, "ru")}</span>
                                           )}
                                         </div>
                                       </button>
@@ -2669,7 +2669,7 @@ export default function MobileAppV2() {
         {tab === "routes" && (
           <div className="umm-page-scroll">
             <div data-route-section="quick">
-              <div className="umm-group-label">Быстрые правила</div>
+              <div className="umm-group-label">{t("Quick rules", undefined, "ru")}</div>
               <div
                 className={`umm-hl-grid umm-hl-grid-card ${routing.default_direct ? "is-single" : ""}`}
               >
@@ -2684,7 +2684,7 @@ export default function MobileAppV2() {
                     </span>
                     <div className="umm-hl-copy">
                       <div className="umm-hl-name">AdBlock</div>
-                      <div className="umm-hl-state">{routing.adblock ? "Включён" : "Выкл"}</div>
+                      <div className="umm-hl-state">{routing.adblock ? t("Enabled", undefined, "ru") : t("Off", undefined, "ru")}</div>
                     </div>
                   </div>
                   <span className="umm-hl-ind" />
@@ -2701,8 +2701,8 @@ export default function MobileAppV2() {
                         <Route size={18} strokeWidth={1.9} />
                       </span>
                       <div className="umm-hl-copy">
-                        <div className="umm-hl-name">RU напрямую</div>
-                        <div className="umm-hl-state">{routing.ru_direct ? "Включено" : "Весь VPN"}</div>
+                        <div className="umm-hl-name">{t("RU direct", undefined, "ru")}</div>
+                        <div className="umm-hl-state">{routing.ru_direct ? t("Enabled", undefined, "ru") : t("All VPN", undefined, "ru")}</div>
                       </div>
                     </div>
                     <span className="umm-hl-ind" />
@@ -2714,8 +2714,8 @@ export default function MobileAppV2() {
             <div className="umm-apps-section" data-route-section="apps">
               <div className="umm-group-label">
                 {routing.default_direct
-                  ? "Приложения через VPN (белый список)"
-                  : "Исключения приложений (Direct)"}
+                  ? t("Apps via VPN (allowlist)", undefined, "ru")
+                  : t("App exclusions (Direct)", undefined, "ru")}
               </div>
               <button type="button" className="umm-cat-row" onClick={() => void openAppsSheet()}>
                 <div className="umm-sr-left">
@@ -2724,16 +2724,16 @@ export default function MobileAppV2() {
                   </div>
                   <div className="umm-sr-copy">
                     <div className="umm-sr-name">
-                      {routing.default_direct ? "Приложения через VPN" : "Приложения напрямую"}
+                      {routing.default_direct ? t("Apps via VPN", undefined, "ru") : t("Direct apps", undefined, "ru")}
                     </div>
                     <div className="umm-sr-meta">
                       {activeSelectedApps.length > 0
                         ? routing.default_direct
-                          ? `Через VPN приложений: ${activeSelectedApps.length}`
-                          : `Исключено приложений: ${activeSelectedApps.length}`
+                          ? t("Apps via VPN: {count}", { count: activeSelectedApps.length }, "ru")
+                          : t("Excluded apps: {count}", { count: activeSelectedApps.length }, "ru")
                         : routing.default_direct
-                          ? "Все приложения идут напрямую"
-                          : "Все приложения идут по правилам VPN"}
+                          ? t("All apps go direct", undefined, "ru")
+                          : t("All apps follow VPN rules", undefined, "ru")}
                     </div>
                   </div>
                 </div>
@@ -2743,7 +2743,7 @@ export default function MobileAppV2() {
 
             <div data-route-section="categories">
               <div className="umm-group-label">
-                {routing.default_direct ? "Категории через VPN" : "Категории сервисов"}
+                {routing.default_direct ? t("Categories via VPN", undefined, "ru") : t("Service categories", undefined, "ru")}
               </div>
               <div className="umm-cat-list">
                 {ROUTE_CATEGORIES.map((cat) => {
@@ -2782,8 +2782,8 @@ export default function MobileAppV2() {
               data-route-section="default-traffic"
               className={`umm-default-traffic-card ${highlightDefaultTraffic ? "is-highlight" : ""}`}
             >
-              <div className="umm-group-label">Трафик по умолчанию</div>
-              <div className="umm-seg-pair" role="radiogroup" aria-label="Трафик по умолчанию">
+              <div className="umm-group-label">{t("Default traffic", undefined, "ru")}</div>
+              <div className="umm-seg-pair" role="radiogroup" aria-label={t("Default traffic", undefined, "ru")}>
                 <button
                   type="button"
                   role="radio"
@@ -2793,8 +2793,8 @@ export default function MobileAppV2() {
                     if (routing.default_direct) void applyRoutingPatch({ default_direct: false });
                   }}
                 >
-                  <span className="umm-seg-title">Прокси</span>
-                  <span className="umm-seg-sub">Через VPN</span>
+                  <span className="umm-seg-title">{t("Proxy", undefined, "ru")}</span>
+                  <span className="umm-seg-sub">{t("Via VPN", undefined, "ru")}</span>
                 </button>
                 <button
                   type="button"
@@ -2805,14 +2805,14 @@ export default function MobileAppV2() {
                     if (!routing.default_direct) void applyRoutingPatch({ default_direct: true });
                   }}
                 >
-                  <span className="umm-seg-title">Напрямую</span>
+                  <span className="umm-seg-title">{t("Direct", undefined, "ru")}</span>
                   <span className="umm-seg-sub">Direct</span>
                 </button>
               </div>
               <div className="umm-default-traffic-hint">
                 {routing.default_direct
-                  ? "Весь трафик идёт напрямую. Через VPN — только выбранные выше категории и приложения."
-                  : "Весь трафик идёт через VPN, кроме RU напрямую и выбранных исключений."}
+                  ? t("All traffic goes direct. Only the categories and apps selected above go through VPN.", undefined, "ru")
+                  : t("All traffic goes through VPN, except RU direct and selected exclusions.", undefined, "ru")}
               </div>
             </div>
           </div>
@@ -2822,21 +2822,21 @@ export default function MobileAppV2() {
         {tab === "settings" && (
           <div className="umm-page-scroll">
             <div>
-              <div className="umm-group-label">Умный подбор</div>
+              <div className="umm-group-label">{t("Smart selection", undefined, "ru")}</div>
 
               <div className="umm-setting-block">
                 <div className="umm-group-label-row" style={{ marginBottom: 0 }}>
-                  <div className="umm-sr-name">Стратегия проверки</div>
+                  <div className="umm-sr-name">{t("Check strategy", undefined, "ru")}</div>
                   {smartState && (
                     <span className={`umm-pill-state ${smartState.effective_depth === "enhanced" ? "is-on" : ""}`}>
-                      {smartState.effective_depth === "enhanced" ? "Строгая" : "Обычная"}
+                      {smartState.effective_depth === "enhanced" ? t("Strict", undefined, "ru") : t("Standard", undefined, "ru")}
                       {smartState.network_kind !== "unknown"
                         ? ` · ${networkKindLabel(smartState.network_kind)}`
                         : ""}
                     </span>
                   )}
                 </div>
-                <div className="umm-chip-row" role="radiogroup" aria-label="Стратегия проверки">
+                <div className="umm-chip-row" role="radiogroup" aria-label={t("Check strategy", undefined, "ru")}>
                   {(["auto", "off", "always"] as const).map((depthMode) => (
                     <button
                       key={depthMode}
@@ -2854,7 +2854,7 @@ export default function MobileAppV2() {
                   {CHECK_DEPTH_META[smartSettings.check_depth].hint}
                 </div>
                 <div className="umm-sr-meta">
-                  Строгая проверка помогает заметить зависания, но может увеличить расход трафика и заряда.
+                  {t("Strict checks help detect stalls, but may increase data and battery usage.", undefined, "ru")}
                 </div>
               </div>
 
@@ -2868,17 +2868,17 @@ export default function MobileAppV2() {
                 }
               >
                 <div>
-                  <div className="umm-sr-name">Фоновая проверка</div>
-                  <div className="umm-sr-meta">Периодически проверять доступ в фоне</div>
+                  <div className="umm-sr-name">{t("Background check", undefined, "ru")}</div>
+                  <div className="umm-sr-meta">{t("Periodically check reachability in the background", undefined, "ru")}</div>
                 </div>
                 <span className={`umm-pill-state ${smartSettings.auto_check_enabled ? "is-on" : ""}`}>
-                  {smartSettings.auto_check_enabled ? "Вкл" : "Выкл"}
+                  {smartSettings.auto_check_enabled ? t("On", undefined, "ru") : t("Off", undefined, "ru")}
                 </span>
               </button>
 
               {smartSettings.auto_check_enabled && (
                 <div className="umm-setting-block">
-                  <div className="umm-sr-meta">Частота проверки в фоне</div>
+                  <div className="umm-sr-meta">{t("Background check interval", undefined, "ru")}</div>
                   <div className="umm-chip-row">
                     {[2, 5, 15, 30].map((m) => (
                       <button
@@ -2887,7 +2887,7 @@ export default function MobileAppV2() {
                         className={`umm-chip-btn ${smartSettings.interval_min === m ? "is-on" : ""}`}
                         onClick={() => void handleUpdateSmartSettings({ interval_min: m })}
                       >
-                        {m} мин
+                        {m} {t("min", undefined, "ru")}
                       </button>
                     ))}
                   </div>
@@ -2904,18 +2904,18 @@ export default function MobileAppV2() {
                 }
               >
                 <div>
-                  <div className="umm-sr-name">Автосмена сервера</div>
+                  <div className="umm-sr-name">{t("Automatic server switch", undefined, "ru")}</div>
                   <div className="umm-sr-meta">
-                    Если соединение перестанет работать, клиент проверит запасной сервер и переключится на него
+                    {t("If the connection stops working, the client checks a backup server and switches to it", undefined, "ru")}
                   </div>
                 </div>
                 <span className={`umm-pill-state ${smartSettings.auto_switch_enabled ? "is-on" : ""}`}>
-                  {smartSettings.auto_switch_enabled ? "Вкл" : "Выкл"}
+                  {smartSettings.auto_switch_enabled ? t("On", undefined, "ru") : t("Off", undefined, "ru")}
                 </span>
               </button>
 
               <div className="umm-setting-block">
-                <div className="umm-sr-meta">Проверяемые ресурсы</div>
+                <div className="umm-sr-meta">{t("Checked resources", undefined, "ru")}</div>
                 <div className="umm-chip-row">
                   <button
                     type="button"
@@ -2986,11 +2986,11 @@ export default function MobileAppV2() {
                 }
               >
                 <div>
-                  <div className="umm-sr-name">Не отсеивать высокий пинг</div>
-                  <div className="umm-sr-meta">Оценивать по стабильности и скорости</div>
+                  <div className="umm-sr-name">{t("Keep high-ping servers", undefined, "ru")}</div>
+                  <div className="umm-sr-meta">{t("Rank by stability and speed", undefined, "ru")}</div>
                 </div>
                 <span className={`umm-pill-state ${smartSettings.keep_high_ping ? "is-on" : ""}`}>
-                  {smartSettings.keep_high_ping ? "Вкл" : "Выкл"}
+                  {smartSettings.keep_high_ping ? t("On", undefined, "ru") : t("Off", undefined, "ru")}
                 </span>
               </button>
             </div>
@@ -3000,15 +3000,11 @@ export default function MobileAppV2() {
 
               <div className="umm-setting-row">
                 <div>
-                  <div className="umm-sr-name">Proxy DNS (через VPN)</div>
+                  <div className="umm-sr-name">{t("Proxy DNS (via VPN)", undefined, "ru")}</div>
                   <div className="umm-sr-meta">
                     {dnsState.proxy_best
-                      ? `${dnsState.proxy_best.label} · ${dnsState.proxy_best.latency_ms} мс${
-                          routing.adblock && dnsState.proxy_adblock_best
-                            ? ` · AdBlock: ${dnsState.proxy_adblock_best.label} (${dnsState.proxy_adblock_best.latency_ms} мс)`
-                            : ""
-                        }`
-                      : "Проксируемый DNS внутри VPN (автоподбор раз в 7 дней)"}
+                      ? t("{label} · {ms} ms{adblock}", { label: dnsState.proxy_best.label, ms: dnsState.proxy_best.latency_ms, adblock: routing.adblock && dnsState.proxy_adblock_best ? t(" · AdBlock: {label} ({ms} ms)", { label: dnsState.proxy_adblock_best.label, ms: dnsState.proxy_adblock_best.latency_ms }, "ru") : "" }, "ru")
+                      : t("Proxied DNS inside VPN (auto-selected every 7 days)", undefined, "ru")}
                   </div>
                 </div>
                 <button
@@ -3017,19 +3013,17 @@ export default function MobileAppV2() {
                   className="umm-pill-state is-on"
                   onClick={() => void handleProbeProxyDns()}
                 >
-                  {busyProbeProxyDns ? "Гонка…" : "Подобрать"}
+                  {busyProbeProxyDns ? t("Racing…", undefined, "ru") : t("Pick", undefined, "ru")}
                 </button>
               </div>
 
               <div className="umm-setting-row">
                 <div>
-                  <div className="umm-sr-name">Direct DNS (напрямую)</div>
+                  <div className="umm-sr-name">{t("Direct DNS (direct)", undefined, "ru")}</div>
                   <div className="umm-sr-meta">
                     {dnsState.direct_ranked.length > 0
-                      ? `${dnsState.direct_ranked[0].label} · ${dnsState.direct_ranked[0].latency_ms} мс${
-                          dnsState.direct_network_key ? ` · ${dnsState.direct_network_key}` : ""
-                        }`
-                      : "Для подключения, подписок и RU напрямую (авто при смене сети)"}
+                      ? t("{label} · {ms} ms{net}", { label: dnsState.direct_ranked[0].label, ms: dnsState.direct_ranked[0].latency_ms, net: dnsState.direct_network_key ? ` · ${dnsState.direct_network_key}` : "" }, "ru")
+                      : t("For connecting, subscriptions, and RU direct (auto on network change)", undefined, "ru")}
                   </div>
                 </div>
                 <button
@@ -3038,15 +3032,15 @@ export default function MobileAppV2() {
                   className="umm-pill-state is-on"
                   onClick={() => void handleProbeDirectDns()}
                 >
-                  {busyProbeDirectDns ? "Гонка…" : "Подобрать"}
+                  {busyProbeDirectDns ? t("Racing…", undefined, "ru") : t("Pick", undefined, "ru")}
                 </button>
               </div>
 
               {advancedSettings && (
                 <div className="umm-setting-row">
                   <div>
-                    <div className="umm-sr-name">DNS-режим</div>
-                    <div className="umm-sr-meta">Fake-IP быстрее и без DNS-утечек</div>
+                    <div className="umm-sr-name">{t("DNS mode", undefined, "ru")}</div>
+                    <div className="umm-sr-meta">{t("Fake-IP is faster and prevents DNS leaks", undefined, "ru")}</div>
                   </div>
                   <button
                     type="button"
@@ -3068,7 +3062,7 @@ export default function MobileAppV2() {
                 onClick={() => setDnsSpoilerOpen((v) => !v)}
               >
                 <span className="umm-dns-spoiler-caret">{dnsSpoilerOpen ? "▾" : "▸"}</span>
-                <span className="umm-dns-spoiler-title">Результаты гонки DNS</span>
+                <span className="umm-dns-spoiler-title">{t("DNS race results", undefined, "ru")}</span>
                 <span className="umm-dns-spoiler-meta">
                   Proxy: {dnsState.proxy_ranked.length} · Direct: {dnsState.direct_ranked.length}
                 </span>
@@ -3078,16 +3072,16 @@ export default function MobileAppV2() {
                 <div className="umm-dns-race-panel">
                   <div className="umm-dns-race-section">
                     <div className="umm-dns-race-head">
-                      <span>Proxy DNS (через VPN)</span>
+                      <span>{t("Proxy DNS (via VPN)", undefined, "ru")}</span>
                       <span className="umm-mono-muted">
                         {dnsState.proxy_tested_at_ms > 0
                           ? new Date(dnsState.proxy_tested_at_ms).toLocaleDateString("ru-RU")
-                          : "не проверялся"}
+                          : t("not checked", undefined, "ru")}
                       </span>
                     </div>
                     {dnsState.proxy_ranked.length === 0 ? (
                       <div className="umm-dns-race-empty">
-                        Включите VPN и нажмите «Подобрать» — покажем рейтинг серверов
+                        {t("Connect VPN and tap Select to see the server ranking", undefined, "ru")}
                       </div>
                     ) : (
                       dnsState.proxy_ranked.map((item, idx) => {
@@ -3109,7 +3103,7 @@ export default function MobileAppV2() {
                                 {item.resolved}/{item.total}
                               </span>
                               <span className={item.latency_ms < 120 ? "umm-ping-good" : "umm-ping-warn"}>
-                                {item.latency_ms} мс
+                                {item.latency_ms} {t("ms", undefined, "ru")}
                               </span>
                             </span>
                           </div>
@@ -3126,7 +3120,7 @@ export default function MobileAppV2() {
                           ? new Date(dnsState.direct_profiles!.wifi.tested_at_ms).toLocaleDateString("ru-RU")
                           : dnsState.direct_network_key.startsWith("wifi:")
                             ? dnsState.direct_network_key
-                            : "авто"}
+                            : t("auto", undefined, "ru")}
                       </span>
                     </div>
                     {(() => {
@@ -3135,7 +3129,7 @@ export default function MobileAppV2() {
                       if (list.length === 0) {
                         return (
                           <div className="umm-dns-race-empty">
-                            Подберите на Wi-Fi или подключите VPN — профиль сохранится отдельно
+                            {t("Select on Wi-Fi or connect VPN — the profile is stored separately", undefined, "ru")}
                           </div>
                         );
                       }
@@ -3151,7 +3145,7 @@ export default function MobileAppV2() {
                               {item.resolved}/{item.total}
                             </span>
                             <span className={item.latency_ms < 80 ? "umm-ping-good" : "umm-ping-warn"}>
-                              {item.latency_ms} мс
+                              {item.latency_ms} {t("ms", undefined, "ru")}
                             </span>
                           </span>
                         </div>
@@ -3161,13 +3155,13 @@ export default function MobileAppV2() {
 
                   <div className="umm-dns-race-section">
                     <div className="umm-dns-race-head">
-                      <span>Direct DNS · Мобильная сеть</span>
+                      <span>{t("Direct DNS · Mobile network", undefined, "ru")}</span>
                       <span className="umm-mono-muted">
                         {(dnsState.direct_profiles?.cellular?.tested_at_ms ?? 0) > 0
                           ? new Date(dnsState.direct_profiles!.cellular.tested_at_ms).toLocaleDateString("ru-RU")
                           : dnsState.direct_network_key.startsWith("cell:")
                             ? dnsState.direct_network_key
-                            : "авто"}
+                            : t("auto", undefined, "ru")}
                       </span>
                     </div>
                     {(() => {
@@ -3176,7 +3170,7 @@ export default function MobileAppV2() {
                       if (list.length === 0) {
                         return (
                           <div className="umm-dns-race-empty">
-                            Подберите в мобильной сети или подключите VPN — профиль сохранится отдельно
+                            {t("Select on mobile data or connect VPN — the profile is stored separately", undefined, "ru")}
                           </div>
                         );
                       }
@@ -3192,7 +3186,7 @@ export default function MobileAppV2() {
                               {item.resolved}/{item.total}
                             </span>
                             <span className={item.latency_ms < 80 ? "umm-ping-good" : "umm-ping-warn"}>
-                              {item.latency_ms} мс
+                              {item.latency_ms} {t("ms", undefined, "ru")}
                             </span>
                           </span>
                         </div>
@@ -3207,18 +3201,18 @@ export default function MobileAppV2() {
 
             {vpnSettings && (
               <div>
-                <div className="umm-group-label">Движок sing-box</div>
+                <div className="umm-group-label">{t("sing-box engine", undefined, "ru")}</div>
                 <button
                   type="button"
                   className="umm-setting-row"
                   onClick={() => void handleUpdateVpn({ ipv6: !vpnSettings.ipv6 })}
                 >
                   <div>
-                    <div className="umm-sr-name">IPv6 в туннеле</div>
-                    <div className="umm-sr-meta">Маршрутизация IPv6-трафика</div>
+                    <div className="umm-sr-name">{t("IPv6 in tunnel", undefined, "ru")}</div>
+                    <div className="umm-sr-meta">{t("IPv6 traffic routing", undefined, "ru")}</div>
                   </div>
                   <span className={`umm-pill-state ${vpnSettings.ipv6 ? "is-on" : ""}`}>
-                    {vpnSettings.ipv6 ? "Вкл" : "Выкл"}
+                    {vpnSettings.ipv6 ? t("On", undefined, "ru") : t("Off", undefined, "ru")}
                   </span>
                 </button>
               </div>
@@ -3226,27 +3220,27 @@ export default function MobileAppV2() {
 
             <div>
               <div className="umm-group-label-row">
-                <span className="umm-group-label">Подписки ({sources.length})</span>
+                <span className="umm-group-label">{t("Subscriptions (", undefined, "ru")}{sources.length})</span>
                 <button
                   type="button"
                   disabled={busyRefreshSubs || sources.length === 0}
                   className="umm-link-btn"
                   onClick={() => void handleRefreshAllSubs()}
                 >
-                  {busyRefreshSubs ? "Обновляем…" : "Обновить все"}
+                  {busyRefreshSubs ? t("Refreshing…", undefined, "ru") : t("Refresh all", undefined, "ru")}
                 </button>
               </div>
               {sources.map((s) => (
                 <div key={s.id} className="umm-setting-row">
                   <div>
                     <div className="umm-sr-name">{s.name}</div>
-                    <div className="umm-sr-meta">Серверов: {s.nodes_count}</div>
+                    <div className="umm-sr-meta">{t("Servers:", undefined, "ru")} {s.nodes_count}</div>
                   </div>
                   <button
                     type="button"
                     className="umm-trash-btn"
                     onClick={() => void handleDeleteSource(s.id)}
-                    aria-label="Удалить подписку"
+                    aria-label={t("Delete subscription", undefined, "ru")}
                   >
                     <Trash2 size={15} />
                   </button>
@@ -3263,19 +3257,19 @@ export default function MobileAppV2() {
                 }
               >
                 <div>
-                  <div className="umm-sr-name">Автообновление подписок</div>
-                  <div className="umm-sr-meta">Обновлять устаревшие при запуске и подключении</div>
+                  <div className="umm-sr-name">{t("Auto-update subscriptions", undefined, "ru")}</div>
+                  <div className="umm-sr-meta">{t("Update stale subscriptions on launch and connect", undefined, "ru")}</div>
                 </div>
                 <span
                   className={`umm-pill-state ${smartSettings.sub_auto_update_enabled ? "is-on" : ""}`}
                 >
-                  {smartSettings.sub_auto_update_enabled ? "Вкл" : "Выкл"}
+                  {smartSettings.sub_auto_update_enabled ? t("On", undefined, "ru") : t("Off", undefined, "ru")}
                 </span>
               </button>
 
               {smartSettings.sub_auto_update_enabled && (
                 <div className="umm-setting-block">
-                  <div className="umm-sr-meta">Считать подписку устаревшей через</div>
+                  <div className="umm-sr-meta">{t("Consider subscription stale after", undefined, "ru")}</div>
                   <div className="umm-chip-row">
                     {[6, 12, 24, 48].map((h) => (
                       <button
@@ -3284,7 +3278,7 @@ export default function MobileAppV2() {
                         className={`umm-chip-btn ${smartSettings.sub_auto_update_hours === h ? "is-on" : ""}`}
                         onClick={() => void handleUpdateSmartSettings({ sub_auto_update_hours: h })}
                       >
-                        {h === 24 ? "24 ч (сутки)" : `${h} ч`}
+                        {h === 24 ? t("24 h (1 day)", undefined, "ru") : t("{n} h", { n: h }, "ru")}
                       </button>
                     ))}
                   </div>
@@ -3292,17 +3286,17 @@ export default function MobileAppV2() {
               )}
 
               <div className="umm-setting-block">
-                <div className="umm-sr-name">HWID устройства (для подписок)</div>
+                <div className="umm-sr-name">{t("Device HWID (for subscriptions)", undefined, "ru")}</div>
                 <div className="umm-sr-meta">
-                  Текущий: <span className="umm-mono">{deviceIdentity?.effective_hwid || "—"}</span>
-                  {deviceIdentity?.custom_hwid ? " (задан вручную)" : " (авто)"}
+                  {t("Current:", undefined, "ru")} <span className="umm-mono">{deviceIdentity?.effective_hwid || "—"}</span>
+                  {deviceIdentity?.custom_hwid ? t(" (set manually)", undefined, "ru") : t(" (auto)", undefined, "ru")}
                 </div>
                 <input
                   type="text"
                   className="umm-input umm-mono"
                   value={hwidDraft}
                   onChange={(e) => setHwidDraft(e.target.value)}
-                  placeholder={deviceIdentity?.default_hwid || "10–64 символа [a-zA-Z0-9=-]"}
+                  placeholder={deviceIdentity?.default_hwid || t("10–64 characters [a-zA-Z0-9=-]", undefined, "ru")}
                   autoComplete="off"
                   autoCapitalize="none"
                   spellCheck={false}
@@ -3320,14 +3314,14 @@ export default function MobileAppV2() {
                           if (updated) {
                             setDeviceIdentity(updated);
                             setHwidDraft(updated.custom_hwid ?? "");
-                            notifyOk(updated.custom_hwid ? "HWID сохранён" : "Сброшен на HWID устройства");
+                            notifyOk(updated.custom_hwid ? t("HWID saved", undefined, "ru") : t("Reset to device HWID", undefined, "ru"));
                           }
                         })
                         .catch((err) => notifyErr(String(err)))
                         .finally(() => setBusySaveHwid(false));
                     }}
                   >
-                    {busySaveHwid ? "Сохраняем…" : "Сохранить HWID"}
+                    {busySaveHwid ? t("Saving…", undefined, "ru") : t("Save HWID", undefined, "ru")}
                   </button>
                   {deviceIdentity?.custom_hwid && (
                     <button
@@ -3341,14 +3335,14 @@ export default function MobileAppV2() {
                             if (updated) {
                               setDeviceIdentity(updated);
                               setHwidDraft("");
-                              notifyOk("Сброшен на HWID устройства");
+                              notifyOk(t("Reset to device HWID", undefined, "ru"));
                             }
                           })
                           .catch((err) => notifyErr(String(err)))
                           .finally(() => setBusySaveHwid(false));
                       }}
                     >
-                      Сбросить
+                      {t("Reset", undefined, "ru")}
                     </button>
                   )}
                 </div>
@@ -3358,7 +3352,7 @@ export default function MobileAppV2() {
             <div className="umm-logs-footer">
               <button type="button" className="umm-logs-trigger" onClick={() => void openLogsSheet()}>
                 <FileText size={15} />
-                <span>Логи и диагностика</span>
+                <span>{t("Logs & diagnostics", undefined, "ru")}</span>
                 <ChevronRight size={15} className="umm-muted" />
               </button>
             </div>
@@ -3368,7 +3362,7 @@ export default function MobileAppV2() {
         )}
 
         {/* Edge-to-edge Bottom Navigation Bar */}
-        <nav className="umm-bottom-bar" aria-label="Навигация">
+        <nav className="umm-bottom-bar" aria-label={t("Navigation", undefined, "ru")}>
           <button
             type="button"
             className={`umm-b-tab ${tab === "network" ? "is-active" : ""}`}
@@ -3381,7 +3375,7 @@ export default function MobileAppV2() {
             }}
           >
             <Globe size={20} strokeWidth={1.9} />
-            <span>Сеть</span>
+            <span>{t("Network", undefined, "ru")}</span>
           </button>
           <button
             type="button"
@@ -3393,7 +3387,7 @@ export default function MobileAppV2() {
             }}
           >
             <Route size={20} strokeWidth={1.9} />
-            <span>Маршруты</span>
+            <span>{t("Routes", undefined, "ru")}</span>
           </button>
           <button
             type="button"
@@ -3405,7 +3399,7 @@ export default function MobileAppV2() {
             }}
           >
             <SlidersHorizontal size={20} strokeWidth={1.9} />
-            <span>Настройки</span>
+            <span>{t("Settings", undefined, "ru")}</span>
           </button>
         </nav>
       </div>
@@ -3416,7 +3410,7 @@ export default function MobileAppV2() {
           <div className="umm-sheet umm-sheet-add" onClick={(e) => e.stopPropagation()}>
             <div className="umm-sheet-grab" />
             <div className="umm-sheet-head">
-              <span className="umm-sheet-title">Добавить профиль</span>
+              <span className="umm-sheet-title">{t("Add profile", undefined, "ru")}</span>
               <button
                 type="button"
                 className="umm-plus-ghost"
@@ -3453,7 +3447,7 @@ export default function MobileAppV2() {
 
               <div className="umm-field-group">
                 <div className="umm-field-head">
-                  <span className="umm-field-label">Ссылка или ключ</span>
+                  <span className="umm-field-label">{t("Link or key", undefined, "ru")}</span>
                   {detectedInput.badge && (
                     <span className={`umm-detect-chip is-${detectedInput.kind}`}>
                       {detectedInput.badge}
@@ -3479,12 +3473,12 @@ export default function MobileAppV2() {
 
               <div className="umm-field-group">
                 <div className="umm-field-head">
-                  <span className="umm-field-label">Название</span>
+                  <span className="umm-field-label">{t("Name", undefined, "ru")}</span>
                 </div>
                 <input
                   type="text"
                   className="umm-input"
-                  placeholder={detectedInput.suggestedName || "Домашний"}
+                  placeholder={detectedInput.suggestedName || t("Home", undefined, "ru")}
                   value={subName}
                   onChange={(e) => {
                     ++addInputRequest.current;
@@ -3500,7 +3494,7 @@ export default function MobileAppV2() {
                 className="umm-cta-btn"
                 onClick={() => void handleImportSource()}
               >
-                {busyImport ? "Добавление…" : "Добавить"}
+                {busyImport ? t("Adding…", undefined, "ru") : t("Add", undefined, "ru")}
               </button>
             </div>
           </div>
@@ -3513,12 +3507,12 @@ export default function MobileAppV2() {
           <div className="umm-sheet umm-sheet-add" onClick={(e) => e.stopPropagation()}>
             <div className="umm-sheet-grab" />
             <div className="umm-sheet-head">
-              <span className="umm-sheet-title">Где взять профиль?</span>
+              <span className="umm-sheet-title">{t("Where do I get a profile?", undefined, "ru")}</span>
               <button
                 type="button"
                 className="umm-plus-ghost"
                 onClick={() => setSheetHelpOpen(false)}
-                aria-label="Закрыть"
+                aria-label={t("Close", undefined, "ru")}
               >
                 <X size={20} strokeWidth={1.9} />
               </button>
@@ -3528,27 +3522,27 @@ export default function MobileAppV2() {
                 <div className="umm-help-item">
                   <Link2 size={18} className="umm-help-ico" />
                   <div>
-                    <div className="umm-help-title">Ссылка на подписку</div>
+                    <div className="umm-help-title">{t("Subscription link", undefined, "ru")}</div>
                     <div className="umm-help-desc">
-                      Скопируйте URL вида https://… из личного кабинета или бота вашего VPN-провайдера.
+                      {t("Copy an https://… URL from your VPN provider dashboard or bot.", undefined, "ru")}
                     </div>
                   </div>
                 </div>
                 <div className="umm-help-item">
                   <KeyRound size={18} className="umm-help-ico" />
                   <div>
-                    <div className="umm-help-title">Ключ подключения</div>
+                    <div className="umm-help-title">{t("Connection key", undefined, "ru")}</div>
                     <div className="umm-help-desc">
-                      Поддерживаются VLESS, VMess, Trojan, Shadowsocks, Hysteria2, TUIC и WireGuard.
+                      {t("Supports VLESS, VMess, Trojan, Shadowsocks, Hysteria2, TUIC, and WireGuard.", undefined, "ru")}
                     </div>
                   </div>
                 </div>
                 <div className="umm-help-item">
                   <ScanQrCode size={18} className="umm-help-ico" />
                   <div>
-                    <div className="umm-help-title">QR-код с другого устройства</div>
+                    <div className="umm-help-title">{t("QR code from another device", undefined, "ru")}</div>
                     <div className="umm-help-desc">
-                      Откройте QR-код на экране ПК или у провайдера и отсканируйте камерой телефона.
+                      {t("Open the QR code on your PC or provider page and scan it with your phone camera.", undefined, "ru")}
                     </div>
                   </div>
                 </div>
@@ -3561,7 +3555,7 @@ export default function MobileAppV2() {
                   openAddSheet();
                 }}
               >
-                Добавить профиль
+                {t("Add profile", undefined, "ru")}
               </button>
             </div>
           </div>
@@ -3575,7 +3569,7 @@ export default function MobileAppV2() {
             <div className="umm-sheet-grab" />
             <div className="umm-sheet-head">
               <span className="umm-sheet-title">
-                {ROUTE_CATEGORIES.find((c) => c.id === activeCatSheet)?.title ?? "Категория"}
+                {ROUTE_CATEGORIES.find((c) => c.id === activeCatSheet)?.title ?? t("Category", undefined, "ru")}
               </span>
               <button type="button" className="umm-plus-ghost" onClick={() => setActiveCatSheet(null)}>
                 <X size={18} />
@@ -3586,30 +3580,30 @@ export default function MobileAppV2() {
                 ? [
                     {
                       val: null as string | null,
-                      title: "Напрямую (по умолчанию)",
-                      meta: "Категория идёт в обход VPN",
+                      title: t("Direct (default)", undefined, "ru"),
+                      meta: t("Category bypasses VPN", undefined, "ru"),
                     },
                     {
                       val: "smart",
-                      title: "Через VPN (умный)",
-                      meta: "Через текущий активный сервер Умного режима",
+                      title: t("Via VPN (smart)", undefined, "ru"),
+                      meta: t("Through the current active Smart server", undefined, "ru"),
                     },
                   ]
                 : [
                     {
                       val: null as string | null,
-                      title: "Не задано",
-                      meta: "Категория не переопределена",
+                      title: t("Not set", undefined, "ru"),
+                      meta: t("Category is not overridden", undefined, "ru"),
                     },
                     {
                       val: "smart",
-                      title: "Умный (авто)",
-                      meta: "Через текущий активный VPN-выход",
+                      title: t("Smart (auto)", undefined, "ru"),
+                      meta: t("Through the current active VPN exit", undefined, "ru"),
                     },
                     {
                       val: "direct",
-                      title: "Напрямую (Direct)",
-                      meta: "В обход VPN",
+                      title: t("Direct (bypass)", undefined, "ru"),
+                      meta: t("Bypass VPN", undefined, "ru"),
                     },
                   ]
               ).map((opt) => {
@@ -3636,7 +3630,7 @@ export default function MobileAppV2() {
               })}
 
               <div className="umm-group-label" style={{ marginTop: 12 }}>
-                Конкретный сервер
+                {t("Specific server", undefined, "ru")}
               </div>
               {compatNodes.map((n) => {
                 const val = `node:${n.id}`;
@@ -3665,7 +3659,7 @@ export default function MobileAppV2() {
                     </div>
                     <div className="umm-sr-right">
                       {sel && <Check size={16} className="umm-check" />}
-                      {typeof lat === "number" && <span className="umm-ping-good">{lat} мс</span>}
+                      {typeof lat === "number" && <span className="umm-ping-good">{lat} {t("ms", undefined, "ru")}</span>}
                     </div>
                   </button>
                 );
@@ -3683,19 +3677,19 @@ export default function MobileAppV2() {
             <div className="umm-sheet-head">
               <div>
                 <div className="umm-sheet-title">
-                  {routing.default_direct ? "Приложения через VPN" : "Приложения напрямую"}
+                  {routing.default_direct ? t("Apps via VPN", undefined, "ru") : t("Direct apps", undefined, "ru")}
                 </div>
                 <div className="umm-sr-meta">
                   {routing.default_direct
-                    ? "Выбранные приложения идут через VPN, остальные напрямую"
-                    : "Выбранные приложения идут в обход VPN"}
+                    ? t("Selected apps go through VPN, the rest go direct", undefined, "ru")
+                    : t("Selected apps bypass VPN", undefined, "ru")}
                 </div>
               </div>
               <button
                 type="button"
                 className="umm-plus-ghost"
                 onClick={() => setSheetAppsOpen(false)}
-                aria-label="Закрыть"
+                aria-label={t("Close", undefined, "ru")}
               >
                 <X size={18} />
               </button>
@@ -3706,7 +3700,7 @@ export default function MobileAppV2() {
               <input
                 type="search"
                 className="umm-input umm-search-input"
-                placeholder="Поиск по названию или пакету…"
+                placeholder={t("Search by name or package…", undefined, "ru")}
                 value={appsSearch}
                 onChange={(e) => {
                   const val = e.target.value;
@@ -3721,7 +3715,7 @@ export default function MobileAppV2() {
                   type="button"
                   className="umm-search-clear"
                   onClick={() => setAppsSearch("")}
-                  aria-label="Очистить поиск"
+                  aria-label={t("Clear search", undefined, "ru")}
                 >
                   <X size={14} />
                 </button>
@@ -3735,9 +3729,9 @@ export default function MobileAppV2() {
                 onClick={() => void handleToggleShowSystem()}
               >
                 <Cpu size={14} />
-                <span>Системные</span>
+                <span>{t("System apps", undefined, "ru")}</span>
                 <span className="umm-apps-filter-state">
-                  {showSystemApps ? "Показаны" : "Скрыты"}
+                  {showSystemApps ? t("Visible", undefined, "ru") : t("Hidden", undefined, "ru")}
                 </span>
               </button>
 
@@ -3748,23 +3742,23 @@ export default function MobileAppV2() {
                 onClick={() => setOnlySelectedApps((v) => !v)}
               >
                 <Check size={14} />
-                <span>Выбрано: {activeSelectedApps.length}</span>
+                <span>{t("Selected:", undefined, "ru")} {activeSelectedApps.length}</span>
               </button>
             </div>
 
             <div className="umm-sheet-scroll">
               {appsLoading && installedApps.length === 0 ? (
-                <div className="umm-empty">Загружаем приложения и иконки…</div>
+                <div className="umm-empty">{t("Loading apps and icons…", undefined, "ru")}</div>
               ) : groupedApps.groups.length === 0 ? (
                 <div className="umm-empty">
-                  <div>Приложения не найдены</div>
+                  <div>{t("No apps found", undefined, "ru")}</div>
                   {groupedApps.hiddenSystemMatches > 0 && !showSystemApps && (
                     <button
                       type="button"
                       className="umm-sys-hint-btn"
                       onClick={() => void handleToggleShowSystem()}
                     >
-                      Показать системные ({groupedApps.hiddenSystemMatches})
+                      {t("Show system apps (", undefined, "ru")}{groupedApps.hiddenSystemMatches})
                     </button>
                   )}
                 </div>
@@ -3800,7 +3794,7 @@ export default function MobileAppV2() {
                             className={`umm-app-group-all ${allInGroupSelected ? "is-active" : ""}`}
                             onClick={() => void toggleGroupApps(grpPkgs)}
                           >
-                            {allInGroupSelected ? "Снять" : "Все"}
+                            {allInGroupSelected ? t("Deselect", undefined, "ru") : t("All", undefined, "ru")}
                           </button>
                         </div>
 
@@ -3831,7 +3825,7 @@ export default function MobileAppV2() {
                                     <div className="umm-app-label">{app.label}</div>
                                     <div className="umm-app-pkg">
                                       <span>{app.package_name}</span>
-                                      {app.is_system && <span className="umm-sys-tag">система</span>}
+                                      {app.is_system && <span className="umm-sys-tag">{t("system", undefined, "ru")}</span>}
                                     </div>
                                   </div>
                                 </div>
@@ -3860,12 +3854,12 @@ export default function MobileAppV2() {
                       className="umm-sys-hint-btn"
                       onClick={() => void handleToggleShowSystem()}
                     >
-                      Ещё {groupedApps.hiddenSystemMatches} в системных — показать
+                      {t("More", undefined, "ru")} {groupedApps.hiddenSystemMatches} {t("in system apps — show", undefined, "ru")}
                     </button>
                   )}
                   {appsLoading && installedApps.length > 0 && (
                     <div className="umm-empty" style={{ padding: "12px" }}>
-                      Подгружаем системные приложения…
+                      {t("Loading system apps…", undefined, "ru")}
                     </div>
                   )}
                 </>
@@ -3881,12 +3875,12 @@ export default function MobileAppV2() {
                     void connectVpn(true, false)
                       .then((s) => {
                         setSnapshot(s);
-                        notifyOk("Правила приложений применены");
+                        notifyOk(t("App rules applied", undefined, "ru"));
                       })
                       .catch((e) => notifyErr(String(e)));
                   }}
                 >
-                  Применить к активному туннелю
+                  {t("Apply to active tunnel", undefined, "ru")}
                 </button>
               </div>
             )}
@@ -3900,12 +3894,12 @@ export default function MobileAppV2() {
           <div className="umm-sheet umm-sheet-tall" onClick={(e) => e.stopPropagation()}>
             <div className="umm-sheet-grab" />
             <div className="umm-sheet-head">
-              <span className="umm-sheet-title">Логи</span>
+              <span className="umm-sheet-title">{t("Logs", undefined, "ru")}</span>
               <button
                 type="button"
                 className="umm-plus-ghost"
                 onClick={() => setSheetLogsOpen(false)}
-                aria-label="Закрыть"
+                aria-label={t("Close", undefined, "ru")}
               >
                 <X size={18} />
               </button>
@@ -3914,10 +3908,10 @@ export default function MobileAppV2() {
             <div className="umm-chip-row">
               {(
                 [
-                  ["all", "Все"],
-                  ["smart", "Умный"],
-                  ["core", "Ядро"],
-                  ["error", "Ошибки"],
+                  ["all", t("All", undefined, "ru")],
+                  ["smart", t("Smart", undefined, "ru")],
+                  ["core", t("Core", undefined, "ru")],
+                  ["error", t("Errors", undefined, "ru")],
                 ] as const
               ).map(([k, lbl]) => (
                 <button
@@ -3947,9 +3941,9 @@ export default function MobileAppV2() {
                 <>
                   <div className="umm-sheet-scroll umm-logs-box">
                     {logsLoading ? (
-                      <div className="umm-empty">Загрузка логов…</div>
+                      <div className="umm-empty">{t("Loading logs…", undefined, "ru")}</div>
                     ) : combined.length === 0 ? (
-                      <div className="umm-empty">Записей пока нет</div>
+                      <div className="umm-empty">{t("No entries yet", undefined, "ru")}</div>
                     ) : (
                       <pre className="umm-logs-pre">{text}</pre>
                     )}
@@ -3961,18 +3955,18 @@ export default function MobileAppV2() {
                       disabled={!text}
                       onClick={() => {
                         void copyToClipboard(text).then((ok) =>
-                          ok ? notifyOk("Логи скопированы") : notifyErr("Не удалось скопировать"),
+                          ok ? notifyOk(t("Logs copied", undefined, "ru")) : notifyErr(t("Copy failed", undefined, "ru")),
                         );
                       }}
                     >
                       <Copy size={15} style={{ marginRight: 6, verticalAlign: -2 }} />
-                      Скопировать
+                      {t("Copy", undefined, "ru")}
                     </button>
                     <button
                       type="button"
                       className="umm-sec-btn"
                       onClick={() => void refreshLogs()}
-                      aria-label="Обновить логи"
+                      aria-label={t("Refresh logs", undefined, "ru")}
                     >
                       <RefreshCw size={17} />
                     </button>
@@ -3980,7 +3974,7 @@ export default function MobileAppV2() {
                       type="button"
                       className="umm-sec-btn is-danger"
                       onClick={() => void handleClearLogs()}
-                      aria-label="Очистить логи"
+                      aria-label={t("Clear logs", undefined, "ru")}
                     >
                       <Trash2 size={17} />
                     </button>

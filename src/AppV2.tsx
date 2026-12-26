@@ -32,6 +32,7 @@ import {
 } from "lucide-react";
 import { type CSSProperties, type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Checkbox, Popover, PowerButton, SegmentedControl, Select, Switch, useToast } from "rootik";
+import { t } from "./i18n";
 import { useAppearance } from "./settings/AppearanceProvider";
 import "./desktop.css";
 import { type Drafts, ManualEditor, ManualSummary, manualEngines, useManualConfigs } from "./ManualEditor";
@@ -370,7 +371,7 @@ function Modal({
             {icon}
             <span>{title}</span>
           </div>
-          <button type="button" onClick={onClose} style={iconBtn} aria-label="Закрыть">
+          <button type="button" onClick={onClose} style={iconBtn} aria-label={t("Close", undefined, "ru")}>
             <X size={15} />
           </button>
         </div>
@@ -391,14 +392,14 @@ function NodeLatency({ name, ms, failed, pending, disabled, onMeasure }: {
   onMeasure: () => void;
 }) {
   const measured = typeof ms === "number" && Number.isFinite(ms) && ms >= 0;
-  const label = pending ? "Проверка…" : measured ? `${ms} мс` : failed ? "Нет ответа" : "Замерить";
+  const label = pending ? t("Checking…", undefined, "ru") : measured ? t("{n} ms", { n: ms }, "ru") : failed ? t("No response", undefined, "ru") : t("Measure", undefined, "ru");
   const level = !measured ? 0 : ms < 60 ? 4 : ms < 100 ? 3 : ms < 140 ? 2 : 1;
   return (
     <button
       type="button"
       className="um-latency um-num"
-      title={`Замерить задержку TCP • ${name}`}
-      aria-label={`Замерить задержку TCP • ${name}${measured || failed || pending ? ` • ${label}` : ""}`}
+      title={t("Measure TCP latency • {name}", { name }, "ru")}
+      aria-label={t("Measure TCP latency • {name}{suffix}", { name, suffix: measured || failed || pending ? ` • ${label}` : "" }, "ru")}
       aria-busy={pending}
       data-unmeasured={!measured && !failed}
       disabled={disabled}
@@ -421,18 +422,18 @@ function DesktopAppearance() {
   const { value, change } = useAppearance();
   return (
     <div className="um-appearance">
-      <span>Оформление</span>
+      <span>{t("Appearance", undefined, "ru")}</span>
       <SegmentedControl<"dark" | "light">
-        aria-label="Тема"
+        aria-label={t("Theme", undefined, "ru")}
         value={value.mode}
         options={[
-          { value: "dark", label: "Тёмная", icon: <Moon /> },
-          { value: "light", label: "Светлая", icon: <Sun /> },
+          { value: "dark", label: t("Dark", undefined, "ru"), icon: <Moon /> },
+          { value: "light", label: t("Light", undefined, "ru"), icon: <Sun /> },
         ]}
         onValueChange={(mode) => change({ mode })}
       />
       <Checkbox
-        label="Минимализм"
+        label={t("Minimalism", undefined, "ru")}
         checked={value.clarity === "minimal"}
         onCheckedChange={(minimal) => change({ clarity: minimal ? "minimal" : "rich" })}
       />
@@ -555,7 +556,7 @@ export default function AppV2() {
         setRoutesCompat(report);
       } catch (err) {
         if (request !== routeRequest.current) return;
-        showNotice("danger", `Ошибка предпросмотра: ${formatError(err)}`);
+        showNotice("danger", t("Preview error: {error}", { error: formatError(err) }, "ru"));
       } finally {
         if (request === routeRequest.current) setRoutesLoading(false);
       }
@@ -575,7 +576,7 @@ export default function AppV2() {
         setLogTotal(page.total_matched ?? page.total ?? entries.length);
       } catch (err) {
         if (request !== logRequest.current) return;
-        showNotice("danger", `Ошибка журнала: ${formatError(err)}`);
+        showNotice("danger", t("Log error: {error}", { error: formatError(err) }, "ru"));
       } finally {
         if (request === logRequest.current) setLogsLoading(false);
       }
@@ -594,7 +595,7 @@ export default function AppV2() {
   // Initial load + splash.done()
   useEffect(() => {
     let active = true;
-    splash.step("подключение к umiray-service");
+    splash.step(t("connecting to umiray-service", undefined, "ru"));
     Promise.all([
       appMeta().catch(() => null),
       initialSnapshot().catch(() => null),
@@ -655,7 +656,7 @@ export default function AppV2() {
             if (warned) return;
             warned = true;
             setExternalRevision(extractRevision(next.revision));
-            showNotice("info", "Профиль изменён извне. Откройте вкладку «Сеть» для обновления настроек.");
+            showNotice("info", t("Profile changed externally. Open the Network tab to refresh settings.", undefined, "ru"));
             return;
           }
           const [list, srcs, routes, cfg] = await Promise.all([
@@ -752,7 +753,7 @@ export default function AppV2() {
       const next = await selectTarget(revision, target);
       applySnapshot(next);
     } catch (err) {
-      showNotice("danger", `Ошибка выбора выхода: ${formatError(err)}`);
+      showNotice("danger", t("Exit selection error: {error}", { error: formatError(err) }, "ru"));
     } finally {
       setBusyAction(null);
     }
@@ -766,10 +767,10 @@ export default function AppV2() {
       await refreshNodes();
       showNotice(
         "success",
-        `Перенесено из 1.x: источников +${report.sources_imported}, узлов +${report.nodes_added}, правил +${report.rules_added}`,
+        t("Migrated from 1.x: sources +{sources}, nodes +{nodes}, rules +{rules}", { sources: report.sources_imported, nodes: report.nodes_added, rules: report.rules_added }, "ru"),
       );
     } catch (err) {
-      showNotice("danger", `Ошибка переноса 1.x: ${formatError(err)}`);
+      showNotice("danger", t("1.x migration error: {error}", { error: formatError(err) }, "ru"));
     } finally {
       setBusyAction(null);
     }
@@ -783,7 +784,7 @@ export default function AppV2() {
         : await connectVpn(savedMode === "tun", false);
       applySnapshot(next);
     } catch (err) {
-      showNotice("danger", `Ошибка переключения: ${formatError(err)}`);
+      showNotice("danger", t("Toggle error: {error}", { error: formatError(err) }, "ru"));
     } finally {
       setBusyAction(null);
     }
@@ -801,7 +802,7 @@ export default function AppV2() {
       applySnapshot(next);
       setProtectionDraft(draft => ({ ...draft, kill_switch_enabled: next.protection.kill_switch_enabled }));
     } catch (err) {
-      showNotice("danger", `Не удалось изменить Kill Switch: ${formatError(err)}`);
+      showNotice("danger", t("Failed to change Kill Switch: {error}", { error: formatError(err) }, "ru"));
     } finally {
       setBusyAction(null);
     }
@@ -813,7 +814,7 @@ export default function AppV2() {
       const next = await setMcpEnabled(revision, !mcpOn);
       applySnapshot(next);
     } catch (err) {
-      showNotice("danger", `Ошибка MCP: ${formatError(err)}`);
+      showNotice("danger", t("MCP error: {error}", { error: formatError(err) }, "ru"));
     } finally {
       setBusyAction(null);
     }
@@ -847,10 +848,10 @@ export default function AppV2() {
       const next = await switchEngine(revision, target);
       applySnapshot(next);
       setSwitchModal(null);
-      showNotice("success", `Движок переключён на ${target}`);
+      showNotice("success", t("Engine switched to {target}", { target }, "ru"));
       if (tab === "routes") void refreshRoutes(target);
     } catch (err) {
-      showNotice("danger", `Ошибка переключения движка: ${formatError(err)}`);
+      showNotice("danger", t("Engine switch error: {error}", { error: formatError(err) }, "ru"));
     } finally {
       setBusyAction(null);
     }
@@ -864,7 +865,7 @@ export default function AppV2() {
       const res = await pingNodes(nodeId ? [nodeId] : null, 1500);
       const results = new Map(res.results.map((r) => [r.node_id, r]));
       if (nodeId && (res.throttled || !results.has(nodeId))) {
-        showNotice("info", "Замер не выполнен. Повторите попытку позже.");
+        showNotice("info", t("Measurement failed. Please try again later.", undefined, "ru"));
         return;
       }
       // A subscription refresh can replace a node while its TCP check is in flight.
@@ -877,10 +878,10 @@ export default function AppV2() {
       const okCount = res.results.filter((r) => r.latency_ms !== null).length;
       showNotice(
         "info",
-        `Пинг завершён: ответили ${okCount}/${res.results.length}${res.throttled > 0 ? ` (ограничено: ${res.throttled})` : ""}`,
+        t("Ping finished: {ok}/{total}{throttled}", { ok: okCount, total: res.results.length, throttled: res.throttled > 0 ? t(" (throttled: {count})", { count: res.throttled }, "ru") : "" }, "ru"),
       );
     } catch (err) {
-      showNotice("danger", `Ошибка пинга: ${formatError(err)}`);
+      showNotice("danger", t("Ping error: {error}", { error: formatError(err) }, "ru"));
     } finally {
       setPinging(null);
     }
@@ -895,11 +896,11 @@ export default function AppV2() {
       showNotice(
         "success",
         res.not_modified
-          ? `Подписка актуальна (304, ${res.transport})`
-          : `Обновлено (${res.transport}): +${res.added} / ~${res.updated} / -${res.removed}`,
+          ? t("Subscription is up to date (304, {transport})", { transport: res.transport }, "ru")
+          : t("Updated ({transport}): +{added} / ~{updated} / -{removed}", { transport: res.transport, added: res.added, updated: res.updated, removed: res.removed }, "ru"),
       );
     } catch (err) {
-      showNotice("danger", `Ошибка обновления: ${formatError(err)}`);
+      showNotice("danger", t("Refresh error: {error}", { error: formatError(err) }, "ru"));
     } finally {
       setBusyAction(null);
     }
@@ -912,12 +913,12 @@ export default function AppV2() {
       applySnapshot(res.snapshot);
       await refreshNodes();
       if (res.failed.length > 0) {
-        showNotice("danger", `Обновлено: ${res.refreshed}, 304: ${res.not_modified}, ошибок: ${res.failed.length}`);
+        showNotice("danger", t("Updated: {refreshed}, 304: {notModified}, errors: {failed}", { refreshed: res.refreshed, notModified: res.not_modified, failed: res.failed.length }, "ru"));
       } else {
-        showNotice("success", `Подписки проверены: обновлено ${res.refreshed}, актуальных ${res.not_modified}`);
+        showNotice("success", t("Subscriptions checked: {refreshed} updated, {notModified} up to date", { refreshed: res.refreshed, notModified: res.not_modified }, "ru"));
       }
     } catch (err) {
-      showNotice("danger", `Ошибка обновления подписок: ${formatError(err)}`);
+      showNotice("danger", t("Subscription refresh error: {error}", { error: formatError(err) }, "ru"));
     } finally {
       setBusyAction(null);
     }
@@ -930,9 +931,9 @@ export default function AppV2() {
       setEnginesStatus((prev) =>
         prev.map((e) => (e.engine === engine ? installed : e)),
       );
-      showNotice("success", `Ядро ${engine} ${installed.version} установлено (SHA-256 OK)`);
+      showNotice("success", t("Core {engine} {version} installed (SHA-256 OK)", { engine, version: installed.version }, "ru"));
     } catch (err) {
-      showNotice("danger", `Ошибка установки ${engine}: ${formatError(err)}`);
+      showNotice("danger", t("Install error for {engine}: {error}", { engine, error: formatError(err) }, "ru"));
     } finally {
       setBusyAction(null);
     }
@@ -940,7 +941,7 @@ export default function AppV2() {
 
   const handleExportBackup = async () => {
     if (backupPassword.length < 4) {
-      showNotice("danger", "Введите пароль для .umiray-backup (минимум 4 символа)");
+      showNotice("danger", t("Enter a password for .umiray-backup (at least 4 characters)", undefined, "ru"));
       return;
     }
     setBusyAction("backup-export");
@@ -953,9 +954,9 @@ export default function AppV2() {
       a.download = `umiray-profile-${new Date().toISOString().slice(0, 10)}.umiray-backup`;
       a.click();
       URL.revokeObjectURL(url);
-      showNotice("success", "Зашифрованный .umiray-backup сохранён (Argon2id + XChaCha20Poly1305)");
+      showNotice("success", t("Encrypted .umiray-backup saved (Argon2id + XChaCha20Poly1305)", undefined, "ru"));
     } catch (err) {
-      showNotice("danger", `Ошибка экспорта бэкапа: ${formatError(err)}`);
+      showNotice("danger", t("Backup export error: {error}", { error: formatError(err) }, "ru"));
     } finally {
       setBusyAction(null);
     }
@@ -966,7 +967,7 @@ export default function AppV2() {
     e.target.value = "";
     if (!file) return;
     if (backupPassword.length < 4) {
-      showNotice("danger", "Сначала введите пароль от файла .umiray-backup");
+      showNotice("danger", t("Enter the .umiray-backup password first", undefined, "ru"));
       return;
     }
     setBusyAction("backup-import");
@@ -976,9 +977,9 @@ export default function AppV2() {
       applySnapshot(next);
       await refreshNodes();
       await refreshSettings();
-      showNotice("success", "Профиль восстановлен из .umiray-backup");
+      showNotice("success", t("Profile restored from .umiray-backup", undefined, "ru"));
     } catch (err) {
-      showNotice("danger", `Ошибка импорта бэкапа: ${formatError(err)}`);
+      showNotice("danger", t("Backup import error: {error}", { error: formatError(err) }, "ru"));
     } finally {
       setBusyAction(null);
     }
@@ -990,9 +991,9 @@ export default function AppV2() {
       const next = await deleteSource(revision, sourceId);
       applySnapshot(next);
       await refreshNodes();
-      showNotice("info", "Источник удалён");
+      showNotice("info", t("Source deleted", undefined, "ru"));
     } catch (err) {
-      showNotice("danger", `Ошибка удаления: ${formatError(err)}`);
+      showNotice("danger", t("Delete error: {error}", { error: formatError(err) }, "ru"));
     } finally {
       setBusyAction(null);
     }
@@ -1005,9 +1006,9 @@ export default function AppV2() {
       applySnapshot(next);
       setActivePresetId(presetId);
       await refreshRoutes();
-      showNotice("success", "Пресет маршрутизации применён");
+      showNotice("success", t("Routing preset applied", undefined, "ru"));
     } catch (err) {
-      showNotice("danger", `Ошибка пресета: ${formatError(err)}`);
+      showNotice("danger", t("Preset error: {error}", { error: formatError(err) }, "ru"));
     } finally {
       setBusyAction(null);
     }
@@ -1018,10 +1019,10 @@ export default function AppV2() {
     const trimmedUrl = importUrl.trim();
     const trimmedPayload = importPayload.trim();
     if (!trimmedPayload && !trimmedUrl) {
-      showNotice("danger", "Укажите HTTPS URL подписки или вставьте ссылки вручную");
+      showNotice("danger", t("Enter an HTTPS subscription URL or paste links manually", undefined, "ru"));
       return;
     }
-    const name = importName.trim() || "Подписка";
+    const name = importName.trim() || t("Subscription", undefined, "ru");
     const sourceId = `src-${Date.now().toString(36)}`;
     setBusyAction("import");
     try {
@@ -1035,7 +1036,7 @@ export default function AppV2() {
         setImportPayload("");
         showNotice(
           "success",
-          `Подписка «${name}» загружена (${res.transport}): +${res.added} узлов`,
+          t("Subscription \"{name}\" loaded ({transport}): +{added} nodes", { name, transport: res.transport, added: res.added }, "ru"),
         );
       } else {
         const next = await importSubscription({
@@ -1051,10 +1052,10 @@ export default function AppV2() {
         setImportName("");
         setImportUrl("");
         setImportPayload("");
-        showNotice("success", `Подписка «${name}» импортирована`);
+        showNotice("success", t("Subscription \"{name}\" imported", { name }, "ru"));
       }
     } catch (err) {
-      showNotice("danger", `Ошибка импорта: ${formatError(err)}`);
+      showNotice("danger", t("Import error: {error}", { error: formatError(err) }, "ru"));
     } finally {
       setBusyAction(null);
     }
@@ -1067,7 +1068,7 @@ export default function AppV2() {
       const next = await patchManual(config, changes);
       applySnapshot(next);
       setManualDrafts(prev => ({ ...prev, [config.engine]: undefined }));
-      showNotice("success", "Ручные изменения сохранены");
+      showNotice("success", t("Manual overrides saved", undefined, "ru"));
     } catch (error) {
       showNotice("danger", formatError(error));
     } finally {
@@ -1097,9 +1098,9 @@ export default function AppV2() {
       applySnapshot(next);
       if (section === "general") setSavedMode(vpnDraft.intercept_mode);
       if (section === "protection") setProtectionDraft(next.protection);
-      showNotice("success", "Настройки сохранены");
+      showNotice("success", t("Settings saved", undefined, "ru"));
     } catch (err) {
-      showNotice("danger", `Ошибка сохранения: ${formatError(err)}`);
+      showNotice("danger", t("Save error: {error}", { error: formatError(err) }, "ru"));
     } finally {
       setBusyAction(null);
     }
@@ -1108,12 +1109,12 @@ export default function AppV2() {
   const activeCountry = activeNode && inferCountryCode(activeNode);
   const destination = activeNode?.name ?? (target?.kind === "direct" ? "DIRECT"
     : target?.kind === "group" ? target.group_id : target?.kind === "block" ? "BLOCK"
-    : selectedNodeId ? "Узел недоступен" : "AUTO");
+    : selectedNodeId ? t("Node unavailable", undefined, "ru") : "AUTO");
   const navigation = [
-    { id: "network", label: "Сеть", icon: Globe },
-    { id: "routes", label: "Маршруты", icon: Route },
-    { id: "monitor", label: "Монитор", icon: Activity },
-    { id: "settings", label: "Настройки", icon: SlidersHorizontal },
+    { id: "network", label: t("Network", undefined, "ru"), icon: Globe },
+    { id: "routes", label: t("Routes", undefined, "ru"), icon: Route },
+    { id: "monitor", label: t("Monitor", undefined, "ru"), icon: Activity },
+    { id: "settings", label: t("Settings", undefined, "ru"), icon: SlidersHorizontal },
   ] as const;
 
   return (
@@ -1137,49 +1138,49 @@ export default function AppV2() {
           <span className="um-divider" />
           <Popover side="bottom" align="start" offset={5} hasPopup="dialog" trigger={(props) => (
             <button {...props} type="button" className="um-feature um-mcp" data-enabled={mcpOn}
-              title={mcpOn ? "Локальный MCP включён" : "Локальный MCP выключен"} aria-label={mcpOn ? "MCP включён" : "MCP выключен"}>
+              title={mcpOn ? t("Local MCP enabled", undefined, "ru") : t("Local MCP disabled", undefined, "ru")} aria-label={mcpOn ? t("MCP enabled", undefined, "ru") : t("MCP disabled", undefined, "ru")}>
               <Unplug size={15} />
               <span aria-hidden="true">MCP</span>
             </button>
           )}>
             <div className="um-access">
-              <Switch label="Локальный MCP" checked={mcpOn} disabled={!snapshot || !!busyAction} onCheckedChange={() => void handleToggleMcp()} />
-              <p>Разрешить AI-клиентам менять настройки и маршруты через локальную службу.</p>
+              <Switch label={t("Local MCP", undefined, "ru")} checked={mcpOn} disabled={!snapshot || !!busyAction} onCheckedChange={() => void handleToggleMcp()} />
+              <p>{t("Allow AI clients to modify settings and routes via the local service.", undefined, "ru")}</p>
               <small>rev {revision}</small>
             </div>
           </Popover>
           <button type="button" className="um-feature um-kill" data-enabled={killSwitchOn}
             aria-label="Kill Switch" aria-pressed={killSwitchOn}
-            title={killSwitchOn ? "Выключить Kill Switch" : "Включить Kill Switch"}
+            title={killSwitchOn ? t("Turn off Kill Switch", undefined, "ru") : t("Enable Kill Switch", undefined, "ru")}
             disabled={!!busyAction || !snapshot?.protection} onClick={() => void handleToggleKillSwitch()}>
             {killSwitchOn ? <ShieldCheck size={16} /> : <Shield size={16} />}
             <span aria-hidden="true">Kill Switch</span>
           </button>
-          <button type="button" onClick={() => setImportOpen(true)} title="Импорт подписки" aria-label="Импорт подписки"><Plus size={16} /></button>
+          <button type="button" onClick={() => setImportOpen(true)} title={t("Import subscription", undefined, "ru")} aria-label={t("Import subscription", undefined, "ru")}><Plus size={16} /></button>
           <span className="um-divider" />
-          <button type="button" onClick={() => void windowMinimize()} title="Свернуть" aria-label="Свернуть"><Minus size={13} /></button>
-          <button type="button" onClick={() => void windowToggleMaximize()} title="Развернуть" aria-label="Развернуть"><Square size={11} /></button>
-          <button type="button" onClick={() => void windowClose()} title="Закрыть" aria-label="Закрыть окно"><X size={14} /></button>
+          <button type="button" onClick={() => void windowMinimize()} title={t("Minimize", undefined, "ru")} aria-label={t("Minimize", undefined, "ru")}><Minus size={13} /></button>
+          <button type="button" onClick={() => void windowToggleMaximize()} title={t("Maximize", undefined, "ru")} aria-label={t("Maximize", undefined, "ru")}><Square size={11} /></button>
+          <button type="button" onClick={() => void windowClose()} title={t("Close", undefined, "ru")} aria-label={t("Close window", undefined, "ru")}><X size={14} /></button>
         </header>
-        <section className="um-connection" aria-label="Подключение">
+        <section className="um-connection" aria-label={t("Connection", undefined, "ru")}>
           <PowerButton variant="tile" state={busyAction === "power" ? "pending" : connected ? "on" : "off"}
             disabled={!!busyAction} onClick={() => void handleTogglePower()}
-            aria-label={connected ? "Отключиться" : "Подключиться"} />
+            aria-label={connected ? t("Disconnect now", undefined, "ru") : t("Connect", undefined, "ru")} />
           <div className="um-summary" role="status" title={`rev ${revision}`}>
-            <div className="um-state"><strong>{serviceOffline ? "Служба недоступна" :
-              busyAction === "power" ? connected ? "Отключение…" : "Подключение…" : connected ? "Подключено" : "Отключено"}</strong>
-              {!serviceOffline && <small>{{"tun":"TUN", "local-proxy":"Локальный прокси", "system-proxy":"Системный прокси"}[savedMode]}</small>}
+            <div className="um-state"><strong>{serviceOffline ? t("Service unavailable", undefined, "ru") :
+              busyAction === "power" ? connected ? t("Disconnecting…", undefined, "ru") : t("Connecting…", undefined, "ru") : connected ? t("Connected status", undefined, "ru") : t("Disabled", undefined, "ru")}</strong>
+              {!serviceOffline && <small>{{"tun":"TUN", "local-proxy":t("Local proxy", undefined, "ru"), "system-proxy":t("System proxy", undefined, "ru")}[savedMode]}</small>}
             </div>
             <div>
               {activeCountry ? <FlagSvg code={activeCountry} /> : <Globe size={13} />}
               <span>{stripLeadingFlagEmoji(destination)}</span>
               {activeNode && <small>{activeNode.protocol}</small>}
-              {typeof activeNode?.latency_ms === "number" && <small style={{color: latencyTone(activeNode.latency_ms)}}>{activeNode.latency_ms} мс</small>}
+              {typeof activeNode?.latency_ms === "number" && <small style={{color: latencyTone(activeNode.latency_ms)}}>{activeNode.latency_ms} {t("ms", undefined, "ru")}</small>}
             </div>
           </div>
           <div className="um-engine">
             <Cpu size={15} />
-            <Select size="sm" variant="ghost" popup="custom" fitContent aria-label="Выбор ядра"
+            <Select size="sm" variant="ghost" popup="custom" fitContent aria-label={t("Select core", undefined, "ru")}
               value={activeEngine} disabled={!!busyAction}
               onChange={(event) => void handleOpenEngineSwitch(event.target.value as EngineKind)}>
               {activeEngine === "qd" && <option value="qd">QD</option>}
@@ -1195,23 +1196,23 @@ export default function AppV2() {
           <div className="um-directory-layout" style={{ gap: 12 }}>
             <div className="um-tools">
               <div className="um-views">
-                <button type="button" aria-pressed={networkSubTab === "nodes"} onClick={() => setNetworkSubTab("nodes")}>Узлы <span>{nodes.length}</span></button>
-                <button type="button" aria-pressed={networkSubTab === "sources"} onClick={() => setNetworkSubTab("sources")}>Источники <span>{sources.length}</span></button>
+                <button type="button" aria-pressed={networkSubTab === "nodes"} onClick={() => setNetworkSubTab("nodes")}>{t("Nodes", undefined, "ru")} <span>{nodes.length}</span></button>
+                <button type="button" aria-pressed={networkSubTab === "sources"} onClick={() => setNetworkSubTab("sources")}>{t("Sources", undefined, "ru")} <span>{sources.length}</span></button>
               </div>
               {networkSubTab === "nodes" && <>
                 <label className="um-search">
                   <Search size={14} />
                   <input type="search" value={search} onChange={(e) => setSearch(e.target.value)}
-                    aria-label="Поиск узлов" placeholder="Поиск…" />
+                    aria-label={t("Node search", undefined, "ru")} placeholder={t("Search...", undefined, "ru")} />
                 </label>
                 <button type="button" onClick={() => void handlePingNodes()} disabled={!!busyAction || pinging !== null || !nodes.length}
-                  title="Замерить задержку узлов" aria-label="Замерить задержку узлов">
+                  title={t("Measure node latency", undefined, "ru")} aria-label={t("Measure node latency", undefined, "ru")}>
                   {pinging === "*" ? <Loader2 size={16} className="animate-spin" /> : <Gauge size={16} />}
                 </button>
               </>}
               <button type="button" onClick={() => setPrivacyHidden(!privacyHidden)}
-                title={privacyHidden ? "Показать адреса" : "Скрыть адреса"}
-                aria-label={privacyHidden ? "Показать адреса" : "Скрыть адреса"}>
+                title={privacyHidden ? t("Show addresses", undefined, "ru") : t("Hide addresses", undefined, "ru")}
+                aria-label={privacyHidden ? t("Show addresses", undefined, "ru") : t("Hide addresses", undefined, "ru")}>
                 {privacyHidden ? <EyeOff size={16} /> : <Eye size={16} />}
               </button>
               {networkSubTab === "sources" ? (
@@ -1222,7 +1223,7 @@ export default function AppV2() {
                   style={{ ...btnBase, height: 28, fontSize: 11 }}
                 >
                   {busyAction === "refresh-all" ? <Loader2 size={12} className="animate-spin" /> : <RefreshCw size={12} />}
-                  <span>Обновить все</span>
+                  <span>{t("Refresh all", undefined, "ru")}</span>
                 </button>
               ) : null}
             </div>
@@ -1231,7 +1232,7 @@ export default function AppV2() {
               <div className="um-directory" style={{ display: "flex", flexDirection: "column", gap: 8 }}>
                 {sources.length === 0 ? (
                   <div style={{ ...cardStyle, padding: 24, textAlign: "center", fontSize: "var(--rk-text-xs)", color: "var(--rk-fg-secondary)" }}>
-                    Источников подписок пока нет. Нажмите «+» или «Импорт», чтобы добавить HTTPS URL или ссылки.
+                    {t("No subscription sources yet. Click \"+\" or Import to add an HTTPS URL or links.", undefined, "ru")}
                   </div>
                 ) : (
                   sources.map((src) => (
@@ -1251,7 +1252,7 @@ export default function AppV2() {
                           {maskText(src.name, privacyHidden)}
                         </div>
                         <div style={{ fontSize: 11, color: "var(--rk-fg-muted)" }}>
-                          {src.nodes_count} узл. · {src.has_url ? "HTTPS-подписка" : "локальный"}
+                          {src.nodes_count} {t("nodes ·", undefined, "ru")} {src.has_url ? t("HTTPS subscription", undefined, "ru") : t("local", undefined, "ru")}
                           {src.etag ? ` · ETag` : ""}
                         </div>
                       </div>
@@ -1264,7 +1265,7 @@ export default function AppV2() {
                             style={{ ...btnBase, height: 28, padding: "0 9px", fontSize: 11 }}
                           >
                             {busyAction === `refresh-${src.id}` ? <Loader2 size={12} className="animate-spin" /> : <RefreshCw size={12} />}
-                            <span>Обновить</span>
+                            <span>{t("Refresh", undefined, "ru")}</span>
                           </button>
                         ) : null}
                         <button
@@ -1282,7 +1283,7 @@ export default function AppV2() {
               </div>
             ) : (
             <>
-            <div className="um-targets" role="group" aria-label="Выход">
+            <div className="um-targets" role="group" aria-label={t("Exit", undefined, "ru")}>
               <button type="button" aria-pressed={!target && !selectedNodeId} disabled={!!busyAction} onClick={() => void handleSelectTarget(null)}>
                 <Globe size={14} /> AUTO
               </button>
@@ -1305,13 +1306,13 @@ export default function AppV2() {
                 >
                   <Globe size={24} color="var(--rk-fg-muted)" />
                   <div style={{ fontSize: "var(--rk-text-sm)", color: "var(--rk-fg-secondary)" }}>
-                    {nodes.length === 0 ? "Список узлов пуст" : "Ничего не найдено"}
+                    {nodes.length === 0 ? t("Node list is empty", undefined, "ru") : t("Nothing found", undefined, "ru")}
                   </div>
                   {nodes.length === 0 ? (
                     <div style={{ display: "flex", gap: 8, flexWrap: "wrap", justifyContent: "center" }}>
                       <button type="button" onClick={() => setImportOpen(true)} style={btnPrimary}>
                         <Plus size={14} />
-                        Импортировать подписку
+                        {t("Import a subscription", undefined, "ru")}
                       </button>
                       {legacyInfo?.db_exists ? (
                         <button
@@ -1325,7 +1326,7 @@ export default function AppV2() {
                           ) : (
                             <ArrowRightLeft size={14} />
                           )}
-                          Перенести из 1.x ({legacyInfo.sources.length} ист.)
+                          {t("Migrate from 1.x (", undefined, "ru")}{legacyInfo.sources.length} {t("src.)", undefined, "ru")}
                         </button>
                       ) : null}
                     </div>
@@ -1350,7 +1351,7 @@ export default function AppV2() {
                           type="button"
                           aria-pressed={selected}
                           disabled={!!busyAction || !supported}
-                          title={supported ? name : "Узел несовместим с текущим ядром"}
+                          title={supported ? name : t("Node incompatible with the current core", undefined, "ru")}
                           onClick={() => void handleSelectTarget({ kind: "node", node_id: node.id })}
                         >
                           {country ? <FlagSvg code={country} className="um-flag" /> : <Globe size={20} />}
@@ -1381,9 +1382,9 @@ export default function AppV2() {
         ) : null}
 
         {tab === "routes" ? (
-          <section className="um-page" aria-label="Маршруты">
+          <section className="um-page" aria-label={t("Routes", undefined, "ru")}>
             <div className="um-page-tools">
-              <div className="um-views" role="group" aria-label="Ядро предпросмотра">
+              <div className="um-views" role="group" aria-label={t("Preview core", undefined, "ru")}>
                 {ENGINES.map((eng) => (
                   <button key={eng.id} type="button" aria-pressed={previewEngine === eng.id}
                     onClick={() => setPreviewEngine(eng.id)}>{eng.label}</button>
@@ -1391,7 +1392,7 @@ export default function AppV2() {
               </div>
               <button type="button" className="um-refresh" disabled={routesLoading}
                 onClick={() => void refreshRoutes(previewEngine)}>
-                <RefreshCw size={14} className={routesLoading ? "animate-spin" : ""} /> Обновить
+                <RefreshCw size={14} className={routesLoading ? "animate-spin" : ""} /> {t("Refresh", undefined, "ru")}
               </button>
             </div>
             {routesCompat ? (
@@ -1399,10 +1400,10 @@ export default function AppV2() {
                 <div className="um-facts">
                   {routesCompat.compatible ? <CheckCircle2 size={16} color="var(--rk-success)" />
                     : <AlertTriangle size={16} color="var(--rk-warning)" />}
-                  <strong>{routesCompat.compatible ? "Совместимо" : "Есть ограничения"}</strong>
-                  <span>Подходящих узлов · {routesCompat.compatible_nodes ?? "—"}</span>
-                  {!!routesCompat.degraded_groups_count && <span>Изменено групп · {routesCompat.degraded_groups_count}</span>}
-                  {!!routesCompat.incompatible_nodes && <span>Несовместимо · {routesCompat.incompatible_nodes}</span>}
+                  <strong>{routesCompat.compatible ? t("Compatible", undefined, "ru") : t("Has limitations", undefined, "ru")}</strong>
+                  <span>{t("Compatible nodes ·", undefined, "ru")} {routesCompat.compatible_nodes ?? "—"}</span>
+                  {!!routesCompat.degraded_groups_count && <span>{t("Groups changed ·", undefined, "ru")} {routesCompat.degraded_groups_count}</span>}
+                  {!!routesCompat.incompatible_nodes && <span>{t("Incompatible ·", undefined, "ru")} {routesCompat.incompatible_nodes}</span>}
                 </div>
                 {routesCompat.summary ? (
                   <div style={{ fontSize: 11, color: "var(--rk-fg-secondary)" }}>{routesCompat.summary}</div>
@@ -1420,47 +1421,47 @@ export default function AppV2() {
             <div className="um-preview">
               <div className="um-facts">
                 <Lock size={13} />
-                <strong>Предпросмотр конфигурации</strong>
-                <span>Секреты скрыты</span>
+                <strong>{t("Configuration preview", undefined, "ru")}</strong>
+                <span>{t("Secrets hidden", undefined, "ru")}</span>
                 <span className="um-engine-name">{previewEngine}</span>
               </div>
               <pre className="um-mono um-scroll selectable">
-                {routesLoading ? "Подготовка…" : configText || "Конфигурация недоступна."}
+                {routesLoading ? t("Preparing…", undefined, "ru") : configText || t("Configuration unavailable.", undefined, "ru")}
               </pre>
             </div>
           </section>
         ) : null}
 
         {tab === "monitor" ? (
-          <section className="um-page" aria-label="Монитор">
+          <section className="um-page" aria-label={t("Monitor", undefined, "ru")}>
             <div className="um-page-tools">
-              <div className="um-views" role="group" aria-label="Уровень журнала">
+              <div className="um-views" role="group" aria-label={t("Log level", undefined, "ru")}>
                 {(["ALL", "DEBUG", "INFO", "WARN", "ERROR"] as const).map((lvl) => (
                   <button key={lvl} type="button" aria-pressed={logFilter === lvl}
-                    onClick={() => setLogFilter(lvl)}>{lvl === "ALL" ? "Все" : lvl}</button>
+                    onClick={() => setLogFilter(lvl)}>{lvl === "ALL" ? t("All", undefined, "ru") : lvl}</button>
                 ))}
               </div>
-              <Select size="sm" variant="ghost" fitContent aria-label="Лимит записей"
+              <Select size="sm" variant="ghost" fitContent aria-label={t("Entry limit", undefined, "ru")}
                 value={logLimit} onChange={(e) => setLogLimit(Number(e.target.value))}>
-                {[50, 100, 200].map(limit => <option key={limit} value={limit}>{limit} строк</option>)}
+                {[50, 100, 200].map(limit => <option key={limit} value={limit}>{limit} {t("lines", undefined, "ru")}</option>)}
               </Select>
               <button type="button" className="um-refresh" disabled={logsLoading}
                 onClick={() => void refreshLogs(logLimit)}>
-                <RefreshCw size={14} className={logsLoading ? "animate-spin" : ""} /> Обновить
+                <RefreshCw size={14} className={logsLoading ? "animate-spin" : ""} /> {t("Refresh", undefined, "ru")}
               </button>
             </div>
             <div className="um-page-tools">
               <label className="um-search">
                 <Search size={14} />
-                <input type="search" value={logQuery} aria-label="Поиск по журналу"
-                  placeholder="Поиск по журналу…" onChange={event => setLogQuery(event.target.value)} />
+                <input type="search" value={logQuery} aria-label={t("Search log", undefined, "ru")}
+                  placeholder={t("Search log…", undefined, "ru")} onChange={event => setLogQuery(event.target.value)} />
               </label>
-              <small role="status">Показано {filteredLogs.length} из {logs.length}{logTotal > logs.length && ` · всего ${logTotal}`}</small>
+              <small role="status">{t("Shown", undefined, "ru")} {filteredLogs.length} {t("of", undefined, "ru")} {logs.length}{logTotal > logs.length && t(" · total {total}", { total: logTotal }, "ru")}</small>
             </div>
             <div className="um-journal um-scroll selectable">
               {filteredLogs.length === 0 ? (
                 <div style={{ padding: 24, textAlign: "center", fontSize: "var(--rk-text-xs)", color: "var(--rk-fg-muted)" }}>
-                  {logsLoading ? "Загрузка журнала..." : "Записей не найдено"}
+                  {logsLoading ? t("Loading log...", undefined, "ru") : t("No entries found", undefined, "ru")}
                 </div>
               ) : (
                 <div className="um-mono" style={{ display: "flex", flexDirection: "column" }}>
@@ -1487,10 +1488,10 @@ export default function AppV2() {
         {tab === "settings" ? (
           <div style={{ display: "flex", flexDirection: "column", gap: 10, height: "100%", minHeight: 0 }}>
             <div className="um-page-tools">
-              <div className="um-views" role="group" aria-label="Раздел настроек">
+              <div className="um-views" role="group" aria-label={t("Settings section", undefined, "ru")}>
                 {([
-                  ["appearance", "Оформление"], ["client", "Клиент"], ["general", "Подключение"],
-                  ["protection", "Защита"], ["advanced", "Расширенные"],
+                  ["appearance", t("Appearance", undefined, "ru")], ["client", t("Client", undefined, "ru")], ["general", t("Connection", undefined, "ru")],
+                  ["protection", t("Protection", undefined, "ru")], ["advanced", t("Advanced", undefined, "ru")],
                 ] as const).map(([id, label]) => (
                   <button key={id} type="button" aria-pressed={settingsTab === id}
                     onClick={() => setSettingsTab(id)}>{label}</button>
@@ -1499,13 +1500,13 @@ export default function AppV2() {
               {saveGroup && <button type="button" disabled={!!busyAction || !snapshot || outdated} style={btnPrimary}
                 onClick={() => void handleSaveSettings(saveGroup)}>
                 {busyAction === `save-${saveGroup}` ? <Loader2 size={14} className="animate-spin" /> : <Check size={14} />}
-                Сохранить
+                {t("Save", undefined, "ru")}
               </button>}
             </div>
-            {outdated && !editorEngine && <small className="um-hint">Профиль изменён извне. Перейдите в «Сеть» для обновления настроек.</small>}
+            {outdated && !editorEngine && <small className="um-hint">{t("Profile changed externally. Go to Network to refresh settings.", undefined, "ru")}</small>}
             {settingsTab === "advanced" && (
-              <div className="um-advanced-nav" role="group" aria-label="Расширенные настройки">
-                {([["network", "Сеть"], ["dns", "DNS"], ["qd", "QD"],
+              <div className="um-advanced-nav" role="group" aria-label={t("Advanced settings", undefined, "ru")}>
+                {([["network", t("Network", undefined, "ru")], ["dns", "DNS"], ["qd", "QD"],
                   ["mihomo", "Mihomo"], ["miray", "Miray"], ["sing-box", "sing-box"]] as const).map(([id, label], index) => (
                   <button type="button" key={id} aria-pressed={advancedPage === id} disabled={busyAction === "manual"}
                     onClick={() => setAdvancedPage(id)}>{index >= 3 && <Terminal size={13} />}{label}</button>
@@ -1525,9 +1526,9 @@ export default function AppV2() {
                     <DesktopAppearance />
                     {meta?.gpu && (
                       <label style={{ display: "grid", gap: 4, fontSize: 11, color: "var(--rk-fg-secondary)" }}>
-                        Аппаратное ускорение
+                        {t("GPU hardware acceleration", undefined, "ru")}
                         <select
-                          aria-label="Аппаратное ускорение"
+                          aria-label={t("GPU hardware acceleration", undefined, "ru")}
                           value={savedGpu ?? meta.gpu.mode}
                           disabled={savingGpu}
                           style={inputStyle}
@@ -1538,31 +1539,31 @@ export default function AppV2() {
                               await setGpuMode(mode);
                               setSavedGpu(mode);
                             } catch (err) {
-                              showNotice("danger", `Не удалось сохранить режим ускорения: ${formatError(err)}`);
+                              showNotice("danger", t("Failed to save acceleration mode: {error}", { error: formatError(err) }, "ru"));
                             } finally {
                               setSavingGpu(false);
                             }
                           }}
                         >
-                          <option value="auto">Авто</option>
-                          <option value="on">Включено</option>
-                          <option value="off">Выключено</option>
+                          <option value="auto">{t("Auto", undefined, "ru")}</option>
+                          <option value="on">{t("Enabled", undefined, "ru")}</option>
+                          <option value="off">{t("Off", undefined, "ru")}</option>
                         </select>
                         <span role="status">
-                          {meta.gpu.software && "Сейчас используется программная отрисовка. "}
+                          {meta.gpu.software && t("Software rendering is currently active. ", undefined, "ru")}
                           {savedGpu && savedGpu !== meta.gpu.mode
-                            ? "Сохранено. Перезапустите интерфейс, чтобы применить настройку."
-                            : "В режиме «Авто» после сбоя запуска следующий старт пройдёт без ускорения."}
+                            ? t("Saved. Restart the interface to apply this setting.", undefined, "ru")
+                            : t("In Auto mode, after a startup crash the next launch runs without acceleration.", undefined, "ru")}
                         </span>
                       </label>
                     )}
-                    <small className="um-hint">Оформление применяется сразу на этом устройстве. Минимализм отключает градиенты и анимацию переходов.</small>
+                    <small className="um-hint">{t("Appearance applies immediately on this device. Minimalism disables gradients and transition animations.", undefined, "ru")}</small>
                   </>
                 ) : null}
                 {settingsTab === "general" ? (
                   <>
                     <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 11, color: "var(--rk-fg-secondary)" }}>
-                      Режим перехвата
+                      {t("Intercept mode", undefined, "ru")}
                       <select
                         value={vpnDraft.intercept_mode}
                         onChange={(e) =>
@@ -1573,26 +1574,26 @@ export default function AppV2() {
                         }
                         style={inputStyle}
                       >
-                        <option value="local-proxy">Локальный прокси</option>
-                        <option value="system-proxy">Системный прокси</option>
-                        <option value="tun">Туннель TUN</option>
+                        <option value="local-proxy">{t("Local proxy", undefined, "ru")}</option>
+                        <option value="system-proxy">{t("System proxy", undefined, "ru")}</option>
+                        <option value="tun">{t("TUN tunnel", undefined, "ru")}</option>
                       </select>
                     </label>
                     <ToggleRow
-                      label="Маршрутизация по правилам"
-                      description="Если выключено — весь трафик идёт напрямую в выбранный выход"
+                      label={t("Rule-based routing", undefined, "ru")}
+                      description={t("When off, all traffic goes straight to the selected exit", undefined, "ru")}
                       checked={vpnDraft.routing_enabled}
                       onChange={(v) => setVpnDraft((s) => ({ ...s, routing_enabled: v }))}
                     />
                     <ToggleRow
-                      label="Блокировка рекламы (AdBlock)"
-                      description="Включить встроенные правила блокировки рекламы в пресете"
+                      label={t("Ad blocking (AdBlock)", undefined, "ru")}
+                      description={t("Enable built-in ad blocking rules in the preset", undefined, "ru")}
                       checked={vpnDraft.adblock_enabled}
                       onChange={(v) => setVpnDraft((s) => ({ ...s, adblock_enabled: v }))}
                     />
                     {presets.length > 0 ? (
                       <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 11, color: "var(--rk-fg-secondary)" }}>
-                        Маршруты · применяются сразу
+                        {t("Routes · applied immediately", undefined, "ru")}
                         <select
                           value={activePresetId}
                           disabled={busyAction === "preset"}
@@ -1609,7 +1610,7 @@ export default function AppV2() {
                     ) : null}
                     <ToggleRow
                       label="IPv6"
-                      description="Разрешить маршрутизацию IPv6-трафика"
+                      description={t("Allow IPv6 traffic routing", undefined, "ru")}
                       checked={vpnDraft.ipv6}
                       onChange={(v) => setVpnDraft((s) => ({ ...s, ipv6: v }))}
                     />
@@ -1618,26 +1619,26 @@ export default function AppV2() {
                 {settingsTab === "advanced" && advancedPage === "network" ? (
                   <>
                     <ToggleRow
-                      label="Строгая маршрутизация"
-                      description="Отключается, когда файрволом управляет Kill Switch в режиме SingleOwner"
+                      label={t("Strict routing", undefined, "ru")}
+                      description={t("Disabled while Kill Switch manages the firewall in SingleOwner mode", undefined, "ru")}
                       checked={vpnDraft.strict_route}
                       onChange={(v) => setVpnDraft((s) => ({ ...s, strict_route: v }))}
                     />
                     <ToggleRow
-                      label="Определять домены"
-                      description="Распознавать целевые домены по SNI/HTTP"
+                      label={t("Sniff domains", undefined, "ru")}
+                      description={t("Detect target domains from SNI/HTTP", undefined, "ru")}
                       checked={vpnDraft.sniffer_enabled}
                       onChange={(v) => setVpnDraft((s) => ({ ...s, sniffer_enabled: v }))}
                     />
                     <ToggleRow
-                      label="Перехватывать DNS"
-                      description="Перехватывать DNS-запросы внутри туннеля"
+                      label={t("Intercept DNS", undefined, "ru")}
+                      description={t("Intercept DNS queries inside the tunnel", undefined, "ru")}
                       checked={vpnDraft.dns_hijack}
                       onChange={(v) => setVpnDraft((s) => ({ ...s, dns_hijack: v }))}
                     />
                     <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: 10 }}>
                       <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 11, color: "var(--rk-fg-secondary)" }}>
-                        Порт прокси
+                        {t("Proxy port", undefined, "ru")}
                         <input
                           type="number"
                           value={vpnDraft.mixed_port}
@@ -1651,7 +1652,7 @@ export default function AppV2() {
                         TUN MTU
                         <input
                           type="number"
-                          placeholder="авто"
+                          placeholder={t("auto", undefined, "ru")}
                           value={vpnDraft.tun_mtu ?? ""}
                           onChange={(e) =>
                             setVpnDraft((s) => ({
@@ -1663,7 +1664,7 @@ export default function AppV2() {
                         />
                       </label>
                       <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 11, color: "var(--rk-fg-secondary)" }}>
-                        Уровень журнала
+                        {t("Log level", undefined, "ru")}
                         <select
                           value={vpnDraft.log_level}
                           onChange={(e) =>
@@ -1688,13 +1689,13 @@ export default function AppV2() {
                 {settingsTab === "protection" ? (
                   <>
                     <ToggleRow
-                      label="Постоянный Kill Switch"
-                      description="Защищать от утечки при падении туннеля (явный DIRECT разрешён, D-014)"
+                      label={t("Persistent Kill Switch", undefined, "ru")}
+                      description={t("Prevent leaks if the tunnel drops (explicit DIRECT allowed, D-014)", undefined, "ru")}
                       checked={protectionDraft.kill_switch_enabled}
                       onChange={(v) => setProtectionDraft((s) => ({ ...s, kill_switch_enabled: v }))}
                     />
                     <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 11, color: "var(--rk-fg-secondary)" }}>
-                      Режим владения файрволом
+                      {t("Firewall ownership mode", undefined, "ru")}
                       <select
                         value={protectionDraft.mode}
                         onChange={(e) =>
@@ -1705,21 +1706,21 @@ export default function AppV2() {
                         }
                         style={inputStyle}
                       >
-                        <option value="single-owner">Единый владелец (SingleOwner, по умолчанию)</option>
+                        <option value="single-owner">{t("Single owner (SingleOwner, default)", undefined, "ru")}</option>
                         <option value="experimental-fallback-guard">
-                          Fallback Guard + strict-route [Экспериментально]
+                          {t("Fallback Guard + strict-route [Experimental]", undefined, "ru")}
                         </option>
                       </select>
                     </label>
                     <ToggleRow
-                      label="Разрешить локальную сеть (LAN)"
-                      description="Не блокировать локальные подсети при активном Kill Switch"
+                      label={t("Allow local network (LAN)", undefined, "ru")}
+                      description={t("Do not block local subnets while Kill Switch is active", undefined, "ru")}
                       checked={protectionDraft.allow_lan}
                       onChange={(v) => setProtectionDraft((s) => ({ ...s, allow_lan: v }))}
                     />
                     <ToggleRow
-                      label="Служебный трафик (Service Network)"
-                      description="Скачивание ядер, обновление подписок и служебные подключения"
+                      label={t("Service traffic (Service Network)", undefined, "ru")}
+                      description={t("Core downloads, subscription updates, and service connections", undefined, "ru")}
                       checked={protectionDraft.allow_service_network}
                       onChange={(v) =>
                         setProtectionDraft((s) => ({ ...s, allow_service_network: v }))
@@ -1727,7 +1728,7 @@ export default function AppV2() {
                     />
                     <ToggleRow
                       label="Bootstrap DNS"
-                      description="Разрешать домены VPN-серверов и источников без самоблокировки"
+                      description={t("Allow VPN server and source domains without self-blocking", undefined, "ru")}
                       checked={protectionDraft.allow_bootstrap_dns}
                       onChange={(v) => setProtectionDraft((s) => ({ ...s, allow_bootstrap_dns: v }))}
                     />
@@ -1737,14 +1738,14 @@ export default function AppV2() {
                 {settingsTab === "advanced" && advancedPage === "qd" ? (
                   <>
                     <ToggleRow
-                      label="DNS на TUN (QD)"
-                      description="Передавать флаг -dns в qd-client (MIT, отдельная client.db)"
+                      label={t("DNS on TUN (QD)", undefined, "ru")}
+                      description={t("Pass the -dns flag to qd-client (MIT, separate client.db)", undefined, "ru")}
                       checked={qdDraft.dns_enabled}
                       onChange={(v) => setQdDraft((s) => ({ ...s, dns_enabled: v }))}
                     />
                     <ToggleRow
-                      label="Управлять внешней qd-client.service"
-                      description="Приостанавливать системную службу на время работы и возвращать при выходе"
+                      label={t("Manage external qd-client.service", undefined, "ru")}
+                      description={t("Pause the system service while running and restore it on exit", undefined, "ru")}
                       checked={qdDraft.manage_external_service}
                       onChange={(v) => setQdDraft((s) => ({ ...s, manage_external_service: v }))}
                     />
@@ -1781,7 +1782,7 @@ export default function AppV2() {
                 {settingsTab === "advanced" && advancedPage === "dns" ? (
                   <>
                     <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 11, color: "var(--rk-fg-secondary)" }}>
-                      Режим DNS
+                      {t("DNS mode label", undefined, "ru")}
                       <select
                         value={advancedDraft.dns_mode}
                         onChange={(e) =>
@@ -1792,11 +1793,11 @@ export default function AppV2() {
                         }
                         style={inputStyle}
                       >
-                        <option value="fake-ip">Fake-IP (по умолчанию)</option>
+                        <option value="fake-ip">{t("Fake-IP (default)", undefined, "ru")}</option>
                         <option value="real-ip">Real-IP</option>
                       </select>
                     </label>
-                    <small className="um-hint">Общая настройка для Mihomo, Miray и sing-box. DNS для QD настраивается отдельно.</small>
+                    <small className="um-hint">{t("Shared setting for Mihomo, Miray, and sing-box. DNS for QD is configured separately.", undefined, "ru")}</small>
                   </>
                 ) : null}
               </div>}
@@ -1809,15 +1810,15 @@ export default function AppV2() {
                 <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
                   <div style={{ display: "inline-flex", alignItems: "center", gap: 7, fontSize: "var(--rk-text-xs)", fontWeight: 600 }}>
                     <Cpu size={14} color="var(--rk-primary)" />
-                    <span>Локальный MCP</span>
+                    <span>{t("Local MCP", undefined, "ru")}</span>
                   </div>
                   <span style={{ fontSize: 11, color: mcpOn ? "var(--rk-success)" : "var(--rk-fg-muted)" }}>
-                    {mcpOn ? "Активен" : "Выключен"}
+                    {mcpOn ? t("Active", undefined, "ru") : t("Disabled", undefined, "ru")}
                   </span>
                 </div>
                 <ToggleRow
-                  label="Разрешить управление через MCP"
-                  description={meta?.service_socket ? `IPC: ${meta.service_socket}` : "Локальный сокет службы umiray-service"}
+                  label={t("Allow control via MCP", undefined, "ru")}
+                  description={meta?.service_socket ? `IPC: ${meta.service_socket}` : t("Local umiray-service socket", undefined, "ru")}
                   checked={mcpOn}
                   disabled={!snapshot || !!busyAction}
                   onChange={() => void handleToggleMcp()}
@@ -1829,7 +1830,7 @@ export default function AppV2() {
                 <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
                   <div style={{ display: "inline-flex", alignItems: "center", gap: 7, fontSize: "var(--rk-text-xs)", fontWeight: 600 }}>
                     <Network size={14} color="var(--rk-primary)" />
-                    <span>Ядра (SHA-256) и перенос из 1.x</span>
+                    <span>{t("Cores (SHA-256) and 1.x migration", undefined, "ru")}</span>
                   </div>
                   {legacyInfo?.db_exists ? (
                     <button
@@ -1839,7 +1840,7 @@ export default function AppV2() {
                       style={{ ...btnBase, height: 26, padding: "0 10px", fontSize: 11 }}
                     >
                       {busyAction === "legacy-import" ? <Loader2 size={12} className="animate-spin" /> : <ArrowRightLeft size={12} />}
-                      <span>Перенести из 1.x (read-only)</span>
+                      <span>{t("Migrate from 1.x (read-only)", undefined, "ru")}</span>
                     </button>
                   ) : null}
                 </div>
@@ -1868,7 +1869,7 @@ export default function AppV2() {
                           disabled={busyAction === `install-${eng.engine}`}
                           style={{ ...btnBase, height: 22, padding: "0 8px", fontSize: 10 }}
                         >
-                          {busyAction === `install-${eng.engine}` ? "..." : "Скачать"}
+                          {busyAction === `install-${eng.engine}` ? "..." : t("Download", undefined, "ru")}
                         </button>
                       )}
                     </div>
@@ -1880,14 +1881,14 @@ export default function AppV2() {
               <div style={{ ...cardStyle, padding: 14, display: "flex", flexDirection: "column", gap: 8 }}>
                 <div style={{ display: "inline-flex", alignItems: "center", gap: 7, fontSize: "var(--rk-text-xs)", fontWeight: 600 }}>
                   <Lock size={14} color="var(--rk-primary)" />
-                  <span>Резервная копия (.umiray-backup · Argon2id)</span>
+                  <span>{t("Backup (.umiray-backup · Argon2id)", undefined, "ru")}</span>
                 </div>
                 <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
                   <input
                     type="password"
                     value={backupPassword}
                     onChange={(e) => setBackupPassword(e.target.value)}
-                    placeholder="Пароль для шифрования / расшифровки"
+                    placeholder={t("Password for encryption / decryption", undefined, "ru")}
                     style={{ ...inputStyle, flex: 1, minWidth: 180 }}
                   />
                   <button
@@ -1896,10 +1897,10 @@ export default function AppV2() {
                     disabled={busyAction === "backup-export"}
                     style={{ ...btnPrimary, height: 32 }}
                   >
-                    Экспорт
+                    {t("Export", undefined, "ru")}
                   </button>
                   <label style={{ ...btnBase, height: 32, cursor: "pointer" }}>
-                    Импорт
+                    {t("Import", undefined, "ru")}
                     <input
                       type="file"
                       accept=".umiray-backup,.json"
@@ -1916,7 +1917,7 @@ export default function AppV2() {
         ) : null}
       </main>
 
-      <nav className="um-dock" aria-label="Навигация">
+      <nav className="um-dock" aria-label={t("Navigation", undefined, "ru")}>
         <div>
           <span aria-hidden="true" style={{transform: `translateX(${navigation.findIndex(item => item.id === tab) * 100}%)`}} />
           {navigation.map(({id, label, icon: Icon}) => (
@@ -1930,23 +1931,23 @@ export default function AppV2() {
       {/* Import Subscription Modal */}
       {importOpen ? (
         <Modal
-          title="Импорт подписки"
+          title={t("Import subscription", undefined, "ru")}
           icon={<Plus size={15} color="var(--rk-primary)" />}
           onClose={() => setImportOpen(false)}
         >
           <form onSubmit={(e) => void handleImportSubmit(e)} style={{ display: "flex", flexDirection: "column", gap: 10 }}>
             <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 11, color: "var(--rk-fg-secondary)" }}>
-              Название источника
+              {t("Source name", undefined, "ru")}
               <input
                 type="text"
                 value={importName}
                 onChange={(e) => setImportName(e.target.value)}
-                placeholder="Например, Основная подписка"
+                placeholder={t("For example, Main subscription", undefined, "ru")}
                 style={inputStyle}
               />
             </label>
             <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 11, color: "var(--rk-fg-secondary)" }}>
-              URL подписки (необязательно)
+              {t("Subscription URL (optional)", undefined, "ru")}
               <input
                 type="url"
                 value={importUrl}
@@ -1956,11 +1957,11 @@ export default function AppV2() {
               />
             </label>
             <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 11, color: "var(--rk-fg-secondary)" }}>
-              Содержимое (YAML / JSON / ссылки)
+              {t("Content (YAML / JSON / links)", undefined, "ru")}
               <textarea
                 value={importPayload}
                 onChange={(e) => setImportPayload(e.target.value)}
-                placeholder="vless://... или конфиг"
+                placeholder={t("vless://... or config", undefined, "ru")}
                 rows={5}
                 style={{
                   ...inputStyle,
@@ -1973,11 +1974,11 @@ export default function AppV2() {
             </label>
             <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
               <button type="button" onClick={() => setImportOpen(false)} style={btnBase}>
-                Отмена
+                {t("Cancel", undefined, "ru")}
               </button>
               <button type="submit" disabled={busyAction === "import"} style={btnPrimary}>
                 {busyAction === "import" ? <Loader2 size={13} className="animate-spin" /> : <Plus size={13} />}
-                <span>Импортировать</span>
+                <span>{t("Import now", undefined, "ru")}</span>
               </button>
             </div>
           </form>
@@ -1987,14 +1988,14 @@ export default function AppV2() {
       {/* Engine Switch Compatibility Modal */}
       {switchModal ? (
         <Modal
-          title={`Переключение на ${switchModal.target}`}
+          title={t("Switching to {target}", { target: switchModal.target }, "ru")}
           icon={<ArrowRightLeft size={15} color="var(--rk-primary)" />}
           onClose={() => setSwitchModal(null)}
         >
           {switchModal.loading ? (
             <div style={{ display: "flex", alignItems: "center", gap: 8, padding: "12px 0", fontSize: "var(--rk-text-xs)", color: "var(--rk-fg-secondary)" }}>
               <Loader2 size={16} className="animate-spin" />
-              Анализ совместимости профиля...
+              {t("Analyzing profile compatibility...", undefined, "ru")}
             </div>
           ) : (
             <>
@@ -2007,7 +2008,7 @@ export default function AppV2() {
                   )}
                   <span>
                     {switchModal.report?.summary ??
-                      `Переход с ${activeEngine} на ${switchModal.target}`}
+                      t("Switching from {from} to {to}", { from: activeEngine, to: switchModal.target }, "ru")}
                   </span>
                 </div>
                 <div style={{ display: "grid", gridTemplateColumns: "repeat(3, minmax(0, 1fr))", gap: 8, fontSize: 11 }} className="um-num">
@@ -2015,19 +2016,19 @@ export default function AppV2() {
                     <div style={{ color: "var(--rk-success)", fontWeight: 700, fontSize: 14 }}>
                       {switchModal.report?.compatible_nodes ?? "—"}
                     </div>
-                    <div style={{ color: "var(--rk-fg-muted)" }}>Совместимы</div>
+                    <div style={{ color: "var(--rk-fg-muted)" }}>{t("Compatible nodes", undefined, "ru")}</div>
                   </div>
                   <div style={{ ...cardStyle, padding: 8, textAlign: "center" }}>
                     <div style={{ color: "var(--rk-warning)", fontWeight: 700, fontSize: 14 }}>
                       {switchModal.report?.degraded_groups_count ?? 0}
                     </div>
-                    <div style={{ color: "var(--rk-fg-muted)" }}>Изменено групп</div>
+                    <div style={{ color: "var(--rk-fg-muted)" }}>{t("Groups changed", undefined, "ru")}</div>
                   </div>
                   <div style={{ ...cardStyle, padding: 8, textAlign: "center" }}>
                     <div style={{ color: "var(--rk-danger)", fontWeight: 700, fontSize: 14 }}>
                       {switchModal.report?.incompatible_nodes ?? 0}
                     </div>
-                    <div style={{ color: "var(--rk-fg-muted)" }}>Несовместимы</div>
+                    <div style={{ color: "var(--rk-fg-muted)" }}>{t("Incompatible", undefined, "ru")}</div>
                   </div>
                 </div>
               </div>
@@ -2042,7 +2043,7 @@ export default function AppV2() {
 
               <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, paddingTop: 4 }}>
                 <button type="button" onClick={() => setSwitchModal(null)} style={btnBase}>
-                  Отмена
+                  {t("Cancel", undefined, "ru")}
                 </button>
                 <button
                   type="button"
@@ -2051,7 +2052,7 @@ export default function AppV2() {
                   style={btnPrimary}
                 >
                   {busyAction === "engine" ? <Loader2 size={13} className="animate-spin" /> : <Check size={13} />}
-                  <span>Переключить</span>
+                  <span>{t("Switch", undefined, "ru")}</span>
                 </button>
               </div>
             </>

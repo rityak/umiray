@@ -1,6 +1,7 @@
 import React, { lazy, Suspense } from "react";
 import ReactDOM from "react-dom/client";
 import { ConfirmHost, ToastProvider } from "rootik";
+import { t } from "./i18n";
 import AppearanceProvider from "./settings/AppearanceProvider";
 import * as splash from "./splash";
 import "./styles.css";
@@ -30,10 +31,10 @@ const render = () =>
       <AppearanceProvider>
         <ToastProvider
           position={ANDROID_UI ? "top-right" : "bottom-right"}
-          closeLabel="Закрыть уведомление"
-          regionLabel="Уведомления"
+          closeLabel={t("Close notification", undefined, "ru")}
+          regionLabel={t("Notifications", undefined, "ru")}
         >
-          <ConfirmHost confirmLabel="Подтвердить" cancelLabel="Отмена">
+          <ConfirmHost confirmLabel={t("Confirm", undefined, "ru")} cancelLabel={t("Cancel", undefined, "ru")}>
             <Suspense fallback={null}>
               <RootShell />
             </Suspense>
@@ -43,5 +44,5 @@ const render = () =>
     </React.StrictMode>,
   );
 
-splash.step("загрузка интерфейса");
+splash.step(t("loading interface", undefined, "ru"));
 render();

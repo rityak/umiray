@@ -198,6 +198,9 @@ class UmirayVpnService : VpnService(), PlatformInterface, CommandServerHandler {
     private var progressWatchTask: ScheduledFuture<*>? = null
     private var netDebounceTask: ScheduledFuture<*>? = null
     private var dnsMaintenanceTask: ScheduledFuture<*>? = null
+    private var alwaysOnRetryTask: ScheduledFuture<*>? = null
+    private val alwaysOnRetryAttempt = AtomicInteger(0)
+    @Volatile private var lastStartTrigger = AlwaysOnRecoveryPolicy.TunnelStartTrigger.USER_ACTION
     @Volatile private var lastNetworkKind: String = ""
     @Volatile private var lastDirectFallbackRefreshMs: Long = 0L
     private var commandServer: CommandServer? = null
@@ -242,11 +245,19 @@ class UmirayVpnService : VpnService(), PlatformInterface, CommandServerHandler {
         UmiraySmartEngine.onRecoveryFailed = { generation, reason ->
             worker.execute {
                 if (isSmartSessionAlive(generation)) {
-                    explicitStopRequested.set(true)
-                    cancelActiveSessionOperations()
-                    stopTunnelInternal(explicitStop = true)
-                    publishErrorState(reason)
-                    stopSelf()
+                    val trigger = lastStartTrigger
+                    if (shouldRetryColdStart(trigger, hasPendingUserRequest = false, reason = reason)) {
+                        cancelActiveSessionOperations()
+                        stopTunnelInternal(explicitStop = false, keepForeground = true)
+                        publishErrorState("Повторное подключение: $reason")
+                        scheduleAlwaysOnRetry(trigger, reason)
+                    } else {
+                        explicitStopRequested.set(true)
+                        cancelActiveSessionOperations()
+                        stopTunnelInternal(explicitStop = true)
+                        publishErrorState(reason)
+                        stopSelf()
+                    }
                 }
             }
         }
@@ -286,6 +297,7 @@ class UmirayVpnService : VpnService(), PlatformInterface, CommandServerHandler {
         cancelProgressWatcher()
         cancelNetDebounce()
         cancelDnsMaintenance()
+        cancelAlwaysOnRetry()
         return nextGen
     }
 
@@ -430,55 +442,152 @@ class UmirayVpnService : VpnService(), PlatformInterface, CommandServerHandler {
         }
     }
 
+    private fun isSystemAlwaysOnSafe(): Boolean = runCatching { isAlwaysOn() }.getOrDefault(false)
+
+    private fun isSystemLockdownSafe(): Boolean = runCatching { isLockdownEnabled() }.getOrDefault(false)
+
+    private fun shouldRetryColdStart(
+        trigger: AlwaysOnRecoveryPolicy.TunnelStartTrigger,
+        hasPendingUserRequest: Boolean,
+        reason: String?,
+    ): Boolean = AlwaysOnRecoveryPolicy.shouldRetryAfterFailure(
+        trigger = trigger,
+        systemAlwaysOnEnabled = isSystemAlwaysOnSafe(),
+        hasPendingUserRequest = hasPendingUserRequest,
+        explicitStopRequested = explicitStopRequested.get(),
+        destroyed = destroyed.get(),
+        reason = reason,
+    )
+
+    private fun cancelAlwaysOnRetry() {
+        try {
+            alwaysOnRetryTask?.cancel(false)
+        } catch (_: Exception) {
+        }
+        alwaysOnRetryTask = null
+    }
+
+    private fun scheduleAlwaysOnRetry(
+        trigger: AlwaysOnRecoveryPolicy.TunnelStartTrigger,
+        reason: String,
+    ) {
+        if (destroyed.get() || explicitStopRequested.get()) return
+        cancelAlwaysOnRetry()
+        val attempt = alwaysOnRetryAttempt.getAndIncrement()
+        val delayMs = AlwaysOnRecoveryPolicy.retryDelayMs(attempt)
+        val statusText = if (reason == "no_physical_network") {
+            "Ожидание сети..."
+        } else {
+            "Повторное подключение..."
+        }
+        runCatching { promoteForeground(statusText) }
+        Log.w(TAG, "Always-on/STICKY retry #${attempt + 1} in ${delayMs}ms (trigger=${trigger.diagReason}, alwaysOn=${isSystemAlwaysOnSafe()}, lockdown=${isSystemLockdownSafe()}, reason=$reason)")
+        UmiraySmartEngine.appendLog(
+            applicationContext,
+            "vpn",
+            "повтор запуска #${attempt + 1} через ${delayMs / 1000} с (${trigger.diagReason}): $reason",
+        )
+        try {
+            alwaysOnRetryTask = bgScheduler.schedule({
+                if (destroyed.get() || explicitStopRequested.get() || isRunning.get()) return@schedule
+                try {
+                    worker.execute {
+                        if (!destroyed.get() && !explicitStopRequested.get() && !isRunning.get()) {
+                            startOrReloadTunnelInternal(
+                                isReload = false,
+                                reloadReason = "service_request",
+                                trigger = trigger,
+                                hasPendingUserRequest = false,
+                            )
+                        }
+                    }
+                } catch (_: java.util.concurrent.RejectedExecutionException) {
+                }
+            }, delayMs, TimeUnit.MILLISECONDS)
+        } catch (_: java.util.concurrent.RejectedExecutionException) {
+        }
+    }
+
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val action = intent?.action
-        val request = requests[intent?.getLongExtra(EXTRA_REQUEST, 0L) ?: 0L]
-        Log.i(TAG, "onStartCommand action=$action")
+        val requestId = intent?.getLongExtra(EXTRA_REQUEST, 0L) ?: 0L
+        val request = requests[requestId]
+        val hasPendingRequest = request != null
+        val decision = AlwaysOnRecoveryPolicy.classifyStart(
+            intentPresent = intent != null,
+            action = action,
+            hasPendingRequest = hasPendingRequest,
+            isRunning = isRunning.get(),
+            isDestroyed = destroyed.get(),
+            startStickyValue = START_STICKY,
+            startNotStickyValue = START_NOT_STICKY,
+        )
+        Log.i(
+            TAG,
+            "onStartCommand action=$action trigger=${decision.trigger.diagReason} intentNull=${intent == null} alwaysOn=${isSystemAlwaysOnSafe()} lockdown=${isSystemLockdownSafe()} running=${isRunning.get()}",
+        )
 
-        if (action == ACTION_STOP) {
-            explicitStopRequested.set(true)
-            cancelActiveSessionOperations()
-            worker.execute {
-                try {
-                    stopTunnelInternal(explicitStop = true)
-                    stopSelfResult(startId)
-                } finally {
-                    request?.countDown()
-                }
-            }
-            return START_NOT_STICKY
-        }
-
-        if (action == ACTION_RELOAD_SMART) {
-            if (isRunning.get() && !destroyed.get()) {
-                val gen = sessionGen.get()
+        when (decision.command) {
+            AlwaysOnRecoveryPolicy.StartCommand.STOP -> {
+                explicitStopRequested.set(true)
+                cancelAlwaysOnRetry()
+                cancelActiveSessionOperations()
                 worker.execute {
-                    if (!isSmartSessionAlive(gen)) return@execute
-                    scheduleBackgroundSmartMonitor(gen)
-                    val state = UmiraySmartEngine.getSmartState(applicationContext)
-                    syncProgressWatcher(state.optBoolean("progress_watch_enabled", false))
+                    try {
+                        stopTunnelInternal(explicitStop = true)
+                        stopSelfResult(startId)
+                    } finally {
+                        request?.countDown()
+                    }
                 }
+                return decision.stickyMode
             }
-            UmiraySubUpdateJobService.syncSchedule(applicationContext)
-            return START_STICKY
-        }
-
-        // Android 14+ требует вызвать startForeground сразу при старте foreground service.
-        explicitStopRequested.set(false)
-        promoteForeground("Подключение...")
-
-        val queuedGen = sessionGen.get()
-        worker.execute {
-            try {
-                if (queuedGen == sessionGen.get() && !destroyed.get()) {
-                    startOrReloadTunnelInternal(isReload = isRunning.get(), reloadReason = "service_request")
+            AlwaysOnRecoveryPolicy.StartCommand.RELOAD_SMART -> {
+                if (isRunning.get() && !destroyed.get()) {
+                    val gen = sessionGen.get()
+                    worker.execute {
+                        if (!isSmartSessionAlive(gen)) return@execute
+                        scheduleBackgroundSmartMonitor(gen)
+                        val state = UmiraySmartEngine.getSmartState(applicationContext)
+                        syncProgressWatcher(state.optBoolean("progress_watch_enabled", false))
+                    }
                 }
-            } finally {
-                request?.countDown()
+                UmiraySubUpdateJobService.syncSchedule(applicationContext)
+                return decision.stickyMode
+            }
+            AlwaysOnRecoveryPolicy.StartCommand.START_TUNNEL -> {
+                // Android 14+ требует вызвать startForeground сразу при старте foreground service.
+                explicitStopRequested.set(false)
+                lastStartTrigger = decision.trigger
+                cancelAlwaysOnRetry()
+                alwaysOnRetryAttempt.set(0)
+
+                val alreadyRunning = isRunning.get() && !destroyed.get()
+                promoteForeground(if (alreadyRunning) "Подключено · $activeNodeLabel" else "Подключение...")
+
+                if (alreadyRunning && decision.trigger.isSystemOrAlwaysOn && !hasPendingRequest) {
+                    request?.countDown()
+                    return decision.stickyMode
+                }
+
+                val queuedGen = sessionGen.get()
+                worker.execute {
+                    try {
+                        if (queuedGen == sessionGen.get() && !destroyed.get()) {
+                            startOrReloadTunnelInternal(
+                                isReload = isRunning.get(),
+                                reloadReason = "service_request",
+                                trigger = decision.trigger,
+                                hasPendingUserRequest = hasPendingRequest,
+                            )
+                        }
+                    } finally {
+                        request?.countDown()
+                    }
+                }
+                return decision.stickyMode
             }
         }
-        // START_STICKY / Always-on VPN перезапуск при выгрузке системы
-        return START_STICKY
     }
 
     override fun onTaskRemoved(rootIntent: Intent?) {
@@ -941,10 +1050,18 @@ class UmirayVpnService : VpnService(), PlatformInterface, CommandServerHandler {
             )
         } catch (rbErr: Exception) {
             Log.e(TAG, "Rollback failed", rbErr)
-            stopTunnelInternal()
-            publishErrorState("Сбой перезагрузки и отката: ${rbErr.message ?: reason}")
-            stopForegroundCompat()
-            stopSelf()
+            val rbReason = "Сбой перезагрузки и отката: ${rbErr.message ?: reason}"
+            val trigger = lastStartTrigger
+            if (shouldRetryColdStart(trigger, hasPendingUserRequest = false, reason = rbReason)) {
+                stopTunnelInternal(explicitStop = false, keepForeground = true)
+                publishErrorState("Повторное подключение: $rbReason")
+                scheduleAlwaysOnRetry(trigger, rbReason)
+            } else {
+                stopTunnelInternal()
+                publishErrorState(rbReason)
+                stopForegroundCompat()
+                stopSelf()
+            }
         }
     }
 
@@ -976,6 +1093,8 @@ class UmirayVpnService : VpnService(), PlatformInterface, CommandServerHandler {
     private fun startOrReloadTunnelInternal(
         isReload: Boolean,
         reloadReason: String = "service_request",
+        trigger: AlwaysOnRecoveryPolicy.TunnelStartTrigger = lastStartTrigger,
+        hasPendingUserRequest: Boolean = false,
     ) {
         if (destroyed.get()) return
         val (prevGood, gen) = UmiraySmartEngine.withSwitchLock {
@@ -1018,6 +1137,9 @@ class UmirayVpnService : VpnService(), PlatformInterface, CommandServerHandler {
                 val errMsg = compiledEnv.optString("error", "Не удалось собрать конфиг sing-box")
                 if (prevGood != null) {
                     rollbackToLastGood(prevGood, gen, errMsg)
+                } else if (shouldRetryColdStart(trigger, hasPendingUserRequest, errMsg)) {
+                    publishErrorState("Повторное подключение: $errMsg")
+                    scheduleAlwaysOnRetry(trigger, errMsg)
                 } else {
                     publishErrorState(errMsg)
                     stopForegroundCompat()
@@ -1044,6 +1166,14 @@ class UmirayVpnService : VpnService(), PlatformInterface, CommandServerHandler {
             lastNetworkKey = curNetKey
             lastNetworkKind = curNetKind
             UmiraySmartEngine.syncNetworkState(applicationContext, physInfo)
+
+            if (physInfo == null && !isReload && prevGood == null &&
+                shouldRetryColdStart(trigger, hasPendingUserRequest, "no_physical_network")
+            ) {
+                publishErrorState("Ожидание сети для восстановления Always-on VPN")
+                scheduleAlwaysOnRetry(trigger, "no_physical_network")
+                return
+            }
 
             // Не блокируем подключение на гонке Direct DNS: сразу используем свежий профиль либо local bootstrap,
             // а обновление выполняем асинхронно после поднятия туннеля.
@@ -1280,6 +1410,8 @@ class UmirayVpnService : VpnService(), PlatformInterface, CommandServerHandler {
                 connectedRev
             )
             publishedGeneration = gen
+            alwaysOnRetryAttempt.set(0)
+            cancelAlwaysOnRetry()
             scheduleBackgroundSmartMonitor(gen)
             syncProgressWatcher(smartState.optBoolean("progress_watch_enabled", false))
             UmiraySmartEngine.appendLog(
@@ -1311,7 +1443,13 @@ class UmirayVpnService : VpnService(), PlatformInterface, CommandServerHandler {
             UmiraySmartEngine.appendLog(applicationContext, "error", "ошибка запуска/проверки sing-box: $reason")
             if (prevGood != null && sessionGen.get() == gen && !destroyed.get()) {
                 rollbackToLastGood(prevGood, gen, reason)
-            } else {
+            } else if (sessionGen.get() == gen && !destroyed.get() &&
+                shouldRetryColdStart(trigger, hasPendingUserRequest, reason)
+            ) {
+                stopTunnelInternal(explicitStop = false, keepForeground = true)
+                publishErrorState("Повторное подключение: $reason")
+                scheduleAlwaysOnRetry(trigger, reason)
+            } else if (sessionGen.get() == gen || explicitStopRequested.get() || destroyed.get()) {
                 stopTunnelInternal()
                 if (!destroyed.get()) {
                     publishErrorState("Ошибка подключения: $reason")
@@ -1327,11 +1465,14 @@ class UmirayVpnService : VpnService(), PlatformInterface, CommandServerHandler {
         ensureProxyDnsRelay(UmirayDnsEngine.buildProxyRelayChain(state, networkKey, nodeId, adblock))
     }
 
-    private fun stopTunnelInternal(explicitStop: Boolean = true) {
+    private fun stopTunnelInternal(explicitStop: Boolean = true, keepForeground: Boolean = false) {
         cancelBackgroundSmartMonitor()
         cancelProgressWatcher()
         cancelNetDebounce()
         cancelDnsMaintenance()
+        if (explicitStop) {
+            cancelAlwaysOnRetry()
+        }
         activeCancelToken.getAndSet(DnsCancelToken()).cancel()
         UmiraySmartEngine.cancelAllActiveProbes()
         runCatching { UmiraySmartEngine.notifyVpnDisconnected(applicationContext) }
@@ -1380,7 +1521,9 @@ class UmirayVpnService : VpnService(), PlatformInterface, CommandServerHandler {
         } catch (_: Exception) {
         }
 
-        stopForegroundCompat()
+        if (!keepForeground) {
+            stopForegroundCompat()
+        }
         UmirayTileService.requestSync(applicationContext)
         SmartDevDiagnostics.recordVpnState(applicationContext, sessionGen.get(), "disconnected")
         SmartDevDiagnostics.flush()
@@ -1489,14 +1632,21 @@ class UmirayVpnService : VpnService(), PlatformInterface, CommandServerHandler {
             )
             .build()
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            startForeground(
-                NOTIFICATION_ID,
-                notification,
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_SYSTEM_EXEMPTED
-            )
-        } else {
-            startForeground(NOTIFICATION_ID, notification)
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                startForeground(
+                    NOTIFICATION_ID,
+                    notification,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_SYSTEM_EXEMPTED
+                )
+            } else {
+                startForeground(NOTIFICATION_ID, notification)
+            }
+        } catch (e: RuntimeException) {
+            val msg = "startForeground failed (${e.javaClass.simpleName}): ${e.message} trigger=${lastStartTrigger.diagReason} alwaysOn=${isSystemAlwaysOnSafe()} lockdown=${isSystemLockdownSafe()}"
+            Log.e(TAG, msg, e)
+            UmiraySmartEngine.appendLog(applicationContext, "error", msg)
+            throw e
         }
     }
 

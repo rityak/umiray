@@ -1,3 +1,4 @@
+import { t } from "./i18n";
 import { surveySummary } from "./smartSurvey";
 import type {
   RedactedNodeView,
@@ -343,37 +344,37 @@ export function restoreSmartPoolView(params: {
 
 export function formatBytes(bytes: number): string {
   const safe = Math.max(0, Number.isFinite(bytes) ? bytes : 0);
-  if (safe < 1024) return `${Math.round(safe)} Б`;
+  if (safe < 1024) return `${Math.round(safe)} ${t("B", undefined, "ru")}`;
   const kb = safe / 1024;
-  if (kb < 1024) return `${kb < 10 ? kb.toFixed(1) : Math.round(kb)} КБ`;
+  if (kb < 1024) return `${kb < 10 ? kb.toFixed(1) : Math.round(kb)} ${t("KB", undefined, "ru")}`;
   const mb = kb / 1024;
-  if (mb < 1024) return `${mb < 100 ? mb.toFixed(1) : Math.round(mb)} МБ`;
+  if (mb < 1024) return `${mb < 100 ? mb.toFixed(1) : Math.round(mb)} ${t("MB", undefined, "ru")}`;
   const gb = mb / 1024;
-  if (gb < 1024) return `${gb < 100 ? gb.toFixed(2) : gb.toFixed(1)} ГБ`;
+  if (gb < 1024) return `${gb < 100 ? gb.toFixed(2) : gb.toFixed(1)} ${t("GB", undefined, "ru")}`;
   const tb = gb / 1024;
-  return `${tb.toFixed(2)} ТБ`;
+  return `${tb.toFixed(2)} ${t("TB", undefined, "ru")}`;
 }
 
 export function formatDurationCompact(ms: number): string {
   const sec = Math.max(0, Math.floor(ms / 1000));
-  if (sec < 60) return `${sec} с`;
+  if (sec < 60) return t("{n} s", { n: sec }, "ru");
   const m = Math.floor((sec % 3600) / 60);
   const h = Math.floor(sec / 3600);
-  if (h >= 100) return m > 0 ? `${h} ч ${m} мин` : `${h} ч`;
-  if (h > 0) return `${h} ч ${m} мин`;
-  return `${m} мин ${sec % 60} с`;
+  if (h >= 100) return m > 0 ? t("{hours} h {minutes} min", { hours: h, minutes: m }, "ru") : t("{n} h", { n: h }, "ru");
+  if (h > 0) return t("{hours} h {minutes} min", { hours: h, minutes: m }, "ru");
+  return t("{minutes} min {seconds} s", { minutes: m, seconds: sec % 60 }, "ru");
 }
 
 export function formatRelativeAge(updatedAtMs: number, nowMs = Date.now()): string {
   if (!updatedAtMs || updatedAtMs <= 0) return "";
   const diffSec = Math.max(0, Math.floor((nowMs - updatedAtMs) / 1000));
-  if (diffSec < 60) return "только что";
+  if (diffSec < 60) return t("just now", undefined, "ru");
   const min = Math.floor(diffSec / 60);
-  if (min < 60) return `${min} мин назад`;
+  if (min < 60) return t("{n} min ago", { n: min }, "ru");
   const hours = Math.floor(min / 60);
-  if (hours < 24) return `${hours} ч назад`;
+  if (hours < 24) return t("{n} h ago", { n: hours }, "ru");
   const days = Math.floor(hours / 24);
-  return `${days} дн. назад`;
+  return t("{n} d ago", { n: days }, "ru");
 }
 
 export function formatSessionClock(ms: number): string {
@@ -389,31 +390,31 @@ export function formatSessionClock(ms: number): string {
 
 export function formatBytesRu(bytes: number): string {
   const safe = Math.max(0, Number.isFinite(bytes) ? bytes : 0);
-  if (safe < 1024) return `${Math.round(safe)} Б`;
+  if (safe < 1024) return `${Math.round(safe)} ${t("B", undefined, "ru")}`;
   const kb = safe / 1024;
   if (kb < 1024) {
-    return kb < 10 ? `${kb.toFixed(1).replace(".", ",")} КБ` : `${Math.round(kb)} КБ`;
+    return `${kb < 10 ? kb.toFixed(1).replace(".", ",") : Math.round(kb)} ${t("KB", undefined, "ru")}`;
   }
   const mb = kb / 1024;
   if (mb < 1024) {
     if (mb < 500 && Math.abs(mb - Math.round(mb)) >= 0.05) {
-      return `${mb.toFixed(1).replace(".", ",")} МБ`;
+      return `${mb.toFixed(1).replace(".", ",")} ${t("MB", undefined, "ru")}`;
     }
-    return `${Math.round(mb)} МБ`;
+    return `${Math.round(mb)} ${t("MB", undefined, "ru")}`;
   }
   const gb = mb / 1024;
-  if (gb < 100) return `${gb.toFixed(1).replace(".", ",")} ГБ`;
-  return `${Math.round(gb)} ГБ`;
+  if (gb < 100) return `${gb.toFixed(1).replace(".", ",")} ${t("GB", undefined, "ru")}`;
+  return `${Math.round(gb)} ${t("GB", undefined, "ru")}`;
 }
 
 export function formatDurationStats(ms: number): string {
   const totalSec = Math.max(0, Math.floor((Number.isFinite(ms) ? ms : 0) / 1000));
-  if (totalSec < 60) return `${totalSec} с`;
+  if (totalSec < 60) return t("{n} s", { n: totalSec }, "ru");
   const h = Math.floor(totalSec / 3600);
   const m = Math.floor((totalSec % 3600) / 60);
-  if (h === 0) return `${m} мин`;
-  if (m === 0) return `${h} ч`;
-  return `${h} ч ${String(m).padStart(2, "0")} мин`;
+  if (h === 0) return t("{n} min", { n: m }, "ru");
+  if (m === 0) return t("{n} h", { n: h }, "ru");
+  return t("{hours} h {minutes} min", { hours: h, minutes: String(m).padStart(2, "0") }, "ru");
 }
 
 export interface ServerStatLike {

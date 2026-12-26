@@ -3,7 +3,7 @@ import { expect, test } from "vitest";
 import ru from "./locales/ru";
 
 const sources = import.meta.glob<string>(
-  ["./**/*.ts", "./**/*.tsx", "!./locales/**", "!./**/*.test.ts", "!./dev/mock.ts"],
+  ["./**/*.ts", "./**/*.tsx", "!./locales/**", "!./**/*.test.ts", "!./**/*.test.tsx", "!./dev/mock.ts"],
   { query: "?raw", import: "default", eager: true },
 );
 
@@ -57,7 +57,7 @@ test("translations preserve substitution names", () => {
 
 test("interface text and translation keys use English", () => {
   // These literals interpret existing user data or old log records; they are not UI copy.
-  const legacy = new Set(["# Ваш узел", "отказ"]);
+  const legacy = new Set(["# Ваш узел", "отказ", "рф"]);
   const russian: string[] = [];
   for (const [path, source] of Object.entries(sources)) {
     const file = ts.createSourceFile(path, source, ts.ScriptTarget.Latest, true);

@@ -1,4 +1,5 @@
 import { parser } from "@lezer/json";
+import { t } from "./i18n";
 import type { EngineKind } from "./v2Api";
 
 export type Scalar = boolean | string;
@@ -13,13 +14,13 @@ export type ManualConfig = {
 };
 const own = (o: object, key: string) => Object.hasOwn(o, key);
 function parts(path: string): string[] {
-  if (!path.startsWith("/")) throw new Error("Некорректный путь настройки");
+  if (!path.startsWith("/")) throw new Error(t("Invalid setting path", undefined, "ru"));
   const keys = path
     .slice(1)
     .split("/")
     .map((key) => key.replace(/~1/g, "/").replace(/~0/g, "~"));
   if (keys.some((key) => ["__proto__", "prototype", "constructor"].includes(key)))
-    throw new Error("Недопустимый путь настройки");
+    throw new Error(t("Disallowed setting path", undefined, "ru"));
   return keys;
 }
 export function readManual(obj: Record<string, unknown>, path: string): unknown {
@@ -34,7 +35,7 @@ function parse(text: string): Record<string, unknown> {
   const tree = parser.parse(text);
   tree.iterate({
     enter(node) {
-      if (node.type.isError) throw new Error("Некорректный JSON: проверьте синтаксис");
+      if (node.type.isError) throw new Error(t("Invalid JSON: check syntax", undefined, "ru"));
       if (node.name !== "Object") return;
       const names = new Set<string>();
       for (let child = node.node.firstChild; child; child = child.nextSibling) {
@@ -42,7 +43,7 @@ function parse(text: string): Record<string, unknown> {
         const name = child.firstChild;
         if (!name) continue;
         const key = JSON.parse(text.slice(name.from, name.to)) as string;
-        if (names.has(key)) throw new Error(`Повторяющийся ключ JSON: ${key}`);
+        if (names.has(key)) throw new Error(t("Duplicate JSON key: {key}", { key }, "ru"));
         names.add(key);
       }
     },
@@ -51,10 +52,10 @@ function parse(text: string): Record<string, unknown> {
   try {
     value = JSON.parse(text);
   } catch {
-    throw new Error("Некорректный JSON: проверьте синтаксис");
+    throw new Error(t("Invalid JSON: check syntax", undefined, "ru"));
   }
   if (!value || typeof value !== "object" || Array.isArray(value))
-    throw new Error("Конфигурация должна быть объектом JSON");
+    throw new Error(t("Configuration must be a JSON object", undefined, "ru"));
   return value as Record<string, unknown>;
 }
 function equal(a: unknown, b: unknown): boolean {
@@ -84,16 +85,16 @@ export function diffManual(config: ManualConfig, text: string): Changes {
       const base = readManual(config.base, path);
       if (after === undefined || equal(after, base)) {
         if (after === undefined && !own(config.overrides, path))
-          throw new Error(`Нельзя удалить настройку ${path}`);
+          throw new Error(t("Cannot remove setting {path}", { path }, "ru"));
         if (!own(config.overrides, path) && !config.allowed[path].includes(after as Scalar))
-          throw new Error(`Недопустимое значение ${path}`);
+          throw new Error(t("Invalid value for {path}", { path }, "ru"));
         changes[path] = null;
       } else {
         if (
           (typeof after !== "boolean" && typeof after !== "string") ||
           !config.allowed[path].includes(after)
         )
-          throw new Error(`Недопустимое значение ${path}`);
+          throw new Error(t("Invalid value for {path}", { path }, "ru"));
         changes[path] = after;
       }
       return;
@@ -116,7 +117,7 @@ export function diffManual(config: ManualConfig, text: string): Changes {
         );
       return;
     }
-    throw new Error(`Изменение защищённого поля запрещено: ${path || "/"}`);
+    throw new Error(t("Editing protected field is forbidden: {path}", { path: path || "/" }, "ru"));
   }
   walk(config.effective, next, "");
   return changes;
@@ -132,7 +133,7 @@ export function setManual(text: string, path: string, value: Scalar | undefined)
     }
     const child = target[key];
     if (!child || typeof child !== "object" || Array.isArray(child))
-      throw new Error("Путь настройки не является объектом");
+      throw new Error(t("Setting path is not an object", undefined, "ru"));
     target = child as Record<string, unknown>;
   }
   const key = keys[keys.length - 1];

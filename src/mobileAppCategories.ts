@@ -1,3 +1,4 @@
+import { t } from "./i18n";
 import type { InstalledAppInfo } from "./v2Api";
 
 export type AppCategoryId =
@@ -19,16 +20,16 @@ export interface AppCategoryMeta {
 }
 
 export const APP_CATEGORIES: readonly AppCategoryMeta[] = [
-  { id: "messengers", title: "Мессенджеры и соцсети", order: 1 },
-  { id: "ai", title: "Нейросети", order: 2 },
-  { id: "media", title: "Медиа и плееры", order: 3 },
-  { id: "banks", title: "Банки и финансы", order: 4 },
-  { id: "ru_services", title: "РФ-сервисы и покупки", order: 5 },
-  { id: "google", title: "Google-сервисы", order: 6 },
-  { id: "browsers", title: "Браузеры", order: 7 },
-  { id: "games", title: "Игры", order: 8 },
-  { id: "other", title: "Остальные приложения", order: 9 },
-  { id: "system", title: "Системные", order: 10 },
+  { id: "messengers", title: t("Messengers & social", undefined, "ru"), order: 1 },
+  { id: "ai", title: t("AI", undefined, "ru"), order: 2 },
+  { id: "media", title: t("Media & players", undefined, "ru"), order: 3 },
+  { id: "banks", title: t("Banks & finance", undefined, "ru"), order: 4 },
+  { id: "ru_services", title: t("Russian services & shopping", undefined, "ru"), order: 5 },
+  { id: "google", title: t("Google services", undefined, "ru"), order: 6 },
+  { id: "browsers", title: t("Browsers", undefined, "ru"), order: 7 },
+  { id: "games", title: t("Games", undefined, "ru"), order: 8 },
+  { id: "other", title: t("Other apps", undefined, "ru"), order: 9 },
+  { id: "system", title: t("System apps", undefined, "ru"), order: 10 },
 ];
 
 const CATEGORY_RULES: ReadonlyArray<{

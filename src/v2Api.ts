@@ -1,3 +1,4 @@
+import { t } from "./i18n";
 import type { Changes, ManualConfig, Scalar } from "./manualDiff";
 import { invoke } from "@tauri-apps/api/core";
 
@@ -156,7 +157,7 @@ export function toCompatibilityReport(data: EngineCompatibilityPayload): EngineC
     warnings: [
       ...data.blocking_errors,
       ...data.degraded_groups.map(g => `${g.group_name}: ${g.original} → ${g.effective}`),
-      ...(skipped ? [`Пропущено правил для других ядер: ${skipped}`] : []),
+      ...(skipped ? [t("Skipped rules for other cores: {count}", { count: skipped }, "ru")] : []),
       ...data.incompatible_nodes.map(n => `${n.display_name}: ${n.reason}`),
     ],
   };
@@ -433,7 +434,7 @@ const previewState: {
       timestamp: new Date().toISOString(),
       level: "INFO",
       subsystem: "service",
-      message: "Предпросмотр в браузере (подключитесь через tauri dev для живого IPC)",
+      message: t("Browser preview (connect via tauri dev for live IPC)", undefined, "ru"),
     },
   ],
 };
@@ -595,7 +596,7 @@ export async function analyzeEngineSwitch(
       degraded_groups_count: 0,
       incompatible_nodes: 0,
       warnings: [],
-      summary: `Переключение на ${targetEngine} готово`,
+      summary: t("Switch to {engine} ready", { engine: targetEngine }, "ru"),
     };
   }
   return toCompatibilityReport(await invoke<EngineCompatibilityPayload>("analyze_engine_switch", { targetEngine }));
@@ -777,9 +778,9 @@ export async function listRoutePresets(): Promise<RoutePresetsResult> {
     return {
       active_preset_id: "route-default",
       presets: [
-        { id: "route-default", name: "Всё через VPN (кроме LAN)", description: "" },
-        { id: "preset-smart-ru", name: "Умный режим (РФ и LAN напрямую)", description: "" },
-        { id: "preset-direct-only", name: "Прямой выход (только выбранные)", description: "" },
+        { id: "route-default", name: t("All via VPN (except LAN)", undefined, "ru"), description: "" },
+        { id: "preset-smart-ru", name: t("Smart mode (RU and LAN direct)", undefined, "ru"), description: "" },
+        { id: "preset-direct-only", name: t("Direct exit (selected only)", undefined, "ru"), description: "" },
       ],
     };
   }
@@ -802,7 +803,7 @@ export async function listSources(): Promise<RedactedSourceView[]> {
     return [
       {
         id: "preview-src",
-        name: "Основная подписка",
+        name: t("Main subscription", undefined, "ru"),
         kind: "subscription-url",
         has_url: true,
         nodes_count: previewState.nodes.length,
@@ -1167,10 +1168,10 @@ export async function listInstalledApps(includeSystem = false): Promise<Installe
     return [
       { package_name: "org.telegram.messenger", label: "Telegram", is_system: false, icon_base64: null },
       { package_name: "com.openai.chatgpt", label: "ChatGPT", is_system: false, icon_base64: null },
-      { package_name: "ru.sberbankmobile", label: "СберБанк", is_system: false, icon_base64: null },
-      { package_name: "ru.yandex.taxi", label: "Яндекс Go", is_system: false, icon_base64: null },
+      { package_name: "ru.sberbankmobile", label: t("SberBank", undefined, "ru"), is_system: false, icon_base64: null },
+      { package_name: "ru.yandex.taxi", label: t("Yandex Go", undefined, "ru"), is_system: false, icon_base64: null },
       ...(includeSystem
-        ? [{ package_name: "com.android.providers.media", label: "Системный медиаплеер", is_system: true, icon_base64: null }]
+        ? [{ package_name: "com.android.providers.media", label: t("System media player", undefined, "ru"), is_system: true, icon_base64: null }]
         : []),
     ];
   }

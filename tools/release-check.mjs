@@ -21,13 +21,29 @@ assert.match(
 assert.match(pkg.version, /^\d+\.\d+\.\d+$/, "Release version must be stable X.Y.Z");
 assert.equal(lock.version, pkg.version, "package-lock version differs");
 assert.equal(lock.packages[""].version, pkg.version, "package-lock root version differs");
-assert.equal(
-  read("src-tauri/Cargo.toml").match(/^version = "([^"]+)"/m)?.[1],
-  pkg.version,
-  "Cargo version differs",
-);
+const cargoToml = read("src-tauri/Cargo.toml");
+const cargoPackage = cargoToml.split(/^\[/m).find((section) => section.startsWith("package]")) ?? "";
+const cargoName = cargoPackage.match(/^name = "([^"]+)"/m)?.[1];
+const usesWorkspaceVersion = /^version\.workspace\s*=\s*true\b/m.test(cargoPackage);
+const cargoVersion = usesWorkspaceVersion
+  ? (read("Cargo.toml").split(/^\[/m).find((section) => section.startsWith("workspace.package]")) ?? "")
+      .match(/^version = "([^"]+)"/m)?.[1]
+  : cargoPackage.match(/^version = "([^"]+)"/m)?.[1];
+const cargoLockPath = usesWorkspaceVersion ? "Cargo.lock" : "src-tauri/Cargo.lock";
+assert.ok(cargoName, "Cargo package name is missing");
+assert.ok(cargoVersion, "Cargo version is missing");
+if (usesWorkspaceVersion && /-/.test(cargoVersion)) {
+  // v2 workspace prerelease coexists with package.json 1.x metadata until 2.0.0 stable.
+  assert.match(
+    cargoVersion,
+    /^\d+\.\d+\.\d+-[0-9A-Za-z.-]+$/,
+    "Cargo workspace prerelease version is invalid",
+  );
+} else {
+  assert.equal(cargoVersion, pkg.version, "Cargo version differs");
+}
 assert.ok(
-  read("src-tauri/Cargo.lock").includes(`name = "umiray"\nversion = "${pkg.version}"`),
+  read(cargoLockPath).includes(`name = "${cargoName}"\nversion = "${cargoVersion}"`),
   "Cargo.lock version differs",
 );
 assert.equal(config.version, "../package.json");

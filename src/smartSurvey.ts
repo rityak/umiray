@@ -1,7 +1,10 @@
+import { t } from "./i18n";
 import type { SmartNodeView } from "./v2Api";
 
 export function formatProbeRate(kbps: number): string {
-  return kbps < 1000 ? `≈ ${kbps} кбит/с` : `≈ ${(kbps / 1000).toFixed(1).replace(".", ",")} Мбит/с`;
+  return kbps < 1000
+    ? t("≈ {rate} kbps", { rate: kbps }, "ru")
+    : t("≈ {rate} Mbps", { rate: (kbps / 1000).toFixed(1).replace(".", ",") }, "ru");
 }
 
 // Считаем только результаты текущего снимка. Допуск определяет Rust.
