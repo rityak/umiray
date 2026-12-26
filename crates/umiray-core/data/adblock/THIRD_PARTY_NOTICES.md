@@ -47,12 +47,30 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
+## Curated Geo-Blocked Domains (`rs_qd_geoblock.srs`)
+
+- `client/crates/umiray-core/data/rules/geoblock.yaml` is a curated Umiray Reload list of public service domains that restrict access from Russia. A subset of these domains also appears in `v2fly/domain-list-community` (MIT License above).
+
 ## IP Ranges in Category Rules (`rs_qd_games.srs`, `rs_qd_messengers.srs`, `rs_qd_work.srs`)
 
 - **Gaming IP ranges (`rs_qd_games.srs`):** Derived from `ipverse/asn-ip` (`ipverse/as-ip-blocks`), dedicated to the public domain under **CC0-1.0**.
 - **Telegram IP ranges (`rs_qd_messengers.srs`):** Technical BGP/CIDR prefixes matching `https://core.telegram.org/resources/cidr.txt` (published by Telegram for routing/firewall configuration).
+- **Discord & voice relay IP ranges (`rs_qd_messengers.srs`, 3 IPv4 CIDRs):** Verified against public RIR/RDAP, RIPEstat, and `ipverse/as-ip-blocks` (**CC0-1.0**, commit `8ce435369d9f6320b032adfba50f92d0f529be2e`):
+  - `66.22.192.0/18` — registered to **Discord Inc.** (RIPE RDAP `US-DISCORD1-20000919`, `66.22.192.0 - 66.22.255.255`, US, `ORG-DI90-RIPE`; sub-prefixes announced via `AS49544` / `AS15169`).
+  - `138.128.136.0/21` — registered to **i3D.net B.V.** (RIPEstat whois `NL-I3DNET-20150504`, `ORG-IA772-RIPE`; exact prefix in `ipverse/as-ip-blocks` under `AS49544`, used for Discord voice/RTC infrastructure).
+  - `5.200.14.128/25` — registered to **i3D.net B.V.** (RIPE RDAP `i3Dnet`, `5.200.14.128 - 5.200.14.255`, NL; covered by `5.200.0.0/19` in `AS49544` per RIPEstat and `ipverse/as-ip-blocks`, used for Discord voice/RTC infrastructure).
+- **Google Meet media server IP ranges (`rs_qd_work.srs`, 3 IPv4 CIDRs):** Verified against ARIN RDAP, RIPEstat (`AS15169`, `GOOGLE - Google LLC`), `ipverse/as-ip-blocks` (**CC0-1.0**, commit `8ce435369d9f6320b032adfba50f92d0f529be2e`), and Google's published IP ranges (`https://www.gstatic.com/ipranges/goog.json`, `creationTime: 2026-12-25T18:05:32.075591`):
+  - `142.250.82.0/24` — ARIN `GOOGLE` (`NET-142-250-0-0-1`), covered by `142.250.0.0/15` in `goog.json` and `AS15169`; Google Meet media/relay prefix.
+  - `74.125.247.128/32` — ARIN `GOOGLE` (`NET-74-125-0-0-1`), covered by `74.125.0.0/16` in `goog.json` and `AS15169`; Google Meet media server IP.
+  - `74.125.250.0/24` — ARIN `GOOGLE` (`NET-74-125-0-0-1`), covered by `74.125.0.0/16` in `goog.json` and `AS15169`; Google Meet / Workspace media relay prefix.
 
 ## GeoIP RU (`rs_geoip_ru.srs`)
 
-- **Current snapshot:** `MetaCubeX/meta-rules-dat` commit `35c897fd08a7e79cdc5b75a8a7a8057baa52284f` (`geo/geoip/ru.list`, GPL-3.0), built upstream from `Loyalsoldier/geoip` (CC-BY-SA-4.0 / GPL-3.0) and MaxMind GeoLite2 Country CSV.
-- **Required MaxMind attribution:** This product includes GeoLite2 data created by MaxMind, available from https://www.maxmind.com.
+- **Upstream project:** `ipverse/rir-ip` (`https://github.com/ipverse/rir-ip`)
+- **License:** Creative Commons Zero v1.0 Universal (**CC0-1.0**). See [`LICENSE` at the pinned revision](https://github.com/ipverse/rir-ip/blob/b753a4f4639b21454e67d40b132b6f3ca4a7a4b4/LICENSE).
+- **Pinned revision:** `master` commit `b753a4f4639b21454e67d40b132b6f3ca4a7a4b4` (`2026-12-25T02:25:56Z`)
+- **Source files:**
+  - [`country/ru/ipv4-aggregated.txt`](https://raw.githubusercontent.com/ipverse/rir-ip/b753a4f4639b21454e67d40b132b6f3ca4a7a4b4/country/ru/ipv4-aggregated.txt) (`8,711` IPv4 CIDRs, SHA-256 `d699fbfb1a0942641fdbf1736cb8c7b87e0a20d0f23880d342f219b3a2ec18e9`)
+  - [`country/ru/ipv6-aggregated.txt`](https://raw.githubusercontent.com/ipverse/rir-ip/b753a4f4639b21454e67d40b132b6f3ca4a7a4b4/country/ru/ipv6-aggregated.txt) (`2,159` IPv6 CIDRs, SHA-256 `c8e5c1fc6cfb45c61efdfe1095fef70ec3be8efea36fd888915bbb79c57f9e06`)
+- **Combined snapshot:** `client/crates/umiray-core/data/geoip-ru.txt` (`10,870` unique sorted strict CIDRs, SHA-256 `2f1e211b66105b1b1e4e8163780e28283ae1c4c5665d5c3e3c14e9935ff25949`; provenance metadata in `client/crates/umiray-core/data/geoip-ru.meta.json`).
+- **Compilation:** `tools/build_android_rulesets.py` compiles the combined list into `rs_geoip_ru.srs`.

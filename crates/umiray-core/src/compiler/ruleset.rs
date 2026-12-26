@@ -70,8 +70,8 @@ impl Default for RuleSetCatalog {
                 singbox_path: "./rulesets/geoip-ru.srs".to_string(),
                 singbox_dns_path: None,
                 inline_domains: Vec::new(),
-                // MetaCubeX/meta-rules-dat, geo/geoip/ru.list, 21.12.2026
-                // 35c897fd08a7e79cdc5b75a8a7a8057baa52284f
+                // ipverse/rir-ip (CC0-1.0), country/ru/ipv{4,6}-aggregated.txt, 2026-12-25
+                // b753a4f4639b21454e67d40b132b6f3ca4a7a4b4
                 inline_cidrs: include_str!("../../data/geoip-ru.txt")
                     .lines()
                     .map(str::to_owned)

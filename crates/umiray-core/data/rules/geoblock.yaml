@@ -1,11 +1,10 @@
-# Сервисы, которые сами закрылись для России: не блокировка РКН, а «недоступно в вашей
-# стране». Здесь основные; полный список (~500 доменов) — rule set itdoginfo geoblock:
-# https://raw.githubusercontent.com/itdoginfo/allow-domains/main/Categories/geoblock.lst
+# Сервисы, которые сами ограничили доступ из России: не блокировка РКН, а «недоступно
+# в вашей стране». Собственный курируемый список Umiray из публичных доменов таких
+# сервисов (часть доменов также присутствует в v2fly/domain-list-community, MIT).
 # Нейросети — отдельным набором «Нейросети».
 #
 # Выход — AUTO, а не выбор в «Соединении»: там может стоять DIRECT, и тогда сервис
 # снова увидел бы российский адрес. Сменить выход можно в «Маршрутизации».
-# Сверено 02.10.2026 с itdoginfo/allow-domains (Categories/geoblock).
 title: Закрытое для России
 title_en: Geo-blocked for Russia
 description: Notion, Canva, JetBrains, Adobe, Netflix, Spotify и другие

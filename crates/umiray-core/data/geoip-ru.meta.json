@@ -1,0 +1,25 @@
+{
+  "branch": "master",
+  "commit": "b753a4f4639b21454e67d40b132b6f3ca4a7a4b4",
+  "commit_date": "2026-12-25T02:25:56Z",
+  "country": "ru",
+  "id": "ipverse-rir-ip-ru",
+  "ipv4_count": 8711,
+  "ipv6_count": 2159,
+  "license": "CC0-1.0",
+  "license_url": "https://github.com/ipverse/rir-ip/blob/b753a4f4639b21454e67d40b132b6f3ca4a7a4b4/LICENSE",
+  "output_bytes": 169416,
+  "output_file": "geoip-ru.txt",
+  "output_sha256": "2f1e211b66105b1b1e4e8163780e28283ae1c4c5665d5c3e3c14e9935ff25949",
+  "source_repo": "https://github.com/ipverse/rir-ip",
+  "source_sha256": {
+    "ipv4": "d699fbfb1a0942641fdbf1736cb8c7b87e0a20d0f23880d342f219b3a2ec18e9",
+    "ipv6": "c8e5c1fc6cfb45c61efdfe1095fef70ec3be8efea36fd888915bbb79c57f9e06"
+  },
+  "source_urls": {
+    "ipv4": "https://raw.githubusercontent.com/ipverse/rir-ip/b753a4f4639b21454e67d40b132b6f3ca4a7a4b4/country/ru/ipv4-aggregated.txt",
+    "ipv6": "https://raw.githubusercontent.com/ipverse/rir-ip/b753a4f4639b21454e67d40b132b6f3ca4a7a4b4/country/ru/ipv6-aggregated.txt"
+  },
+  "title": "ipverse/rir-ip country/ru aggregated IPv4+IPv6 prefixes",
+  "total_count": 10870
+}
