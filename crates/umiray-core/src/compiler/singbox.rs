@@ -691,17 +691,19 @@ fn build_singbox_wireguard_endpoint(
     cfg: &crate::domain::ProtocolConfig,
     detour: Option<&str>,
 ) -> Value {
-    let raw_addr = cfg
-        .extra
-        .get("address")
-        .or_else(|| cfg.extra.get("ip"))
-        .cloned()
-        .unwrap_or_else(|| "172.16.0.2/32".to_string());
-    let addr_cidr = if raw_addr.contains('/') {
-        raw_addr
-    } else {
-        format!("{raw_addr}/32")
-    };
+    let ipv4 = cfg.extra.get("address").or_else(|| cfg.extra.get("ip"));
+    let ipv6 = cfg.extra.get("ipv6");
+    let mut addresses = ipv4.into_iter().chain(ipv6).map(|address| {
+        if address.contains('/') {
+            address.clone()
+        } else {
+            let prefix = if address.contains(':') { 128 } else { 32 };
+            format!("{address}/{prefix}")
+        }
+    }).collect::<Vec<_>>();
+    if addresses.is_empty() {
+        addresses.push("172.16.0.2/32".to_string());
+    }
 
     let mut peer = Map::new();
     peer.insert("address".to_string(), json!(cfg.server));
@@ -713,12 +715,23 @@ fn build_singbox_wireguard_endpoint(
     {
         peer.insert("public_key".to_string(), json!(pubk));
     }
-    peer.insert("allowed_ips".to_string(), json!(["0.0.0.0/0", "::/0"]));
+    let allowed_ips = cfg.extra.get("allowed_ips").map(|ips| ips.split(',').collect::<Vec<_>>())
+        .unwrap_or_else(|| vec!["0.0.0.0/0", "::/0"]);
+    peer.insert("allowed_ips".to_string(), json!(allowed_ips));
+    if let Some(key) = cfg.secrets.get("pre_shared_key") {
+        peer.insert("pre_shared_key".to_string(), json!(key));
+    }
+    if let Some(reserved) = cfg.extra.get("reserved").map(String::as_str).and_then(super::wireguard_reserved) {
+        peer.insert("reserved".to_string(), json!(reserved));
+    }
+    if let Some(seconds) = cfg.extra.get("keepalive").and_then(|value| value.parse::<u16>().ok()) {
+        peer.insert("persistent_keepalive_interval".to_string(), json!(seconds));
+    }
 
     let mut ep = Map::new();
     ep.insert("type".to_string(), json!("wireguard"));
     ep.insert("tag".to_string(), json!(tag));
-    ep.insert("address".to_string(), json!([addr_cidr]));
+    ep.insert("address".to_string(), json!(addresses));
     if let Some(pk) = cfg.secrets.get("private_key") {
         ep.insert("private_key".to_string(), json!(pk));
     }

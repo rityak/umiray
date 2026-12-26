@@ -455,13 +455,16 @@ fn build_mihomo_proxy(
     }
 
     if cfg.protocol == "wireguard" {
-        let ip = cfg
-            .extra
-            .get("address")
-            .or_else(|| cfg.extra.get("ip"))
-            .map(|s| s.split('/').next().unwrap_or(s).to_string())
-            .unwrap_or_else(|| "172.16.0.2".to_string());
-        m.insert("ip".to_string(), json!(ip));
+        let addr_v4 = cfg.extra.get("address").or_else(|| cfg.extra.get("ip"));
+        let addr_v6 = cfg.extra.get("ipv6");
+        for address in addr_v4.into_iter().chain(addr_v6) {
+            let ip = address.split_once('/').map_or(address.as_str(), |(ip, _)| ip);
+            let field = if ip.contains(':') { "ipv6" } else { "ip" };
+            m.insert(field.to_string(), json!(ip));
+        }
+        if addr_v4.is_none() && addr_v6.is_none() {
+            m.insert("ip".to_string(), json!("172.16.0.2"));
+        }
         if let Some(pk) = cfg.secrets.get("private_key") {
             m.insert("private-key".to_string(), json!(pk));
         }
@@ -471,6 +474,18 @@ fn build_mihomo_proxy(
             .or_else(|| cfg.secrets.get("public_key"))
         {
             m.insert("public-key".to_string(), json!(pubk));
+        }
+        if let Some(key) = cfg.secrets.get("pre_shared_key") {
+            m.insert("pre-shared-key".to_string(), json!(key));
+        }
+        if let Some(ips) = cfg.extra.get("allowed_ips") {
+            m.insert("allowed-ips".to_string(), json!(ips.split(',').collect::<Vec<_>>()));
+        }
+        if let Some(reserved) = cfg.extra.get("reserved").map(String::as_str).and_then(super::wireguard_reserved) {
+            m.insert("reserved".to_string(), json!(reserved));
+        }
+        if let Some(seconds) = cfg.extra.get("keepalive").and_then(|value| value.parse::<u16>().ok()) {
+            m.insert("persistent-keepalive".to_string(), json!(seconds));
         }
         if let Some(mtu) = cfg.mtu {
             m.insert("mtu".to_string(), json!(mtu));

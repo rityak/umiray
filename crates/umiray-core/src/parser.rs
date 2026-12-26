@@ -21,6 +21,8 @@ use std::fmt;
 use thiserror::Error;
 use url::Url;
 
+mod wireguard;
+
 pub const MAX_SUBSCRIPTION_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_NODES_PER_SOURCE: usize = 5_000;
 
@@ -47,6 +49,7 @@ pub enum DetectedFormat {
     Base64UriList,
     ClashYaml,
     SingBoxJson,
+    XrayJson,
 }
 
 /// Узел, разобранный из внешнего недоверенного источника во временную модель.
@@ -118,7 +121,7 @@ pub fn compute_node_fingerprint(cfg: &ProtocolConfig) -> String {
     hex
 }
 
-/// Разбирает недоверенный текст подписки (URI-список, base64, Clash/Mihomo YAML, sing-box JSON).
+/// Разбирает недоверенный текст подписки (URI, base64, Clash/Mihomo YAML, sing-box и Xray JSON).
 pub fn parse_untrusted_payload(raw: &str) -> Result<ParseOutcome, ParseError> {
     if raw.len() > MAX_SUBSCRIPTION_BYTES {
         return Err(ParseError::PayloadTooLarge {
@@ -131,9 +134,8 @@ pub fn parse_untrusted_payload(raw: &str) -> Result<ParseOutcome, ParseError> {
         return Err(ParseError::EmptyPayload);
     }
 
-    // 1. sing-box JSON (или JSON-массив outbounds)
     if trimmed.starts_with('{') {
-        return parse_singbox_json(trimmed);
+        return parse_json_config(trimmed);
     }
 
     // 2. Clash / Mihomo YAML (содержит ключ `proxies:`)
@@ -141,7 +143,7 @@ pub fn parse_untrusted_payload(raw: &str) -> Result<ParseOutcome, ParseError> {
         return parse_clash_yaml(trimmed);
     }
 
-    // 3. Явный список URI (vless://, vmess://, trojan://, ss://, hysteria2://, hy2://, tuic://)
+    // 3. Явный список URI
     if looks_like_uri_list(trimmed) {
         return parse_uri_lines(trimmed, DetectedFormat::UriList);
     }
@@ -150,7 +152,7 @@ pub fn parse_untrusted_payload(raw: &str) -> Result<ParseOutcome, ParseError> {
     if let Some(decoded) = try_decode_base64_utf8(trimmed) {
         let dec_trim = decoded.trim_start_matches('\u{feff}').trim();
         if dec_trim.starts_with('{') {
-            return parse_singbox_json(dec_trim);
+            return parse_json_config(dec_trim);
         }
         if looks_like_uri_list(dec_trim) {
             return parse_uri_lines(dec_trim, DetectedFormat::Base64UriList);
@@ -178,6 +180,7 @@ fn looks_like_uri_list(text: &str) -> bool {
             || l.starts_with("hysteria2://")
             || l.starts_with("hy2://")
             || l.starts_with("tuic://")
+            || l.get(..5).is_some_and(|s| s.eq_ignore_ascii_case("wg://"))
     })
 }
 
@@ -251,6 +254,9 @@ fn parse_uri_lines(text: &str, format: DetectedFormat) -> Result<ParseOutcome, P
 }
 
 fn parse_single_uri(uri: &str) -> Result<ParsedNode, String> {
+    if uri.get(..5).is_some_and(|s| s.eq_ignore_ascii_case("wg://")) {
+        return wireguard::parse_xray_link(&uri[5..]);
+    }
     if let Some(rest) = uri.strip_prefix("vmess://") {
         return parse_vmess_uri(rest);
     }
@@ -1044,15 +1050,25 @@ impl<'de> Deserialize<'de> for UniqueJsonValue {
     }
 }
 
-fn parse_singbox_json(raw: &str) -> Result<ParseOutcome, ParseError> {
+fn parse_json_config(raw: &str) -> Result<ParseOutcome, ParseError> {
     let UniqueJsonValue(doc) = serde_json::from_str(raw)
         .map_err(|_| ParseError::MalformedStructuredConfig)?;
     let obj = doc
         .as_object()
         .ok_or(ParseError::MalformedStructuredConfig)?;
 
+    if obj.get("protocol").and_then(|v| v.as_str()) == Some("wireguard") {
+        let node = wireguard::parse_xray_outbound(&doc).map_err(|_| ParseError::NoSupportedNodes)?;
+        return Ok(ParseOutcome {
+            format: DetectedFormat::XrayJson,
+            nodes: vec![node],
+            ignored_untrusted_sections: Vec::new(),
+            warnings: Vec::new(),
+        });
+    }
+
     let mut ignored = Vec::new();
-    for key in ["dns", "route", "inbounds", "experimental", "log"] {
+    for key in ["dns", "route", "routing", "inbounds", "experimental", "log"] {
         if obj.contains_key(key) {
             ignored.push(key.to_string());
         }
@@ -1080,8 +1096,17 @@ fn parse_singbox_json(raw: &str) -> Result<ParseOutcome, ParseError> {
 
     let mut nodes = Vec::new();
     let mut warnings = Vec::new();
+    let mut xray = false;
 
     for (idx, item) in outbounds.iter().enumerate() {
+        if item.get("protocol").and_then(|v| v.as_str()) == Some("wireguard") {
+            xray = true;
+            match wireguard::parse_xray_outbound(item) {
+                Ok(node) => nodes.push(node),
+                Err(reason) => warnings.push(ParseWarning { index: idx + 1, reason }),
+            }
+            continue;
+        }
         let kind = item
             .get("type")
             .and_then(|v| v.as_str())
@@ -1118,7 +1143,7 @@ fn parse_singbox_json(raw: &str) -> Result<ParseOutcome, ParseError> {
     }
 
     Ok(ParseOutcome {
-        format: DetectedFormat::SingBoxJson,
+        format: if xray { DetectedFormat::XrayJson } else { DetectedFormat::SingBoxJson },
         nodes,
         ignored_untrusted_sections: ignored,
         warnings,

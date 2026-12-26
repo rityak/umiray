@@ -91,7 +91,8 @@ export function detectClipboardPayload(raw: string): ClipboardPayload | null {
       if (text.startsWith("{")) {
         try {
           const value = JSON.parse(text);
-          return Array.isArray(value?.outbounds) || Array.isArray(value?.endpoints)
+          return Array.isArray(value?.outbounds) || Array.isArray(value?.endpoints) ||
+            (value?.protocol === "wireguard" && typeof value?.settings === "object")
             ? detected
             : null;
         } catch {

@@ -13,6 +13,16 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use thiserror::Error;
 
+fn wireguard_reserved(value: &str) -> Option<[u8; 3]> {
+    let mut fields = value.split(',');
+    let bytes = [
+        fields.next()?.parse().ok()?,
+        fields.next()?.parse().ok()?,
+        fields.next()?.parse().ok()?,
+    ];
+    fields.next().is_none().then_some(bytes)
+}
+
 /// Ключи нативных секций, которые пользователь и MCP не вправе переопределять вручную.
 pub const PROTECTED_NATIVE_KEYS: &[&str] = &[
     "external-controller",
@@ -513,6 +523,63 @@ mod tests {
             group_id: "grp-ai".to_string(),
         };
         doc
+    }
+
+    #[test]
+    fn xray_wireguard_uses_equivalent_peer_settings_in_both_compilers() {
+        let payload = serde_json::json!({
+            "protocol": "wireguard",
+            "settings": {
+                "secretKey": "01".repeat(32),
+                "address": ["10.0.0.2/32", "fd00::2/128"],
+                "reserved": [0, 1, 2],
+                "peers": [{
+                    "endpoint": "wg.invalid:2408",
+                    "publicKey": "02".repeat(32),
+                    "preSharedKey": "03".repeat(32),
+                    "allowedIPs": ["192.0.2.0/24"],
+                    "keepAlive": 25
+                }]
+            }
+        });
+        let mut profile = sample_multi_engine_profile();
+        let parsed = crate::parser::parse_untrusted_payload(&payload.to_string()).unwrap();
+        let cfg = parsed.nodes.into_iter().next().unwrap().protocol;
+        let preshared = cfg.secrets["pre_shared_key"].clone();
+        profile.nodes[0].protocol = cfg;
+        let sing = compile_profile(
+            &profile,
+            &CompileOptions {
+                engine_override: Some(EngineKind::SingBox),
+                ..CompileOptions::default()
+            },
+        ).unwrap();
+        let json: serde_json::Value = serde_json::from_str(&sing.rendered).unwrap();
+        let endpoint = &json["endpoints"][0];
+        let peer = &endpoint["peers"][0];
+        assert_eq!(endpoint["address"], serde_json::json!(["10.0.0.2/32", "fd00::2/128"]));
+        assert_eq!(peer["allowed_ips"], serde_json::json!(["192.0.2.0/24"]));
+        assert_eq!(peer["reserved"], serde_json::json!([0, 1, 2]));
+        assert_eq!(peer["persistent_keepalive_interval"], 25);
+        assert_eq!(peer["pre_shared_key"], preshared);
+        assert!(!sing.redacted_preview.contains(&preshared));
+
+        let mihomo = compile_profile(
+            &profile,
+            &CompileOptions {
+                engine_override: Some(EngineKind::Mihomo),
+                ..CompileOptions::default()
+            },
+        ).unwrap();
+        let yaml: serde_json::Value = serde_yaml::from_str(&mihomo.rendered).unwrap();
+        let proxy = &yaml["proxies"][0];
+        assert_eq!(proxy["ip"], "10.0.0.2");
+        assert_eq!(proxy["ipv6"], "fd00::2");
+        assert_eq!(proxy["allowed-ips"], serde_json::json!(["192.0.2.0/24"]));
+        assert_eq!(proxy["reserved"], serde_json::json!([0, 1, 2]));
+        assert_eq!(proxy["persistent-keepalive"], 25);
+        assert_eq!(proxy["pre-shared-key"], preshared);
+        assert!(!mihomo.redacted_preview.contains(&preshared));
     }
 
     #[test]

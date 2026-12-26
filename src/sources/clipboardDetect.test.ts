@@ -34,6 +34,7 @@ describe("Clipboard payload detection", () => {
     "proxies:\n  - name: test",
     '{"outbounds":[{"type":"vless"}]}',
     '{"endpoints":[{"type":"wireguard","peers":[]}]}',
+    '{"protocol":"wireguard","settings":{"peers":[]}}',
   ])("recognizes configuration fragments", (fragment) =>
     expect(detectClipboardPayload(fragment)?.kind).toBe("raw"),
   );

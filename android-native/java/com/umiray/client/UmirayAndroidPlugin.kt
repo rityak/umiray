@@ -1,6 +1,7 @@
 package com.umiray.client
 
 import android.app.Activity
+import android.app.AppOpsManager
 import android.app.NotificationManager
 import android.content.ActivityNotFoundException
 import android.content.ClipData
@@ -285,53 +286,89 @@ class UmirayAndroidPlugin(private val activity: Activity) : Plugin(activity) {
             activity.getSystemService(PowerManager::class.java)
                 ?.isIgnoringBatteryOptimizations(activity.packageName)
         }.getOrNull()
-        val alwaysOn = runCatching { UmirayVpnService.systemAlwaysOn() }.getOrNull()
+        val alwaysOn = runCatching {
+            UmirayVpnService.systemAlwaysOn() ?: Settings.Secure
+                .getString(activity.contentResolver, "always_on_vpn_app")
+                ?.let { it == activity.packageName }
+        }.getOrNull()
 
         resolveSystemSettings(invoke, JSONObject()
             .put("notifications", notifications ?: JSONObject.NULL)
             .put("battery", batteryExempt ?: JSONObject.NULL)
             .put("vpn", alwaysOn ?: JSONObject.NULL)
-            .put("autostart", JSONObject.NULL))
+            .put("autostart", xiaomiAutostartState() ?: JSONObject.NULL))
     }
 
     @Command
     fun openVpnSettings(invoke: Invoke) {
-        openSystemSettingsScreen(invoke, Intent(Settings.ACTION_VPN_SETTINGS))
+        openSystemSettingsScreen(
+            invoke,
+            Intent(Settings.ACTION_VPN_SETTINGS),
+            Intent("android.net.vpn.SETTINGS"),
+        )
     }
 
     @Command
     fun openAndroidSystemSettings(invoke: Invoke) {
-        val target = when (invoke.parseArgs(SystemSettingsArgs::class.java).section) {
-            "notifications" -> Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
-                .putExtra(Settings.EXTRA_APP_PACKAGE, activity.packageName)
-            "battery" -> Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
-            "autostart" -> xiaomiAutostartIntent()
+        val targets = when (invoke.parseArgs(SystemSettingsArgs::class.java).section) {
+            "notifications" -> listOf(Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+                .putExtra(Settings.EXTRA_APP_PACKAGE, activity.packageName))
+            "battery" -> listOf(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+            "autostart" -> xiaomiAutostartIntents()
             else -> {
                 invoke.reject("Unknown Android settings section")
                 return
             }
         }
-        openSystemSettingsScreen(invoke, target)
+        openSystemSettingsScreen(invoke, *targets.toTypedArray())
     }
 
-    private fun xiaomiAutostartIntent(): Intent? {
-        val xiaomi = listOf(Build.MANUFACTURER, Build.BRAND).any {
-            it.equals("xiaomi", ignoreCase = true) || it.equals("redmi", ignoreCase = true)
+    // Пути MIUI / HyperOS и AppOps соответствуют Guard.java в QD.
+    private val isXiaomi by lazy {
+        listOf(Build.MANUFACTURER, Build.BRAND).any { maker ->
+            maker.contains("xiaomi", ignoreCase = true) || maker.contains("redmi", ignoreCase = true)
+        } || listOf("ro.miui.ui.version.name", "ro.mi.os.version.name").any { property ->
+            runCatching {
+                ProcessBuilder("/system/bin/getprop", property).start().inputStream
+                    .bufferedReader().use { !it.readLine().isNullOrBlank() }
+            }.getOrDefault(false)
         }
-        return if (xiaomi) Intent().setComponent(ComponentName(
-            "com.miui.securitycenter",
-            "com.miui.permcenter.autostart.AutoStartManagementActivity",
-        )) else null
     }
 
-    private fun openSystemSettingsScreen(invoke: Invoke, target: Intent?) {
+    private fun xiaomiAutostartState(): Boolean? {
+        if (!isXiaomi) return null
+        return runCatching {
+            val ops = activity.getSystemService(AppOpsManager::class.java) ?: return null
+            val check = AppOpsManager::class.java.getMethod(
+                "checkOpNoThrow", Int::class.javaPrimitiveType, Int::class.javaPrimitiveType, String::class.java,
+            )
+            (check.invoke(ops, 10008, Process.myUid(), activity.packageName) as? Int)
+                ?.let { it == AppOpsManager.MODE_ALLOWED }
+        }.getOrNull()
+    }
+
+    private fun xiaomiAutostartIntents(): List<Intent> {
+        if (!isXiaomi) return emptyList()
+        return listOf(
+            Intent().setComponent(ComponentName(
+                "com.miui.securitycenter", "com.miui.permcenter.autostart.AutoStartManagementActivity",
+            )),
+            Intent().setComponent(ComponentName(
+                "com.miui.powerkeeper", "com.miui.powerkeeper.ui.HiddenAppsConfigActivity",
+            ))
+                .putExtra("package_name", activity.packageName)
+                .putExtra("package_label", activity.applicationInfo.loadLabel(activity.packageManager).toString()),
+        )
+    }
+
+    private fun openSystemSettingsScreen(invoke: Invoke, vararg targets: Intent) {
         val details = Intent(
             Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
             Uri.fromParts("package", activity.packageName, null),
         )
         activity.runOnUiThread {
             val result = when {
-                target != null && launchSettingsScreen(target) -> "opened"
+                targets.any(::launchSettingsScreen) -> "opened"
                 launchSettingsScreen(details) -> "app_details"
                 else -> "unavailable"
             }
