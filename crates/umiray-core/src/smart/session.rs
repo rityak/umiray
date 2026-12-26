@@ -243,13 +243,14 @@ impl SmartEngine {
             next_attempt_id: 1,
             phase: Phase::Idle,
             phase_deadline_ms: 0,
-            startup_limit_ms: option_env!("UMIRAY_SMART_STARTUP_WINDOW")
+            startup_limit_ms: match option_env!("UMIRAY_SMART_STARTUP_WINDOW")
                 .filter(|_| cfg!(debug_assertions))
-                .and_then(|value| match value {
-                    "15" => Some(15_000),
-                    "30" => Some(30_000),
-                    _ => None,
-                }),
+            {
+                Some("15") => Some(15_000),
+                Some("30") => Some(30_000),
+                Some("off") => None,
+                _ => Some(30_000),
+            },
             startup_deadline_ms: None,
             run_profile_revision: 0,
             run_trigger: None,

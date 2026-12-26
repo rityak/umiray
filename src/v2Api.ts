@@ -633,9 +633,18 @@ export async function previewConfig(engine: EngineKind | null): Promise<string> 
   return invoke<string>("preview_config", { engine });
 }
 
+export const JOURNAL_LIMIT_OPTIONS = [50, 100, 200, 500, 1000] as const;
+
 export async function queryDiagnostics(limit = 100): Promise<JournalPage> {
   if (!isTauriRuntime()) {
-    return { events: structuredClone(previewState.logs), entries: structuredClone(previewState.logs), total: previewState.logs.length };
+    const sliced = previewState.logs.slice(0, Math.max(1, limit));
+    return {
+      events: structuredClone(sliced),
+      entries: structuredClone(sliced),
+      total: previewState.logs.length,
+      total_matched: previewState.logs.length,
+      truncated: previewState.logs.length > sliced.length,
+    };
   }
   const page = await invoke<JournalPage>("query_diagnostics", { limit });
   const list = Array.isArray(page.events) ? page.events : Array.isArray(page.entries) ? page.entries : [];

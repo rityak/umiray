@@ -6,9 +6,9 @@ use crate::verify::passes_stall_threshold;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, VecDeque};
 
-pub const DEFAULT_JOURNAL_CAPACITY: usize = 500;
+pub const DEFAULT_JOURNAL_CAPACITY: usize = 2000;
 pub const DEFAULT_QUERY_LIMIT: usize = 50;
-pub const MAX_QUERY_LIMIT: usize = 200;
+pub const MAX_QUERY_LIMIT: usize = 1000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -353,5 +353,48 @@ mod tests {
             detail: "64 KiB payload verified".to_string(),
         };
         assert!(healthy.passes_stall_check());
+    }
+
+    #[test]
+    fn journal_supports_queries_over_200_and_caps_at_1000() {
+        let mut journal = EventJournal::default();
+        for i in 0..1200 {
+            journal.push_scrubbed(
+                DiagnosticEvent {
+                    id: 0,
+                    timestamp: 1000 + i,
+                    level: LogLevel::Info,
+                    source: "core".to_string(),
+                    message: format!("event-{i}"),
+                    code: None,
+                    engine: None,
+                    node_id: None,
+                    group_id: None,
+                    domain: None,
+                    route_action: None,
+                    session_id: None,
+                },
+                &[],
+            );
+        }
+        assert_eq!(journal.len(), 1200);
+
+        let page_500 = journal.query(&JournalQuery {
+            limit: Some(500),
+            ..JournalQuery::default()
+        });
+        assert_eq!(page_500.events.len(), 500);
+        assert_eq!(page_500.total_matched, 1200);
+        assert!(page_500.truncated);
+        assert_eq!(page_500.next_cursor, Some(500));
+
+        let page_1000 = journal.query(&JournalQuery {
+            limit: Some(1500),
+            ..JournalQuery::default()
+        });
+        assert_eq!(page_1000.events.len(), MAX_QUERY_LIMIT);
+        assert_eq!(page_1000.total_matched, 1200);
+        assert!(page_1000.truncated);
+        assert_eq!(page_1000.next_cursor, Some(1000));
     }
 }

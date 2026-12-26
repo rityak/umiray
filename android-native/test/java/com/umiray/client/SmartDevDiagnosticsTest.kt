@@ -178,6 +178,48 @@ class SmartDevDiagnosticsTest {
     }
 
     @Test
+    fun probeTargetAllowsCloudflare192kAndRepeatDepthFields() {
+        assertEquals("experiment-cloudflare192-k", SmartDevDiagStore.sanitizeTarget("experiment-cloudflare192-k"))
+        val dir = tempDir()
+        try {
+            val store = SmartDevDiagStore(
+                dir = dir,
+                bootIdProvider = { "boot1111" },
+                wallClockMs = { 1_700_000_000_000L },
+                monoClockMs = { 100L },
+            )
+            store.start("service_create")
+            store.enqueue(
+                kind = "probe_result",
+                sessionGen = 1,
+                netGen = 2,
+                runId = 3,
+                attempt = 4,
+                fields = mapOf(
+                    "node" to "A",
+                    "target" to SmartDevDiagStore.sanitizeTarget("experiment-cloudflare192-k"),
+                    "verified" to true,
+                    "bytes_read" to 196608,
+                    "target_bytes" to 196608,
+                    "repeat_first_byte_ms" to 42,
+                    "check_depth" to SmartDevDiagStore.sanitizeDepth("always"),
+                    "effective_depth" to SmartDevDiagStore.sanitizeDepth("enhanced"),
+                ),
+            )
+            assertTrue(store.flush())
+            val obj = dir.listFiles()!!.filter { it.name.endsWith(".jsonl") }
+                .flatMap { it.readLines() }.map { JSONObject(it) }
+                .first { it.optString("kind") == "probe_result" }
+            assertEquals("experiment-cloudflare192-k", obj.getString("target"))
+            assertEquals(42, obj.getInt("repeat_first_byte_ms"))
+            assertEquals("always", obj.getString("check_depth"))
+            assertEquals("enhanced", obj.getString("effective_depth"))
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
     fun releaseSourceExcludesDevDiagnosticsSymbols() {
         val candidates = listOf(
             File("android-native/release/java/com/umiray/client/SmartDevDiagnostics.kt"),

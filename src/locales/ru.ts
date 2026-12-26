@@ -1649,6 +1649,9 @@ const ru: Record<string, Entry> = {
   "Log level": "Уровень журнала",
   "Entry limit": "Лимит записей",
   "lines": "строк",
+  "Show more": "Показать ещё",
+  "Showing up to {max} entries. Use search or level filters to narrow results.":
+    "Показаны первые {max} записей. Используйте поиск или фильтр уровня для сужения выборки.",
   "Search log…": "Поиск по журналу…",
   "Shown": "Показано",
   "of": "из",

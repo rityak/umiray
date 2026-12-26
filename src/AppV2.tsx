@@ -30,7 +30,7 @@ import {
   Square,
   X,
 } from "lucide-react";
-import { type CSSProperties, type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { type CSSProperties, type KeyboardEvent, memo, type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Checkbox, Popover, PowerButton, SegmentedControl, Select, Switch, useToast } from "rootik";
 import { t } from "./i18n";
 import { useAppearance } from "./settings/AppearanceProvider";
@@ -68,6 +68,7 @@ import {
   installEngine,
   isSnapshotConnected,
   isTauriRuntime,
+  JOURNAL_LIMIT_OPTIONS,
   type JournalEntry,
   type LegacyInspection,
   listEngines,
@@ -418,6 +419,73 @@ function NodeLatency({ name, ms, failed, pending, disabled, onMeasure }: {
   );
 }
 
+const MAX_LOG_LIMIT = JOURNAL_LIMIT_OPTIONS[JOURNAL_LIMIT_OPTIONS.length - 1];
+const LOG_LEVEL_FILTERS: readonly LogFilter[] = ["ALL", "DEBUG", "INFO", "WARN", "ERROR"];
+const MAIN_TAB_IDS: readonly MainTab[] = ["network", "routes", "monitor", "settings"];
+const NETWORK_SUB_TABS = ["nodes", "sources"] as const;
+const ENGINE_TAB_IDS: readonly EngineKind[] = ENGINES.map((eng) => eng.id);
+const SETTINGS_SUB_TABS: readonly SettingsSubTab[] = ["appearance", "client", "general", "protection", "advanced"];
+const ADVANCED_PAGE_IDS: readonly AdvancedPage[] = ["network", "dns", "qd", "mihomo", "miray", "sing-box"];
+
+function handleTabKeyDown<T extends string>(
+  event: KeyboardEvent<HTMLButtonElement>,
+  items: readonly T[],
+  current: T,
+  onSelect: (next: T) => void,
+) {
+  const idx = items.indexOf(current);
+  if (idx < 0 || items.length === 0) return;
+  let nextIdx: number | null = null;
+  if (event.key === "ArrowRight") nextIdx = (idx + 1) % items.length;
+  else if (event.key === "ArrowLeft") nextIdx = (idx - 1 + items.length) % items.length;
+  else if (event.key === "Home") nextIdx = 0;
+  else if (event.key === "End") nextIdx = items.length - 1;
+  if (nextIdx === null) return;
+  event.preventDefault();
+  onSelect(items[nextIdx]);
+  const tablist = event.currentTarget.closest('[role="tablist"]');
+  const tabs = tablist?.querySelectorAll<HTMLButtonElement>('[role="tab"]');
+  tabs?.[nextIdx]?.focus();
+}
+
+function journalEntryKey(entry: JournalEntry, idx: number): string {
+  if (entry.id !== undefined) return `id-${entry.id}`;
+  if (entry.seq !== undefined) return `seq-${entry.seq}`;
+  return `row-${entry.timestamp_ms ?? entry.timestamp ?? entry.ts ?? "na"}-${idx}`;
+}
+
+function isSameJournalEntry(a: JournalEntry, b: JournalEntry): boolean {
+  return a.id === b.id
+    && a.seq === b.seq
+    && a.timestamp === b.timestamp
+    && a.timestamp_ms === b.timestamp_ms
+    && a.level === b.level
+    && a.severity === b.severity
+    && a.message === b.message
+    && a.msg === b.msg
+    && a.code === b.code
+    && a.source === b.source
+    && a.subsystem === b.subsystem
+    && a.component === b.component
+    && a.route_action === b.route_action
+    && a.domain === b.domain;
+}
+
+const JournalRow = memo(function JournalRow({ entry }: { entry: JournalEntry }) {
+  const lvl = logLevel(entry);
+  const sub = entry.subsystem ?? entry.component ?? entry.source ?? "core";
+  return (
+    <div className="um-event">
+      <span className="um-num">{journalTime(entry)}</span>
+      <strong style={{ color: logLevelColor(lvl) }}>{lvl}</strong>
+      <div>
+        <div>{entry.message ?? entry.msg ?? entry.code ?? "—"}</div>
+        <small>{[sub, entry.route_action, entry.domain].filter(Boolean).join(" · ")}</small>
+      </div>
+    </div>
+  );
+});
+
 function DesktopAppearance() {
   const { value, change } = useAppearance();
   return (
@@ -537,6 +605,8 @@ export default function AppV2() {
 
   const routeRequest = useRef(0);
   const logRequest = useRef(0);
+  const journalRef = useRef<HTMLDivElement | null>(null);
+  const pendingScrollTopRef = useRef<number | null>(null);
   const [logQuery, setLogQuery] = useState("");
   const [logTotal, setLogTotal] = useState(0);
   const refreshRoutes = useCallback(
@@ -572,7 +642,21 @@ export default function AppV2() {
         const page = await queryDiagnostics(limitOverride ?? logLimit);
         if (request !== logRequest.current) return;
         const entries = page.entries ?? page.events ?? [];
-        setLogs(entries);
+        setLogs((prev) => {
+          if (prev.length === 0) return entries;
+          const prevById = new Map<string | number, JournalEntry>();
+          for (const item of prev) {
+            if (item.id !== undefined) prevById.set(item.id, item);
+          }
+          let changed = prev.length !== entries.length;
+          const merged = entries.map((item, idx) => {
+            const match = item.id !== undefined ? prevById.get(item.id) : prev[idx];
+            if (match && isSameJournalEntry(match, item)) return match;
+            changed = true;
+            return item;
+          });
+          return changed ? merged : prev;
+        });
         setLogTotal(page.total_matched ?? page.total ?? entries.length);
       } catch (err) {
         if (request !== logRequest.current) return;
@@ -583,6 +667,20 @@ export default function AppV2() {
     },
     [logLimit, showNotice],
   );
+
+  useEffect(() => {
+    if (pendingScrollTopRef.current !== null && journalRef.current) {
+      journalRef.current.scrollTop = pendingScrollTopRef.current;
+      pendingScrollTopRef.current = null;
+    }
+  }, [logs]);
+
+  const nextLogLimit = JOURNAL_LIMIT_OPTIONS.find((limit) => limit > logLimit);
+  const handleLoadMoreLogs = () => {
+    if (!nextLogLimit || logsLoading) return;
+    pendingScrollTopRef.current = journalRef.current?.scrollTop ?? 0;
+    setLogLimit(nextLogLimit);
+  };
 
   // Снимаем маркер запуска после первого кадра, независимо от доступности службы.
   useEffect(() => {
@@ -1191,13 +1289,17 @@ export default function AppV2() {
       </div>
 
       {/* Main Content */}
-      <main className="um-content" key={tab} style={{ padding: "12px 20px", display: "flex", flexDirection: "column" }}>
+      <main className="um-content" key={tab} style={{ padding: "12px 20px", display: "flex", flexDirection: "column", minWidth: 0, overflowX: "hidden" }}>
         {tab === "network" ? (
-          <div className="um-directory-layout" style={{ gap: 12 }}>
+          <div className="um-directory-layout" style={{ gap: 12, minWidth: 0 }}>
             <div className="um-tools">
-              <div className="um-views">
-                <button type="button" aria-pressed={networkSubTab === "nodes"} onClick={() => setNetworkSubTab("nodes")}>{t("Nodes", undefined, "ru")} <span>{nodes.length}</span></button>
-                <button type="button" aria-pressed={networkSubTab === "sources"} onClick={() => setNetworkSubTab("sources")}>{t("Sources", undefined, "ru")} <span>{sources.length}</span></button>
+              <div className="um-views" role="tablist" aria-label={t("Network", undefined, "ru")}>
+                <button type="button" role="tab" aria-selected={networkSubTab === "nodes"} tabIndex={networkSubTab === "nodes" ? 0 : -1}
+                  onKeyDown={(e) => handleTabKeyDown(e, NETWORK_SUB_TABS, networkSubTab, setNetworkSubTab)}
+                  onClick={() => setNetworkSubTab("nodes")}>{t("Nodes", undefined, "ru")} <span>{nodes.length}</span></button>
+                <button type="button" role="tab" aria-selected={networkSubTab === "sources"} tabIndex={networkSubTab === "sources" ? 0 : -1}
+                  onKeyDown={(e) => handleTabKeyDown(e, NETWORK_SUB_TABS, networkSubTab, setNetworkSubTab)}
+                  onClick={() => setNetworkSubTab("sources")}>{t("Sources", undefined, "ru")} <span>{sources.length}</span></button>
               </div>
               {networkSubTab === "nodes" && <>
                 <label className="um-search">
@@ -1247,7 +1349,7 @@ export default function AppV2() {
                         gap: 10,
                       }}
                     >
-                      <div style={{ minWidth: 0 }}>
+                      <div style={{ minWidth: 0, overflowWrap: "anywhere" }}>
                         <div style={{ fontSize: "var(--rk-text-xs)", fontWeight: 600 }}>
                           {maskText(src.name, privacyHidden)}
                         </div>
@@ -1384,9 +1486,11 @@ export default function AppV2() {
         {tab === "routes" ? (
           <section className="um-page" aria-label={t("Routes", undefined, "ru")}>
             <div className="um-page-tools">
-              <div className="um-views" role="group" aria-label={t("Preview core", undefined, "ru")}>
+              <div className="um-views" role="tablist" aria-label={t("Preview core", undefined, "ru")}>
                 {ENGINES.map((eng) => (
-                  <button key={eng.id} type="button" aria-pressed={previewEngine === eng.id}
+                  <button key={eng.id} type="button" role="tab" aria-selected={previewEngine === eng.id}
+                    tabIndex={previewEngine === eng.id ? 0 : -1}
+                    onKeyDown={(e) => handleTabKeyDown(e, ENGINE_TAB_IDS, previewEngine, setPreviewEngine)}
                     onClick={() => setPreviewEngine(eng.id)}>{eng.label}</button>
                 ))}
               </div>
@@ -1435,15 +1539,20 @@ export default function AppV2() {
         {tab === "monitor" ? (
           <section className="um-page" aria-label={t("Monitor", undefined, "ru")}>
             <div className="um-page-tools">
-              <div className="um-views" role="group" aria-label={t("Log level", undefined, "ru")}>
-                {(["ALL", "DEBUG", "INFO", "WARN", "ERROR"] as const).map((lvl) => (
-                  <button key={lvl} type="button" aria-pressed={logFilter === lvl}
+              <div className="um-views" role="tablist" aria-label={t("Log level", undefined, "ru")}>
+                {LOG_LEVEL_FILTERS.map((lvl) => (
+                  <button key={lvl} type="button" role="tab" aria-selected={logFilter === lvl}
+                    tabIndex={logFilter === lvl ? 0 : -1}
+                    onKeyDown={(e) => handleTabKeyDown(e, LOG_LEVEL_FILTERS, logFilter, setLogFilter)}
                     onClick={() => setLogFilter(lvl)}>{lvl === "ALL" ? t("All", undefined, "ru") : lvl}</button>
                 ))}
               </div>
               <Select size="sm" variant="ghost" fitContent aria-label={t("Entry limit", undefined, "ru")}
-                value={logLimit} onChange={(e) => setLogLimit(Number(e.target.value))}>
-                {[50, 100, 200].map(limit => <option key={limit} value={limit}>{limit} {t("lines", undefined, "ru")}</option>)}
+                value={logLimit} onChange={(e) => {
+                  pendingScrollTopRef.current = journalRef.current?.scrollTop ?? 0;
+                  setLogLimit(Number(e.target.value));
+                }}>
+                {JOURNAL_LIMIT_OPTIONS.map(limit => <option key={limit} value={limit}>{limit} {t("lines", undefined, "ru")}</option>)}
               </Select>
               <button type="button" className="um-refresh" disabled={logsLoading}
                 onClick={() => void refreshLogs(logLimit)}>
@@ -1458,27 +1567,28 @@ export default function AppV2() {
               </label>
               <small role="status">{t("Shown", undefined, "ru")} {filteredLogs.length} {t("of", undefined, "ru")} {logs.length}{logTotal > logs.length && t(" · total {total}", { total: logTotal }, "ru")}</small>
             </div>
-            <div className="um-journal um-scroll selectable">
+            <div ref={journalRef} className="um-journal um-scroll selectable">
               {filteredLogs.length === 0 ? (
                 <div style={{ padding: 24, textAlign: "center", fontSize: "var(--rk-text-xs)", color: "var(--rk-fg-muted)" }}>
                   {logsLoading ? t("Loading log...", undefined, "ru") : t("No entries found", undefined, "ru")}
                 </div>
               ) : (
-                <div className="um-mono" style={{ display: "flex", flexDirection: "column" }}>
-                  {filteredLogs.map((entry, idx) => {
-                    const lvl = logLevel(entry);
-                    const sub = entry.subsystem ?? entry.component ?? entry.source ?? "core";
-                    return (
-                      <div className="um-event" key={entry.id ?? idx}>
-                        <span className="um-num">{journalTime(entry)}</span>
-                        <strong style={{ color: logLevelColor(lvl) }}>{lvl}</strong>
-                        <div>
-                          <div>{entry.message ?? entry.msg ?? entry.code ?? "—"}</div>
-                          <small>{[sub, entry.route_action, entry.domain].filter(Boolean).join(" · ")}</small>
-                        </div>
-                      </div>
-                    );
-                  })}
+                <div className="um-mono" style={{ display: "flex", flexDirection: "column", minWidth: 0 }}>
+                  {filteredLogs.map((entry, idx) => (
+                    <JournalRow key={journalEntryKey(entry, idx)} entry={entry} />
+                  ))}
+                  {logTotal > logs.length && (
+                    <div className="um-journal-more">
+                      {nextLogLimit ? (
+                        <button type="button" disabled={logsLoading} onClick={handleLoadMoreLogs}>
+                          {logsLoading && <Loader2 size={12} className="animate-spin" />}
+                          {t("Show more", undefined, "ru")}
+                        </button>
+                      ) : (
+                        <span>{t("Showing up to {max} entries. Use search or level filters to narrow results.", { max: MAX_LOG_LIMIT }, "ru")}</span>
+                      )}
+                    </div>
+                  )}
                 </div>
               )}
             </div>
@@ -1486,14 +1596,16 @@ export default function AppV2() {
         ) : null}
 
         {tab === "settings" ? (
-          <div style={{ display: "flex", flexDirection: "column", gap: 10, height: "100%", minHeight: 0 }}>
+          <div style={{ display: "flex", flexDirection: "column", gap: 10, height: "100%", minHeight: 0, minWidth: 0 }}>
             <div className="um-page-tools">
-              <div className="um-views" role="group" aria-label={t("Settings section", undefined, "ru")}>
+              <div className="um-views" role="tablist" aria-label={t("Settings section", undefined, "ru")}>
                 {([
                   ["appearance", t("Appearance", undefined, "ru")], ["client", t("Client", undefined, "ru")], ["general", t("Connection", undefined, "ru")],
                   ["protection", t("Protection", undefined, "ru")], ["advanced", t("Advanced", undefined, "ru")],
                 ] as const).map(([id, label]) => (
-                  <button key={id} type="button" aria-pressed={settingsTab === id}
+                  <button key={id} type="button" role="tab" aria-selected={settingsTab === id}
+                    tabIndex={settingsTab === id ? 0 : -1}
+                    onKeyDown={(e) => handleTabKeyDown(e, SETTINGS_SUB_TABS, settingsTab, setSettingsTab)}
                     onClick={() => setSettingsTab(id)}>{label}</button>
                 ))}
               </div>
@@ -1505,10 +1617,12 @@ export default function AppV2() {
             </div>
             {outdated && !editorEngine && <small className="um-hint">{t("Profile changed externally. Go to Network to refresh settings.", undefined, "ru")}</small>}
             {settingsTab === "advanced" && (
-              <div className="um-advanced-nav" role="group" aria-label={t("Advanced settings", undefined, "ru")}>
+              <div className="um-advanced-nav" role="tablist" aria-label={t("Advanced settings", undefined, "ru")}>
                 {([["network", t("Network", undefined, "ru")], ["dns", "DNS"], ["qd", "QD"],
                   ["mihomo", "Mihomo"], ["miray", "Miray"], ["sing-box", "sing-box"]] as const).map(([id, label], index) => (
-                  <button type="button" key={id} aria-pressed={advancedPage === id} disabled={busyAction === "manual"}
+                  <button type="button" role="tab" key={id} aria-selected={advancedPage === id}
+                    tabIndex={advancedPage === id ? 0 : -1} disabled={busyAction === "manual"}
+                    onKeyDown={(e) => handleTabKeyDown(e, ADVANCED_PAGE_IDS, advancedPage, setAdvancedPage)}
                     onClick={() => setAdvancedPage(id)}>{index >= 3 && <Terminal size={13} />}{label}</button>
                 ))}
               </div>
@@ -1918,10 +2032,13 @@ export default function AppV2() {
       </main>
 
       <nav className="um-dock" aria-label={t("Navigation", undefined, "ru")}>
-        <div>
+        <div role="tablist" aria-label={t("Navigation", undefined, "ru")}>
           <span aria-hidden="true" style={{transform: `translateX(${navigation.findIndex(item => item.id === tab) * 100}%)`}} />
           {navigation.map(({id, label, icon: Icon}) => (
-            <button key={id} type="button" onClick={() => setTab(id)} aria-current={tab === id ? "page" : undefined}>
+            <button key={id} type="button" role="tab" aria-selected={tab === id}
+              tabIndex={tab === id ? 0 : -1}
+              onKeyDown={(e) => handleTabKeyDown(e, MAIN_TAB_IDS, tab, setTab)}
+              onClick={() => setTab(id)}>
               <Icon size={16} />{label}
             </button>
           ))}

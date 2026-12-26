@@ -772,14 +772,22 @@ object UmiraySmartEngine {
         val probes = ProbeQueue()
         if (BuildConfig.DEBUG) probes.onCancelled = { baselineProbeEvent(it, "future_cancelled") }
         val executorClosing = java.util.concurrent.atomic.AtomicBoolean(false)
+        fun recordObs(obs: JSONObject) {
+            recordProbeObservation(
+                context,
+                obs,
+                checkDepth = latestState.optString("check_depth_setting", "").takeIf { it.isNotBlank() && it != "null" },
+                effectiveDepth = latestState.optString("effective_depth", "").takeIf { it.isNotBlank() && it != "null" },
+            )
+        }
         fun resultEvent(obs: JSONObject): JSONObject {
             val pair = obs.optJSONObject("experiment_result")
             if (pair != null) {
-                recordProbeObservation(context, pair.getJSONObject("telegram"))
-                recordProbeObservation(context, pair.getJSONObject("cloudflare"))
+                recordObs(pair.getJSONObject("telegram"))
+                recordObs(pair.getJSONObject("cloudflare"))
                 return pair
             }
-            recordProbeObservation(context, obs)
+            recordObs(obs)
             return JSONObject().put("type", "probe_result").put("observation", obs)
         }
         var firstReserveReported = false
@@ -899,7 +907,7 @@ object UmiraySmartEngine {
                         val nodeId = cmd.getString("node_id")
                         val obs = if (cancelled()) failedObservation(cmd, "cancelled", "verify-active-route")
                             else withBaselineProbe(cmd) { executeVerifyActiveRoute(cmd, creds, cancelled) }
-                        recordProbeObservation(context, obs)
+                        recordObs(obs)
                         val vOk = obs.optBoolean("verified", false)
                         SmartDevDiagnostics.recordSwitchPhase(
                             context,
@@ -1146,7 +1154,12 @@ object UmiraySmartEngine {
                 else -> 0
             }, null, null, null, null, cmd.optInt("timeout_ms", 1), 0, reason))
 
-    private fun recordProbeObservation(context: Context, obs: JSONObject) {
+    private fun recordProbeObservation(
+        context: Context,
+        obs: JSONObject,
+        checkDepth: String? = null,
+        effectiveDepth: String? = null,
+    ) {
         val targetObj = obs.optJSONObject("target")
         val targetStr = when (targetObj?.optString("kind")) {
             "service" -> "service:${targetObj.optString("service")}"
@@ -1171,6 +1184,9 @@ object UmiraySmartEngine {
             elapsedMs = obs.optInt("elapsed_ms", 0),
             maxIdleMs = obs.optInt("max_idle_ms", 0),
             errorCategory = obs.optString("failure_reason", "").takeIf { it.isNotBlank() && it != "null" },
+            repeatFirstByteMs = if (obs.isNull("repeat_first_byte_ms")) null else obs.optInt("repeat_first_byte_ms"),
+            checkDepth = checkDepth,
+            effectiveDepth = effectiveDepth,
         )
     }
 

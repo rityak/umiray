@@ -64,6 +64,9 @@ object SmartDevDiagnostics {
         maxIdleMs: Int,
         errorCategory: String?,
         cached: Boolean = false,
+        repeatFirstByteMs: Int? = null,
+        checkDepth: String? = null,
+        effectiveDepth: String? = null,
     ) {}
 
     fun recordSmartDecision(

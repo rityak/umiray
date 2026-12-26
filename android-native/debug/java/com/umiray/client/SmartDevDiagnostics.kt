@@ -357,7 +357,7 @@ internal class SmartDevDiagStore(
             "state", "node", "err_cat", "ui_visible", "interactive", "device_idle", "power_save",
             "trigger", "check_depth", "effective_depth", "manual_mode", "auto_switch", "auto_check",
             "active_node", "target", "verified", "http_status", "bytes_read", "target_bytes",
-            "tls_ms", "first_byte_ms", "bytes_16k_ms", "bytes_32k_ms", "elapsed_ms", "max_idle_ms",
+            "tls_ms", "first_byte_ms", "repeat_first_byte_ms", "bytes_16k_ms", "bytes_32k_ms", "elapsed_ms", "max_idle_ms",
             "cached", "decision", "target_node", "reason_cat", "bytes_spent_hour",
             "winner_bytes_hour", "budget_hour", "budget_limited", "consec_failures",
             "candidates_checked", "candidates_admitted", "phase", "from_node", "to_node",
@@ -450,7 +450,10 @@ internal class SmartDevDiagStore(
         internal fun sanitizeTarget(raw: String?): String {
             val clean = raw?.trim()?.lowercase().orEmpty()
             return when {
-                clean in setOf("ping", "transfer64-k", "transfer256-k", "winner-speed", "verify-active-route") -> clean
+                clean in setOf(
+                    "ping", "transfer64-k", "experiment-cloudflare192-k",
+                    "transfer256-k", "winner-speed", "verify-active-route",
+                ) -> clean
                 clean.startsWith("service:") && clean.removePrefix("service:") in setOf(
                     "telegram", "youtube", "instagram", "open-ai", "cloudflare",
                 ) -> clean
@@ -656,31 +659,44 @@ object SmartDevDiagnostics {
         maxIdleMs: Int,
         errorCategory: String?,
         cached: Boolean = false,
+        repeatFirstByteMs: Int? = null,
+        checkDepth: String? = null,
+        effectiveDepth: String? = null,
     ) {
         if (!JOURNAL_ENABLED) return
         val s = ensureStore(context)
+        val fields = mutableMapOf<String, Any?>(
+            "node" to s.aliasFor(nodeId),
+            "target" to SmartDevDiagStore.sanitizeTarget(target),
+            "verified" to verified,
+            "http_status" to httpStatus,
+            "bytes_read" to bytesRead,
+            "target_bytes" to targetBytes,
+            "tls_ms" to tlsMs,
+            "first_byte_ms" to firstByteMs,
+            "bytes_16k_ms" to bytes16kMs,
+            "bytes_32k_ms" to bytes32kMs,
+            "elapsed_ms" to elapsedMs,
+            "max_idle_ms" to maxIdleMs,
+            "err_cat" to SmartDevDiagStore.sanitizeErrorCategory(errorCategory),
+            "cached" to cached,
+        )
+        if (repeatFirstByteMs != null && repeatFirstByteMs > 0) {
+            fields["repeat_first_byte_ms"] = repeatFirstByteMs
+        }
+        if (!checkDepth.isNullOrBlank()) {
+            fields["check_depth"] = SmartDevDiagStore.sanitizeDepth(checkDepth)
+        }
+        if (!effectiveDepth.isNullOrBlank()) {
+            fields["effective_depth"] = SmartDevDiagStore.sanitizeDepth(effectiveDepth)
+        }
         s.enqueue(
             kind = "probe_result",
             sessionGen = sessionGen,
             netGen = netGen,
             runId = runId,
             attempt = attempt,
-            fields = mapOf(
-                "node" to s.aliasFor(nodeId),
-                "target" to SmartDevDiagStore.sanitizeTarget(target),
-                "verified" to verified,
-                "http_status" to httpStatus,
-                "bytes_read" to bytesRead,
-                "target_bytes" to targetBytes,
-                "tls_ms" to tlsMs,
-                "first_byte_ms" to firstByteMs,
-                "bytes_16k_ms" to bytes16kMs,
-                "bytes_32k_ms" to bytes32kMs,
-                "elapsed_ms" to elapsedMs,
-                "max_idle_ms" to maxIdleMs,
-                "err_cat" to SmartDevDiagStore.sanitizeErrorCategory(errorCategory),
-                "cached" to cached,
-            ),
+            fields = fields,
         )
     }
 
