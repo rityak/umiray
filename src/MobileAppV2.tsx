@@ -131,9 +131,11 @@ import {
   smartProbePing,
   type SmartStateView,
   switchActiveProxy,
+  type TrafficStatsSnapshot,
   ACTIVE_NODE_REMOVED,
   updateAdvancedSettings,
   updateVpnSettings,
+  type VpnServiceState,
   type VpnSettings,
   type VpnStatsSnapshot,
 } from "./v2Api";
@@ -142,6 +144,14 @@ import { formatProbeRate } from "./smartSurvey";
 
 type BottomTab = "network" | "routes" | "settings";
 type ConnectMode = "smart" | "manual";
+type ServiceTransition = "recovering" | "connecting" | "syncing" | null;
+const MAX_SYNC_RETRIES = 5;
+const VPN_SERVICE_STATES = new Set<VpnServiceState>([
+  "disconnected",
+  "connecting",
+  "connected",
+  "recovering",
+]);
 
 const CHECK_DEPTH_META: Record<
   SmartCheckDepth,
@@ -570,15 +580,22 @@ export default function MobileAppV2() {
   const [mode, setMode] = useState<ConnectMode>("smart");
   const modePending = useRef(false);
   const smartRequest = useRef(0);
+  const actionEpochRef = useRef(0);
+  const bgSyncSeqRef = useRef(0);
+  const bumpActionEpoch = useCallback(() => {
+    ++bgSyncSeqRef.current;
+    return ++actionEpochRef.current;
+  }, []);
   const smartPolls = useRef(new Set<number>());
   useEffect(() => {
     const polls = smartPolls.current;
     return () => {
       ++smartRequest.current;
+      bumpActionEpoch();
       for (const id of polls) window.clearInterval(id);
       polls.clear();
     };
-  }, []);
+  }, [bumpActionEpoch]);
   const [version, setVersion] = useState("2.0");
 
   const [snapshot, setSnapshot] = useState<ServiceSnapshot | null>(null);
@@ -619,7 +636,79 @@ export default function MobileAppV2() {
   const [confirmResetStats, setConfirmResetStats] = useState(false);
   const [smartPhase, setSmartPhase] = useState<string | null>(null);
   const [connecting, setConnecting] = useState(false);
+  const connectingRef = useRef(false);
+  const setConnectingSync = useCallback((next: boolean) => {
+    connectingRef.current = next;
+    setConnecting(next);
+  }, []);
   const [disconnecting, setDisconnecting] = useState(false);
+  const disconnectingRef = useRef(false);
+  const setDisconnectingSync = useCallback((next: boolean) => {
+    disconnectingRef.current = next;
+    setDisconnecting(next);
+  }, []);
+  const [serviceTransition, setServiceTransition] = useState<ServiceTransition>(null);
+  const serviceTransitionRef = useRef<ServiceTransition>(null);
+  const syncRetryCountRef = useRef(0);
+  const syncDisconnectFallbackRef = useRef(false);
+  const pendingVpnStateDuringStopRef = useRef<VpnServiceState | null>(null);
+  const setTransition = useCallback((next: ServiceTransition) => {
+    if (next !== "syncing") {
+      syncRetryCountRef.current = 0;
+      syncDisconnectFallbackRef.current = false;
+    }
+    serviceTransitionRef.current = next;
+    setServiceTransition(next);
+  }, []);
+  const recovering = serviceTransition === "recovering";
+  const externalConnecting = serviceTransition === "connecting";
+  const isVisibleTransition = recovering || externalConnecting;
+  const isVisibleTransitionActive = useCallback(
+    () =>
+      serviceTransitionRef.current === "recovering" ||
+      serviceTransitionRef.current === "connecting",
+    [],
+  );
+  const scheduleSyncRetry = useCallback(
+    (options?: { forceSyncing?: boolean; disconnectFallback?: boolean }) => {
+      if (
+        !options?.forceSyncing &&
+        (serviceTransitionRef.current === "recovering" ||
+          serviceTransitionRef.current === "connecting")
+      ) {
+        return;
+      }
+      if (options?.disconnectFallback) {
+        syncDisconnectFallbackRef.current = true;
+      }
+      if (serviceTransitionRef.current !== "syncing") {
+        syncRetryCountRef.current = 0;
+        setTransition("syncing");
+        return;
+      }
+      syncRetryCountRef.current += 1;
+      if (syncRetryCountRef.current >= MAX_SYNC_RETRIES) {
+        const shouldMarkDisconnected = syncDisconnectFallbackRef.current;
+        syncRetryCountRef.current = 0;
+        setTransition(null);
+        if (shouldMarkDisconnected) {
+          setSnapshot((prev) =>
+            prev && isSnapshotConnected(prev)
+              ? { ...prev, connection: { state: "disconnected" } }
+              : prev,
+          );
+        }
+      }
+    },
+    [setTransition],
+  );
+  const isBgFresh = useCallback(
+    (seq: number, actEpoch: number) =>
+      seq === bgSyncSeqRef.current &&
+      actEpoch === actionEpochRef.current &&
+      !disconnectingRef.current,
+    [],
+  );
   const [manualProbing, setManualProbing] = useState(false);
   const [busyRefreshSubs, setBusyRefreshSubs] = useState(false);
   const [confirmDeleteSource, setConfirmDeleteSource] = useState<string | null>(null);
@@ -685,7 +774,171 @@ export default function MobileAppV2() {
     [],
   );
 
+  const reconcileServiceSnapshot = useCallback(
+    async (
+      snap: ServiceSnapshot | null,
+      traffic: TrafficStatsSnapshot | null,
+      seq: number,
+      actEpoch: number,
+      options?: { preserveOnMissingSnap?: boolean },
+    ) => {
+      if (!isBgFresh(seq, actEpoch)) return;
+      const state = traffic?.service_state;
+
+      if (state === "recovering") {
+        if (snap) setSnapshot(snap);
+        setTransition("recovering");
+        setLastError(null);
+        return;
+      }
+
+      if (state === "connecting") {
+        if (snap) setSnapshot(snap);
+        if (!connectingRef.current) {
+          setTransition("connecting");
+          setLastError(null);
+        }
+        return;
+      }
+
+      if (state === "connected" || (state === undefined && traffic?.is_running === true)) {
+        if (snap && isSnapshotConnected(snap)) {
+          setSnapshot(snap);
+          setTransition(null);
+          setLastError(null);
+          return;
+        }
+        const fresh = await initialSnapshot().catch(() => null);
+        if (!isBgFresh(seq, actEpoch)) return;
+        if (fresh && isSnapshotConnected(fresh)) {
+          setSnapshot(fresh);
+          setTransition(null);
+          setLastError(null);
+        } else {
+          if (fresh) setSnapshot(fresh);
+          else if (snap && !options?.preserveOnMissingSnap) setSnapshot(snap);
+          if (
+            serviceTransitionRef.current !== "recovering" &&
+            serviceTransitionRef.current !== "connecting"
+          ) {
+            scheduleSyncRetry();
+          }
+          setLastError(null);
+        }
+        return;
+      }
+
+      if (state === "disconnected") {
+        const wasActive =
+          connectedRef.current ||
+          serviceTransitionRef.current !== null ||
+          Boolean(snap && isSnapshotConnected(snap));
+        let expectedEpoch = actEpoch;
+        if (wasActive) {
+          // Инвалидируем начатые ранее действия (маршрутизация/Smart) синхронно ДО await initialSnapshot().
+          expectedEpoch = ++actionEpochRef.current;
+          ++smartRequest.current;
+          setSmartPhase(null);
+          setConnectingSync(false);
+        }
+        if (snap && !isSnapshotConnected(snap)) {
+          setSnapshot(snap);
+          setTransition(null);
+          setLastError(snap.connection?.state === "error" ? snap.connection.message : null);
+          return;
+        }
+        const fresh = await initialSnapshot().catch(() => null);
+        if (!isBgFresh(seq, expectedEpoch)) return;
+        if (fresh && !isSnapshotConnected(fresh)) {
+          setSnapshot(fresh);
+          setTransition(null);
+          setLastError(fresh.connection?.state === "error" ? fresh.connection.message : null);
+          return;
+        }
+        // Не принимаем противоречащий connected-снимок как финальный и не держим "recovering"/"connecting".
+        scheduleSyncRetry({
+          forceSyncing: true,
+          disconnectFallback: true,
+        });
+        return;
+      }
+
+      if (snap) {
+        setSnapshot(snap);
+        setLastError(snap.connection?.state === "error" ? snap.connection.message : null);
+        if (serviceTransitionRef.current === "syncing") scheduleSyncRetry();
+      } else {
+        scheduleSyncRetry();
+      }
+    },
+    [isBgFresh, scheduleSyncRetry, setConnectingSync, setTransition],
+  );
+
+  const syncServiceState = useCallback(
+    async (options?: { hint?: VpnServiceState; includeExtras?: boolean }) => {
+      if (disconnectingRef.current || document.visibilityState !== "visible") return;
+      const actEpoch = actionEpochRef.current;
+      const seq = ++bgSyncSeqRef.current;
+      const hint = options?.hint;
+
+      if (hint === "recovering" && isBgFresh(seq, actEpoch)) {
+        setTransition("recovering");
+        setLastError(null);
+      } else if (hint === "connecting" && !connectingRef.current && isBgFresh(seq, actEpoch)) {
+        setTransition("connecting");
+        setLastError(null);
+      }
+
+      const [snap, traffic, smartSt, cachedPool, stats] = await Promise.all([
+        initialSnapshot().catch(() => null),
+        getTrafficStats().catch(() => null),
+        options?.includeExtras ? getSmartState().catch(() => null) : Promise.resolve(null),
+        options?.includeExtras ? getSmartPoolCache().catch(() => null) : Promise.resolve(null),
+        options?.includeExtras && showStatsPanelRef.current
+          ? getVpnStats().catch(() => null)
+          : Promise.resolve(null),
+      ]);
+      if (!isBgFresh(seq, actEpoch)) return;
+      if (options?.includeExtras) {
+        if (smartSt && !modePending.current) setSmartState(smartSt);
+        if (cachedPool) setPoolCache(cachedPool);
+        if (stats) setVpnStats(stats);
+      }
+      const effectiveTraffic =
+        traffic ??
+        (hint
+          ? {
+              rx_bytes: 0,
+              tx_bytes: 0,
+              connected_since_ms: 0,
+              is_running: hint === "connected",
+              service_state: hint,
+            }
+          : null);
+      if (snap === null && effectiveTraffic === null) {
+        scheduleSyncRetry();
+        return;
+      }
+      await reconcileServiceSnapshot(snap, effectiveTraffic, seq, actEpoch);
+    },
+    [isBgFresh, reconcileServiceSnapshot, scheduleSyncRetry, setTransition],
+  );
+
+  const applySubSnapshot = useCallback(
+    (nextSnap: ServiceSnapshot, subEpoch: number, subSeq: number) => {
+      if (subEpoch !== actionEpochRef.current || disconnectingRef.current) return;
+      if (subSeq === bgSyncSeqRef.current) {
+        setSnapshot(nextSnap);
+      } else {
+        setSnapshot((prev) => (prev ? { ...nextSnap, connection: prev.connection } : nextSnap));
+      }
+    },
+    [],
+  );
+
   const loadAll = useCallback(async () => {
+    const actEpoch = actionEpochRef.current;
+    const loadSeq = ++bgSyncSeqRef.current;
     try {
       const [
         meta,
@@ -704,7 +957,7 @@ export default function MobileAppV2() {
         statsSnap,
       ] = await Promise.all([
         appMeta(),
-        initialSnapshot(),
+        initialSnapshot().catch(() => null),
         listNodes().catch(() => [] as RedactedNodeView[]),
         listSources().catch(() => [] as RedactedSourceView[]),
         getMobileRouting().catch(() => ({
@@ -725,7 +978,10 @@ export default function MobileAppV2() {
         getVpnStats().catch(() => ({ ...EMPTY_VPN_STATS })),
       ]);
       setVersion(meta.version || "2.0");
-      setSnapshot(snap);
+      const loadFresh = isBgFresh(loadSeq, actEpoch);
+      if (loadFresh && snap) {
+        setSnapshot(snap);
+      }
       setNodes(nodeList);
       setSources(srcList);
       setRouting(mobRouting);
@@ -747,12 +1003,36 @@ export default function MobileAppV2() {
         setVpnSettings(settingsBundle.vpn);
         setAdvancedSettings(settingsBundle.advanced);
       }
-      setLastError(
-        snap.connection && snap.connection.state === "error" ? snap.connection.message : null,
-      );
+      if (loadFresh) {
+        if (!snap) {
+          if (document.visibilityState === "visible") {
+            scheduleSyncRetry();
+          }
+        } else {
+          setLastError(
+            snap.connection && snap.connection.state === "error" ? snap.connection.message : null,
+          );
+          if (!isSnapshotConnected(snap)) {
+            if (document.visibilityState === "visible") {
+              void getTrafficStats()
+                .then((traffic) => {
+                  if (!isBgFresh(loadSeq, actEpoch) || !traffic.service_state) return;
+                  return reconcileServiceSnapshot(snap, traffic, loadSeq, actEpoch);
+                })
+                .catch(() => {
+                  if (isBgFresh(loadSeq, actEpoch) && document.visibilityState === "visible") {
+                    scheduleSyncRetry();
+                  }
+                });
+            }
+          } else {
+            setTransition(null);
+          }
+        }
+      }
       // Если автообновление включено и подписки протухли (например, телефон был выключен > N часов) —
       // тихо обновляем в фоне один раз при старте.
-      if (!autoUpdatedSubsOnceRef.current && smartCfg.sub_auto_update_enabled) {
+      if (snap && !autoUpdatedSubsOnceRef.current && smartCfg.sub_auto_update_enabled) {
         autoUpdatedSubsOnceRef.current = true;
         const maxAgeSec = Math.max(1, smartCfg.sub_auto_update_hours) * 3600;
         const nowSec = Math.floor(Date.now() / 1000);
@@ -760,16 +1040,18 @@ export default function MobileAppV2() {
           (s) => s.has_url && s.enabled && isStaleSubscription(s, nowSec, maxAgeSec),
         );
         if (hasStale) {
+          const subEpoch = actionEpochRef.current;
+          const subSeq = bgSyncSeqRef.current;
           void (async () => {
             try {
               const res = await refreshAllSubscriptions(extractRevision(snap.revision));
-              setSnapshot(res.snapshot);
+              applySubSnapshot(res.snapshot, subEpoch, subSeq);
               if (shouldRetrySubscriptionRefresh(res)) {
                 const freshDns = await probeDns(true, false).catch(() => null);
                 if (freshDns) setDnsState(freshDns);
                 const latest = await initialSnapshot();
                 const retry = await refreshAllSubscriptions(extractRevision(latest.revision));
-                setSnapshot(retry.snapshot);
+                applySubSnapshot(retry.snapshot, subEpoch, subSeq);
               }
               const [refNodes, refSrcs] = await Promise.all([listNodes(), listSources()]);
               setNodes(refNodes);
@@ -781,7 +1063,7 @@ export default function MobileAppV2() {
                 setDnsState(freshDns);
                 const latest = await initialSnapshot();
                 const retry = await refreshAllSubscriptions(extractRevision(latest.revision));
-                setSnapshot(retry.snapshot);
+                applySubSnapshot(retry.snapshot, subEpoch, subSeq);
                 const [refNodes, refSrcs] = await Promise.all([listNodes(), listSources()]);
                 setNodes(refNodes);
                 setSources(refSrcs);
@@ -794,10 +1076,13 @@ export default function MobileAppV2() {
       }
     } catch (e) {
       setLastError(String(e));
+      if (isBgFresh(loadSeq, actEpoch) && document.visibilityState === "visible") {
+        scheduleSyncRetry();
+      }
     } finally {
       splash.done();
     }
-  }, []);
+  }, [applySubSnapshot, isBgFresh, reconcileServiceSnapshot, scheduleSyncRetry, setTransition]);
 
   useEffect(() => {
     void loadAll();
@@ -811,27 +1096,31 @@ export default function MobileAppV2() {
   useEffect(() => {
     const onVis = () => {
       if (document.visibilityState === "visible") {
-        void Promise.all([
-          initialSnapshot(),
-          getSmartState().catch(() => null),
-          getSmartPoolCache().catch(() => null),
-          showStatsPanelRef.current ? getVpnStats().catch(() => null) : Promise.resolve(null),
-        ])
-          .then(([snap, smartSt, cachedPool, stats]) => {
-            setSnapshot(snap);
-            if (snap.connection?.state === "error") setLastError(snap.connection.message);
-            if (smartSt && !modePending.current) setSmartState(smartSt);
-            if (cachedPool) setPoolCache(cachedPool);
-            if (stats) setVpnStats(stats);
-          })
-          .catch(() => {});
-      } else if (document.visibilityState === "hidden" && connectedRef.current) {
-        void flushStatsCheckpoint().catch(() => {});
+        void syncServiceState({ includeExtras: true });
+      } else if (document.visibilityState === "hidden") {
+        ++bgSyncSeqRef.current;
+        if (connectedRef.current) {
+          void flushStatsCheckpoint().catch(() => {});
+        }
       }
     };
+    const onVpnState = (event: Event) => {
+      const detail = (event as CustomEvent<unknown>).detail;
+      if (typeof detail !== "string" || !VPN_SERVICE_STATES.has(detail as VpnServiceState)) return;
+      const nextState = detail as VpnServiceState;
+      if (disconnectingRef.current) {
+        pendingVpnStateDuringStopRef.current = nextState;
+        return;
+      }
+      void syncServiceState({ hint: nextState });
+    };
     document.addEventListener("visibilitychange", onVis);
-    return () => document.removeEventListener("visibilitychange", onVis);
-  }, []);
+    window.addEventListener("umiray:vpn-state", onVpnState);
+    return () => {
+      document.removeEventListener("visibilitychange", onVis);
+      window.removeEventListener("umiray:vpn-state", onVpnState);
+    };
+  }, [syncServiceState]);
 
   const connected = snapshot ? isSnapshotConnected(snapshot) : false;
   useEffect(() => {
@@ -840,7 +1129,7 @@ export default function MobileAppV2() {
   const rev = snapshot ? extractRevision(snapshot.revision) : 1;
   const visualState: "disconnected" | "connecting" | "connected" = disconnecting
     ? "disconnected"
-    : connecting
+    : connecting || isVisibleTransition
       ? "connecting"
       : connected
         ? "connected"
@@ -854,7 +1143,7 @@ export default function MobileAppV2() {
       waveAreaRef.current?.setAttribute("d", area);
     };
 
-    if (!connected || disconnecting) {
+    if (!connected || disconnecting || serviceTransition === "recovering") {
       waveHistoryRef.current = new Array(24).fill(0);
       lastStatsRef.current = null;
       connectedSinceRef.current = 0;
@@ -866,19 +1155,42 @@ export default function MobileAppV2() {
       return;
     }
 
-    if (tab !== "network") return;
+    if (serviceTransition !== null || tab !== "network") return;
     paintWave(waveHistoryRef.current);
     let active = true;
     let inFlight = false;
     const pollOnce = async () => {
-      if (!active || inFlight || document.visibilityState !== "visible") return;
+      if (
+        !active ||
+        inFlight ||
+        disconnectingRef.current ||
+        serviceTransitionRef.current !== null ||
+        document.visibilityState !== "visible"
+      ) {
+        return;
+      }
+      const actEpoch = actionEpochRef.current;
+      const seq = ++bgSyncSeqRef.current;
       inFlight = true;
       try {
         const st = await getTrafficStats();
-        if (!active) return;
+        if (!active || !isBgFresh(seq, actEpoch)) return;
+        if (st.service_state === "recovering" || st.service_state === "connecting") {
+          const fresh = await initialSnapshot().catch(() => null);
+          if (!active || !isBgFresh(seq, actEpoch)) return;
+          await reconcileServiceSnapshot(fresh, st, seq, actEpoch);
+          return;
+        }
+        if (st.service_state === "disconnected") {
+          await reconcileServiceSnapshot(null, st, seq, actEpoch);
+          return;
+        }
         if (st.is_running === false) {
           const fresh = await initialSnapshot().catch(() => null);
-          if (active && fresh) {
+          if (!active || !isBgFresh(seq, actEpoch)) return;
+          if (fresh && !isSnapshotConnected(fresh)) {
+            await reconcileServiceSnapshot(fresh, { ...st, service_state: "disconnected" }, seq, actEpoch);
+          } else if (fresh) {
             setSnapshot(fresh);
           }
           return;
@@ -934,7 +1246,76 @@ export default function MobileAppV2() {
       active = false;
       window.clearInterval(id);
     };
-  }, [connected, disconnecting, tab, showStatsPanel]);
+  }, [connected, disconnecting, serviceTransition, tab, showStatsPanel, isBgFresh, reconcileServiceSnapshot]);
+
+  // Lightweight polling every 2s strictly while background VPN transition (recovering/connecting) is active and screen is visible.
+  useEffect(() => {
+    if (serviceTransition === null || disconnecting) return;
+    let active = true;
+    let inFlight = false;
+    let timerId: number | null = null;
+
+    const stopTimer = () => {
+      if (timerId !== null) {
+        window.clearInterval(timerId);
+        timerId = null;
+      }
+    };
+
+    const pollTransition = async () => {
+      if (
+        !active ||
+        inFlight ||
+        disconnectingRef.current ||
+        serviceTransitionRef.current === null ||
+        document.visibilityState !== "visible"
+      ) {
+        return;
+      }
+      const actEpoch = actionEpochRef.current;
+      const seq = ++bgSyncSeqRef.current;
+      inFlight = true;
+      try {
+        const st = await getTrafficStats();
+        if (!active || !isBgFresh(seq, actEpoch)) return;
+        await reconcileServiceSnapshot(null, st, seq, actEpoch, { preserveOnMissingSnap: true });
+      } catch {
+        if (active && isBgFresh(seq, actEpoch) && serviceTransitionRef.current === "syncing") {
+          scheduleSyncRetry();
+        }
+      } finally {
+        inFlight = false;
+      }
+    };
+
+    const startTimerIfVisible = () => {
+      if (document.visibilityState === "visible") {
+        if (timerId === null) {
+          timerId = window.setInterval(() => {
+            void pollTransition();
+          }, 2000);
+        }
+      } else {
+        stopTimer();
+      }
+    };
+
+    const onVis = () => {
+      if (document.visibilityState === "visible") {
+        startTimerIfVisible();
+      } else {
+        stopTimer();
+      }
+    };
+
+    startTimerIfVisible();
+    document.addEventListener("visibilitychange", onVis);
+    return () => {
+      active = false;
+      stopTimer();
+      document.removeEventListener("visibilitychange", onVis);
+    };
+  }, [serviceTransition, disconnecting, isBgFresh, reconcileServiceSnapshot, scheduleSyncRetry]);
 
   // Live refresh of stats panel only while it is visible on screen
   useEffect(() => {
@@ -1009,13 +1390,22 @@ export default function MobileAppV2() {
 
   // Пока открыт экран, замечаем фоновые переключения Smart, смену сети и истечение срока наблюдений.
   useEffect(() => {
-    if (!connected || smartPhase) return;
+    if (!connected || smartPhase || disconnecting || serviceTransition !== null) return;
     let active = true;
     let inFlight = false;
     const sync = async () => {
-      if (inFlight || document.visibilityState !== "visible") return;
+      if (
+        inFlight ||
+        disconnectingRef.current ||
+        serviceTransitionRef.current !== null ||
+        document.visibilityState !== "visible"
+      ) {
+        return;
+      }
       inFlight = true;
       const request = smartRequest.current;
+      const actEpoch = actionEpochRef.current;
+      const startSeq = bgSyncSeqRef.current;
       const [state, cached] = await Promise.all([
         getSmartState().catch(() => null),
         getSmartPoolCache().catch(() => null),
@@ -1023,8 +1413,15 @@ export default function MobileAppV2() {
       const changed = state?.connected && state.active_node_id && state.active_node_id !== activeNode?.id;
       const updated = changed ? await initialSnapshot().catch(() => null) : null;
       inFlight = false;
-      if (active && request === smartRequest.current && !modePending.current) {
-        if (updated) setSnapshot(updated);
+      if (
+        active &&
+        request === smartRequest.current &&
+        actEpoch === actionEpochRef.current &&
+        !disconnectingRef.current &&
+        serviceTransitionRef.current === null &&
+        !modePending.current
+      ) {
+        if (updated && startSeq === bgSyncSeqRef.current) setSnapshot(updated);
         setSmartState(state);
         if (cached) setPoolCache(cached);
       }
@@ -1034,7 +1431,7 @@ export default function MobileAppV2() {
       active = false;
       window.clearInterval(timer);
     };
-  }, [connected, smartPhase, activeNode?.id]);
+  }, [connected, smartPhase, disconnecting, serviceTransition, activeNode?.id]);
 
   // Неблокирующий опрос 4 МиБ замера скорости выбранного финалиста Smart (только на экране сети).
   useEffect(() => {
@@ -1091,7 +1488,12 @@ export default function MobileAppV2() {
   // Обновление подписок с авто-перетестом Direct DNS при сбое резолва/доступа
   const refreshSubsAndReloadNodes = useCallback(
     async (onlyIfStale: boolean, request?: number): Promise<RedactedNodeView[]> => {
-      const cancelled = () => request !== undefined && request !== smartRequest.current;
+      const actEpoch = actionEpochRef.current;
+      const startSeq = bgSyncSeqRef.current;
+      const cancelled = () =>
+        (request !== undefined && request !== smartRequest.current) ||
+        actEpoch !== actionEpochRef.current ||
+        disconnectingRef.current;
       const urlSources = sources.filter((s) => s.has_url && s.enabled);
       if (urlSources.length === 0) return compatNodes;
       if (onlyIfStale) {
@@ -1106,7 +1508,7 @@ export default function MobileAppV2() {
         if (cancelled()) return null;
         const res = await refreshAllSubscriptions(extractRevision(curSnap.revision));
         if (cancelled()) return null;
-        setSnapshot(res.snapshot);
+        applySubSnapshot(res.snapshot, actEpoch, startSeq);
         return res;
       };
       try {
@@ -1132,7 +1534,7 @@ export default function MobileAppV2() {
       setSources(freshSources);
       return freshNodes.filter((n) => !unsupportedXrayReason(n));
     },
-    [sources, nodes, compatNodes, smartSettings],
+    [sources, nodes, compatNodes, smartSettings, applySubSnapshot],
   );
 
   // Единый запуск модуля Smart (Rust `umiray-core::smart` через FFI/Kotlin):
@@ -1143,26 +1545,47 @@ export default function MobileAppV2() {
         notifyErr(t("Add a subscription using the + button first", undefined, "ru"));
         return;
       }
-      if (smartPhase || modePending.current || disconnecting) return;
+      if (
+        smartPhase ||
+        modePending.current ||
+        disconnecting ||
+        isVisibleTransitionActive()
+      ) {
+        return;
+      }
       setShowStatsPanel(false);
       setConfirmResetStats(false);
       const request = ++smartRequest.current;
-      if (!connected && connectWinner) setConnecting(true);
+      const epoch = bumpActionEpoch();
+      if (!connected && connectWinner) setConnectingSync(true);
       setLastError(null);
       let pollId: number | null = null;
 
       try {
         if (refreshSubsMode === "force") {
           setSmartPhase(t("updating subscriptions…", undefined, "ru"));
-          await refreshSubsAndReloadNodes(false);
+          await refreshSubsAndReloadNodes(false, request);
         }
 
-        if (request !== smartRequest.current) return;
-        let tunnelUp = connected;
+        if (
+          request !== smartRequest.current ||
+          epoch !== actionEpochRef.current ||
+          disconnectingRef.current ||
+          isVisibleTransitionActive()
+        ) {
+          return;
+        }
+        let tunnelUp = connectedRef.current;
         if (connectWinner && !tunnelUp) {
           setSmartPhase(t("starting core…", undefined, "ru"));
           const bootSnap = await connectVpn(true, false);
-          if (request !== smartRequest.current) return;
+          if (
+            request !== smartRequest.current ||
+            epoch !== actionEpochRef.current ||
+            disconnectingRef.current
+          ) {
+            return;
+          }
           setSnapshot(bootSnap);
           if (bootSnap.connection?.state === "error") {
             setLastError(bootSnap.connection.message);
@@ -1173,12 +1596,20 @@ export default function MobileAppV2() {
           if (tunnelUp) {
             connectedSinceRef.current = Date.now();
             // После подтверждения туннеля подбор больше не блокирует отключение VPN.
-            setConnecting(false);
+            setConnectingSync(false);
           }
         }
 
         if (!tunnelUp) {
           notifyErr(t("Connect VPN to run the transfer check through servers", undefined, "ru"));
+          return;
+        }
+        if (
+          request !== smartRequest.current ||
+          epoch !== actionEpochRef.current ||
+          disconnectingRef.current ||
+          isVisibleTransitionActive()
+        ) {
           return;
         }
 
@@ -1200,7 +1631,7 @@ export default function MobileAppV2() {
         smartPolls.current.add(pollId);
         const trigger = refreshSubsMode === "force" ? "manual-refresh" : "startup";
         const result = await runNativeSmartSelection(trigger);
-        if (request !== smartRequest.current) return;
+        if (request !== smartRequest.current || epoch !== actionEpochRef.current) return;
         setSnapshot(result.snapshot);
         setSmartState(result.state);
         getSmartPoolCache().then(setPoolCache).catch(() => {});
@@ -1223,7 +1654,7 @@ export default function MobileAppV2() {
           await refreshSubsAndReloadNodes(true, request);
         }
       } catch (e) {
-        if (request !== smartRequest.current) return;
+        if (request !== smartRequest.current || epoch !== actionEpochRef.current) return;
         const msg = String(e);
         setLastError(msg);
         notifyErr(msg);
@@ -1232,16 +1663,25 @@ export default function MobileAppV2() {
         pollId = null;
         if (request === smartRequest.current) {
           setSmartPhase(null);
-          setConnecting(false);
+          setConnectingSync(false);
         }
       }
     },
-    [compatNodes, connected, smartPhase, disconnecting, refreshSubsAndReloadNodes, notifyErr],
+    [compatNodes, connected, smartPhase, disconnecting, refreshSubsAndReloadNodes, notifyErr, bumpActionEpoch, setConnectingSync, isVisibleTransitionActive],
   );
 
   // В Ручном режиме ↻ обновляет подписки + список серверов + пинги (без замера скорости!)
   const runManualProbe = useCallback(async () => {
-    if (compatNodes.length === 0 || manualProbing || connecting || disconnecting) return;
+    if (
+      compatNodes.length === 0 ||
+      manualProbing ||
+      connecting ||
+      disconnecting ||
+      serviceTransitionRef.current === "recovering" ||
+      serviceTransitionRef.current === "connecting"
+    ) {
+      return;
+    }
     setShowStatsPanel(false);
     setConfirmResetStats(false);
     setManualProbing(true);
@@ -1262,6 +1702,14 @@ export default function MobileAppV2() {
   }, [compatNodes, manualProbing, connecting, disconnecting, refreshSubsAndReloadNodes, notifyOk, notifyErr, smartState?.network_generation]);
 
   const handleHeaderRefresh = () => {
+    if (
+      serviceTransitionRef.current === "recovering" ||
+      serviceTransitionRef.current === "connecting" ||
+      disconnectingRef.current ||
+      connectingRef.current
+    ) {
+      return;
+    }
     setShowStatsPanel(false);
     setConfirmResetStats(false);
     if (mode === "smart") {
@@ -1338,25 +1786,42 @@ export default function MobileAppV2() {
   };
 
   const handleTogglePower = async () => {
-    if (disconnecting || modePending.current) return;
-    if (connecting) {
+    if (disconnectingRef.current || modePending.current) return;
+    if (connectingRef.current || serviceTransitionRef.current === "connecting") {
       ++smartRequest.current;
+      const epoch = bumpActionEpoch();
+      const wasExternal = serviceTransitionRef.current === "connecting" && !connectingRef.current;
+      pendingVpnStateDuringStopRef.current = null;
       setSmartPhase(null);
-      setDisconnecting(true);
+      setTransition(null);
+      setDisconnectingSync(true);
       try {
         await cancelConnectVpn();
-        setSnapshot(await initialSnapshot());
+        const fresh = await initialSnapshot();
+        if (epoch === actionEpochRef.current) {
+          setSnapshot(fresh);
+          setLastError(null);
+        }
       } catch (e) {
-        notifyErr(String(e));
+        if (epoch === actionEpochRef.current) {
+          if (wasExternal) setTransition("connecting");
+          notifyErr(String(e));
+        }
       } finally {
-        setConnecting(false);
-        setDisconnecting(false);
+        bumpActionEpoch();
+        setDisconnectingSync(false);
+        setConnectingSync(false);
+        const pending = pendingVpnStateDuringStopRef.current;
+        pendingVpnStateDuringStopRef.current = null;
+        if (pending !== null && pending !== "disconnected") {
+          void syncServiceState({ hint: pending });
+        }
       }
       return;
     }
     setShowStatsPanel(false);
     setConfirmResetStats(false);
-    if (!connected && compatNodes.length === 0) {
+    if (!connected && !isVisibleTransitionActive() && compatNodes.length === 0) {
       if (nodes.length > 0) {
         const reasons = [...new Set(nodes.map(unsupportedXrayReason).filter((reason): reason is string => !!reason))];
         notifyErr(incompatibleImportMessage(reasons.slice(0, 3)));
@@ -1365,18 +1830,34 @@ export default function MobileAppV2() {
       }
       return;
     }
-    if (connected) {
+    if (connected || serviceTransitionRef.current === "recovering") {
       ++smartRequest.current;
+      const epoch = bumpActionEpoch();
+      const wasRecovering = serviceTransitionRef.current === "recovering";
+      pendingVpnStateDuringStopRef.current = null;
       setSmartPhase(null);
-      setDisconnecting(true);
+      setTransition(null);
+      setDisconnectingSync(true);
       try {
         const next = await disconnectVpn();
-        setSnapshot(next);
-        setLastError(null);
+        if (epoch === actionEpochRef.current) {
+          setSnapshot(next);
+          setLastError(null);
+          setTransition(null);
+        }
       } catch (e) {
-        notifyErr(String(e));
+        if (epoch === actionEpochRef.current) {
+          if (wasRecovering) setTransition("recovering");
+          notifyErr(String(e));
+        }
       } finally {
-        setDisconnecting(false);
+        bumpActionEpoch();
+        setDisconnectingSync(false);
+        const pending = pendingVpnStateDuringStopRef.current;
+        pendingVpnStateDuringStopRef.current = null;
+        if (pending !== null && pending !== "disconnected") {
+          void syncServiceState({ hint: pending });
+        }
       }
       return;
     }
@@ -1388,17 +1869,19 @@ export default function MobileAppV2() {
       await runSmartSelection(true, "stale");
     } else {
       const request = ++smartRequest.current;
-      setConnecting(true);
+      const epoch = bumpActionEpoch();
+      setTransition(null);
+      setConnectingSync(true);
       setLastError(null);
       try {
         const freshNodes = await refreshSubsAndReloadNodes(true, request);
-        if (request !== smartRequest.current) return;
+        if (request !== smartRequest.current || epoch !== actionEpochRef.current) return;
         if (!freshNodes.length) {
           notifyErr(incompatibleImportMessage());
           return;
         }
         const next = await connectVpn(true, false);
-        if (request !== smartRequest.current) return;
+        if (request !== smartRequest.current || epoch !== actionEpochRef.current) return;
         setSnapshot(next);
         getDnsState().then(setDnsState).catch(() => {});
         if (next.connection?.state === "error") {
@@ -1408,12 +1891,12 @@ export default function MobileAppV2() {
           connectedSinceRef.current = Date.now();
         }
       } catch (e) {
-        if (request !== smartRequest.current) return;
+        if (request !== smartRequest.current || epoch !== actionEpochRef.current) return;
         const msg = String(e);
         setLastError(msg);
         notifyErr(msg);
       } finally {
-        if (request === smartRequest.current) setConnecting(false);
+        if (request === smartRequest.current) setConnectingSync(false);
       }
     }
   };
@@ -1421,45 +1904,82 @@ export default function MobileAppV2() {
   const inlineSmartPhase = smartPhase || (smartState?.phase === "measuring_winner" ? smartState.phase_label : null);
 
   const handleSelectNode = async (nodeId: string, from: ConnectMode) => {
-    if (modePending.current || mode !== from || connecting || disconnecting || smartPhase) return;
+    if (
+      modePending.current ||
+      mode !== from ||
+      connecting ||
+      disconnecting ||
+      serviceTransitionRef.current === "recovering" ||
+      serviceTransitionRef.current === "connecting" ||
+      smartPhase
+    ) {
+      return;
+    }
     const smartSelectable = smartState?.phase === "idle" || smartState?.phase === "measuring_winner";
     if (from === "smart" && (!connected || !smartSelectable || nodeId === activeNode?.id || poolMeta.stale ||
         poolMeta.networkChanged || !smartPool.some((n) => n.id === nodeId && !n.dead && !n.activeFallback))) return;
     // Выбор в списке Smart меняет выход без перехода в ручной режим.
     ++smartRequest.current;
+    const actEpoch = bumpActionEpoch();
+    const startSeq = bgSyncSeqRef.current;
     modePending.current = true;
-    setConnecting(true);
+    setConnectingSync(true);
     setShowStatsPanel(false);
     setConfirmResetStats(false);
+    let latestSnap: ServiceSnapshot | null = null;
     try {
       const targetNode = nodes.find((n) => n.id === nodeId);
       const label = targetNode ? stripLeadingFlag(targetNode.display_name ?? targetNode.name ?? nodeId) : nodeId;
       const next = await selectTarget(rev, { kind: "node", node_id: nodeId });
-      setSnapshot(next);
+      if (actEpoch !== actionEpochRef.current || disconnectingRef.current) return;
+      latestSnap = next;
+      if (startSeq === bgSyncSeqRef.current) setSnapshot(next);
       // Android синхронизирует выбор с автоматом под общей блокировкой select_target.
       if (isSnapshotConnected(next)) {
         const result = await switchActiveProxy(nodeId, label);
+        if (actEpoch !== actionEpochRef.current || disconnectingRef.current) return;
         const status = typeof result === "boolean" ? (result ? "switched" : "reload_required") : result.status;
         if (status === "reload_required") {
           const reloaded = await connectVpn(true, false);
-          setSnapshot(reloaded);
+          if (actEpoch !== actionEpochRef.current || disconnectingRef.current) return;
+          latestSnap = reloaded;
+          if (startSeq === bgSyncSeqRef.current) setSnapshot(reloaded);
           if (reloaded.connection?.state === "error") {
             setLastError(reloaded.connection.message);
             notifyErr(reloaded.connection.message);
           }
         } else if (status === "cancelled" || status === "stale_session") {
-          setSnapshot(await initialSnapshot());
+          const fresh = await initialSnapshot();
+          if (actEpoch !== actionEpochRef.current || disconnectingRef.current) return;
+          latestSnap = fresh;
+          if (startSeq === bgSyncSeqRef.current) setSnapshot(fresh);
+        }
+      }
+      if (
+        bgSyncSeqRef.current !== startSeq ||
+        !latestSnap ||
+        !isSnapshotConnected(latestSnap)
+      ) {
+        const staleSelectSnap = bgSyncSeqRef.current !== startSeq;
+        const seq = ++bgSyncSeqRef.current;
+        const traffic = await getTrafficStats().catch(() => null);
+        if (isBgFresh(seq, actEpoch)) {
+          await reconcileServiceSnapshot(staleSelectSnap ? null : latestSnap, traffic, seq, actEpoch);
         }
       }
       const state = await getSmartState();
-      if (state) setSmartState(state);
+      if (state && actEpoch === actionEpochRef.current && !disconnectingRef.current) {
+        setSmartState(state);
+      }
       getSmartPoolCache().then(setPoolCache).catch(() => {});
     } catch (e) {
-      notifyErr(String(e));
-      await loadAll();
+      if (actEpoch === actionEpochRef.current && !disconnectingRef.current) {
+        notifyErr(String(e));
+        await loadAll();
+      }
     } finally {
       modePending.current = false;
-      setConnecting(false);
+      setConnectingSync(false);
     }
   };
 
@@ -1530,8 +2050,11 @@ export default function MobileAppV2() {
   };
 
   const applyRoutingPatch = async (patch: Partial<MobileRoutingState>) => {
+    if (disconnectingRef.current) return;
     setShowStatsPanel(false);
     setConfirmResetStats(false);
+    const actEpoch = actionEpochRef.current;
+    const startSeq = bgSyncSeqRef.current;
     const nextRouting: MobileRoutingState = {
       ...routing,
       ...patch,
@@ -1540,15 +2063,26 @@ export default function MobileAppV2() {
     setRouting(nextRouting);
     try {
       const res = await setMobileRouting(rev, nextRouting);
-      setSnapshot(res.snapshot);
       setRouting(res.routing);
-      if (isSnapshotConnected(res.snapshot)) {
+      if (actEpoch !== actionEpochRef.current || disconnectingRef.current) return;
+      applySubSnapshot(res.snapshot, actEpoch, startSeq);
+      if (
+        actEpoch === actionEpochRef.current &&
+        !disconnectingRef.current &&
+        serviceTransitionRef.current === null &&
+        connectedRef.current &&
+        isSnapshotConnected(res.snapshot)
+      ) {
         const reloaded = await connectVpn(true, false);
-        setSnapshot(reloaded);
+        if (actEpoch === actionEpochRef.current && !disconnectingRef.current) {
+          setSnapshot(reloaded);
+        }
       }
     } catch (e) {
-      notifyErr(String(e));
-      await loadAll();
+      if (actEpoch === actionEpochRef.current && !disconnectingRef.current) {
+        notifyErr(String(e));
+        await loadAll();
+      }
     }
   };
 
@@ -1962,12 +2496,12 @@ export default function MobileAppV2() {
     ? stripLeadingFlag(activeNode.display_name ?? activeNode.name ?? activeNode.id)
     : "";
 
-  const isEmptyNetwork = nodes.length === 0 && !connected && !connecting;
+  const isEmptyNetwork = nodes.length === 0 && !connected && !connecting && !isVisibleTransition;
   const viewMode: "empty" | "hero-center" | "expanded" | "stats" = showStatsPanel
     ? "stats"
     : isEmptyNetwork
       ? "empty"
-      : mode === "smart" && (!connected || disconnecting) && !connecting
+      : mode === "smart" && (!connected || disconnecting) && !connecting && !isVisibleTransition
         ? "hero-center"
         : "expanded";
 
@@ -1998,6 +2532,7 @@ export default function MobileAppV2() {
       data-tab={tab}
       data-view-mode={viewMode}
       data-disconnecting={disconnecting ? "1" : "0"}
+      data-recovering={recovering ? "1" : "0"}
       data-adblock={routing.adblock ? "1" : "0"}
       data-rudirect={routing.ru_direct || routing.default_direct ? "1" : "0"}
     >
@@ -2085,8 +2620,8 @@ export default function MobileAppV2() {
                 {tab === "network" && compatNodes.length > 0 && (
                   <button
                     type="button"
-                    disabled={connecting || disconnecting || manualProbing || !!smartPhase}
-                    className={`umm-icon-btn is-refresh ${connecting || manualProbing || smartPhase ? "is-spinning" : ""}`}
+                    disabled={connecting || disconnecting || isVisibleTransition || manualProbing || !!smartPhase}
+                    className={`umm-icon-btn is-refresh ${connecting || isVisibleTransition || manualProbing || smartPhase ? "is-spinning" : ""}`}
                     onClick={handleHeaderRefresh}
                     aria-label={t("Refresh servers", undefined, "ru")}
                   >
@@ -2465,9 +3000,9 @@ export default function MobileAppV2() {
                   )}
 
                   <PowerButton
-                    label={connecting
+                    label={connecting || externalConnecting
                       ? t("Cancel VPN connection", undefined, "ru")
-                      : connected ? t("Disconnect VPN", undefined, "ru") : t("Connect VPN", undefined, "ru")}
+                      : connected || recovering ? t("Disconnect VPN", undefined, "ru") : t("Connect VPN", undefined, "ru")}
                     onToggle={handleTogglePower}
                   />
                 </div>
@@ -2476,6 +3011,13 @@ export default function MobileAppV2() {
                   <div className="umm-hero-status">
                     {disconnecting ? (
                       <span className="umm-hero-title is-subtle">{t("Disconnecting…", undefined, "ru")}</span>
+                    ) : recovering ? (
+                      <span className="umm-hero-title">{t("Recovering…", undefined, "ru")}</span>
+                    ) : externalConnecting ? (
+                      <>
+                        <span className="umm-hero-title">{t("Connecting…", undefined, "ru")}</span>
+                        <span className="umm-hero-sub">{t("starting tunnel…", undefined, "ru")}</span>
+                      </>
                     ) : connecting ? (
                       <>
                         <span className="umm-hero-title">{t("Connecting…", undefined, "ru")}</span>
@@ -2605,7 +3147,7 @@ export default function MobileAppV2() {
                                 </span>
                                 <button
                                   type="button"
-                                  disabled={connecting || disconnecting || !!smartPhase}
+                                  disabled={connecting || disconnecting || isVisibleTransition || !!smartPhase}
                                   className="umm-cache-action"
                                   aria-label={poolMeta.source === "active-only" ? t("Select servers", undefined, "ru") : t("Refresh selection", undefined, "ru")}
                                   onClick={() => void runSmartSelection(connected, "none")}
@@ -2634,7 +3176,7 @@ export default function MobileAppV2() {
                           ) : smartPool.length === 0 ? (
                             <button
                               type="button"
-                              disabled={connecting || disconnecting || !!smartPhase}
+                              disabled={connecting || disconnecting || isVisibleTransition || !!smartPhase}
                               className="umm-placeholder"
                               onClick={() => void runSmartSelection(true)}
                             >
@@ -2693,7 +3235,7 @@ export default function MobileAppV2() {
                                   return (
                                     <button
                                       type="button"
-                                      disabled={!connected || isActive || connecting || disconnecting || !!smartPhase ||
+                                      disabled={!connected || isActive || connecting || disconnecting || isVisibleTransition || !!smartPhase ||
                                         (smartState?.phase !== "idle" && smartState?.phase !== "measuring_winner") || item.dead ||
                                         item.stage !== "done" || item.activeFallback || poolMeta.stale || poolMeta.networkChanged}
                                       aria-pressed={isActive}
@@ -2820,7 +3362,7 @@ export default function MobileAppV2() {
                                       <button
                                         key={n.id}
                                         type="button"
-                                        disabled={Boolean(bad)}
+                                        disabled={Boolean(bad) || isVisibleTransition || connecting || disconnecting}
                                         onClick={() => void handleSelectNode(n.id, "manual")}
                                         className={`umm-srv-row ${hasBottom ? "has-bottom" : "is-single-line"} ${isSel ? "is-selected" : ""} ${bad ? "is-disabled" : ""}`}
                                       >

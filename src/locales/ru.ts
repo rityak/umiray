@@ -475,6 +475,7 @@ const ru: Record<string, Entry> = {
   "select a node from the list": "выберите узел в списке",
   "core missing — download it in Settings": "ядра нет — скачайте его в «Настройках»",
   "Connecting…": "Подключение…",
+  "Recovering…": "Восстановление…",
   "Core missing": "Нет ядра",
   Connected: "Подключён",
   Disconnected: "Отключён",

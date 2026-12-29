@@ -6,6 +6,7 @@ import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -214,6 +215,211 @@ class SmartDevDiagnosticsTest {
             assertEquals(42, obj.getInt("repeat_first_byte_ms"))
             assertEquals("always", obj.getString("check_depth"))
             assertEquals("enhanced", obj.getString("effective_depth"))
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun failureStagePersistsAllEnumValuesOmitsNullAndRedactsSecrets() {
+        assertNull(SmartDevDiagStore.sanitizeFailureStage(null))
+        assertNull(SmartDevDiagStore.sanitizeFailureStage(""))
+        assertNull(SmartDevDiagStore.sanitizeFailureStage("   "))
+        for (stage in ProbeFailureStage.entries) {
+            assertEquals(stage.wireName, SmartDevDiagStore.sanitizeFailureStage(stage.wireName))
+        }
+        assertEquals("unknown", SmartDevDiagStore.sanitizeFailureStage("vless://secret?token=hidden"))
+
+        val dir = tempDir()
+        try {
+            val store = SmartDevDiagStore(
+                dir = dir,
+                bootIdProvider = { "boot1111" },
+                wallClockMs = { 1_700_000_000_000L },
+                monoClockMs = { 100L },
+            )
+            store.start("service_create")
+            val stages = ProbeFailureStage.entries
+            stages.forEachIndexed { idx, stage ->
+                store.enqueue(
+                    kind = "probe_result",
+                    sessionGen = 1,
+                    netGen = 2,
+                    runId = 3,
+                    attempt = idx.toLong(),
+                    fields = mapOf(
+                        "node" to "A",
+                        "target" to "transfer64-k",
+                        "verified" to false,
+                        "failure_stage" to stage.wireName,
+                    ),
+                )
+            }
+            // null stage — field must be omitted
+            store.enqueue(
+                kind = "probe_result",
+                sessionGen = 1,
+                netGen = 2,
+                runId = 3,
+                attempt = 100L,
+                fields = mapOf(
+                    "node" to "A",
+                    "target" to "transfer64-k",
+                    "verified" to true,
+                    "failure_stage" to null,
+                ),
+            )
+            // raw secret passed directly to enqueue — must not leak
+            store.enqueue(
+                kind = "probe_result",
+                sessionGen = 1,
+                netGen = 2,
+                runId = 3,
+                attempt = 101L,
+                fields = mapOf(
+                    "node" to "A",
+                    "target" to "transfer64-k",
+                    "verified" to false,
+                    "failure_stage" to "vless://secret@198.51.100.10:443?token=hidden",
+                ),
+            )
+            // blank stage — field must be omitted
+            store.enqueue(
+                kind = "probe_result",
+                sessionGen = 1,
+                netGen = 2,
+                runId = 3,
+                attempt = 102L,
+                fields = mapOf(
+                    "node" to "A",
+                    "target" to "transfer64-k",
+                    "verified" to false,
+                    "failure_stage" to "   ",
+                ),
+            )
+            // non-string values — field must be omitted
+            val nonStringValues = listOf<Any>(12345, true, Any())
+            nonStringValues.forEachIndexed { idx, value ->
+                store.enqueue(
+                    kind = "probe_result",
+                    sessionGen = 1,
+                    netGen = 2,
+                    runId = 3,
+                    attempt = 200L + idx,
+                    fields = mapOf(
+                        "node" to "A",
+                        "target" to "transfer64-k",
+                        "verified" to false,
+                        "failure_stage" to value,
+                    ),
+                )
+            }
+            assertTrue(store.flush())
+
+            val events = dir.listFiles()!!.filter { it.name.endsWith(".jsonl") }
+                .flatMap { it.readLines() }
+                .filter { it.isNotBlank() }
+                .map { JSONObject(it) }
+                .filter { it.optString("kind") == "probe_result" }
+                .sortedBy { it.getLong("attempt") }
+
+            assertEquals(stages.size + 3 + nonStringValues.size, events.size)
+            stages.forEachIndexed { idx, stage ->
+                assertTrue(events[idx].has("failure_stage"))
+                assertEquals(stage.wireName, events[idx].getString("failure_stage"))
+            }
+
+            val nullEvent = events.first { it.getLong("attempt") == 100L }
+            assertFalse("null failure_stage must be omitted", nullEvent.has("failure_stage"))
+
+            val secretEvent = events.first { it.getLong("attempt") == 101L }
+            assertTrue(secretEvent.has("failure_stage"))
+            assertEquals("unknown", secretEvent.getString("failure_stage"))
+
+            val blankEvent = events.first { it.getLong("attempt") == 102L }
+            assertFalse("blank failure_stage must be omitted", blankEvent.has("failure_stage"))
+
+            nonStringValues.indices.forEach { idx ->
+                val event = events.first { it.getLong("attempt") == 200L + idx }
+                assertFalse("non-string failure_stage must be omitted (idx=$idx)", event.has("failure_stage"))
+            }
+
+            val allRaw = events.joinToString("\n") { it.toString() }
+            assertFalse(allRaw.contains("vless://"))
+            assertFalse(allRaw.contains("198.51.100.10"))
+            assertFalse(allRaw.contains("token=hidden"))
+            assertFalse(allRaw.contains("12345"))
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun buildProbeResultFieldsPersistsFailureStageAndOmitsNull() {
+        val dir = tempDir()
+        try {
+            val store = SmartDevDiagStore(
+                dir = dir,
+                bootIdProvider = { "boot1111" },
+                wallClockMs = { 1_700_000_000_000L },
+                monoClockMs = { 100L },
+            )
+            store.start("service_create")
+            val alias = store.aliasFor("node-secret-1")
+
+            ProbeFailureStage.entries.forEachIndexed { idx, stage ->
+                val fields = SmartDevDiagnostics.buildProbeResultFields(
+                    nodeAlias = alias,
+                    target = "transfer64-k",
+                    verified = false,
+                    httpStatus = 502,
+                    bytesRead = 0,
+                    targetBytes = 65536,
+                    tlsMs = 120,
+                    firstByteMs = null,
+                    bytes16kMs = null,
+                    bytes32kMs = null,
+                    elapsedMs = 350,
+                    maxIdleMs = 350,
+                    errorCategory = "tls_error",
+                    failureStage = stage,
+                )
+                store.enqueue("probe_result", sessionGen = 1, netGen = 2, runId = 3, attempt = idx.toLong(), fields = fields)
+            }
+
+            val nullStageFields = SmartDevDiagnostics.buildProbeResultFields(
+                nodeAlias = alias,
+                target = "transfer64-k",
+                verified = true,
+                httpStatus = 200,
+                bytesRead = 65536,
+                targetBytes = 65536,
+                tlsMs = 80,
+                firstByteMs = 150,
+                bytes16kMs = 180,
+                bytes32kMs = 210,
+                elapsedMs = 260,
+                maxIdleMs = 40,
+                errorCategory = null,
+                failureStage = null,
+            )
+            store.enqueue("probe_result", sessionGen = 1, netGen = 2, runId = 3, attempt = 99L, fields = nullStageFields)
+            assertTrue(store.flush())
+
+            val events = dir.listFiles()!!.filter { it.name.endsWith(".jsonl") }
+                .flatMap { it.readLines() }
+                .filter { it.isNotBlank() }
+                .map { JSONObject(it) }
+                .filter { it.optString("kind") == "probe_result" }
+                .sortedBy { it.getLong("attempt") }
+
+            assertEquals(ProbeFailureStage.entries.size + 1, events.size)
+            ProbeFailureStage.entries.forEachIndexed { idx, stage ->
+                assertTrue(events[idx].has("failure_stage"))
+                assertEquals(stage.wireName, events[idx].getString("failure_stage"))
+            }
+            val okEvent = events.first { it.getLong("attempt") == 99L }
+            assertFalse("null failureStage must be omitted", okEvent.has("failure_stage"))
         } finally {
             dir.deleteRecursively()
         }

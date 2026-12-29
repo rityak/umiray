@@ -126,6 +126,24 @@ class ProbeDnsArgs {
     var scope: String = "all" // "all" | "direct" | "proxy"
 }
 
+private fun createTileStateDispatcher(
+    weakWebView: WeakReference<android.webkit.WebView>,
+): (VpnTileState) -> Unit = { state ->
+    val wv = weakWebView.get()
+    if (wv != null) {
+        val detail = state.name.lowercase()
+        wv.post {
+            try {
+                wv.evaluateJavascript(
+                    "window.dispatchEvent(new CustomEvent('umiray:vpn-state', { detail: '$detail' }))",
+                    null,
+                )
+            } catch (_: Throwable) {
+            }
+        }
+    }
+}
+
 /**
  * Тонкий Tauri 2 Android-плагин: связывает UI (WebView) с единым [UmirayNative] и [UmirayVpnService].
  * Все тяжёлые операции (SQLite, HTTPS-подписки, пинг, список приложений) выполняются в фоновом пуле потоков.
@@ -205,7 +223,9 @@ class UmirayAndroidPlugin(private val activity: Activity) : Plugin(activity) {
     }
 
     override fun load(webView: android.webkit.WebView) {
-        webViewRef = WeakReference(webView)
+        val weakWebView = WeakReference(webView)
+        webViewRef = weakWebView
+        UmirayVpnService.onTileStateChanged = createTileStateDispatcher(weakWebView)
         if (BuildConfig.DEBUG) {
             webView.addJavascriptInterface(SmartBaselineTap(), "UmirayBaselineTap")
         }
@@ -429,6 +449,7 @@ class UmirayAndroidPlugin(private val activity: Activity) : Plugin(activity) {
             val rx = TrafficStats.getUidRxBytes(uid).coerceAtLeast(0L)
             val tx = TrafficStats.getUidTxBytes(uid).coerceAtLeast(0L)
             val running = UmirayVpnService.isRunning.get()
+            val serviceState = UmirayVpnService.tileState().name.lowercase()
             val overlay = UmiraySessionStore.getLiveTrafficOverlay(activity.applicationContext, running, rx, tx)
             val connectedSince = UmirayVpnService.connectedSinceMs.takeIf { it > 0L }
                 ?: overlay.optLong("session_started_at_ms", 0L)
@@ -437,6 +458,7 @@ class UmirayAndroidPlugin(private val activity: Activity) : Plugin(activity) {
                 .put("tx_bytes", tx)
                 .put("connected_since_ms", connectedSince)
                 .put("is_running", running)
+                .put("service_state", serviceState)
                 .put("session_rx_bytes", overlay.optLong("session_rx_bytes", 0L))
                 .put("session_tx_bytes", overlay.optLong("session_tx_bytes", 0L))
                 .put("session_duration_ms", overlay.optLong("session_duration_ms", 0L))

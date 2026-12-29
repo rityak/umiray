@@ -245,6 +245,9 @@ class UmirayVpnService : VpnService() {
         internal fun tileState(): VpnTileState =
             activeServiceInstance?.tileState ?: VpnTileState.DISCONNECTED
 
+        @Volatile
+        internal var onTileStateChanged: ((VpnTileState) -> Unit)? = null
+
         fun beginConnectAttempt(): Long = requests.beginConnectAttempt()
 
         fun isConnectAttemptCurrent(attemptId: Long): Boolean = requests.isConnectAttemptCurrent(attemptId)
@@ -502,6 +505,7 @@ class UmirayVpnService : VpnService() {
             tileState = state
         }
         UmirayTileService.requestSync(applicationContext)
+        runCatching { onTileStateChanged?.invoke(state) }
     }
 
     private fun handleLiveActiveNodeChanged(newId: String, newName: String, reason: String) {
@@ -812,7 +816,6 @@ class UmirayVpnService : VpnService() {
         unregisterNetworkObservers()
         requests.cancelConnectRequests(this)
         val generation = cancelActiveSessionOperations()
-        updateTileState(VpnTileState.DISCONNECTED)
         if (activeServiceInstance === this) {
             activeServiceInstance = null
             UmiraySmartEngine.onProgressWatchChanged = null
@@ -820,7 +823,9 @@ class UmirayVpnService : VpnService() {
             UmiraySmartEngine.onRecoveryFailed = null
             UmirayDnsEngine.onDirectFallbackOccurred = null
         }
-        spawnGuaranteedCleanup(generation, shutdownPools = true)
+        spawnGuaranteedCleanup(generation, shutdownPools = true) {
+            updateTileState(VpnTileState.DISCONNECTED)
+        }
         super.onDestroy()
     }
 
@@ -1773,16 +1778,15 @@ class UmirayVpnService : VpnService() {
             stopForegroundCompat()
             if (ownedSession) sessionOwner = null
         }
-        updateTileState(if (keepForeground) VpnTileState.RECOVERING else VpnTileState.DISCONNECTED)
-        if (!stopped && !ownedSession) return
-
-        if (sessionOwner == null || sessionOwner === this) {
+        if ((stopped || ownedSession) && (sessionOwner == null || sessionOwner === this)) {
             runCatching {
                 UmirayNative.ensureInitialized(applicationContext)
                 val disconn = JSONObject().put("connection", JSONObject().put("state", "disconnected"))
                 UmirayNative.invoke("set_connection_state", disconn.toString())
             }
         }
+        updateTileState(if (keepForeground) VpnTileState.RECOVERING else VpnTileState.DISCONNECTED)
+        if (!stopped && !ownedSession) return
         if (stopped) {
             SmartDevDiagnostics.recordVpnState(applicationContext, generation, "disconnected")
             SmartDevDiagnostics.flush()

@@ -1017,11 +1017,14 @@ export interface NodeSpeedResult {
   error: string | null;
 }
 
+export type VpnServiceState = "disconnected" | "connecting" | "connected" | "recovering";
+
 export interface TrafficStatsSnapshot {
   rx_bytes: number;
   tx_bytes: number;
   connected_since_ms: number;
   is_running: boolean;
+  service_state?: VpnServiceState;
   session_rx_bytes?: number;
   session_tx_bytes?: number;
   session_duration_ms?: number;
@@ -1178,6 +1181,7 @@ export async function getTrafficStats(): Promise<TrafficStatsSnapshot> {
       tx_bytes: 0,
       connected_since_ms: 0,
       is_running: false,
+      service_state: "disconnected",
       session_rx_bytes: 0,
       session_tx_bytes: 0,
       session_duration_ms: 0,

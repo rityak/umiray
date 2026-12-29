@@ -121,6 +121,10 @@ internal class SmartDevDiagStore(
             .put("kind", kind)
         for ((k, v) in fields) {
             if (k !in ALLOWED_KEYS) continue
+            if (k == "failure_stage") {
+                sanitizeFailureStage(v as? String)?.let { obj.put(k, it) }
+                continue
+            }
             when (v) {
                 null -> Unit
                 is Boolean, is Int, is Long, is Double -> obj.put(k, v)
@@ -354,7 +358,7 @@ internal class SmartDevDiagStore(
     companion object {
         private val ALLOWED_KEYS = setOf(
             "reason", "net_kind", "net_hash", "validated", "metered", "route_changed",
-            "state", "node", "err_cat", "ui_visible", "interactive", "device_idle", "power_save",
+            "state", "node", "err_cat", "failure_stage", "ui_visible", "interactive", "device_idle", "power_save",
             "trigger", "check_depth", "effective_depth", "manual_mode", "auto_switch", "auto_check",
             "active_node", "target", "verified", "http_status", "bytes_read", "target_bytes",
             "tls_ms", "first_byte_ms", "repeat_first_byte_ms", "bytes_16k_ms", "bytes_32k_ms", "elapsed_ms", "max_idle_ms",
@@ -383,6 +387,7 @@ internal class SmartDevDiagStore(
         )
         private val ALLOWED_DNS_OUTCOMES = setOf("ok", "empty", "stale", "cancelled", "fallback", "deferred")
         private val ALLOWED_TUNNEL_RELOAD_REASONS = setOf("apply_dns", "service_request", "core_request")
+        private val ALLOWED_FAILURE_STAGES = ProbeFailureStage.entries.map { it.wireName }.toSet()
 
         internal fun safeToken(raw: String?, allowed: Set<String>, fallback: String): String {
             val clean = raw?.trim()?.lowercase().orEmpty()
@@ -446,6 +451,11 @@ internal class SmartDevDiagStore(
         internal fun sanitizeSwitchPhase(raw: String?): String = safeToken(raw, ALLOWED_SWITCH_PHASES, "apply_fail")
         internal fun sanitizeDnsOutcome(raw: String?): String = safeToken(raw, ALLOWED_DNS_OUTCOMES, "empty")
         internal fun sanitizeTunnelReloadReason(raw: String?): String = safeToken(raw, ALLOWED_TUNNEL_RELOAD_REASONS, "other")
+
+        internal fun sanitizeFailureStage(raw: String?): String? {
+            if (raw.isNullOrBlank()) return null
+            return safeToken(raw, ALLOWED_FAILURE_STAGES, "unknown")
+        }
 
         internal fun sanitizeTarget(raw: String?): String {
             val clean = raw?.trim()?.lowercase().orEmpty()
@@ -639,6 +649,59 @@ object SmartDevDiagnostics {
         )
     }
 
+    internal fun buildProbeResultFields(
+        nodeAlias: String?,
+        target: String,
+        verified: Boolean,
+        httpStatus: Int?,
+        bytesRead: Int,
+        targetBytes: Int,
+        tlsMs: Int?,
+        firstByteMs: Int?,
+        bytes16kMs: Int?,
+        bytes32kMs: Int?,
+        elapsedMs: Int,
+        maxIdleMs: Int,
+        errorCategory: String?,
+        cached: Boolean = false,
+        failureStage: ProbeFailureStage? = null,
+        repeatFirstByteMs: Int? = null,
+        checkDepth: String? = null,
+        effectiveDepth: String? = null,
+    ): Map<String, Any?> {
+        val fields = mutableMapOf<String, Any?>(
+            "node" to nodeAlias,
+            "target" to SmartDevDiagStore.sanitizeTarget(target),
+            "verified" to verified,
+            "http_status" to httpStatus,
+            "bytes_read" to bytesRead,
+            "target_bytes" to targetBytes,
+            "tls_ms" to tlsMs,
+            "first_byte_ms" to firstByteMs,
+            "bytes_16k_ms" to bytes16kMs,
+            "bytes_32k_ms" to bytes32kMs,
+            "elapsed_ms" to elapsedMs,
+            "max_idle_ms" to maxIdleMs,
+            "err_cat" to SmartDevDiagStore.sanitizeErrorCategory(errorCategory),
+            "cached" to cached,
+        )
+        failureStage?.let {
+            SmartDevDiagStore.sanitizeFailureStage(it.wireName)?.let { safeStage ->
+                fields["failure_stage"] = safeStage
+            }
+        }
+        if (repeatFirstByteMs != null && repeatFirstByteMs > 0) {
+            fields["repeat_first_byte_ms"] = repeatFirstByteMs
+        }
+        if (!checkDepth.isNullOrBlank()) {
+            fields["check_depth"] = SmartDevDiagStore.sanitizeDepth(checkDepth)
+        }
+        if (!effectiveDepth.isNullOrBlank()) {
+            fields["effective_depth"] = SmartDevDiagStore.sanitizeDepth(effectiveDepth)
+        }
+        return fields
+    }
+
     fun recordProbeResult(
         context: Context,
         sessionGen: Long,
@@ -666,32 +729,26 @@ object SmartDevDiagnostics {
     ) {
         if (!JOURNAL_ENABLED) return
         val s = ensureStore(context)
-        val fields = mutableMapOf<String, Any?>(
-            "node" to s.aliasFor(nodeId),
-            "target" to SmartDevDiagStore.sanitizeTarget(target),
-            "verified" to verified,
-            "http_status" to httpStatus,
-            "bytes_read" to bytesRead,
-            "target_bytes" to targetBytes,
-            "tls_ms" to tlsMs,
-            "first_byte_ms" to firstByteMs,
-            "bytes_16k_ms" to bytes16kMs,
-            "bytes_32k_ms" to bytes32kMs,
-            "elapsed_ms" to elapsedMs,
-            "max_idle_ms" to maxIdleMs,
-            "err_cat" to SmartDevDiagStore.sanitizeErrorCategory(errorCategory),
-            "cached" to cached,
+        val fields = buildProbeResultFields(
+            nodeAlias = s.aliasFor(nodeId),
+            target = target,
+            verified = verified,
+            httpStatus = httpStatus,
+            bytesRead = bytesRead,
+            targetBytes = targetBytes,
+            tlsMs = tlsMs,
+            firstByteMs = firstByteMs,
+            bytes16kMs = bytes16kMs,
+            bytes32kMs = bytes32kMs,
+            elapsedMs = elapsedMs,
+            maxIdleMs = maxIdleMs,
+            errorCategory = errorCategory,
+            cached = cached,
+            failureStage = failureStage,
+            repeatFirstByteMs = repeatFirstByteMs,
+            checkDepth = checkDepth,
+            effectiveDepth = effectiveDepth,
         )
-        failureStage?.let { fields["failure_stage"] = it.wireName }
-        if (repeatFirstByteMs != null && repeatFirstByteMs > 0) {
-            fields["repeat_first_byte_ms"] = repeatFirstByteMs
-        }
-        if (!checkDepth.isNullOrBlank()) {
-            fields["check_depth"] = SmartDevDiagStore.sanitizeDepth(checkDepth)
-        }
-        if (!effectiveDepth.isNullOrBlank()) {
-            fields["effective_depth"] = SmartDevDiagStore.sanitizeDepth(effectiveDepth)
-        }
         s.enqueue(
             kind = "probe_result",
             sessionGen = sessionGen,
