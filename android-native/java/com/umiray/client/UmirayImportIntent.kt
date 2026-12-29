@@ -12,12 +12,15 @@ import app.tauri.plugin.JSObject
 import java.lang.ref.WeakReference
 import java.net.URI
 import java.net.URLDecoder
+import java.util.Locale
 import org.json.JSONObject
 
 internal object UmirayImportIntent {
-    private const val MAX_SHARED_BYTES = 512 * 1024
+    internal const val MAX_SHARED_BYTES = 512 * 1024
     private const val MAX_PENDING = 8
     private const val READ_GRANT = Intent.FLAG_GRANT_READ_URI_PERMISSION
+    private val PRIMARY_PARAMS = setOf("url", "payload", "name")
+    private val FORBIDDEN_SCHEMES = listOf("http://", "javascript:", "file:", "content:", "data:")
 
     internal data class Request(
         val text: String? = null,
@@ -105,11 +108,15 @@ internal object UmirayImportIntent {
                 !"import".equals(uri.rawAuthority, ignoreCase = true) || uri.rawFragment != null
             ) return null
             val params = mutableMapOf<String, String>()
-            for (part in uri.rawQuery.orEmpty().split('&')) {
-                val key = part.substringBefore('=')
-                if (key in setOf("url", "payload", "name") &&
-                    params.put(key, decode(part.substringAfter('=', ""))) != null
-                ) return Request(error = "unsupported_format")
+            val rawQuery = uri.rawQuery
+            if (!rawQuery.isNullOrEmpty()) {
+                for (part in rawQuery.split('&')) {
+                    if (part.isEmpty()) continue
+                    val key = decode(part.substringBefore('=')).lowercase(Locale.ROOT)
+                    if (key in PRIMARY_PARAMS &&
+                        params.put(key, decode(part.substringAfter('=', ""))) != null
+                    ) return Request(error = "unsupported_format")
+                }
             }
             val path = uri.rawPath.orEmpty().removePrefix("/")
             val payload = params["payload"]
@@ -117,10 +124,11 @@ internal object UmirayImportIntent {
             if (listOfNotNull(url, payload, path.takeIf { it.isNotEmpty() }).size != 1) {
                 return Request(error = "unsupported_format")
             }
-            if (url != null && !url.startsWith("https://", true) && !url.startsWith("http://", true)) {
+            val candidate = url ?: payload ?: decode(path)
+            if (url != null && !isSafeHttpsSubscriptionUrl(url)) {
                 return Request(error = "unsupported_format")
             }
-            sanitize(url ?: payload ?: decode(path), params["name"])
+            sanitize(candidate, params["name"])
         } catch (_: IllegalArgumentException) {
             Request(error = "unsupported_format")
         } catch (_: java.net.URISyntaxException) {
@@ -128,15 +136,69 @@ internal object UmirayImportIntent {
         }
     }
 
+    private fun isBidiControl(ch: Char): Boolean =
+        ch == '\u061C' || ch == '\u200E' || ch == '\u200F' ||
+            ch in '\u202A'..'\u202E' || ch in '\u2066'..'\u2069'
+
+    private fun hasForbiddenScheme(value: String): Boolean {
+        val lower = value.trimStart('\uFEFF').trim().lowercase(Locale.ROOT)
+        return FORBIDDEN_SCHEMES.any { lower.startsWith(it) }
+    }
+
+    private fun hasEmptyPortSuffix(authority: String): Boolean =
+        if (authority.startsWith("[")) {
+            val close = authority.indexOf(']')
+            close >= 0 && authority.substring(close + 1) == ":"
+        } else {
+            authority.endsWith(":")
+        }
+
+    private fun isSafeHttpsSubscriptionUrl(raw: String): Boolean {
+        if (raw.isEmpty() || raw.any {
+                it == '\uFFFD' || it == '\\' || it.isISOControl() || it.isWhitespace() || isBidiControl(it)
+            }
+        ) return false
+        return try {
+            val parsed = URI(raw)
+            val authority = parsed.rawAuthority ?: return false
+            val host = parsed.host
+            "https".equals(parsed.scheme, ignoreCase = true) &&
+                parsed.rawUserInfo == null &&
+                !authority.contains('@') &&
+                !hasEmptyPortSuffix(authority) &&
+                !host.isNullOrBlank() &&
+                parsed.rawFragment == null &&
+                (parsed.port == -1 || parsed.port in 1..65535)
+        } catch (_: java.net.URISyntaxException) {
+            false
+        }
+    }
+
     private fun decode(value: String): String =
         URLDecoder.decode(value.replace("+", "%2B"), "UTF-8")
 
-    private fun sanitize(raw: String?, name: String? = null): Request {
+    internal fun sanitize(raw: String?, name: String? = null): Request {
         if (raw != null && (raw.length > MAX_SHARED_BYTES || raw.toByteArray(Charsets.UTF_8).size > MAX_SHARED_BYTES)) {
             return Request(error = "payload_too_large")
         }
         val text = raw?.trimStart('\uFEFF')?.trim()
-        if (text.isNullOrEmpty() || text.any { it == '\uFFFD' || (it.isISOControl() && it !in "\r\n\t") }) {
+        if (text.isNullOrEmpty() || text.any {
+                it == '\uFFFD' || isBidiControl(it) || (it.isISOControl() && it !in "\r\n\t")
+            }
+        ) {
+            return Request(error = "unsupported_format")
+        }
+        val nonEmptyLines = text.lineSequence().map(String::trim).filter(String::isNotEmpty).toList()
+        if (nonEmptyLines.isEmpty()) return Request(error = "unsupported_format")
+        for (line in nonEmptyLines) {
+            if (hasForbiddenScheme(line)) {
+                return Request(error = "unsupported_format")
+            }
+            if (line.startsWith("https://", ignoreCase = true) && !isSafeHttpsSubscriptionUrl(line)) {
+                return Request(error = "unsupported_format")
+            }
+        }
+        if (name != null && name.any { it == '\u0000' || it == '\uFFFD' || isBidiControl(it) }) {
             return Request(error = "unsupported_format")
         }
         val title = name?.take(256)
