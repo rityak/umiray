@@ -1,4 +1,5 @@
 //! Конфигурация управляемых Android-узлов для закреплённой версии Xray-core.
+use crate::runtime::SITE_PROXY_RULE_PREFIX;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -855,7 +856,11 @@ pub(crate) fn local_rules(
             RuleMatcher::RuleSet { id } => {
                 let set = load_ruleset(dir, id)?;
                 if !set.domain.is_empty() {
-                    rules.push(field(target.clone(), "domain", set.domain));
+                    let mut domain_rule = field(target.clone(), "domain", set.domain);
+                    if rule.id == adblock.id {
+                        domain_rule["ruleTag"] = json!("umiray.adblock");
+                    }
+                    rules.push(domain_rule);
                 }
                 if !set.ip.is_empty() {
                     rules.push(field(target, "ip", set.ip));
@@ -926,7 +931,7 @@ pub(crate) fn compile_managed<'a>(
         "Нет совместимых управляемых узлов Xray".to_owned()
     })?;
     let mut rules = local_rules(doc, dir, |rule| {
-        if rule.id.starts_with("mob-cat-smart-") {
+        if rule.id.starts_with("mob-cat-smart-") || rule.id.starts_with(SITE_PROXY_RULE_PREFIX) {
             return Ok(json!({"balancerTag": LIVE}));
         }
         Ok(match &rule.action {

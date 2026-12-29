@@ -959,13 +959,18 @@ pub(super) fn compile(rt: &MobileRuntime) -> Result<Option<CompiledXrayPayload>,
     } = profile;
     let conn = rt.doc.active_connection().ok_or(INVALID)?;
     let default_direct = rt.get_mobile_routing().default_direct;
-    let mut local = rt.compile_local_xray_rules(|r| match &r.action {
-        RuleAction::Block => Ok(json!({"outboundTag":"umiray.block"})),
-        RuleAction::Direct => Ok(json!({"outboundTag":"umiray.direct"})),
-        RuleAction::Node { node_id } if node_id == &id || r.id.starts_with("mob-cat-smart-") => {
-            Ok(target.clone())
+    let mut local = rt.compile_local_xray_rules(|r| {
+        if r.id.starts_with(SITE_PROXY_RULE_PREFIX) {
+            return Ok(target.clone());
         }
-        _ => Err("Локальное правило ссылается на выход вне профиля Xray".into()),
+        match &r.action {
+            RuleAction::Block => Ok(json!({"outboundTag":"umiray.block"})),
+            RuleAction::Direct => Ok(json!({"outboundTag":"umiray.direct"})),
+            RuleAction::Node { node_id } if node_id == &id || r.id.starts_with("mob-cat-smart-") => {
+                Ok(target.clone())
+            }
+            _ => Err("Локальное правило ссылается на выход вне профиля Xray".into()),
+        }
     })?;
     if rules_enabled
         && resolves_route_domains(&config["routing"])

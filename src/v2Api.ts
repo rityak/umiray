@@ -1002,12 +1002,22 @@ export async function openAndroidSystemSettings(
   return invoke("open_android_system_settings", { section });
 }
 
+export type SiteExclusionMatchType = "domain_suffix" | "domain_exact" | "cidr";
+export type SiteExclusionAction = "direct" | "proxy" | "block";
+
+export interface SiteExclusionRule {
+  pattern: string;
+  match_type: SiteExclusionMatchType;
+  action: SiteExclusionAction;
+}
+
 export interface MobileRoutingState {
   adblock: boolean;
   ru_direct: boolean;
   lan_direct: boolean;
   default_direct: boolean;
   categories: Record<string, string | null>;
+  site_rules?: SiteExclusionRule[];
 }
 
 export interface NodeSpeedResult {
@@ -1154,10 +1164,15 @@ export async function getMobileRouting(): Promise<MobileRoutingState> {
       lan_direct: true,
       default_direct: false,
       categories: { ai: null, streaming: null },
+      site_rules: [],
     };
   }
   const res = await invoke<MobileRoutingState>("get_mobile_routing");
-  return { ...res, default_direct: Boolean(res.default_direct) };
+  return {
+    ...res,
+    default_direct: Boolean(res.default_direct),
+    site_rules: Array.isArray(res.site_rules) ? res.site_rules : [],
+  };
 }
 
 export async function setMobileRouting(
@@ -1166,7 +1181,13 @@ export async function setMobileRouting(
 ): Promise<{ snapshot: ServiceSnapshot; routing: MobileRoutingState }> {
   if (!isTauriRuntime()) {
     bumpRev();
-    return { snapshot: structuredClone(previewState.snapshot), routing };
+    return {
+      snapshot: structuredClone(previewState.snapshot),
+      routing: {
+        ...routing,
+        site_rules: Array.isArray(routing.site_rules) ? routing.site_rules : [],
+      },
+    };
   }
   return invoke<{ snapshot: ServiceSnapshot; routing: MobileRoutingState }>("set_mobile_routing", {
     expectedRevision,

@@ -42,6 +42,7 @@ internal object UmirayConfigPatcher {
     private const val ROUTER_DNS_IN = "umiray.android.router-dns"
     private const val BOOTSTRAP_DOMAINS = "bootstrapDomains"
     private const val LOCAL_RULE_COUNT = "umiray_local_rule_count"
+    private const val ADBLOCK_RULE_TAG = "umiray.adblock"
     private const val DNS_LOCAL_OUT = "umiray.android.dns-relay"
     private const val DNS_POLICY_OUT = "umiray.android.dns-policy"
     private const val DNS_PROXY_OUT = "umiray.android.dns-proxy"
@@ -163,11 +164,10 @@ internal object UmirayConfigPatcher {
         }
         root.put("log", JSONObject().put("loglevel", "none"))
 
-        val mandatory = baseRules.objects().take(localRuleCount).takeWhile {
-            it.optString("outboundTag") == BLOCK && it.has("domain") &&
-                it.keys().asSequence().all { key -> key in setOf("type", "domain", "outboundTag") }
+        val compiledRules = baseRules.objects()
+        val (adblockRules, localRules) = compiledRules.take(localRuleCount).partition {
+            input.adblockEnabled && it.optString("ruleTag") == ADBLOCK_RULE_TAG
         }
-        val adblockRules = if (input.adblockEnabled) mandatory else emptyList()
         require(!input.adblockEnabled || adblockRules.isNotEmpty()) { "Xray: отсутствуют проверенные домены AdBlock" }
         val blockedDomains = adblockRules.flatMap { it.getJSONArray("domain").strings() }
         val fallback = if (input.defaultDirect) target("outboundTag", DIRECT) else live
@@ -192,7 +192,7 @@ internal object UmirayConfigPatcher {
                 routingRules.put(route(listOf(TUN_IN), live).put("process", JSONArray().put(UNKNOWN_UID.toString())))
             }
         }
-        val userRules = baseRules.objects().drop(adblockRules.size)
+        val userRules = localRules + compiledRules.drop(localRuleCount)
         userRules.forEach { routingRules.put(it) }
         val verifiedFirst = input.fullProfile && live.optString("outboundTag") ==
             outbounds.getJSONObject(0).getString("tag")
@@ -239,7 +239,7 @@ internal object UmirayConfigPatcher {
                 blockTags = outs.filterValues { it.optString("protocol") == "blackhole" }.keys,
                 defaultDirect = fallback.optString("outboundTag") == DIRECT,
                 adblockRules = adblockRules,
-                localRuleCount = localRuleCount - adblockRules.size,
+                localRuleCount = localRules.size,
             ),
         )
     }

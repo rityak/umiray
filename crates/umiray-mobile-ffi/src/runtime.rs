@@ -13,7 +13,7 @@ use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{hash_map::Entry, BTreeMap, BTreeSet, HashMap};
-use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::sync::{atomic::{AtomicBool, Ordering}, Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -44,10 +44,13 @@ use umiray_core::verify::sha256_hex;
 use umiray_core::view::{
     ConnectionState, NodePingResult, RedactedNodeView, RedactedSourceView, ServiceSnapshot,
 };
-use url::Url;
+use url::{Host, Url};
 
 const MAX_PING_BATCH: usize = 24;
 const MAX_CLIPBOARD_BYTES: usize = 512 * 1024;
+const MAX_SITE_RULES: usize = 256;
+const SITE_RULE_PREFIX: &str = "mob-site-";
+pub(crate) const SITE_PROXY_RULE_PREFIX: &str = "mob-site-proxy-";
 const PING_TIMEOUT: Duration = Duration::from_millis(1800);
 const DEFAULT_ANDROID_MIXED_PORT: u16 = 2080;
 const DUPLICATE: &str = "эта подписка уже добавлена";
@@ -147,6 +150,169 @@ pub struct MobileRoutingState {
     /// Категории (`ai`, `streaming`, ...): `None` | `Some("direct")` | `Some("smart")` | `Some("node:<id>")`
     #[serde(default)]
     pub categories: BTreeMap<String, Option<String>>,
+    #[serde(default)]
+    pub site_rules: Vec<SiteExclusionRule>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SiteExclusionMatchType {
+    DomainSuffix,
+    DomainExact,
+    Cidr,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SiteExclusionAction {
+    Direct,
+    Proxy,
+    Block,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SiteExclusionRule {
+    pub pattern: String,
+    pub match_type: SiteExclusionMatchType,
+    pub action: SiteExclusionAction,
+}
+
+impl SiteExclusionRule {
+    fn from_route_rule(rule: &Rule) -> Option<Self> {
+        let (match_type, pattern) = match &rule.matcher {
+            RuleMatcher::DomainSuffix { value } => (SiteExclusionMatchType::DomainSuffix, value),
+            RuleMatcher::Domain { value } => (SiteExclusionMatchType::DomainExact, value),
+            RuleMatcher::Cidr { value, .. } => (SiteExclusionMatchType::Cidr, value),
+            _ => return None,
+        };
+        let action = match rule.action {
+            _ if rule.id.starts_with(SITE_PROXY_RULE_PREFIX) => SiteExclusionAction::Proxy,
+            RuleAction::Direct => SiteExclusionAction::Direct,
+            RuleAction::Block => SiteExclusionAction::Block,
+            RuleAction::Node { .. } | RuleAction::Group { .. } => SiteExclusionAction::Proxy,
+        };
+        Some(Self {
+            pattern: pattern.clone(),
+            match_type,
+            action,
+        })
+    }
+}
+
+fn normalize_site_domain(raw: &str, suffix: bool) -> Option<String> {
+    let raw = if suffix {
+        raw.strip_prefix("*.")
+            .or_else(|| raw.strip_prefix('.'))
+            .unwrap_or(raw)
+    } else {
+        raw
+    };
+    if raw.chars().any(|ch| {
+        ch.is_whitespace()
+            || (ch.is_ascii() && !(ch.is_ascii_alphanumeric() || matches!(ch, '-' | '.')))
+    }) {
+        return None;
+    }
+    let ascii = if raw.is_ascii() {
+        raw.to_ascii_lowercase()
+    } else {
+        let Host::Domain(domain) = Host::parse(raw).ok()? else {
+            return None;
+        };
+        domain
+    };
+    let domain = ascii.strip_suffix('.').unwrap_or(&ascii);
+    let valid_labels = domain.split('.').all(|label| {
+        !label.is_empty()
+            && label.len() <= 63
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .bytes()
+                .all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == b'-')
+    });
+    if domain.len() > 253 || !valid_labels {
+        return None;
+    }
+    Some(domain.to_owned())
+}
+
+fn normalize_site_cidr(raw: &str) -> Option<String> {
+    let (address, prefix) = match raw.split_once('/') {
+        Some((address, prefix)) => {
+            if !prefix.bytes().all(|ch| ch.is_ascii_digit()) {
+                return None;
+            }
+            (address, Some(prefix.parse::<u32>().ok()?))
+        }
+        None => (raw, None),
+    };
+    let address: IpAddr = address.parse().ok()?;
+    let width = if address.is_ipv4() { 32 } else { 128 };
+    let prefix = prefix.unwrap_or(width);
+    let host_bits = width.checked_sub(prefix)?;
+    let network = match address {
+        IpAddr::V4(ip) => IpAddr::V4(Ipv4Addr::from_bits(
+            ip.to_bits() & u32::MAX.checked_shl(host_bits).unwrap_or(0),
+        )),
+        IpAddr::V6(ip) => IpAddr::V6(Ipv6Addr::from_bits(
+            ip.to_bits() & u128::MAX.checked_shl(host_bits).unwrap_or(0),
+        )),
+    };
+    Some(format!("{network}/{prefix}"))
+}
+
+fn build_site_rules(exclusions: &[SiteExclusionRule]) -> Result<Vec<Rule>, String> {
+    use SiteExclusionMatchType::{Cidr, DomainExact, DomainSuffix};
+
+    if exclusions.len() > MAX_SITE_RULES {
+        return Err(format!(
+            "Можно добавить не более {MAX_SITE_RULES} исключений сайтов"
+        ));
+    }
+    let mut seen = BTreeSet::new();
+    let mut rules = Vec::with_capacity(exclusions.len());
+    for (index, exclusion) in exclusions.iter().enumerate() {
+        let pattern = (!exclusion.pattern.chars().any(char::is_control))
+            .then(|| exclusion.pattern.trim())
+            .and_then(|raw| match exclusion.match_type {
+                DomainSuffix => normalize_site_domain(raw, true),
+                DomainExact => normalize_site_domain(raw, false),
+                Cidr => normalize_site_cidr(raw),
+            })
+            .ok_or_else(|| {
+                let expected = match exclusion.match_type {
+                    DomainSuffix | DomainExact => "домен",
+                    Cidr => "IP-адрес или CIDR",
+                };
+                format!("Исключение №{}: укажите корректный {expected}", index + 1)
+            })?;
+        if !seen.insert((exclusion.match_type, pattern.clone())) {
+            return Err(format!("Правило для {pattern} уже добавлено"));
+        }
+        let matcher = match exclusion.match_type {
+            DomainSuffix => RuleMatcher::DomainSuffix { value: pattern },
+            DomainExact => RuleMatcher::Domain { value: pattern },
+            Cidr => RuleMatcher::Cidr {
+                value: pattern,
+                no_resolve: false,
+            },
+        };
+        let (prefix, action) = match exclusion.action {
+            SiteExclusionAction::Direct => ("mob-site-direct-", RuleAction::Direct),
+            SiteExclusionAction::Block => ("mob-site-block-", RuleAction::Block),
+            // Сборщик назначает активный выход по ID правила. Block позволяет сохранить
+            // правило до импорта узлов и закрывает трафик в сборщиках без такого выхода.
+            SiteExclusionAction::Proxy => (SITE_PROXY_RULE_PREFIX, RuleAction::Block),
+        };
+        rules.push(Rule {
+            id: format!("{prefix}{index}"),
+            matcher,
+            action,
+            only_engines: None,
+        });
+    }
+    Ok(rules)
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -736,7 +902,8 @@ impl MobileRuntime {
         }
         for profile in &mut doc.route_profiles {
             let has_direct_cidr = |cidr: &str| profile.rules.iter().rposition(|rule| {
-                rule.action == RuleAction::Direct
+                !rule.id.starts_with(SITE_RULE_PREFIX)
+                    && rule.action == RuleAction::Direct
                     && rule.only_engines.as_ref().is_none_or(|engines| engines.contains(&EngineKind::Xray))
                     && matches!(&rule.matcher, RuleMatcher::Cidr { value, .. } if value == cidr)
             });
@@ -1916,6 +2083,7 @@ impl MobileRuntime {
         let mut lan_direct = true;
         let mut default_direct = false;
         let mut categories = BTreeMap::new();
+        let mut site_rules = Vec::new();
         for (cat_key, _) in Self::QD_MOBILE_CATEGORIES {
             categories.insert(cat_key.to_string(), None);
         }
@@ -1928,11 +2096,16 @@ impl MobileRuntime {
                 ru_direct = true;
             }
             let has_lan = rp.rules.iter().any(|r| {
-                matches!(&r.matcher, RuleMatcher::Cidr { value, .. } if value == "192.168.0.0/16")
+                !r.id.starts_with(SITE_RULE_PREFIX)
+                    && matches!(&r.matcher, RuleMatcher::Cidr { value, .. } if value == "192.168.0.0/16")
             });
             lan_direct = has_lan;
 
             for r in &rp.rules {
+                if r.id.starts_with(SITE_RULE_PREFIX) {
+                    site_rules.extend(SiteExclusionRule::from_route_rule(r));
+                    continue;
+                }
                 match &r.matcher {
                     RuleMatcher::RuleSet { id }
                         if id == "geoip:ru" || id == "geosite:ru" || id == "qd:direct-ru" =>
@@ -1969,6 +2142,7 @@ impl MobileRuntime {
             lan_direct,
             default_direct,
             categories,
+            site_rules,
         }
     }
 
@@ -1977,6 +2151,7 @@ impl MobileRuntime {
         expected: Revision,
         state: MobileRoutingState,
     ) -> Result<(ServiceSnapshot, MobileRoutingState), String> {
+        let site_rules = build_site_rules(&state.site_rules)?;
         let mut rules: Vec<Rule> = Vec::new();
 
         if state.adblock {
@@ -1992,6 +2167,7 @@ impl MobileRuntime {
         if state.lan_direct {
             rules.extend(lan_direct_rules("mob"));
         }
+        rules.extend(site_rules);
 
         // Категории из заготовок QD (если для категории выбран маршрут)
         let default_target = self
@@ -2075,29 +2251,31 @@ impl MobileRuntime {
             dns_authority: DnsAuthority::EngineManaged,
         };
 
-        if let Some(existing) = self
-            .doc
+        let mut next = self.doc.clone();
+        if let Some(existing) = next
             .route_profiles
             .iter_mut()
             .find(|r| r.id == profile_id)
         {
             *existing = rp;
         } else {
-            self.doc.route_profiles.push(rp);
+            next.route_profiles.push(rp);
         }
 
-        let active_id = self.doc.active_connection_id.clone();
-        if let Some(conn) = self
-            .doc
+        if let Some(conn) = next
             .connection_profiles
             .iter_mut()
-            .find(|c| c.id == active_id)
+            .find(|c| c.id == next.active_connection_id)
         {
             conn.route_profile_id = profile_id;
             conn.vpn_settings.adblock_enabled = state.adblock;
         }
 
-        self.persist(expected, "set_mobile_routing")?;
+        next.revision = self
+            .store
+            .save_profile(expected, next.clone(), "android", "set_mobile_routing")
+            .map_err(|e| e.to_string())?;
+        self.doc = next;
         Ok((self.snapshot(), self.get_mobile_routing()))
     }
 

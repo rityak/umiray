@@ -1,5 +1,6 @@
 //! T-028. Маршруты полного профиля. Не интерпретирует и не запускает весь JSON.
 //! Входы, DNS и разрешённые цели даёт владелец сеанса после проверки графа.
+use crate::runtime::SITE_PROXY_RULE_PREFIX;
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -864,6 +865,7 @@ impl SessionRoutes {
                 _ => None,
             };
             let target = match &rule.action {
+                _ if rule.id.starts_with(SITE_PROXY_RULE_PREFIX) => "umiray.smart",
                 RuleAction::Block => "umiray.block",
                 RuleAction::Direct => "umiray.direct",
                 RuleAction::Node { .. } if rule.id.starts_with("mob-cat-smart-") => "umiray.smart",

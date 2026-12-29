@@ -14,7 +14,7 @@ class UmirayConfigPatcherTest {
             "fallbackTag":"umiray.SESSION.node.a"},
             {"tag":"umiray.SESSION.probe","selector":["umiray.SESSION.node."],
             "fallbackTag":"umiray.SESSION.node.a"}],
-            "rules":[{"domain":["domain:ads.invalid"],"outboundTag":"umiray.block"},
+            "rules":[{"domain":["domain:ads.invalid"],"outboundTag":"umiray.block","ruleTag":"umiray.adblock"},
                 {"domain":["domain:local.invalid"],"outboundTag":"umiray.direct"}]}
     }"""
     private val input = AndroidConfigPatchInput(base, 42, "node_a", false, null, true, true,
@@ -44,6 +44,31 @@ class UmirayConfigPatcherTest {
         val domain = rules.indexOfFirst { it.optJSONArray("domain")?.optString(0) == "domain:local.invalid" }
         assertTrue(block >= 0 && app > block && domain > app)
         assertEquals(XrayDnsPath.BLOCK, result.dnsPolicy.path("ads.invalid"))
+    }
+
+    @Test fun siteBlockStaysAfterVpnAppsAndOutOfMandatoryDnsBlocklist() {
+        val cfg = JSONObject(base)
+        val routing = cfg.getJSONObject("routing")
+        val adblock = routing.getJSONArray("rules").getJSONObject(0)
+        routing.put("rules", JSONArray().put(adblock).put(JSONObject()
+            .put("domain", JSONArray().put("full:ads-custom.example"))
+            .put("outboundTag", "umiray.block")))
+
+        val result = patch(input.copy(baseConfigJson = cfg.toString()))
+        val patched = JSONObject(result.configJson)
+        val rules = patched.getJSONObject("routing").getJSONArray("rules").objects()
+        val mandatory = rules.indexOfFirst { it.optString("ruleTag") == "umiray.adblock" }
+        val app = rules.indexOfFirst { it.optJSONArray("process")?.strings() == listOf("12001") && !it.has("port") }
+        val custom = rules.indexOfFirst { it.optJSONArray("domain")?.strings() == listOf("full:ads-custom.example") }
+        assertTrue(mandatory >= 0 && app > mandatory && custom > app)
+        assertEquals("umiray.block", rules[custom].getString("outboundTag"))
+        val dnsOutbounds = patched.getJSONArray("outbounds").objects().filter { it.optString("protocol") == "dns" }
+        assertEquals(2, dnsOutbounds.size)
+        dnsOutbounds.forEach {
+            val blocked = it.getJSONObject("settings").getJSONArray("rules").getJSONObject(0)
+            assertEquals(listOf("domain:ads.invalid"), blocked.getJSONArray("domain").strings())
+        }
+        assertEquals(XrayDnsPath.BLOCK, result.dnsPolicy.path("ads-custom.example"))
     }
 
     @Test fun rejectsPortCollisionsAndUntrustedFields() {

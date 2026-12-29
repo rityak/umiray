@@ -126,6 +126,9 @@ import {
   setMobileRouting,
   setSmartManualMode,
   setSmartSettings,
+  type SiteExclusionAction,
+  type SiteExclusionMatchType,
+  type SiteExclusionRule,
   type SmartCheckDepth,
   type SmartPoolCache,
   smartProbePing,
@@ -571,6 +574,252 @@ function PowerButton({ label, onToggle }: { label: string; onToggle: () => void 
   );
 }
 
+function parseIpv4ToUint32(value: string): number | null {
+  const parts = value.split(".");
+  if (parts.length !== 4) return null;
+  let result = 0;
+  for (const part of parts) {
+    if (!/^\d{1,3}$/.test(part)) return null;
+    if (part.length > 1 && part.startsWith("0")) return null;
+    const num = Number(part);
+    if (num < 0 || num > 255) return null;
+    result = ((result << 8) | num) >>> 0;
+  }
+  return result;
+}
+
+function isValidIpv4(value: string): boolean {
+  return parseIpv4ToUint32(value) !== null;
+}
+
+function parseIpv6ToBigInt(value: string): bigint | null {
+  if (!value.includes(":") || /[\s%[\]]/.test(value)) return null;
+  const dbl = value.split("::");
+  if (dbl.length > 2) return null;
+
+  const parseSide = (side: string, allowIpv4Tail: boolean): number[] | null => {
+    if (!side) return [];
+    const parts = side.split(":");
+    const groups: number[] = [];
+    for (let i = 0; i < parts.length; i++) {
+      const part = parts[i];
+      if (!part) return null;
+      if (allowIpv4Tail && i === parts.length - 1 && part.includes(".")) {
+        const v4 = parseIpv4ToUint32(part);
+        if (v4 === null) return null;
+        groups.push((v4 >>> 16) & 0xffff, v4 & 0xffff);
+      } else if (/^[0-9a-f]{1,4}$/i.test(part)) {
+        groups.push(parseInt(part, 16));
+      } else {
+        return null;
+      }
+    }
+    return groups;
+  };
+
+  let groups: number[];
+  if (dbl.length === 2) {
+    const left = parseSide(dbl[0], false);
+    const right = parseSide(dbl[1], true);
+    if (!left || !right || left.length + right.length >= 8) return null;
+    groups = [...left, ...new Array<number>(8 - left.length - right.length).fill(0), ...right];
+  } else {
+    const total = parseSide(value, true);
+    if (!total || total.length !== 8) return null;
+    groups = total;
+  }
+
+  let acc = 0n;
+  for (const g of groups) {
+    acc = (acc << 16n) | BigInt(g);
+  }
+  return acc;
+}
+
+function isValidIpv6(value: string): boolean {
+  return parseIpv6ToBigInt(value) !== null;
+}
+
+function formatIpv4(bits: number): string {
+  return [
+    (bits >>> 24) & 0xff,
+    (bits >>> 16) & 0xff,
+    (bits >>> 8) & 0xff,
+    bits & 0xff,
+  ].join(".");
+}
+
+function formatIpv6(bits: bigint): string {
+  const groups: number[] = [];
+  for (let i = 7; i >= 0; i--) {
+    groups.push(Number((bits >> BigInt(i * 16)) & 0xffffn));
+  }
+  let bestStart = -1;
+  let bestLen = 0;
+  let curStart = -1;
+  let curLen = 0;
+  for (let i = 0; i < 8; i++) {
+    if (groups[i] === 0) {
+      if (curStart === -1) {
+        curStart = i;
+        curLen = 1;
+      } else {
+        curLen += 1;
+      }
+      if (curLen > bestLen) {
+        bestStart = curStart;
+        bestLen = curLen;
+      }
+    } else {
+      curStart = -1;
+      curLen = 0;
+    }
+  }
+  if (bestLen < 2) {
+    return groups.map((g) => g.toString(16)).join(":");
+  }
+  const left = groups.slice(0, bestStart).map((g) => g.toString(16)).join(":");
+  const right = groups.slice(bestStart + bestLen).map((g) => g.toString(16)).join(":");
+  return `${left}::${right}`;
+}
+
+function normalizeSiteCidr(value: string): string | null {
+  const trimmed = value.trim().toLowerCase();
+  const slashParts = trimmed.split("/");
+  if (slashParts.length > 2) return null;
+  const addr = slashParts[0];
+  const v4 = parseIpv4ToUint32(addr);
+  const v6 = v4 === null ? parseIpv6ToBigInt(addr) : null;
+  if (v4 === null && v6 === null) return null;
+  const width = v4 !== null ? 32 : 128;
+  let prefix = width;
+  if (slashParts.length === 2) {
+    const prefixRaw = slashParts[1];
+    if (!/^\d{1,3}$/.test(prefixRaw)) return null;
+    prefix = Number(prefixRaw);
+    if (prefix < 0 || prefix > width) return null;
+  }
+  if (v4 !== null) {
+    const hostBits = 32 - prefix;
+    const masked = hostBits === 32 ? 0 : (v4 & ((0xffffffff << hostBits) >>> 0)) >>> 0;
+    return `${formatIpv4(masked)}/${prefix}`;
+  }
+  const hostBits = 128 - prefix;
+  const fullMask = (1n << 128n) - 1n;
+  const mask = hostBits === 128 ? 0n : (fullMask << BigInt(hostBits)) & fullMask;
+  return `${formatIpv6(v6! & mask)}/${prefix}`;
+}
+
+function isValidIpOrCidr(value: string): boolean {
+  return normalizeSiteCidr(value) !== null;
+}
+
+function normalizeSiteDomain(raw: string, suffix: boolean): string | null {
+  let candidate = raw.trim();
+  if (!candidate) return null;
+  if (suffix) {
+    if (candidate.startsWith("*.")) candidate = candidate.slice(2);
+    else if (candidate.startsWith(".")) candidate = candidate.slice(1);
+  }
+  if (!candidate) return null;
+  let isAscii = true;
+  for (const ch of candidate) {
+    if (/\s/.test(ch)) return null;
+    const code = ch.codePointAt(0) ?? 0;
+    if (code >= 0x80) {
+      isAscii = false;
+    } else if (!/[a-zA-Z0-9.-]/.test(ch)) {
+      return null;
+    }
+  }
+  let ascii: string;
+  if (isAscii) {
+    ascii = candidate.toLowerCase();
+  } else {
+    try {
+      ascii = new URL(`http://${candidate}`).hostname.toLowerCase();
+    } catch {
+      return null;
+    }
+  }
+  const domain = ascii.endsWith(".") ? ascii.slice(0, -1) : ascii;
+  if (!domain || domain.length > 253) return null;
+  if (isValidIpv4(domain) || isValidIpv6(domain)) return null;
+  const labels = domain.split(".");
+  if (labels.length < 2) return null;
+  if (/^\d+$/.test(labels[labels.length - 1])) return null;
+  if (!labels.every((label) => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label))) {
+    return null;
+  }
+  return domain;
+}
+
+function normalizeSiteRuleKey(pattern: string, matchType: SiteExclusionMatchType): string {
+  if (matchType === "cidr") {
+    return normalizeSiteCidr(pattern) ?? pattern.trim().toLowerCase();
+  }
+  return normalizeSiteDomain(pattern, matchType === "domain_suffix") ?? pattern.trim().toLowerCase();
+}
+
+function normalizeMobileRouting(next: MobileRoutingState): MobileRoutingState {
+  return {
+    ...next,
+    default_direct: Boolean(next.default_direct),
+    categories: next.categories ?? {},
+    site_rules: Array.isArray(next.site_rules) ? next.site_rules : [],
+  };
+}
+
+function validateSiteExclusionInput(
+  raw: string,
+  matchType: SiteExclusionMatchType,
+): { ok: true; pattern: string } | { ok: false; error: string } {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return { ok: false, error: t("Enter a domain, IP address, or CIDR", undefined, "ru") };
+  }
+  if (matchType === "cidr") {
+    const normalizedCidr = normalizeSiteCidr(trimmed);
+    if (!normalizedCidr) {
+      return {
+        ok: false,
+        error: t("Enter a valid IP address or CIDR, e.g. 1.2.3.0/24", undefined, "ru"),
+      };
+    }
+    return { ok: true, pattern: normalizedCidr };
+  }
+  const normalizedDomain = normalizeSiteDomain(trimmed, matchType === "domain_suffix");
+  if (!normalizedDomain) {
+    return {
+      ok: false,
+      error: t("Enter a valid domain (not an IP address or CIDR), e.g. example.com", undefined, "ru"),
+    };
+  }
+  return { ok: true, pattern: normalizedDomain };
+}
+
+function siteActionLabel(action: SiteExclusionAction): string {
+  switch (action) {
+    case "direct":
+      return t("Direct", undefined, "ru");
+    case "proxy":
+      return "VPN";
+    case "block":
+      return t("Deny", undefined, "ru");
+  }
+}
+
+function siteMatchLabel(matchType: SiteExclusionMatchType): string {
+  switch (matchType) {
+    case "domain_suffix":
+      return t("Suffix", undefined, "ru");
+    case "domain_exact":
+      return t("Exact", undefined, "ru");
+    case "cidr":
+      return "CIDR";
+  }
+}
+
 export default function MobileAppV2() {
   const { toast } = useToast();
   const notifyOk = useCallback((title: string) => { toast({ title, tone: "success" }); }, [toast]);
@@ -586,10 +835,13 @@ export default function MobileAppV2() {
     ++bgSyncSeqRef.current;
     return ++actionEpochRef.current;
   }, []);
+  const mountedRef = useRef(true);
   const smartPolls = useRef(new Set<number>());
   useEffect(() => {
+    mountedRef.current = true;
     const polls = smartPolls.current;
     return () => {
+      mountedRef.current = false;
       ++smartRequest.current;
       bumpActionEpoch();
       for (const id of polls) window.clearInterval(id);
@@ -607,7 +859,24 @@ export default function MobileAppV2() {
     lan_direct: true,
     default_direct: false,
     categories: { ai: null, streaming: null },
+    site_rules: [],
   });
+  const [routingLoaded, setRoutingLoaded] = useState(false);
+  const routingLoadedRef = useRef(false);
+  const [routingLoadError, setRoutingLoadError] = useState(false);
+  const routingSeqRef = useRef(0);
+  const setRoutingLoadedSync = useCallback((loaded: boolean) => {
+    routingLoadedRef.current = loaded;
+    setRoutingLoaded(loaded);
+  }, []);
+  const [sitePatternDraft, setSitePatternDraft] = useState("");
+  const [siteMatchType, setSiteMatchType] = useState<SiteExclusionMatchType>("domain_suffix");
+  const siteMatchTypeTouchedRef = useRef(false);
+  const [siteAutoDetectedCidr, setSiteAutoDetectedCidr] = useState(false);
+  const [siteAction, setSiteAction] = useState<SiteExclusionAction>("direct");
+  const [siteRuleError, setSiteRuleError] = useState<string | null>(null);
+  const [busySiteRule, setBusySiteRule] = useState(false);
+  const busySiteRuleRef = useRef(false);
   const [vpnSettings, setVpnSettings] = useState<VpnSettings | null>(null);
   const [advancedSettings, setAdvancedSettings] = useState<AdvancedEngineSettings | null>(null);
   const [excludedApps, setExcludedAppsState] = useState<string[]>([]);
@@ -939,6 +1208,7 @@ export default function MobileAppV2() {
   const loadAll = useCallback(async () => {
     const actEpoch = actionEpochRef.current;
     const loadSeq = ++bgSyncSeqRef.current;
+    const loadRoutingSeq = routingSeqRef.current;
     try {
       const [
         meta,
@@ -960,13 +1230,7 @@ export default function MobileAppV2() {
         initialSnapshot().catch(() => null),
         listNodes().catch(() => [] as RedactedNodeView[]),
         listSources().catch(() => [] as RedactedSourceView[]),
-        getMobileRouting().catch(() => ({
-          adblock: false,
-          ru_direct: true,
-          lan_direct: true,
-          default_direct: false,
-          categories: {},
-        })),
+        getMobileRouting().catch(() => null),
         getSettings().catch(() => null),
         getExcludedApps("direct").catch(() => [] as string[]),
         getExcludedApps("vpn").catch(() => [] as string[]),
@@ -984,7 +1248,15 @@ export default function MobileAppV2() {
       }
       setNodes(nodeList);
       setSources(srcList);
-      setRouting(mobRouting);
+      if (mobRouting) {
+        if (mountedRef.current && loadRoutingSeq === routingSeqRef.current) {
+          setRouting(normalizeMobileRouting(mobRouting));
+          setRoutingLoadedSync(true);
+          setRoutingLoadError(false);
+        }
+      } else if (!routingLoadedRef.current && mountedRef.current) {
+        setRoutingLoadError(true);
+      }
       setExcludedAppsState(excl);
       setVpnAppsState(vpnOnly);
       setSmartSettingsState(smartCfg);
@@ -1082,7 +1354,7 @@ export default function MobileAppV2() {
     } finally {
       splash.done();
     }
-  }, [applySubSnapshot, isBgFresh, reconcileServiceSnapshot, scheduleSyncRetry, setTransition]);
+  }, [applySubSnapshot, isBgFresh, reconcileServiceSnapshot, scheduleSyncRetry, setRoutingLoadedSync, setTransition]);
 
   useEffect(() => {
     void loadAll();
@@ -2049,40 +2321,198 @@ export default function MobileAppV2() {
     }
   };
 
-  const applyRoutingPatch = async (patch: Partial<MobileRoutingState>) => {
-    if (disconnectingRef.current) return;
+  const applyRoutingPatch = async (
+    patch: Partial<MobileRoutingState>,
+  ): Promise<{ ok: true } | { ok: false; error: string }> => {
+    if (disconnectingRef.current) return { ok: false, error: "" };
+    if (!routingLoadedRef.current) {
+      const message = t(
+        "Could not load routing settings. Please try again.",
+        undefined,
+        "ru",
+      );
+      notifyErr(message);
+      return { ok: false, error: message };
+    }
     setShowStatsPanel(false);
     setConfirmResetStats(false);
     const actEpoch = actionEpochRef.current;
     const startSeq = bgSyncSeqRef.current;
+    const routingSeq = ++routingSeqRef.current;
+    const prevRouting = routing;
     const nextRouting: MobileRoutingState = {
       ...routing,
       ...patch,
       categories: patch.categories ? { ...routing.categories, ...patch.categories } : routing.categories,
+      site_rules: patch.site_rules ?? routing.site_rules ?? [],
     };
     setRouting(nextRouting);
+    let saved: { snapshot: ServiceSnapshot; routing: MobileRoutingState };
     try {
-      const res = await setMobileRouting(rev, nextRouting);
-      setRouting(res.routing);
-      if (actEpoch !== actionEpochRef.current || disconnectingRef.current) return;
-      applySubSnapshot(res.snapshot, actEpoch, startSeq);
-      if (
-        actEpoch === actionEpochRef.current &&
-        !disconnectingRef.current &&
-        serviceTransitionRef.current === null &&
-        connectedRef.current &&
-        isSnapshotConnected(res.snapshot)
-      ) {
+      saved = await setMobileRouting(rev, nextRouting);
+    } catch (e) {
+      const message = String(e);
+      if (actEpoch === actionEpochRef.current && !disconnectingRef.current) {
+        notifyErr(message);
+        if (mountedRef.current && routingSeq === routingSeqRef.current) {
+          setRouting(prevRouting);
+        }
+        await loadAll();
+      } else if (mountedRef.current && routingSeq === routingSeqRef.current) {
+        try {
+          const fresh = await getMobileRouting();
+          if (mountedRef.current && routingSeq === routingSeqRef.current) {
+            setRouting(normalizeMobileRouting(fresh));
+            setRoutingLoadedSync(true);
+            setRoutingLoadError(false);
+          }
+        } catch {
+          if (mountedRef.current && routingSeq === routingSeqRef.current) {
+            setRouting(prevRouting);
+          }
+        }
+      }
+      return { ok: false, error: message };
+    }
+
+    const confirmedRouting = normalizeMobileRouting(saved.routing);
+    if (mountedRef.current && routingSeq === routingSeqRef.current) {
+      setRouting(confirmedRouting);
+      setRoutingLoadedSync(true);
+      setRoutingLoadError(false);
+    }
+    if (actEpoch !== actionEpochRef.current || disconnectingRef.current) {
+      return { ok: true };
+    }
+    applySubSnapshot(saved.snapshot, actEpoch, startSeq);
+    if (
+      actEpoch === actionEpochRef.current &&
+      !disconnectingRef.current &&
+      serviceTransitionRef.current === null &&
+      connectedRef.current &&
+      isSnapshotConnected(saved.snapshot)
+    ) {
+      try {
         const reloaded = await connectVpn(true, false);
         if (actEpoch === actionEpochRef.current && !disconnectingRef.current) {
           setSnapshot(reloaded);
         }
+      } catch (e) {
+        const message = String(e);
+        if (actEpoch === actionEpochRef.current && !disconnectingRef.current) {
+          notifyErr(message);
+          await loadAll();
+        }
+        // Запись маршрутизации уже подтверждена в SQLite — не откатываем confirmedRouting!
+        return { ok: false, error: message };
       }
-    } catch (e) {
-      if (actEpoch === actionEpochRef.current && !disconnectingRef.current) {
-        notifyErr(String(e));
-        await loadAll();
+    }
+    return { ok: true };
+  };
+
+  const handleSitePatternChange = (value: string) => {
+    setSitePatternDraft(value);
+    setSiteRuleError(null);
+    if (!siteMatchTypeTouchedRef.current) {
+      const trimmed = value.trim().toLowerCase();
+      if (trimmed && isValidIpOrCidr(trimmed)) {
+        setSiteMatchType("cidr");
+        setSiteAutoDetectedCidr(true);
+      } else {
+        setSiteMatchType("domain_suffix");
+        setSiteAutoDetectedCidr(false);
       }
+    }
+  };
+
+  const handleSelectSiteMatchType = (next: SiteExclusionMatchType) => {
+    siteMatchTypeTouchedRef.current = true;
+    setSiteMatchType(next);
+    setSiteAutoDetectedCidr(false);
+    setSiteRuleError(null);
+  };
+
+  const handleAddSiteRule = async (event: React.FormEvent) => {
+    event.preventDefault();
+    if (busySiteRuleRef.current || isVisibleTransition || disconnecting) return;
+    if (!routingLoadedRef.current) {
+      const message = t(
+        "Could not load routing settings. Please try again.",
+        undefined,
+        "ru",
+      );
+      setSiteRuleError(message);
+      notifyErr(message);
+      return;
+    }
+    const trimmed = sitePatternDraft.trim().toLowerCase();
+    const effectiveMatchType: SiteExclusionMatchType =
+      !siteMatchTypeTouchedRef.current && trimmed && isValidIpOrCidr(trimmed) ? "cidr" : siteMatchType;
+    const validated = validateSiteExclusionInput(sitePatternDraft, effectiveMatchType);
+    if (!validated.ok) {
+      setSiteRuleError(validated.error);
+      return;
+    }
+    const currentRules = routing.site_rules ?? [];
+    if (
+      currentRules.some(
+        (rule) =>
+          rule.match_type === effectiveMatchType &&
+          normalizeSiteRuleKey(rule.pattern, rule.match_type) === validated.pattern,
+      )
+    ) {
+      setSiteRuleError(t("A rule for this address already exists.", undefined, "ru"));
+      return;
+    }
+    const nextRule: SiteExclusionRule = {
+      pattern: validated.pattern,
+      match_type: effectiveMatchType,
+      action: siteAction,
+    };
+    setSiteRuleError(null);
+    busySiteRuleRef.current = true;
+    setBusySiteRule(true);
+    try {
+      const result = await applyRoutingPatch({ site_rules: [...currentRules, nextRule] });
+      if (result.ok) {
+        setSitePatternDraft("");
+        siteMatchTypeTouchedRef.current = false;
+        setSiteMatchType("domain_suffix");
+        setSiteAutoDetectedCidr(false);
+      } else if (result.error) {
+        setSiteRuleError(result.error);
+      }
+    } finally {
+      busySiteRuleRef.current = false;
+      setBusySiteRule(false);
+    }
+  };
+
+  const handleDeleteSiteRule = async (index: number) => {
+    if (busySiteRuleRef.current || isVisibleTransition || disconnecting) return;
+    if (!routingLoadedRef.current) {
+      const message = t(
+        "Could not load routing settings. Please try again.",
+        undefined,
+        "ru",
+      );
+      setSiteRuleError(message);
+      notifyErr(message);
+      return;
+    }
+    const currentRules = routing.site_rules ?? [];
+    const nextRules = currentRules.filter((_, idx) => idx !== index);
+    setSiteRuleError(null);
+    busySiteRuleRef.current = true;
+    setBusySiteRule(true);
+    try {
+      const result = await applyRoutingPatch({ site_rules: nextRules });
+      if (!result.ok && result.error) {
+        setSiteRuleError(result.error);
+      }
+    } finally {
+      busySiteRuleRef.current = false;
+      setBusySiteRule(false);
     }
   };
 
@@ -2956,6 +3386,7 @@ export default function MobileAppV2() {
                   <button
                     type="button"
                     className={`umm-sat is-left ${routing.adblock ? "is-sage" : ""}`}
+                    disabled={!routingLoaded}
                     onClick={() => void applyRoutingPatch({ adblock: !routing.adblock })}
                     aria-pressed={routing.adblock}
                   >
@@ -2985,6 +3416,7 @@ export default function MobileAppV2() {
                     <button
                       type="button"
                       className={`umm-sat is-right ${routing.ru_direct ? "is-sky" : ""}`}
+                      disabled={!routingLoaded}
                       onClick={() => void applyRoutingPatch({ ru_direct: !routing.ru_direct })}
                       aria-pressed={routing.ru_direct}
                     >
@@ -3429,6 +3861,7 @@ export default function MobileAppV2() {
                 <button
                   type="button"
                   className={`umm-hl-cell ${routing.adblock ? "is-sage" : ""}`}
+                  disabled={!routingLoaded}
                   onClick={() => void applyRoutingPatch({ adblock: !routing.adblock })}
                 >
                   <div className="umm-hl-l">
@@ -3447,6 +3880,7 @@ export default function MobileAppV2() {
                   <button
                     type="button"
                     className={`umm-hl-cell ${routing.ru_direct ? "is-sky" : ""}`}
+                    disabled={!routingLoaded}
                     onClick={() => void applyRoutingPatch({ ru_direct: !routing.ru_direct })}
                   >
                     <div className="umm-hl-l">
@@ -3494,6 +3928,162 @@ export default function MobileAppV2() {
               </button>
             </div>
 
+            <div data-site-exclusions="true">
+              <div className="umm-group-label-row">
+                <div className="umm-group-label" style={{ marginBottom: 0 }}>
+                  {t("Site exclusions", undefined, "ru")}
+                </div>
+                {(routing.site_rules?.length ?? 0) > 0 && (
+                  <span className="umm-pill-state is-on">{routing.site_rules!.length}</span>
+                )}
+              </div>
+              <div className="umm-site-excl-card">
+                <div className="umm-site-excl-hint">
+                  {t(
+                    "These rules take priority over categories, RU direct, and profile rules.",
+                    undefined,
+                    "ru",
+                  )}
+                </div>
+                <form className="umm-site-excl-form" onSubmit={(e) => void handleAddSiteRule(e)}>
+                  <div className="umm-site-excl-row">
+                    <input
+                      type="text"
+                      className="umm-input umm-mono"
+                      value={sitePatternDraft}
+                      onChange={(e) => handleSitePatternChange(e.target.value)}
+                      placeholder={t("example.com or 1.2.3.0/24", undefined, "ru")}
+                      aria-label={t("Domain or IP/CIDR", undefined, "ru")}
+                      autoCapitalize="none"
+                      autoCorrect="off"
+                      spellCheck={false}
+                      disabled={!routingLoaded || busySiteRule || isVisibleTransition || disconnecting}
+                    />
+                    <button
+                      type="submit"
+                      className="umm-site-add-btn"
+                      disabled={
+                        !routingLoaded ||
+                        !sitePatternDraft.trim() ||
+                        busySiteRule ||
+                        isVisibleTransition ||
+                        disconnecting
+                      }
+                    >
+                      {t("Add", undefined, "ru")}
+                    </button>
+                  </div>
+                  {siteAutoDetectedCidr && !siteRuleError && (
+                    <div className="umm-site-excl-note">
+                      {t("Detected IP/CIDR — match type set to IP / CIDR.", undefined, "ru")}
+                    </div>
+                  )}
+                  <div className="umm-site-excl-field">
+                    <div className="umm-site-excl-sublabel">{t("Match type", undefined, "ru")}</div>
+                    <div
+                      className="umm-chip-row"
+                      role="radiogroup"
+                      aria-label={t("Match type", undefined, "ru")}
+                    >
+                      {(
+                        [
+                          { val: "domain_suffix", label: t("Domain & subdomains", undefined, "ru") },
+                          { val: "domain_exact", label: t("Exact domain", undefined, "ru") },
+                          { val: "cidr", label: "IP / CIDR" },
+                        ] as const
+                      ).map((opt) => (
+                        <button
+                          key={opt.val}
+                          type="button"
+                          role="radio"
+                          aria-checked={siteMatchType === opt.val}
+                          className={`umm-chip-btn umm-site-excl-chip ${siteMatchType === opt.val ? "is-on" : ""}`}
+                          disabled={!routingLoaded || busySiteRule || isVisibleTransition || disconnecting}
+                          onClick={() => handleSelectSiteMatchType(opt.val)}
+                        >
+                          {opt.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                  <div className="umm-site-excl-field">
+                    <div className="umm-site-excl-sublabel">{t("Action", undefined, "ru")}</div>
+                    <div
+                      className="umm-chip-row"
+                      role="radiogroup"
+                      aria-label={t("Action", undefined, "ru")}
+                    >
+                      {(
+                        [
+                          { val: "direct", label: t("Direct", undefined, "ru") },
+                          { val: "proxy", label: t("Via VPN", undefined, "ru") },
+                          { val: "block", label: t("Block", undefined, "ru") },
+                        ] as const
+                      ).map((opt) => (
+                        <button
+                          key={opt.val}
+                          type="button"
+                          role="radio"
+                          aria-checked={siteAction === opt.val}
+                          className={`umm-chip-btn umm-site-excl-chip ${siteAction === opt.val ? "is-on" : ""}`}
+                          disabled={!routingLoaded || busySiteRule || isVisibleTransition || disconnecting}
+                          onClick={() => setSiteAction(opt.val)}
+                        >
+                          {opt.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                  {(siteRuleError || (!routingLoaded && routingLoadError)) && (
+                    <div role="alert" className="umm-site-excl-error">
+                      {siteRuleError ??
+                        t("Could not load routing settings. Please try again.", undefined, "ru")}
+                    </div>
+                  )}
+                </form>
+
+                {(routing.site_rules?.length ?? 0) === 0 ? (
+                  <div className="umm-sr-meta">
+                    {t("No site exclusions yet.", undefined, "ru")}
+                  </div>
+                ) : (
+                  <div className="umm-site-rule-list">
+                    {(routing.site_rules ?? []).map((rule, index) => (
+                      <div
+                        key={`${rule.match_type}:${rule.pattern}`}
+                        className="umm-site-rule-row"
+                      >
+                        <div className="umm-site-rule-main">
+                          <div className="umm-site-rule-pattern">{rule.pattern}</div>
+                          <div className="umm-site-rule-badges">
+                            <span className={`umm-site-badge is-${rule.action}`}>
+                              {siteActionLabel(rule.action)}
+                            </span>
+                            <span className="umm-site-badge is-match">
+                              {siteMatchLabel(rule.match_type)}
+                            </span>
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          className="umm-trash-btn umm-site-rule-del"
+                          aria-label={t(
+                            "Delete rule for {pattern}",
+                            { pattern: rule.pattern },
+                            "ru",
+                          )}
+                          disabled={!routingLoaded || busySiteRule || isVisibleTransition || disconnecting}
+                          onClick={() => void handleDeleteSiteRule(index)}
+                        >
+                          <Trash2 size={16} />
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </div>
+
             <div data-route-section="categories">
               <div className="umm-group-label">
                 {routing.default_direct ? t("Categories via VPN", undefined, "ru") : t("Service categories", undefined, "ru")}
@@ -3507,6 +4097,7 @@ export default function MobileAppV2() {
                       key={cat.id}
                       type="button"
                       className={`umm-cat-row ${active ? "is-active" : ""}`}
+                      disabled={!routingLoaded}
                       onClick={() => setActiveCatSheet(cat.id)}
                     >
                       <div className="umm-sr-left">
@@ -3542,6 +4133,7 @@ export default function MobileAppV2() {
                   role="radio"
                   aria-checked={!routing.default_direct}
                   className={`umm-seg-btn ${!routing.default_direct ? "is-proxy-on" : ""}`}
+                  disabled={!routingLoaded}
                   onClick={() => {
                     if (routing.default_direct) void applyRoutingPatch({ default_direct: false });
                   }}
@@ -3554,6 +4146,7 @@ export default function MobileAppV2() {
                   role="radio"
                   aria-checked={routing.default_direct}
                   className={`umm-seg-btn ${routing.default_direct ? "is-direct-on" : ""}`}
+                  disabled={!routingLoaded}
                   onClick={() => {
                     if (!routing.default_direct) void applyRoutingPatch({ default_direct: true });
                   }}
@@ -4394,6 +4987,7 @@ export default function MobileAppV2() {
                     key={opt.val ?? "none"}
                     type="button"
                     className={`umm-srv-row ${sel ? "is-selected" : ""}`}
+                    disabled={!routingLoaded}
                     onClick={() => {
                       const catId = activeCatSheet;
                       setActiveCatSheet(null);
@@ -4424,6 +5018,7 @@ export default function MobileAppV2() {
                     key={n.id}
                     type="button"
                     className={`umm-srv-row ${sel ? "is-selected" : ""}`}
+                    disabled={!routingLoaded}
                     onClick={() => {
                       const catId = activeCatSheet;
                       setActiveCatSheet(null);

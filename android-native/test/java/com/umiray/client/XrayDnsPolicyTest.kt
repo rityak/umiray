@@ -9,6 +9,9 @@ class XrayDnsPolicyTest {
     private fun rule(outbound: String, vararg domains: String) = JSONObject()
         .put("outboundTag", outbound).put("domain", JSONArray(domains.toList()))
 
+    private fun ipRule(outbound: String, vararg prefixes: String) = JSONObject()
+        .put("outboundTag", outbound).put("ip", JSONArray(prefixes.toList()))
+
     private fun policy(
         adblock: List<JSONObject> = emptyList(),
         rules: List<JSONObject> = listOf(rule("direct", "domain:ru"), rule("proxy", "full:proxy.invalid")),
@@ -97,6 +100,61 @@ class XrayDnsPolicyTest {
         val dns = policy(adblock = listOf(rule("block", "regexp:[", "full:ads.ru")), defaultDirect = true)
         assertEquals(XrayDnsPath.BLOCK, dns.path("ads.ru"))
         assertEquals(XrayDnsPath.PROXY, dns.path("ya.ru"))
+    }
+
+    @Test fun localVpnCatchAllCidrUsesProxyDnsWithDefaultDirect() {
+        for (prefix in listOf("0.0.0.0/0", "::/0")) {
+            for (outbound in listOf("proxy", "block")) {
+                val rules = listOf(rule("direct", "full:explicit.example"), ipRule(outbound, prefix))
+                val dns = policy(rules = rules, defaultDirect = true, localRuleCount = rules.size)
+                assertEquals(prefix, XrayDnsPath.PROXY, dns.path("example.com"))
+                assertEquals(prefix, XrayDnsPath.DIRECT, dns.path("explicit.example"))
+            }
+        }
+    }
+
+    @Test fun complementaryLocalCidrsUseProxyDnsInOneOrTwoRules() {
+        for ((first, second) in listOf("0.0.0.0/1" to "128.0.0.0/1", "::/1" to "8000::/1")) {
+            for (rules in listOf(
+                listOf(ipRule("proxy", first, second)),
+                listOf(ipRule("proxy", second), ipRule("proxy", first)),
+            )) {
+                val dns = policy(rules = rules, defaultDirect = true, localRuleCount = rules.size)
+                assertEquals(first, XrayDnsPath.PROXY, dns.path("example.com"))
+            }
+        }
+    }
+
+    @Test fun multiPrefixIpv4AndIpv6UnionUsesProxyDnsWithDefaultDirect() {
+        val ipv4Split = listOf(
+            ipRule("proxy", "0.0.0.0/1"),
+            ipRule("proxy", "128.0.0.0/2"),
+            ipRule("proxy", "192.0.0.0/2"),
+        )
+        val dns4 = policy(rules = ipv4Split, defaultDirect = true, localRuleCount = ipv4Split.size)
+        assertEquals(XrayDnsPath.PROXY, dns4.path("example.com"))
+
+        val ipv6Split = listOf(
+            ipRule("proxy", "::/1"),
+            ipRule("proxy", "8000::/2"),
+            ipRule("proxy", "c000::/2"),
+        )
+        val dns6 = policy(rules = ipv6Split, defaultDirect = true, localRuleCount = ipv6Split.size)
+        assertEquals(XrayDnsPath.PROXY, dns6.path("example.com"))
+
+        // Incomplete union (missing 192.0.0.0/2) stays DIRECT under defaultDirect.
+        val partial = listOf(
+            ipRule("proxy", "0.0.0.0/1"),
+            ipRule("proxy", "128.0.0.0/2"),
+        )
+        val dnsPartial = policy(rules = partial, defaultDirect = true, localRuleCount = partial.size)
+        assertEquals(XrayDnsPath.DIRECT, dnsPartial.path("example.com"))
+    }
+
+    @Test fun narrowLocalVpnCidrKeepsDefaultDirectDns() {
+        val rules = listOf(ipRule("proxy", "1.2.3.4/32"), ipRule("proxy", "0.0.0.0/1"))
+        val dns = policy(rules = rules, defaultDirect = true, localRuleCount = rules.size)
+        assertEquals(XrayDnsPath.DIRECT, dns.path("example.com"))
     }
 
     @Test fun trustedLocalMixedCategoriesDoNotShadowDirectDnsWithIpRules() {

@@ -5,6 +5,28 @@ import type { Entry } from "../i18n";
  * `locales.test.ts` checks that every key used in code is here and nothing here is unused.
  */
 const ru: Record<string, Entry> = {
+  "Site exclusions": "Исключения сайтов",
+  "These rules take priority over categories, RU direct, and profile rules.":
+    "Эти правила приоритетнее категорий, «RU напрямую» и правил профиля.",
+  "Domain or IP/CIDR": "Домен или IP/CIDR",
+  "example.com or 1.2.3.0/24": "example.com или 1.2.3.0/24",
+  "Match type": "Тип совпадения",
+  "Domain & subdomains": "Домен и поддомены",
+  "Exact domain": "Точный домен",
+  Action: "Действие",
+  "No site exclusions yet.": "Исключений сайтов пока нет.",
+  "Enter a domain, IP address, or CIDR": "Введите домен, IP-адрес или CIDR",
+  "Could not load routing settings. Please try again.":
+    "Не удалось загрузить настройки маршрутизации. Повторите попытку.",
+  "Enter a valid IP address or CIDR, e.g. 1.2.3.0/24":
+    "Введите корректный IP-адрес или CIDR, например 1.2.3.0/24",
+  "A rule for this address already exists.": "Правило для этого адреса уже добавлено.",
+  "Detected IP/CIDR — match type set to IP / CIDR.":
+    "Распознан IP/CIDR — выбран тип IP / CIDR.",
+  Deny: "Блок",
+  Suffix: "суффикс",
+  Exact: "точный",
+  "Delete rule for {pattern}": "Удалить правило для {pattern}",
   "Xray JSON · routing": "Xray JSON · маршрутизация",
   "Umiray rules come first, then JSON rules and the default route. Profile changes apply on the next connection. Clipboard drafts are previews.":
     "Сначала правила Umiray, затем правила JSON и маршрут по умолчанию. Изменения профиля применятся при следующем подключении. Черновики из буфера нужны для предпросмотра.",
