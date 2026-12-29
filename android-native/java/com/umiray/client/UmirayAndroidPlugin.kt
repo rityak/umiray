@@ -38,6 +38,8 @@ import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.lang.ref.WeakReference
+import java.util.Collections
+import java.util.WeakHashMap
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 
@@ -135,6 +137,7 @@ class UmirayAndroidPlugin(private val activity: Activity) : Plugin(activity) {
         Thread(r, "umiray-plugin").apply { isDaemon = true }
     }
     private val iconCache = ConcurrentHashMap<String, String>()
+    private val vpnPermissionAttempts = Collections.synchronizedMap(WeakHashMap<Invoke, Long>())
     private var webViewRef: WeakReference<android.webkit.WebView>? = null
 
     private fun encodeAppIcon(pm: PackageManager, app: ApplicationInfo): String {
@@ -217,42 +220,54 @@ class UmirayAndroidPlugin(private val activity: Activity) : Plugin(activity) {
 
     @Command
     fun connectVpn(invoke: Invoke) {
-        val prepareIntent = VpnService.prepare(activity)
-        if (prepareIntent != null) {
-            startActivityForResult(invoke, prepareIntent, "onVpnPermissionResult")
-        } else {
-            startServiceAndResolve(invoke)
+        val attemptId = UmirayVpnService.beginConnectAttempt()
+        try {
+            val prepareIntent = VpnService.prepare(activity)
+            if (!UmirayVpnService.isConnectAttemptCurrent(attemptId)) {
+                resolveConnectError(invoke, "Подключение VPN отменено")
+            } else if (prepareIntent != null) {
+                vpnPermissionAttempts[invoke] = attemptId
+                startActivityForResult(invoke, prepareIntent, "onVpnPermissionResult")
+            } else {
+                startServiceAndResolve(invoke, attemptId)
+            }
+        } catch (e: Exception) {
+            vpnPermissionAttempts.remove(invoke)
+            resolveConnectError(invoke, e.message ?: e.javaClass.simpleName)
         }
     }
 
     @ActivityCallback
     private fun onVpnPermissionResult(invoke: Invoke, result: ActivityResult) {
-        if (result.resultCode == Activity.RESULT_OK) {
-            startServiceAndResolve(invoke)
-        } else {
-            val err = JSONObject()
-                .put("ok", false)
-                .put("error", "Разрешение на создание VPN-туннеля отклонено пользователем")
-                .toString()
-            invoke.resolve(JSObject().put("raw_json", err))
+        val attemptId = vpnPermissionAttempts.remove(invoke)
+        when {
+            attemptId == null || !UmirayVpnService.isConnectAttemptCurrent(attemptId) ->
+                resolveConnectError(invoke, "Подключение VPN отменено")
+            result.resultCode == Activity.RESULT_OK ->
+                startServiceAndResolve(invoke, attemptId)
+            else ->
+                resolveConnectError(invoke, "Разрешение на создание VPN-туннеля отклонено пользователем")
         }
     }
 
-    private fun startServiceAndResolve(invoke: Invoke) {
+    private fun resolveConnectError(invoke: Invoke, message: String) {
+        val err = JSONObject().put("ok", false).put("error", message).toString()
+        invoke.resolve(JSObject().put("raw_json", err))
+    }
+
+    private fun startServiceAndResolve(invoke: Invoke, attemptId: Long) {
         executor.execute {
             try {
+                check(UmirayVpnService.isConnectAttemptCurrent(attemptId)) { "Подключение VPN отменено" }
                 UmirayNative.ensureInitialized(activity.applicationContext)
+                check(UmirayVpnService.isConnectAttemptCurrent(attemptId)) { "Подключение VPN отменено" }
                 val intent = Intent(activity, UmirayVpnService::class.java)
                     .setAction(UmirayVpnService.ACTION_START)
-                UmirayVpnService.requestAndAwait(intent, 300_000L) { activity.startForegroundService(it) }
+                UmirayVpnService.requestAndAwait(intent, 300_000L, attemptId) { activity.startForegroundService(it) }
                 val snap = UmirayNative.invoke("initial_snapshot", "{}")
                 invoke.resolve(JSObject().put("raw_json", snap))
             } catch (e: Exception) {
-                val err = JSONObject()
-                    .put("ok", false)
-                    .put("error", e.message ?: e.javaClass.simpleName)
-                    .toString()
-                invoke.resolve(JSObject().put("raw_json", err))
+                resolveConnectError(invoke, e.message ?: e.javaClass.simpleName)
             }
         }
     }
@@ -278,6 +293,19 @@ class UmirayAndroidPlugin(private val activity: Activity) : Plugin(activity) {
     }
 
     @Command
+    fun cancelConnectVpn(invoke: Invoke) {
+        try {
+            val intent = Intent(activity, UmirayVpnService::class.java)
+                .setAction(UmirayVpnService.ACTION_STOP)
+            UmirayVpnService.cancelPendingConnections { activity.startService(intent) }
+            resolveSystemSettings(invoke, true)
+        } catch (e: Exception) {
+            val err = JSONObject().put("ok", false).put("error", e.message ?: e.javaClass.simpleName)
+            invoke.resolve(JSObject().put("raw_json", err.toString()))
+        }
+    }
+
+    @Command
     fun getAndroidSystemSettings(invoke: Invoke) {
         val notifications = runCatching {
             activity.getSystemService(NotificationManager::class.java)?.areNotificationsEnabled()
@@ -296,6 +324,7 @@ class UmirayAndroidPlugin(private val activity: Activity) : Plugin(activity) {
             .put("notifications", notifications ?: JSONObject.NULL)
             .put("battery", batteryExempt ?: JSONObject.NULL)
             .put("vpn", alwaysOn ?: JSONObject.NULL)
+            .put("vpn_lockdown", UmirayVpnService.systemLockdown() ?: JSONObject.NULL)
             .put("autostart", xiaomiAutostartState() ?: JSONObject.NULL))
     }
 
@@ -862,30 +891,77 @@ class UmirayAndroidPlugin(private val activity: Activity) : Plugin(activity) {
     @Command
     fun switchActiveProxy(invoke: Invoke) {
         val args = invoke.parseArgs(SwitchProxyArgs::class.java)
+        val generation = UmiraySessionAuth.current()?.generation
         executor.execute {
             try {
-                val ok = UmiraySmartEngine.withSwitchLock {
-                    val gen = UmiraySessionAuth.current()?.generation ?: return@withSwitchLock false
-                    val snapData = JSONObject(UmirayNative.invoke("initial_snapshot", "{}"))
-                        .getJSONObject("data")
-                    val target = snapData.optJSONObject("active_target")
-                    val revision = snapData.getLong("revision")
-                    check(target?.optString("node_id") == args.node_id) { "Выбран другой сервер" }
-                    if (!UmirayVpnService.isPublishedSession(gen) ||
-                        !UmiraySmartEngine.switchActiveProxy(activity.applicationContext, args.node_id)
-                    ) return@withSwitchLock false
-                    if (!UmirayVpnService.isSmartSessionAlive(gen)) return@withSwitchLock false
-                    UmirayVpnService.onManualNodeSwitched(args.node_id, args.label)
-                    UmiraySmartEngine.measureSmartSelectedNodeAsync(
-                        activity.applicationContext,
-                        args.node_id,
-                        revision,
-                        gen,
+                val context = activity.applicationContext
+                fun snapshot() = JSONObject(UmirayNative.invoke("initial_snapshot", "{}")).getJSONObject("data")
+                fun restoreTarget(previousNodeId: String, expectedRevision: Long?) {
+                    val snap = snapshot()
+                    val currentRev = snap.getLong("revision")
+                    if (expectedRevision != null && currentRev != expectedRevision) return
+                    if (snap.optJSONObject("active_target")?.optString("node_id") != args.node_id) return
+                    UmirayNative.invoke(
+                        "select_target",
+                        JSONObject()
+                            .put("expected_revision", currentRev)
+                            .put("target", JSONObject().put("kind", "node").put("node_id", previousNodeId))
+                            .toString(),
                     )
-                    true
                 }
-                val raw = JSONObject().put("ok", true).put("data", ok).toString()
-                invoke.resolve(JSObject().put("raw_json", raw))
+                var revision: Long? = null
+                val initialStatus = if (generation == null) {
+                    UmiraySmartEngine.ManualSwitchStatus.STALE_SESSION
+                } else {
+                    UmiraySmartEngine.switchActiveProxy(
+                        context = context,
+                        nodeId = args.node_id,
+                        generation = generation,
+                        selectionIsCurrent = {
+                            val snap = snapshot()
+                            val currentRevision = snap.getLong("revision")
+                            val expectedRevision = revision ?: currentRevision.also { revision = it }
+                            currentRevision == expectedRevision &&
+                                snap.optJSONObject("active_target")?.optString("node_id") == args.node_id
+                        },
+                        onVerified = {
+                            UmirayVpnService.onManualNodeSwitched(generation, args.node_id, args.label)
+                            UmiraySmartEngine.measureSmartSelectedNodeAsync(context, args.node_id, checkNotNull(revision), generation)
+                        },
+                        onRolledBack = { previousNodeId ->
+                            // При reload_required мы сохраним целевой узел в SQLite ниже, если нужно перезагрузить.
+                            restoreTarget(previousNodeId, revision)
+                        },
+                    )
+                }
+                val finalStatus = if (initialStatus == UmiraySmartEngine.ManualSwitchStatus.RELOAD_REQUIRED && generation != null) {
+                    // Условная перезагрузка туннеля строго для исходного поколения под проверкой STOP.
+                    if (!UmirayVpnService.isPublishedSession(generation) ||
+                        UmirayVpnService.isPublishedSessionStopping(generation)
+                    ) {
+                        UmiraySmartEngine.ManualSwitchStatus.STALE_SESSION
+                    } else {
+                        val reloadAttempt = UmirayVpnService.beginConnectAttempt()
+                        val intent = Intent(activity, UmirayVpnService::class.java)
+                            .setAction(UmirayVpnService.ACTION_START)
+                            .putExtra(UmirayVpnService.EXTRA_EXPECTED_GENERATION, generation)
+                        try {
+                            UmirayVpnService.requestAndAwait(intent, 300_000L, reloadAttempt) {
+                                activity.startForegroundService(it)
+                            }
+                            if (UmirayVpnService.isRunning.get() && UmirayVpnService.currentActiveNodeId == args.node_id) {
+                                UmiraySmartEngine.ManualSwitchStatus.SWITCHED
+                            } else {
+                                UmiraySmartEngine.ManualSwitchStatus.CANCELLED
+                            }
+                        } catch (_: Exception) {
+                            UmiraySmartEngine.ManualSwitchStatus.CANCELLED
+                        }
+                    }
+                } else {
+                    initialStatus
+                }
+                resolveSystemSettings(invoke, JSONObject().put("status", finalStatus.wireName))
             } catch (e: Exception) {
                 val err = JSONObject().put("ok", false).put("error", e.message ?: e.javaClass.simpleName).toString()
                 invoke.resolve(JSObject().put("raw_json", err))
@@ -1013,4 +1089,25 @@ class UmirayAndroidPlugin(private val activity: Activity) : Plugin(activity) {
             }
         }
     }
+
+    @Command
+    fun takePendingImport(invoke: Invoke) = UmirayImportIntent.resolvePending(invoke)
+
+    @Command
+    fun pickQrImage(invoke: Invoke) = UmirayImportIntent.launchPicker(invoke) {
+        startActivityForResult(invoke, UmirayQrImageDecoder.imagePicker(), "onQrImagePicked")
+    }
+
+    @ActivityCallback
+    private fun onQrImagePicked(invoke: Invoke, result: ActivityResult) =
+        UmirayImportIntent.resolvePicker(activity, invoke, result, image = true)
+
+    @Command
+    fun pickImportFile(invoke: Invoke) = UmirayImportIntent.launchPicker(invoke) {
+        startActivityForResult(invoke, UmirayQrImageDecoder.filePicker(), "onImportFilePicked")
+    }
+
+    @ActivityCallback
+    private fun onImportFilePicked(invoke: Invoke, result: ActivityResult) =
+        UmirayImportIntent.resolvePicker(activity, invoke, result, image = false)
 }

@@ -4,7 +4,11 @@ import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
+import android.content.BroadcastReceiver
+import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
+import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.net.ConnectivityManager
 import android.net.LinkProperties
@@ -17,36 +21,17 @@ import android.net.VpnService
 import android.os.Build
 import android.os.ParcelFileDescriptor
 import android.os.Process
+import android.system.OsConstants
 import android.util.Log
-import io.nekohasekai.libbox.BridgeOptions
-import io.nekohasekai.libbox.BridgeSession
-import io.nekohasekai.libbox.CommandServer
-import io.nekohasekai.libbox.CommandServerHandler
-import io.nekohasekai.libbox.ConnectionOwner
-import io.nekohasekai.libbox.ExchangeContext
-import io.nekohasekai.libbox.InterfaceUpdateListener
-import io.nekohasekai.libbox.Libbox
-import io.nekohasekai.libbox.LocalDNSTransport
-import io.nekohasekai.libbox.NeighborUpdateListener
-import io.nekohasekai.libbox.NetworkInterface
-import io.nekohasekai.libbox.NetworkInterfaceIterator
-import io.nekohasekai.libbox.OverrideOptions
-import io.nekohasekai.libbox.PlatformInterface
-import io.nekohasekai.libbox.PlatformUser
-import io.nekohasekai.libbox.ShellSession
-import io.nekohasekai.libbox.StringIterator
-import io.nekohasekai.libbox.SystemProxyStatus
-import io.nekohasekai.libbox.TunOptions
-import io.nekohasekai.libbox.WIFIState
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
-import java.net.Inet4Address
-import java.net.Inet6Address
 import java.net.InetSocketAddress
-import java.net.NetworkInterface as JavaNetIf
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.atomic.AtomicReference
 import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.ThreadFactory
 import java.util.concurrent.TimeUnit
@@ -54,28 +39,171 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 
-/**
- * Автономный фоновый VPN-сервис Umiray для Android 13+ (D-013, S-002, T-025).
- *
- * Гарантии жизненного цикла и безопасности:
- * - единственный последовательный владелец старта/перезагрузки/остановки (`worker`);
- * - поколение сессии (`sessionGen`) отменяет устаревшие фоновые задачи DNS и Smart;
- * - валидация итогового JSON через `Libbox.parseConfig` до касания работающего ядра;
- * - авторизация `clash_api` (Bearer) и `probe-in`/`mixed-in`/`verify-in` (Basic) свежими сессионными ключами;
- * - отказ `protect(fd)` пробрасывается как исключение, исключая петли трафика;
- * - при reload старый `tunPfd` закрывается ТОЛЬКО после успешного `establish()`, с откатом на `lastGood`;
- * - статус `connected` публикуется только после реальной проверки передачи 64 КиБ через выбранный узел.
- */
-class UmirayVpnService : VpnService(), PlatformInterface, CommandServerHandler {
+/** Поколение остаётся доступным для очистки после отмены его операций. */
+internal class VpnStopGeneration {
+    private val active = AtomicLong(0L)
+
+    fun current(): Long = active.get()
+
+    fun begin(generation: Long) {
+        active.set(generation)
+    }
+
+    fun claim(generation: Long): Boolean =
+        generation != 0L && active.compareAndSet(generation, 0L)
+}
+
+internal class VpnCommandRequest(val action: String?) {
+    private sealed interface Result {
+        data object Pending : Result
+        data object Complete : Result
+        data object Cancelled : Result
+        data class Failed(val message: String) : Result
+    }
+
+    private val result = AtomicReference<Result>(Result.Pending)
+    private val latch = CountDownLatch(1)
+    @Volatile var owner: UmirayVpnService? = null
+    val cancelled: Boolean get() = result.get() == Result.Cancelled
+
+    private fun finish(outcome: Result) {
+        if (result.compareAndSet(Result.Pending, outcome)) latch.countDown()
+    }
+
+    fun complete() = finish(Result.Complete)
+    fun cancel() = finish(Result.Cancelled)
+    fun fail(message: String) = finish(Result.Failed(message))
+
+    fun await(timeoutMs: Long) {
+        check(latch.await(timeoutMs, TimeUnit.MILLISECONDS)) {
+            "Служба VPN не завершила операцию в срок"
+        }
+        when (val outcome = result.get()) {
+            Result.Cancelled -> error("Подключение VPN отменено")
+            is Result.Failed -> error(outcome.message)
+            else -> Unit
+        }
+    }
+}
+
+internal class VpnCommandRequests {
+    private val requestDispatchLock = Any()
+    private val nextAttemptId = AtomicLong()
+    private val cancelledUpToAttemptId = AtomicLong()
+    private val nextRequest = AtomicLong()
+    private val requests = ConcurrentHashMap<Long, VpnCommandRequest>()
+
+    fun beginConnectAttempt(): Long = nextAttemptId.incrementAndGet()
+
+    fun isConnectAttemptCurrent(attemptId: Long): Boolean = attemptId > cancelledUpToAttemptId.get()
+
+    operator fun get(id: Long): VpnCommandRequest? = requests[id]
+
+    fun cancelPendingConnections(sendStop: () -> Unit) = synchronized(requestDispatchLock) {
+        cancelledUpToAttemptId.set(nextAttemptId.get())
+        cancelConnectRequests()
+        sendStop()
+    }
+
+    fun cancelConnectRequests(owner: UmirayVpnService? = null) {
+        for (request in requests.values) {
+            if (request.action == UmirayVpnService.ACTION_START && (owner == null || request.owner === owner)) {
+                request.cancel()
+            }
+        }
+    }
+
+    fun requestAndAwait(action: String?, timeoutMs: Long, attemptId: Long?, send: (Long) -> Unit) {
+        val id = nextRequest.incrementAndGet()
+        val request = VpnCommandRequest(action)
+        try {
+            synchronized(requestDispatchLock) {
+                check(attemptId == null || isConnectAttemptCurrent(attemptId)) { "Подключение VPN отменено" }
+                requests[id] = request
+                send(id)
+            }
+            request.await(timeoutMs)
+        } finally {
+            request.cancel()
+            requests.remove(id)
+        }
+    }
+}
+
+/** Состояние подтверждённого сеанса сохраняется между поколениями TUN. */
+internal class VpnSessionLifecycle {
+    val tunnelGeneration = VpnStopGeneration()
+    @Volatile var recoveringConfirmedSession = false
+        private set
+    private var statsOpen = false
+    private var statsCheckpointed = false
+
+    fun onStatsConnected() {
+        statsOpen = true
+        statsCheckpointed = false
+    }
+
+    fun onConnected() {
+        recoveringConfirmedSession = false
+    }
+
+    fun beginRecovery() {
+        recoveringConfirmedSession = statsOpen
+    }
+
+    fun shouldRetryConfirmedSession(reason: String): Boolean =
+        recoveringConfirmedSession && !AlwaysOnRecoveryPolicy.isNonRetryableError(reason)
+
+    fun stop(
+        generation: Long,
+        explicitStop: Boolean,
+        keepForeground: Boolean,
+        permissionRevoked: Boolean,
+        closeTunnel: () -> Unit,
+        stopStats: (explicit: Boolean) -> Unit,
+        unregisterObservers: () -> Unit,
+    ): Boolean {
+        val claimed = tunnelGeneration.claim(generation)
+        if (!claimed && tunnelGeneration.current() != 0L) return false
+        val finalizeStats = explicitStop || permissionRevoked
+        if (finalizeStats) recoveringConfirmedSession = false
+        if (claimed) closeTunnel()
+        if (statsOpen && (finalizeStats || !statsCheckpointed)) {
+            statsCheckpointed = true
+            if (finalizeStats) statsOpen = false
+            stopStats(finalizeStats)
+        }
+        if (!keepForeground) unregisterObservers()
+        return claimed
+    }
+}
+
+/** Управляет одним экземпляром Xray и одним владельцем Android TUN. */
+class UmirayVpnService : VpnService() {
 
     companion object {
         private const val TAG = "UmirayVpnService"
         private const val CHANNEL_ID = "umiray_vpn_channel"
         private const val NOTIFICATION_ID = 1042
+        private const val VERIFY_URL = "https://speed.cloudflare.com/__down?bytes=65536"
+        private val worker = Executors.newSingleThreadExecutor { task ->
+            Thread(task, "umiray-vpn-lifecycle").apply { isDaemon = true }
+        }
+        // Резервный поток очистки тоже входит сюда, прежде чем менять TUN и состояние.
+        private val lifecycleLock = Any()
+        @Volatile private var sessionOwner: UmirayVpnService? = null
+
+        private fun executeLifecycle(action: () -> Unit) {
+            worker.execute { synchronized(lifecycleLock, action) }
+        }
+
+        // Владение Xray меняется только под lifecycleLock.
+        private var engineOwner: UmirayVpnService? = null
 
         const val ACTION_START = "com.umiray.client.action.START_VPN"
         const val ACTION_STOP = "com.umiray.client.action.STOP_VPN"
         const val ACTION_RELOAD_SMART = "com.umiray.client.action.RELOAD_SMART"
+        const val EXTRA_EXPECTED_GENERATION = "expected_generation"
 
 
         val isRunning = AtomicBoolean(false)
@@ -98,12 +226,8 @@ class UmirayVpnService : VpnService(), PlatformInterface, CommandServerHandler {
         @Volatile
         var activeAdblockDnsDegraded: Boolean = false
 
-        @Volatile
-        private var libboxInitialized = false
-
         private val nextGeneration = AtomicLong()
-        private val requests = java.util.concurrent.ConcurrentHashMap<Long, CountDownLatch>()
-        private val nextRequest = AtomicLong()
+        private val requests = VpnCommandRequests()
         private const val EXTRA_REQUEST = "request_id"
 
         @Volatile
@@ -113,6 +237,23 @@ class UmirayVpnService : VpnService(), PlatformInterface, CommandServerHandler {
         fun systemAlwaysOn(): Boolean? =
             activeServiceInstance?.takeUnless { it.destroyed.get() }?.isAlwaysOn()
 
+        fun systemLockdown(): Boolean? =
+            activeServiceInstance?.takeUnless { it.destroyed.get() }?.let {
+                runCatching { it.isLockdownEnabled }.getOrNull()
+            }
+
+        internal fun tileState(): VpnTileState =
+            activeServiceInstance?.tileState ?: VpnTileState.DISCONNECTED
+
+        fun beginConnectAttempt(): Long = requests.beginConnectAttempt()
+
+        fun isConnectAttemptCurrent(attemptId: Long): Boolean = requests.isConnectAttemptCurrent(attemptId)
+
+        fun cancelPendingConnections(sendStop: () -> Unit) = requests.cancelPendingConnections {
+            sendStop()
+            activeServiceInstance?.explicitStopRequested?.set(true)
+        }
+
         fun refreshRelayChainFromCache() {
             activeServiceInstance?.refreshRelayFromSavedDnsState()
         }
@@ -121,52 +262,81 @@ class UmirayVpnService : VpnService(), PlatformInterface, CommandServerHandler {
             activeServiceInstance?.queueDirectDnsApply(generation, networkKey)
         }
 
-        fun onManualNodeSwitched(nodeId: String, label: String) {
-            activeServiceInstance?.handleLiveActiveNodeChanged(nodeId, label, reason = "manual")
+        fun onManualNodeSwitched(generation: Long, nodeId: String, label: String) {
+            val service = activeServiceInstance ?: return
+            if (service.publishedGeneration == generation && isPublishedSession(generation)) {
+                service.handleLiveActiveNodeChanged(nodeId, label, reason = "manual")
+            }
         }
 
         fun isSmartSessionAlive(generation: Long): Boolean {
             val service = activeServiceInstance ?: return false
-            return !service.destroyed.get() && service.sessionGen.get() == generation &&
-                UmiraySessionAuth.current()?.generation == generation
+            return !service.destroyed.get() && !service.explicitStopRequested.get() &&
+                !service.revoked.get() && service.sessionGen.get() == generation &&
+                UmiraySessionAuth.current()?.generation == generation &&
+                XrayBridge.running(generation)
         }
+
+        internal fun usesFullProfile(generation: Long): Boolean =
+            activeServiceInstance?.let { it.sessionGen.get() == generation && it.activeFullProfile } == true
 
         fun isPublishedSession(generation: Long): Boolean =
             isRunning.get() && activeServiceInstance?.publishedGeneration == generation &&
                 isSmartSessionAlive(generation)
 
+        internal fun isPublishedSessionStopping(generation: Long): Boolean =
+            activeServiceInstance?.let {
+                it.publishedGeneration == generation && it.explicitStopRequested.get()
+            } == true
+
         /** Каждый вызов ждёт именно свою команду, включая восстановление после ошибки запуска. */
-        fun requestAndAwait(intent: Intent, timeoutMs: Long, send: (Intent) -> Unit) {
-            val id = nextRequest.incrementAndGet()
-            val latch = CountDownLatch(1)
-            requests[id] = latch
-            try {
+        fun requestAndAwait(intent: Intent, timeoutMs: Long, attemptId: Long? = null, send: (Intent) -> Unit) =
+            requests.requestAndAwait(intent.action, timeoutMs, attemptId) { id ->
                 send(intent.putExtra(EXTRA_REQUEST, id))
-                check(latch.await(timeoutMs, TimeUnit.MILLISECONDS)) {
-                    "Служба VPN не завершила операцию в срок"
-                }
-            } finally {
-                requests.remove(id)
             }
+    }
+
+    private data class TunnelPlan(
+        val baseJson: String,
+        val mixedPort: Int,
+        val rulesetsMaterialized: Boolean,
+        val nodeId: String,
+        val nodeLabel: String,
+        val nodeTag: String,
+        val nodeRevision: String?,
+        val ipv6: Boolean,
+        val mtu: Int,
+        val fullProfile: Boolean,
+        val profileTarget: JSONObject?,
+        val adblockEnabled: Boolean,
+        val defaultDirect: Boolean,
+        val vpnPackages: List<String>,
+        val excludedPackages: List<String>,
+    )
+
+    private data class LastGoodSession(
+        val plan: TunnelPlan,
+        val configSha: String,
+        val creds: SessionCredentials,
+    )
+
+    private data class PreparedTunnel(
+        val plan: TunnelPlan,
+        val physical: UmirayNetworkHelper.PhysicalNetworkInfo,
+        val creds: SessionCredentials,
+        val config: AndroidConfigPatchOutput,
+        val relay: XrayDnsRelay,
+        val proxyDns: ProxyDnsFailoverRelay,
+        val token: DnsCancelToken,
+    ) {
+        fun close() {
+            token.cancel()
+            relay.close()
+            proxyDns.close()
         }
     }
 
-    private data class LastGoodSession(
-        val configJson: String,
-        val configSha: String,
-        val mixedPort: Int,
-        val rulesetsMaterialized: Boolean,
-        val activeNodeLabel: String,
-        val activeNodeId: String,
-        val creds: SessionCredentials,
-        val adblockEnabled: Boolean,
-        val isInvertedDirectMode: Boolean,
-        val useConnectionOwnerLookup: Boolean,
-        val appliedProxyDnsLabel: String,
-        val appliedDirectDnsLabel: String,
-        val directDnsEndpoint: DirectDnsEndpoint?,
-        val networkKey: String,
-    )
+    private class TunnelFailure(val code: String, val display: String) : IllegalStateException(code)
 
     private fun daemonFactory(prefix: String): ThreadFactory {
         val idx = AtomicInteger(0)
@@ -175,23 +345,26 @@ class UmirayVpnService : VpnService(), PlatformInterface, CommandServerHandler {
         }
     }
 
-    private val worker = Executors.newSingleThreadExecutor(daemonFactory("umiray-vpn-lifecycle"))
     private val dnsExecutor = Executors.newFixedThreadPool(4, daemonFactory("umiray-vpn-dns"))
-    private val bgScheduler = Executors.newSingleThreadScheduledExecutor(daemonFactory("umiray-vpn-bg"))
+    private val networkScheduler = Executors.newSingleThreadScheduledExecutor(daemonFactory("umiray-vpn-network"))
+    private val smartScheduler = Executors.newSingleThreadScheduledExecutor(daemonFactory("umiray-vpn-smart"))
 
     private val sessionGen = AtomicLong(0L)
     @Volatile private var publishedGeneration = 0L
     @Volatile private var lastDiagNetKey: String = ""
     @Volatile private var lastDiagNetMeta: String = ""
 
-    private fun advanceGeneration() = sessionGen.updateAndGet { nextGeneration.incrementAndGet() }
-    private val lastProtectWarnMs = AtomicLong(0L)
+    private val lifecycle = VpnSessionLifecycle()
+    private val stopGeneration = lifecycle.tunnelGeneration
+    private val commandLock = Any()
+    private val observersLock = Any()
+    @Volatile private var tileState = VpnTileState.DISCONNECTED
     private val destroyed = AtomicBoolean(false)
+    private val revoked = AtomicBoolean(false)
     private val cleanupStarted = AtomicBoolean(false)
     private val explicitStopRequested = AtomicBoolean(false)
     private val statePublishLock = Any()
-    private val activeCancelToken = java.util.concurrent.atomic.AtomicReference(DnsCancelToken())
-    private val relayCredsRef = java.util.concurrent.atomic.AtomicReference<SessionCredentials?>(null)
+    private val activeCancelToken = AtomicReference(DnsCancelToken())
 
     @Volatile private var proxyDnsRelay: ProxyDnsFailoverRelay? = null
     private var bgTask: ScheduledFuture<*>? = null
@@ -203,16 +376,13 @@ class UmirayVpnService : VpnService(), PlatformInterface, CommandServerHandler {
     @Volatile private var lastStartTrigger = AlwaysOnRecoveryPolicy.TunnelStartTrigger.USER_ACTION
     @Volatile private var lastNetworkKind: String = ""
     @Volatile private var lastDirectFallbackRefreshMs: Long = 0L
-    private var commandServer: CommandServer? = null
+    private var tunnel: PreparedTunnel? = null
     private var tunPfd: ParcelFileDescriptor? = null
     @Volatile private var defaultNetworkCallback: ConnectivityManager.NetworkCallback? = null
     private var lastGood: LastGoodSession? = null
 
     @Volatile
     private var defaultNetwork: Network? = null
-
-    @Volatile
-    private var myTunName: String = ""
 
     @Volatile
     private var activeNodeLabel: String = "Umiray"
@@ -227,15 +397,29 @@ class UmirayVpnService : VpnService(), PlatformInterface, CommandServerHandler {
     private var lastAppliedDirectDnsLabel: String = ""
 
     @Volatile
-    private var isInvertedDirectMode: Boolean = false
+    private var activeFullProfile: Boolean = false
 
     @Volatile
-    private var useConnectionOwnerLookup: Boolean = false
+    private var packageReceiverRegistered = false
+
+    private val packageReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            val pkg = intent.data?.schemeSpecificPart ?: return
+            val observation = synchronized(statePublishLock) { lastGood } ?: return
+            if (pkg !in observation.plan.vpnPackages && pkg !in observation.plan.excludedPackages) return
+            executeLifecycle {
+                val current = synchronized(statePublishLock) { lastGood } ?: return@executeLifecycle
+                if (isPublishedSession(current.creds.generation) &&
+                    (pkg in current.plan.vpnPackages || pkg in current.plan.excludedPackages)
+                ) {
+                    startOrReloadTunnelInternal(isReload = true, reloadReason = "packages_changed", reuseConfirmedPlan = true)
+                }
+            }
+        }
+    }
 
     override fun onCreate() {
         super.onCreate()
-        destroyed.set(false)
-        cleanupStarted.set(false)
         activeServiceInstance = this
         SmartDevDiagnostics.initProcess(applicationContext, "service_create")
         ensureNotificationChannel()
@@ -243,10 +427,15 @@ class UmirayVpnService : VpnService(), PlatformInterface, CommandServerHandler {
             syncProgressWatcher(enabled)
         }
         UmiraySmartEngine.onRecoveryFailed = { generation, reason ->
-            worker.execute {
+            executeLifecycle {
                 if (isSmartSessionAlive(generation)) {
                     val trigger = lastStartTrigger
-                    if (shouldRetryColdStart(trigger, hasPendingUserRequest = false, reason = reason)) {
+                    if (UmirayNetworkHelper.findValidatedPhysicalNetwork(applicationContext) == null) {
+                        lifecycle.beginRecovery()
+                    }
+                    if (lifecycle.shouldRetryConfirmedSession(reason) ||
+                        shouldRetryColdStart(trigger, hasPendingUserRequest = false, reason = reason)
+                    ) {
                         cancelActiveSessionOperations()
                         stopTunnelInternal(explicitStop = false, keepForeground = true)
                         publishErrorState("Повторное подключение: $reason")
@@ -262,7 +451,7 @@ class UmirayVpnService : VpnService(), PlatformInterface, CommandServerHandler {
             }
         }
         UmiraySmartEngine.onActiveNodeSwitched = { newId, newName ->
-            if (isRunning.get() && !destroyed.get()) {
+            if (activeServiceInstance === this && isPublishedSession(publishedGeneration)) {
                 handleLiveActiveNodeChanged(newId, newName, reason = "smart_switch")
             }
         }
@@ -289,102 +478,70 @@ class UmirayVpnService : VpnService(), PlatformInterface, CommandServerHandler {
     }
 
     /** Мгновенно отменяет все текущие сетевые операции (DNS/Smart/таймеры) без блокировки главного потока. */
-    private fun cancelActiveSessionOperations(): Long {
-        val nextGen = advanceGeneration()
+    private fun cancelActiveSessionOperations(explicit: Boolean = false): Long = synchronized(commandLock) {
+        if (explicit) explicitStopRequested.set(true)
+        sessionGen.set(nextGeneration.incrementAndGet())
         activeCancelToken.getAndSet(DnsCancelToken()).cancel()
-        UmiraySmartEngine.cancelAllActiveProbes()
+        val generation = stopGeneration.current()
+        if (sessionOwner === this) {
+            UmiraySessionAuth.current()?.takeIf { it.generation == generation }?.revoked?.cancel()
+            UmiraySmartEngine.cancelAllActiveProbes()
+        }
         cancelBackgroundSmartMonitor()
         cancelProgressWatcher()
         cancelNetDebounce()
         cancelDnsMaintenance()
         cancelAlwaysOnRetry()
-        return nextGen
+        generation
+    }
+
+    private fun updateTileState(state: VpnTileState) {
+        synchronized(commandLock) {
+            if (state != VpnTileState.DISCONNECTED && (destroyed.get() || explicitStopRequested.get())) return
+            if (tileState == state) return
+            tileState = state
+        }
+        UmirayTileService.requestSync(applicationContext)
     }
 
     private fun handleLiveActiveNodeChanged(newId: String, newName: String, reason: String) {
         val prevId = currentActiveNodeId
         if (newId.isNotBlank()) currentActiveNodeId = newId
         if (newName.isNotBlank()) activeNodeLabel = newName
+        synchronized(statePublishLock) {
+            val prev = lastGood
+            if (prev != null && !prev.plan.fullProfile && newId.isNotBlank() && prev.plan.nodeId != newId) {
+                val plan = prev.plan.copy(nodeId = newId, nodeTag = "node_$newId", nodeLabel = activeNodeLabel, nodeRevision = null)
+                lastGood = prev.copy(plan = plan)
+                runCatching {
+                    publishConnectedStateIfCurrent(prev.creds.generation, plan.mixedPort,
+                        prev.configSha, plan.rulesetsMaterialized, prev.creds)
+                }.onFailure { Log.w(TAG, "Не удалось опубликовать смену выхода Xray") }
+            }
+        }
         if (newId.isNotBlank()) {
             UmiraySessionStore.onNodeSwitched(applicationContext, newId, activeNodeLabel, reason)
             UmiraySessionStore.updateCachedActiveNode(applicationContext, newId)
         }
         if (isRunning.get() && !destroyed.get()) {
-            promoteForeground("Подключено · $activeNodeLabel")
+            runCatching { promoteForeground("Подключено · $activeNodeLabel") }
         }
-        // Синхронизируем lastGood (JSON + post-patch SHA-256 + activeNodeId) с новым активным узлом!
-        synchronized(statePublishLock) {
-            val prev = lastGood
-            if (prev != null && newId.isNotBlank() && prev.activeNodeId != newId) {
-                val updatedJson = updateConfigDefaultSelector(prev.configJson, "node_$newId")
-                val updatedSha = sha256Hex(updatedJson)
-                lastGood = prev.copy(
-                    configJson = updatedJson,
-                    configSha = updatedSha,
-                    activeNodeId = newId,
-                    activeNodeLabel = newName.ifBlank { prev.activeNodeLabel },
-                    networkKey = lastNetworkKey,
-                )
-                publishConnectedStateIfCurrent(prev.creds.generation, prev.mixedPort,
-                    updatedSha, prev.rulesetsMaterialized, prev.creds)
-            }
-        }
-        // При смене активного узла без reload обновляем релей и запускаем подбор Proxy DNS для нового узла!
         if (newId.isNotBlank() && newId != prevId && isRunning.get() && !destroyed.get()) {
             val gen = sessionGen.get()
-            val netKey = lastNetworkKey
             refreshRelayFromSavedDnsState()
-            scheduleProxyDnsRefresh(gen, netKey, newId, reason)
+            scheduleProxyDnsRefresh(gen, lastNetworkKey, newId, reason)
         }
     }
 
     fun refreshRelayFromSavedDnsState() {
         val relay = proxyDnsRelay ?: return
-        val netKey = lastNetworkKey
-        val nodeId = currentActiveNodeId
-        val adblock = activeAdblockEnabled
-        val state = UmirayDnsEngine.loadState(applicationContext)
-        val chain = UmirayDnsEngine.buildProxyRelayChain(state, netKey, nodeId, adblock)
-        relay.updateChain(chain)
-        val st = relay.currentStatus()
-        activeAdblockDnsDegraded = st.adblockDegraded
-        lastAppliedProxyDnsLabel = st.activeServerLabel
-    }
-
-    private fun ensureProxyDnsRelay(initialChain: ProxyDnsRelayChain): Int {
-        val existing = proxyDnsRelay
-        if (existing != null && existing.localPort > 0) {
-            existing.updateChain(initialChain)
-            return existing.localPort
-        }
-        val relay = ProxyDnsFailoverRelay(
-            initialChain = initialChain,
-            transport = { cand, query, timeoutMs, cancelTok ->
-                val creds = relayCredsRef.get() ?: UmiraySessionAuth.current()
-                if (creds == null) {
-                    null
-                } else {
-                    UmirayDnsEngine.exchangeDoHViaProxyPort(
-                        candidate = cand,
-                        query = query,
-                        timeoutMs = timeoutMs,
-                        proxyPortOverride = creds.dnsInPort,
-                        credsOverride = creds,
-                        cancelToken = cancelTok,
-                    )
-                }
-            },
-            onStatusChanged = { status ->
-                activeAdblockDnsDegraded = status.adblockDegraded
-                lastAppliedProxyDnsLabel = status.activeServerLabel
-                if (status.lastEvent.isNotBlank()) {
-                    UmiraySmartEngine.appendLog(applicationContext, "dns", status.lastEvent)
-                }
-            },
+        val chain = UmirayDnsEngine.buildProxyRelayChain(
+            UmirayDnsEngine.loadState(applicationContext), lastNetworkKey, currentActiveNodeId, activeAdblockEnabled,
         )
-        val port = relay.start()
-        proxyDnsRelay = relay
-        return port
+        relay.updateChain(chain)
+        val status = relay.currentStatus()
+        activeAdblockDnsDegraded = status.adblockDegraded
+        lastAppliedProxyDnsLabel = status.activeServerLabel
     }
 
     private fun scheduleProxyDnsRefresh(gen: Long, netKey: String, nodeId: String, reason: String) {
@@ -434,7 +591,7 @@ class UmirayVpnService : VpnService(), PlatformInterface, CommandServerHandler {
                     UmiraySmartEngine.appendLog(
                         applicationContext,
                         "dns",
-                        "AdBlock: фильтрующие Proxy DNS не ответили на ($netKey / $nodeId) — сохранены локальные .srs правила и обычный Proxy DNS через VPN"
+                        "AdBlock: фильтрующие Proxy DNS не ответили на ($netKey / $nodeId) — сохранены локальные правила и обычный Proxy DNS через VPN"
                     )
                 }
             } catch (_: Exception) {
@@ -472,6 +629,7 @@ class UmirayVpnService : VpnService(), PlatformInterface, CommandServerHandler {
         reason: String,
     ) {
         if (destroyed.get() || explicitStopRequested.get()) return
+        val observed = sessionGen.get()
         cancelAlwaysOnRetry()
         val attempt = alwaysOnRetryAttempt.getAndIncrement()
         val delayMs = AlwaysOnRecoveryPolicy.retryDelayMs(attempt)
@@ -480,6 +638,7 @@ class UmirayVpnService : VpnService(), PlatformInterface, CommandServerHandler {
         } else {
             "Повторное подключение..."
         }
+        updateTileState(VpnTileState.RECOVERING)
         runCatching { promoteForeground(statusText) }
         Log.w(TAG, "Always-on/STICKY retry #${attempt + 1} in ${delayMs}ms (trigger=${trigger.diagReason}, alwaysOn=${isSystemAlwaysOnSafe()}, lockdown=${isSystemLockdownSafe()}, reason=$reason)")
         UmiraySmartEngine.appendLog(
@@ -488,19 +647,10 @@ class UmirayVpnService : VpnService(), PlatformInterface, CommandServerHandler {
             "повтор запуска #${attempt + 1} через ${delayMs / 1000} с (${trigger.diagReason}): $reason",
         )
         try {
-            alwaysOnRetryTask = bgScheduler.schedule({
+            alwaysOnRetryTask = networkScheduler.schedule({
                 if (destroyed.get() || explicitStopRequested.get() || isRunning.get()) return@schedule
                 try {
-                    worker.execute {
-                        if (!destroyed.get() && !explicitStopRequested.get() && !isRunning.get()) {
-                            startOrReloadTunnelInternal(
-                                isReload = false,
-                                reloadReason = "service_request",
-                                trigger = trigger,
-                                hasPendingUserRequest = false,
-                            )
-                        }
-                    }
+                    executeLifecycle { retryTunnelIfCurrent(observed, trigger) }
                 } catch (_: java.util.concurrent.RejectedExecutionException) {
                 }
             }, delayMs, TimeUnit.MILLISECONDS)
@@ -508,11 +658,21 @@ class UmirayVpnService : VpnService(), PlatformInterface, CommandServerHandler {
         }
     }
 
+    private fun retryTunnelIfCurrent(observed: Long, trigger: AlwaysOnRecoveryPolicy.TunnelStartTrigger) {
+        if (destroyed.get() || explicitStopRequested.get() || isRunning.get() || sessionGen.get() != observed) return
+        startOrReloadTunnelInternal(
+            isReload = false,
+            trigger = trigger,
+            reuseConfirmedPlan = lifecycle.recoveringConfirmedSession,
+        )
+    }
+
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val action = intent?.action
         val requestId = intent?.getLongExtra(EXTRA_REQUEST, 0L) ?: 0L
         val request = requests[requestId]
-        val hasPendingRequest = request != null
+        request?.owner = this
+        val hasPendingRequest = request != null && !request.cancelled
         val decision = AlwaysOnRecoveryPolicy.classifyStart(
             intentPresent = intent != null,
             action = action,
@@ -529,24 +689,19 @@ class UmirayVpnService : VpnService(), PlatformInterface, CommandServerHandler {
 
         when (decision.command) {
             AlwaysOnRecoveryPolicy.StartCommand.STOP -> {
-                explicitStopRequested.set(true)
-                cancelAlwaysOnRetry()
-                cancelActiveSessionOperations()
-                worker.execute {
-                    try {
-                        stopTunnelInternal(explicitStop = true)
-                        stopSelfResult(startId)
-                    } finally {
-                        request?.countDown()
-                    }
+                requests.cancelConnectRequests(this)
+                val generation = cancelActiveSessionOperations(explicit = true)
+                spawnGuaranteedCleanup(generation, explicitStop = true) {
+                    stopSelfResult(startId)
+                    request?.complete()
                 }
                 return decision.stickyMode
             }
             AlwaysOnRecoveryPolicy.StartCommand.RELOAD_SMART -> {
                 if (isRunning.get() && !destroyed.get()) {
                     val gen = sessionGen.get()
-                    worker.execute {
-                        if (!isSmartSessionAlive(gen)) return@execute
+                    executeLifecycle {
+                        if (!isSmartSessionAlive(gen)) return@executeLifecycle
                         scheduleBackgroundSmartMonitor(gen)
                         val state = UmiraySmartEngine.getSmartState(applicationContext)
                         syncProgressWatcher(state.optBoolean("progress_watch_enabled", false))
@@ -556,33 +711,66 @@ class UmirayVpnService : VpnService(), PlatformInterface, CommandServerHandler {
                 return decision.stickyMode
             }
             AlwaysOnRecoveryPolicy.StartCommand.START_TUNNEL -> {
+                val expectedGen = intent?.getLongExtra(EXTRA_EXPECTED_GENERATION, 0L) ?: 0L
                 // Android 14+ требует вызвать startForeground сразу при старте foreground service.
-                explicitStopRequested.set(false)
-                lastStartTrigger = decision.trigger
-                cancelAlwaysOnRetry()
-                alwaysOnRetryAttempt.set(0)
-
-                val alreadyRunning = isRunning.get() && !destroyed.get()
-                promoteForeground(if (alreadyRunning) "Подключено · $activeNodeLabel" else "Подключение...")
-
-                if (alreadyRunning && decision.trigger.isSystemOrAlwaysOn && !hasPendingRequest) {
-                    request?.countDown()
-                    return decision.stickyMode
+                val queuedGen = synchronized(commandLock) {
+                    val staleReload = expectedGen > 0L &&
+                        (explicitStopRequested.get() || !isPublishedSession(expectedGen))
+                    if (destroyed.get() || revoked.get() || staleReload ||
+                        (requestId != 0L && (request == null || request.cancelled))
+                    ) null
+                    else {
+                        explicitStopRequested.set(false)
+                        sessionGen.get()
+                    }
+                }
+                val alreadyRunning = sessionOwner === this && isRunning.get() && !destroyed.get()
+                if (queuedGen != null) {
+                    lastStartTrigger = decision.trigger
+                    cancelAlwaysOnRetry()
+                    alwaysOnRetryAttempt.set(0)
+                }
+                try {
+                    promoteForeground(if (alreadyRunning) "Подключено · $activeNodeLabel" else "Подключение...")
+                } catch (_: RuntimeException) {
+                    val generation = cancelActiveSessionOperations(explicit = true)
+                    val message = "Android не разрешил запустить службу VPN"
+                    request?.fail(message)
+                    updateTileState(VpnTileState.DISCONNECTED)
+                    spawnGuaranteedCleanup(generation, explicitStop = true) { publishErrorState(message) }
+                    stopSelfResult(startId)
+                    return START_NOT_STICKY
                 }
 
-                val queuedGen = sessionGen.get()
-                worker.execute {
+                if (queuedGen == null) {
+                    if (expectedGen > 0L) request?.cancel() else request?.complete()
+                    if (stopGeneration.current() == 0L) stopSelfResult(startId)
+                    return START_NOT_STICKY
+                }
+                if (alreadyRunning && decision.trigger.isSystemOrAlwaysOn && !hasPendingRequest) {
+                    request?.complete()
+                    return decision.stickyMode
+                }
+                if (!alreadyRunning) updateTileState(VpnTileState.CONNECTING)
+
+                executeLifecycle {
                     try {
-                        if (queuedGen == sessionGen.get() && !destroyed.get()) {
+                        val reloadStillValid = expectedGen <= 0L ||
+                            (!explicitStopRequested.get() && isPublishedSession(expectedGen))
+                        if (queuedGen == sessionGen.get() && reloadStillValid &&
+                            request?.cancelled != true && !destroyed.get()
+                        ) {
                             startOrReloadTunnelInternal(
-                                isReload = isRunning.get(),
+                                isReload = sessionOwner === this && isRunning.get(),
                                 reloadReason = "service_request",
                                 trigger = decision.trigger,
                                 hasPendingUserRequest = hasPendingRequest,
                             )
+                        } else if (!reloadStillValid) {
+                            request?.cancel()
                         }
                     } finally {
-                        request?.countDown()
+                        request?.complete()
                     }
                 }
                 return decision.stickyMode
@@ -594,7 +782,7 @@ class UmirayVpnService : VpnService(), PlatformInterface, CommandServerHandler {
         // При свайпе приложения из Recents фиксируем свежий чекпоинт трафика без фоновых таймеров.
         if (isRunning.get() && !destroyed.get()) {
             try {
-                bgScheduler.execute {
+                networkScheduler.execute {
                     UmiraySessionStore.flushCheckpoint(applicationContext, isRunning.get())
                     SmartDevDiagnostics.flush()
                 }
@@ -607,84 +795,72 @@ class UmirayVpnService : VpnService(), PlatformInterface, CommandServerHandler {
 
     override fun onRevoke() {
         Log.w(TAG, "VPN permission revoked by system/user")
-        SmartDevDiagnostics.recordVpnState(applicationContext, sessionGen.get(), "revoked", currentActiveNodeId)
-        explicitStopRequested.set(true)
-        cancelActiveSessionOperations()
-        try {
-            worker.execute {
-                stopTunnelInternal(explicitStop = true)
-                stopSelf()
-            }
-        } catch (_: Exception) {
-            // Если worker уже завершается, гарантируем очистку на отдельном потоке
-            spawnGuaranteedCleanup(shutdownPools = false)
+        revoked.set(true)
+        val generation = cancelActiveSessionOperations(explicit = true)
+        requests.cancelConnectRequests(this)
+        unregisterNetworkObservers()
+        runCatching {
+            SmartDevDiagnostics.recordVpnState(applicationContext, sessionGen.get(), "revoked", currentActiveNodeId)
         }
+        spawnGuaranteedCleanup(generation, explicitStop = true) { stopSelf() }
         super.onRevoke()
     }
 
     override fun onDestroy() {
         Log.i(TAG, "onDestroy")
-        // НЕ блокируем главный поток и НЕ отбрасываем очистку через преждевременный shutdownNow():
-        // мгновенно отменяем активные I/O (сокетов DNS/Smart) и запускаем гарантированный cleanup-поток.
         destroyed.set(true)
+        unregisterNetworkObservers()
+        requests.cancelConnectRequests(this)
+        val generation = cancelActiveSessionOperations()
+        updateTileState(VpnTileState.DISCONNECTED)
         if (activeServiceInstance === this) {
             activeServiceInstance = null
+            UmiraySmartEngine.onProgressWatchChanged = null
+            UmiraySmartEngine.onActiveNodeSwitched = null
+            UmiraySmartEngine.onRecoveryFailed = null
+            UmirayDnsEngine.onDirectFallbackOccurred = null
         }
-        cancelActiveSessionOperations()
-        UmiraySmartEngine.onProgressWatchChanged = null
-        UmiraySmartEngine.onActiveNodeSwitched = null
-        UmiraySmartEngine.onRecoveryFailed = null
-        spawnGuaranteedCleanup(shutdownPools = true)
+        spawnGuaranteedCleanup(generation, shutdownPools = true)
         super.onDestroy()
     }
 
-    private fun spawnGuaranteedCleanup(shutdownPools: Boolean) {
+    private fun spawnGuaranteedCleanup(
+        generation: Long,
+        explicitStop: Boolean = false,
+        shutdownPools: Boolean = false,
+        afterCleanup: () -> Unit = {},
+    ) {
         if (shutdownPools && !cleanupStarted.compareAndSet(false, true)) return
-        val explicit = explicitStopRequested.get()
-        Thread({
+        val cleanup = {
             try {
-                // Постановка в worker гарантирует последовательность с любым идущим запуском;
-                // при отказе worker (уже остановлен) выполняем stopTunnelInternal напрямую.
-                val latch = CountDownLatch(1)
-                val submitted = try {
-                    worker.execute {
-                        try {
-                            stopTunnelInternal(explicitStop = explicit)
-                        } finally {
-                            latch.countDown()
-                        }
-                    }
-                    true
-                } catch (_: Exception) {
-                    false
-                }
-                if (submitted) {
-                    // Ждём завершения worker после немедленной отмены сокетов (не на главном потоке!)
-                    if (!latch.await(4000, TimeUnit.MILLISECONDS)) {
-                        Log.w(TAG, "worker cleanup timed out after 4s, forcing direct stopTunnelInternal")
-                        stopTunnelInternal(explicitStop = explicit)
-                    }
-                } else {
-                    stopTunnelInternal(explicitStop = explicit)
-                }
-            } catch (e: Exception) {
-                Log.w(TAG, "cleanup thread warning: ${e.message}")
-                try {
-                    stopTunnelInternal(explicitStop = explicit)
-                } catch (_: Exception) {
-                }
+                val permissionRevoked = shutdownPools &&
+                    runCatching { prepare(this) != null }.getOrDefault(false)
+                stopTunnelInternal(
+                    generation,
+                    explicitStop = explicitStop || explicitStopRequested.get(),
+                    permissionRevoked = permissionRevoked,
+                )
             } finally {
                 if (shutdownPools) {
-                    bgScheduler.shutdownNow()
+                    networkScheduler.shutdownNow()
+                    smartScheduler.shutdownNow()
                     dnsExecutor.shutdownNow()
-                    worker.shutdownNow()
                 }
+                afterCleanup()
             }
-        }, "umiray-vpn-cleanup").apply { isDaemon = true }.start()
+        }
+        try {
+            executeLifecycle(cleanup)
+        } catch (_: RejectedExecutionException) {
+            daemonFactory("umiray-vpn-cleanup").newThread {
+                synchronized(lifecycleLock, cleanup)
+            }.start()
+        }
     }
 
     private fun scheduleBackgroundSmartMonitor(gen: Long) {
         cancelBackgroundSmartMonitor()
+        if (activeFullProfile) return
         val settings = UmiraySmartEngine.loadSettings(applicationContext)
         if (!settings.autoCheckEnabled || settings.intervalMin <= 0) {
             cancelProgressWatcher()
@@ -694,7 +870,7 @@ class UmirayVpnService : VpnService(), PlatformInterface, CommandServerHandler {
         val uid = Process.myUid()
         val pm = getSystemService(PowerManager::class.java)
         var lastSent = TrafficStats.getUidTxBytes(uid)
-        bgTask = bgScheduler.scheduleWithFixedDelay(
+        bgTask = smartScheduler.scheduleWithFixedDelay(
             {
                 if (sessionGen.get() != gen || !isRunning.get()) return@scheduleWithFixedDelay
                 try {
@@ -731,13 +907,15 @@ class UmirayVpnService : VpnService(), PlatformInterface, CommandServerHandler {
     }
 
     private fun syncProgressWatcher(enabled: Boolean) {
-        if (!enabled || !isRunning.get()) {
+        if (!UmiraySmartEngine.PASSIVE_STALL_WATCHER_ENABLED ||
+            destroyed.get() || activeFullProfile || !enabled || !isRunning.get()
+        ) {
             cancelProgressWatcher()
             return
         }
         if (progressWatchTask != null) return
         val gen = sessionGen.get()
-        progressWatchTask = bgScheduler.scheduleWithFixedDelay(
+        progressWatchTask = smartScheduler.scheduleWithFixedDelay(
             {
                 if (sessionGen.get() != gen || !isRunning.get()) {
                     cancelProgressWatcher()
@@ -826,21 +1004,14 @@ class UmirayVpnService : VpnService(), PlatformInterface, CommandServerHandler {
     private fun queueDirectDnsApply(gen: Long, netKey: String, refreshProxyOnNetworkChange: Boolean = false) {
         if (netKey.isBlank() || !isPublishedSession(gen)) return
         try {
-            worker.execute {
-                if (!isPublishedSession(gen) || lastNetworkKey != netKey) return@execute
-                val physical = UmirayNetworkHelper.findValidatedPhysicalNetwork(applicationContext) ?: return@execute
-                if (physical.networkKey != netKey || !physical.isValidated) return@execute
+            executeLifecycle {
+                if (!isPublishedSession(gen) || lastNetworkKey != netKey) return@executeLifecycle
+                val physical = UmirayNetworkHelper.findValidatedPhysicalNetwork(applicationContext) ?: return@executeLifecycle
+                if (physical.networkKey != netKey || !physical.isValidated) return@executeLifecycle
                 val state = UmirayDnsEngine.loadState(applicationContext)
-                val winner = UmirayDnsEngine.validDirectWinner(state, netKey, physical.networkKind)
-                val endpoint = DirectDnsEndpoint.from(winner)
-                val applied = synchronized(statePublishLock) { lastGood } ?: return@execute
-                if (!isPublishedSession(gen) || lastNetworkKey != netKey) return@execute
-
-                // Compare with the running configuration. A fresh profile can select the same
-                // endpoint already in use, or a cached profile can select a different one.
-                if (endpoint != null && endpoint != applied.directDnsEndpoint) {
-                    startOrReloadTunnelInternal(isReload = true, reloadReason = "apply_dns")
-                } else if (refreshProxyOnNetworkChange && currentActiveNodeId.isNotBlank()) {
+                val current = UmirayDnsEngine.validDirectWinner(state, netKey, physical.networkKind)
+                lastAppliedDirectDnsLabel = current?.label ?: "Системный DNS"
+                if (refreshProxyOnNetworkChange && currentActiveNodeId.isNotBlank()) {
                     scheduleProxyDnsRefresh(gen, netKey, currentActiveNodeId, "network_change")
                 }
             }
@@ -851,7 +1022,7 @@ class UmirayVpnService : VpnService(), PlatformInterface, CommandServerHandler {
 
     private fun scheduleDnsMaintenance(gen: Long) {
         cancelDnsMaintenance()
-        dnsMaintenanceTask = bgScheduler.scheduleWithFixedDelay(
+        dnsMaintenanceTask = networkScheduler.scheduleWithFixedDelay(
             {
                 if (sessionGen.get() != gen || !isRunning.get() || destroyed.get()) return@scheduleWithFixedDelay
                 if (UmiraySmartEngine.isSmartRunActive()) return@scheduleWithFixedDelay
@@ -890,204 +1061,416 @@ class UmirayVpnService : VpnService(), PlatformInterface, CommandServerHandler {
         netDebounceTask = null
     }
 
-    private fun ensureLibboxSetup() {
-        if (libboxInitialized) return
-        synchronized(UmirayVpnService::class.java) {
-            if (libboxInitialized) return
-            val baseDir = File(filesDir, "libbox").apply { mkdirs() }
-            val workDir = File(filesDir, "libbox/work").apply { mkdirs() }
-            val tmpDir = File(cacheDir, "libbox/tmp").apply { mkdirs() }
-            val opts = io.nekohasekai.libbox.SetupOptions().apply {
-                basePath = baseDir.absolutePath
-                workingPath = workDir.absolutePath
-                tempPath = tmpDir.absolutePath
-                fixAndroidStack = true
-                logMaxLines = 200
-                oomKillerEnabled = true
-                debug = BuildConfig.DEBUG
-            }
-            Libbox.setup(opts)
-            libboxInitialized = true
-            Log.i(TAG, "libbox initialized: version=${Libbox.version()}")
+    private fun compileTunnelPlan(): TunnelPlan {
+        val response = JSONObject(UmirayNative.invoke("compile_xray_config", "{}"))
+        if (!response.optBoolean("ok")) {
+            throw TunnelFailure("config_compile", response.optString("error", "Не удалось собрать конфигурацию Xray"))
         }
+        val data = response.getJSONObject("data")
+        val inverted = data.optBoolean("default_direct")
+        return TunnelPlan(
+            baseJson = data.getString("config_json"),
+            mixedPort = data.optInt("mixed_port", 2080),
+            rulesetsMaterialized = data.optBoolean("rulesets_materialized"),
+            nodeId = data.optString("active_node_id").takeUnless { it == "null" }.orEmpty(),
+            nodeLabel = data.optString("active_node_label", "Xray"),
+            nodeTag = data.optString("active_node_tag").takeUnless { it == "null" }.orEmpty(),
+            nodeRevision = data.optString("active_node_revision").takeIf { it.toULongOrNull() != null },
+            ipv6 = data.optBoolean("ipv6"),
+            mtu = data.optInt("mtu", 1500),
+            fullProfile = data.optBoolean("full_profile"),
+            profileTarget = data.optJSONObject("profile_target"),
+            adblockEnabled = data.optBoolean("adblock_enabled"),
+            defaultDirect = inverted,
+            vpnPackages = if (inverted) readAppsJson("vpn_apps.json") else emptyList(),
+            excludedPackages = if (inverted) emptyList() else readAppsJson("excluded_apps.json"),
+        )
     }
 
-    private fun readAppsJson(fileName: String): List<String> {
-        val f = File(filesDir, fileName)
-        if (!f.isFile) return emptyList()
-        val arr = JSONArray(f.readText())
-        val out = mutableListOf<String>()
-        for (i in 0 until arr.length()) {
-            val pkg = arr.optString(i, "").trim()
-            if (pkg.isNotEmpty() && pkg != packageName) out.add(pkg)
-        }
-        return out
+    private fun readAppsJson(name: String): List<String> {
+        val file = File(filesDir, name)
+        if (!file.isFile) return emptyList()
+        return JSONArray(file.readText()).strings().map(String::trim).filter(String::isNotEmpty).distinct()
     }
 
-    private fun awaitClashApiReady(creds: SessionCredentials, timeoutMs: Long = 2500L): Boolean {
-        val deadline = System.currentTimeMillis() + timeoutMs
-        while (System.currentTimeMillis() < deadline) {
-            if (UmiraySmartEngine.isClashApiAlive(creds)) return true
-            try {
-                Thread.sleep(80)
-            } catch (_: InterruptedException) {
-                return false
-            }
-        }
-        return false
-    }
-
-    private fun rollbackToLastGood(prev: LastGoodSession, expectedGen: Long, reason: String) {
-        if (sessionGen.get() != expectedGen || destroyed.get()) {
-            Log.i(TAG, "Skip rollback: session cancelled or service destroyed")
-            return
-        }
-        Log.w(TAG, "Rolling back to last good config: $reason")
-        UmiraySmartEngine.appendLog(applicationContext, "vpn", "откат к последней рабочей конфигурации: $reason")
+    private fun appUid(pkg: String): Int? =
         try {
-            isInvertedDirectMode = prev.isInvertedDirectMode
-            isInvertedDirectActive = prev.isInvertedDirectMode
-            activeAdblockEnabled = prev.adblockEnabled
-            activeMixedPort = prev.mixedPort
-            useConnectionOwnerLookup = prev.useConnectionOwnerLookup
-            val restoredCreds = prev.creds.copy(generation = expectedGen)
-            relayCredsRef.set(restoredCreds)
-            UmiraySessionAuth.setActive(restoredCreds)
+            packageManager.getPackageUid(pkg, PackageManager.PackageInfoFlags.of(0))
+        } catch (_: PackageManager.NameNotFoundException) {
+            null
+        }
 
-            val prevDnsState = UmirayDnsEngine.loadState(applicationContext)
-            val prevChain = UmirayDnsEngine.buildProxyRelayChain(
-                prevDnsState,
-                lastNetworkKey,
-                prev.activeNodeId,
-                prev.adblockEnabled,
-            )
-            ensureProxyDnsRelay(prevChain)
-
-            val server = commandServer ?: CommandServer(this, this).also { commandServer = it }
-            server.startOrReloadService(prev.configJson, OverrideOptions())
-
-            if (tunPfd == null) {
-                throw IllegalStateException("TUN не восстановлен при откате")
-            }
-            if (!awaitClashApiReady(restoredCreds, 2500L)) {
-                throw IllegalStateException("clash_api не ответил после отката")
-            }
-
-            // КРИТИЧНО (P1): после отката сверяем фактический выход smart_auto И реальную передачу 64 КиБ ДО Connected!
-            if (prev.activeNodeId.isNotBlank()) {
-                val expectedTag = "node_${prev.activeNodeId}"
-                val actualNow = UmiraySmartEngine.getSelectedClashOutbound("smart_auto", restoredCreds)
-                if (actualNow != expectedTag) {
-                    val fixed = UmiraySmartEngine.switchActiveProxy(applicationContext, prev.activeNodeId)
-                    val recheck = UmiraySmartEngine.getSelectedClashOutbound("smart_auto", restoredCreds)
-                    if (!fixed || recheck != expectedTag) {
-                        throw IllegalStateException("после отката smart_auto=$recheck вместо $expectedTag")
+    private fun prepareTunnel(
+        plan: TunnelPlan,
+        physical: UmirayNetworkHelper.PhysicalNetworkInfo,
+    ): PreparedTunnel {
+        val generation = nextGeneration.incrementAndGet()
+        val creds = UmiraySessionAuth.generate(generation, fullProfile = plan.fullProfile)
+        val token = DnsCancelToken()
+        val dnsState = UmirayDnsEngine.loadState(applicationContext)
+        val proxyDns = ProxyDnsFailoverRelay(
+            initialChain = UmirayDnsEngine.buildProxyRelayChain(
+                dnsState, physical.networkKey, plan.nodeId, plan.adblockEnabled,
+            ),
+            transport = { candidate, query, timeout, cancel ->
+                if (!XrayBridge.running(generation)) null else UmirayDnsEngine.exchangeDoHViaProxyPort(
+                    candidate, query, timeout, creds.dnsInPort, creds, cancel,
+                )
+            },
+            onStatusChanged = { status ->
+                if (sessionGen.get() == generation) {
+                    activeAdblockDnsDegraded = status.adblockDegraded
+                    lastAppliedProxyDnsLabel = status.activeServerLabel
+                    if (status.lastEvent.isNotBlank()) {
+                        UmiraySmartEngine.appendLog(applicationContext, "dns", status.lastEvent)
                     }
                 }
-                val verify = UmiraySmartEngine.verifyActiveTransfer64KiB(
-                    context = applicationContext,
-                    targetTag = expectedTag,
-                    credsOverride = restoredCreds,
-                    isCancelled = { sessionGen.get() != expectedGen || destroyed.get() },
-                )
-                if (!verify.ok) {
-                    throw IllegalStateException("после отката не прошла проверка передачи 64 КиБ: ${verify.error}")
+            },
+        )
+        lateinit var config: AndroidConfigPatchOutput
+        var pendingRelay: XrayDnsRelay? = null
+        try {
+            val relay = XrayDnsRelay(creds.proxyUser, creds.proxyPass, token) { path, query, request ->
+                if (path == XrayDnsRelay.BOOTSTRAP_TARGET) {
+                    UmirayDnsEngine.resolveBootstrap(query, physical.network, request)
+                } else {
+                    val domain = DnsPacketCodec.queryName(query)
+                    if (domain == null) null else when (if (path == XrayDnsRelay.PROXY_TARGET) {
+                        XrayDnsPath.PROXY
+                    } else {
+                        config.dnsPolicy.path(domain)
+                    }) {
+                        XrayDnsPath.BLOCK -> DnsPacketCodec.buildError(query, 3)
+                        XrayDnsPath.PROXY -> proxyDns.resolveQuery(query, request)
+                        XrayDnsPath.DIRECT -> UmirayDnsEngine.resolveDirectWithFallback(
+                            applicationContext, query, physical.network, request,
+                            physical.networkKey, physical.networkKind,
+                        )
+                    }
                 }
             }
-
-            if (sessionGen.get() != expectedGen || destroyed.get()) {
-                stopTunnelInternal()
-                return
+            pendingRelay = relay
+            val vpnUids = plan.vpnPackages.asSequence().filter { it != packageName }.mapNotNull(::appUid).toSortedSet()
+            config = try {
+                UmirayConfigPatcher.patchConfig(AndroidConfigPatchInput(
+                    baseConfigJson = plan.baseJson,
+                    generation = generation,
+                    activeNodeTag = plan.nodeTag,
+                    mtu = plan.mtu,
+                    fullProfile = plan.fullProfile,
+                    profileTarget = plan.profileTarget,
+                    adblockEnabled = plan.adblockEnabled,
+                    defaultDirect = plan.defaultDirect,
+                    vpnUids = vpnUids,
+                    mixedPort = plan.mixedPort,
+                    proxyUser = creds.proxyUser,
+                    proxyPass = creds.proxyPass,
+                    dnsRelayPort = relay.port,
+                    probePort = creds.probePort,
+                    dnsInPort = creds.dnsInPort,
+                    verifyPort = creds.verifyPort,
+                ))
+            } catch (e: IllegalArgumentException) {
+                throw TunnelFailure("config_policy", e.message ?: "Не удалось применить правила Xray")
             }
-
-            val actualTarget = JSONObject(UmirayNative.invoke("initial_snapshot", "{}"))
-                .getJSONObject("data").optJSONObject("active_target")?.optString("node_id").orEmpty()
-            check(actualTarget.isBlank() || actualTarget == prev.activeNodeId) {
-                "Сохранённый выбор изменился во время отката"
+            try {
+                XrayBridge.validate(config.configJson, xrayDir().absolutePath)
+            } catch (_: Exception) {
+                throw TunnelFailure("config_validation", "Xray отклонил конфигурацию")
             }
-            lastGood = prev.copy(creds = restoredCreds, networkKey = lastNetworkKey)
-            activeNodeLabel = prev.activeNodeLabel
-            currentActiveNodeId = prev.activeNodeId
-            lastAppliedProxyDnsLabel = prev.appliedProxyDnsLabel
-            lastAppliedDirectDnsLabel = prev.appliedDirectDnsLabel
-            isRunning.set(true)
-            connectedSinceMs = UmiraySessionStore.onTunnelConnected(
-                applicationContext,
-                prev.activeNodeId,
-                prev.activeNodeLabel,
-            )
-            if (!publishConnectedStateIfCurrent(
-                    expectedGen = expectedGen,
-                    mixedPort = prev.mixedPort,
-                    configSha = prev.configSha,
-                    rulesetsMat = prev.rulesetsMaterialized,
-                    creds = restoredCreds,
-                )
-            ) {
-                stopTunnelInternal()
-                return
-            }
-            promoteForeground("Подключено · $activeNodeLabel")
-            UmirayTileService.requestSync(applicationContext)
-
-            // Восстанавливаем фоновый мониторинг Smart и наблюдатель прогресса после отката!
-            val connectedRev = JSONObject(UmirayNative.invoke("initial_snapshot", "{}"))
-                .optJSONObject("data")?.optLong("revision", 1L) ?: 1L
-            val smartState = UmiraySmartEngine.notifyVpnConnected(
-                applicationContext,
-                expectedGen,
-                prev.activeNodeId,
-                connectedRev
-            )
-            publishedGeneration = expectedGen
-            scheduleProxyDnsRefresh(expectedGen, lastNetworkKey, prev.activeNodeId, "rollback")
-            scheduleBackgroundSmartMonitor(expectedGen)
-            syncProgressWatcher(smartState.optBoolean("progress_watch_enabled", false))
-            UmiraySmartEngine.appendLog(
-                applicationContext,
-                "vpn",
-                "откат подтверждён (64 КиБ OK, sha=${prev.configSha.take(12)}): $activeNodeLabel"
-            )
-        } catch (rbErr: Exception) {
-            Log.e(TAG, "Rollback failed", rbErr)
-            val rbReason = "Сбой перезагрузки и отката: ${rbErr.message ?: reason}"
-            val trigger = lastStartTrigger
-            if (shouldRetryColdStart(trigger, hasPendingUserRequest = false, reason = rbReason)) {
-                stopTunnelInternal(explicitStop = false, keepForeground = true)
-                publishErrorState("Повторное подключение: $rbReason")
-                scheduleAlwaysOnRetry(trigger, rbReason)
-            } else {
-                stopTunnelInternal()
-                publishErrorState(rbReason)
-                stopForegroundCompat()
-                stopSelf()
-            }
+            return PreparedTunnel(plan, physical, creds, config, relay, proxyDns, token)
+        } catch (e: Exception) {
+            pendingRelay?.close()
+            proxyDns.close()
+            token.cancel()
+            throw e
         }
     }
 
-    private fun updateConfigDefaultSelector(configJson: String, newTag: String): String {
-        return try {
-            val root = JSONObject(configJson)
-            val outs = root.optJSONArray("outbounds") ?: return configJson
-            for (i in 0 until outs.length()) {
-                val o = outs.optJSONObject(i) ?: continue
-                val tag = o.optString("tag", "")
-                if (tag == "smart_auto" || tag == "probe_sel") {
-                    o.put("default", newTag)
-                }
+    private fun xrayDir() = File(filesDir, "xray").apply { mkdirs() }
+
+    private fun establish(plan: TunnelPlan, physical: Network): ParcelFileDescriptor {
+        if (prepare(this) != null) {
+            throw TunnelFailure("permission", "Нет системного разрешения Android VPN (VpnService.prepare)")
+        }
+        val builder = Builder()
+            .setSession("Umiray")
+            .setMtu(plan.mtu)
+            .setBlocking(false)
+            .setMetered(false)
+            .setUnderlyingNetworks(arrayOf(physical))
+            .addAddress(UmirayConfigPatcher.TUN_V4, 30)
+            .addRoute("0.0.0.0", 0)
+            .addDnsServer(UmirayConfigPatcher.DNS_V4)
+        if (plan.ipv6) {
+            builder.addAddress(UmirayConfigPatcher.TUN_V6, 126)
+                .addRoute("::", 0)
+                .addDnsServer(UmirayConfigPatcher.DNS_V6)
+        }
+        builder.addDisallowedApplication(packageName)
+
+        val excluded = plan.excludedPackages.toSet()
+        for (pkg in excluded) {
+            if (pkg == packageName) continue
+            val uid = appUid(pkg) ?: continue
+            val shared = packageManager.getPackagesForUid(uid)?.toSet().orEmpty()
+            if (shared.isEmpty() || !excluded.containsAll(shared)) {
+                throw TunnelFailure("shared_uid", "Исключение VPN затрагивает другое приложение с общим UID")
             }
-            root.toString()
+            try {
+                builder.addDisallowedApplication(pkg)
+            } catch (_: PackageManager.NameNotFoundException) {
+                // Удалённое после чтения UID приложение остаётся под VPN при переустановке.
+            }
+        }
+        return builder.establish() ?: throw TunnelFailure("tun_establish", "Android не создал TUN")
+    }
+
+    private fun protectAndBind(fd: Int, physical: Network): Boolean {
+        if (!protect(fd)) return false
+        // Android привязывает сам сокет. Дубликат нужен только для доступа к FileDescriptor.
+        return runCatching { ParcelFileDescriptor.fromFd(fd).use { physical.bindSocket(it.fileDescriptor) } }.isSuccess
+    }
+
+    private fun connectionOwner(network: String, src: String, srcPort: Int, dst: String, dstPort: Int): Int {
+        val protocol = when (network) {
+            "tcp" -> OsConstants.IPPROTO_TCP
+            "udp" -> OsConstants.IPPROTO_UDP
+            else -> return UmirayConfigPatcher.UNKNOWN_UID
+        }
+        val local = runCatching { android.net.InetAddresses.parseNumericAddress(src) }.getOrNull()
+            ?: return UmirayConfigPatcher.UNKNOWN_UID
+        val remote = runCatching { android.net.InetAddresses.parseNumericAddress(dst) }.getOrNull()
+            ?: return UmirayConfigPatcher.UNKNOWN_UID
+        return runCatching {
+            val cm = getSystemService(ConnectivityManager::class.java)
+            cm.getConnectionOwnerUid(protocol, InetSocketAddress(local, srcPort), InetSocketAddress(remote, dstPort))
+        }.getOrDefault(UmirayConfigPatcher.UNKNOWN_UID).takeIf { it >= 0 } ?: UmirayConfigPatcher.UNKNOWN_UID
+    }
+
+    private fun stopCore() {
+        if (engineOwner === this) {
+            runCatching { XrayBridge.stop() }.onFailure { Log.w(TAG, "Xray stop failed") }
+            engineOwner = null
+        }
+        tunnel?.let {
+            if (UmiraySessionAuth.current()?.generation == it.creds.generation) UmiraySessionAuth.setActive(null)
+            runCatching { it.close() }.onFailure { Log.w(TAG, "DNS relay close failed") }
+        }
+        tunnel = null
+        proxyDnsRelay = null
+    }
+
+    private fun closeTun() {
+        runCatching { tunPfd?.close() }
+        tunPfd = null
+    }
+
+    private fun networkChanged(physical: UmirayNetworkHelper.PhysicalNetworkInfo): Boolean =
+        UmirayNetworkHelper.findValidatedPhysicalNetwork(applicationContext)?.networkKey != physical.networkKey
+
+    private fun verifyFullProfile(creds: SessionCredentials, cancelled: () -> Boolean): Boolean {
+        val probe = UmiraySessionAuth.httpsDetailedProbeViaProxy(
+            urlStr = VERIFY_URL,
+            targetBytes = 65_536,
+            expectedStatuses = 200..200,
+            totalTimeoutMs = 15_000,
+            maxIdleTimeoutMs = 5_000,
+            proxyPortOverride = creds.verifyPort,
+            credsOverride = creds,
+            isCancelled = cancelled,
+        )
+        return probe.verified && probe.bytesRead == 65_536 && !cancelled()
+    }
+
+    private fun activateTunnel(prepared: PreparedTunnel, allowStartupSmart: Boolean): TunnelPlan {
+        val plan = prepared.plan
+        val physical = prepared.physical
+        val creds = prepared.creds
+        val generation = creds.generation
+        val token = prepared.token
+        val wasCancelled = { destroyed.get() || explicitStopRequested.get() ||
+            sessionGen.get() != generation || token.isCancelled() || networkChanged(physical) }
+
+        if (wasCancelled()) throw TunnelFailure("cancelled", "Подключение VPN отменено")
+        stopCore()
+        tunnel = prepared
+        proxyDnsRelay = prepared.proxyDns
+        defaultNetwork = physical.network
+        lastNetworkKey = physical.networkKey
+        lastNetworkKind = physical.networkKind
+        activeFullProfile = plan.fullProfile
+        UmiraySmartEngine.syncNetworkState(applicationContext, physical)
+        prepared.relay.start()
+
+        val descriptor = establish(plan, physical.network)
+        val previousDescriptor = tunPfd
+        tunPfd = descriptor
+        runCatching { previousDescriptor?.close() }
+        val protectFailed = AtomicBoolean(false)
+        engineOwner = this
+        try {
+            XrayBridge.start(prepared.config.configJson, xrayDir().absolutePath, descriptor.fd, generation,
+                { fd ->
+                    val allowed = sessionGen.get() == generation && !token.isCancelled() &&
+                        protectAndBind(fd, physical.network)
+                    if (!allowed) protectFailed.set(true)
+                    allowed
+                },
+                ::connectionOwner,
+            )
         } catch (_: Exception) {
-            configJson
+            throw TunnelFailure(if (protectFailed.get()) "socket_protect" else "xray_start", "Не удалось запустить Xray")
+        }
+        if (!XrayBridge.running(generation) || protectFailed.get()) {
+            throw TunnelFailure("xray_ready", "Xray не готов или исходящий сокет не защищён")
+        }
+        if (wasCancelled()) throw TunnelFailure("network_changed", "Физическая сеть изменилась")
+        synchronized(commandLock) {
+            if (sessionGen.get() != generation || destroyed.get() || token.isCancelled()) {
+                throw TunnelFailure("cancelled", "Подключение VPN отменено")
+            }
+            UmiraySessionAuth.setActive(creds)
+        }
+
+        if (plan.fullProfile) {
+            if (!verifyFullProfile(creds, wasCancelled) || protectFailed.get()) {
+                throw TunnelFailure("profile_verify", "Полный профиль Xray не прошёл проверку передачи 64 КиБ")
+            }
+            return plan
+        }
+
+        for (group in listOf("live", "probe")) {
+            val initial = XrayBridge.selection(generation, group, "", "")
+            if (XrayBridge.selection(generation, group, initial, plan.nodeTag) != plan.nodeTag) {
+                throw TunnelFailure("initial_selection", "Xray не подтвердил выбранный выход")
+            }
+        }
+
+        val verify = UmiraySmartEngine.verifyActiveTransfer64KiB(
+            context = applicationContext,
+            targetTag = plan.nodeTag,
+            credsOverride = creds,
+            startupRevision = plan.nodeRevision.takeIf { allowStartupSmart },
+            isCancelled = wasCancelled,
+        )
+        if (verify.ok && !protectFailed.get() && !wasCancelled()) {
+            SmartDevDiagnostics.recordRecoveryVerified(
+                applicationContext, generation, UmiraySmartEngine.currentNetworkGeneration(),
+                0L, plan.nodeId, verify.bytesRead, verify.latencyMs,
+            )
+            return plan
+        }
+        if (allowStartupSmart && !wasCancelled() && !protectFailed.get() &&
+            UmiraySmartEngine.loadSettings(applicationContext).autoSwitchEnabled
+        ) {
+            UmiraySmartEngine.notifyVpnConnected(applicationContext, generation, plan.nodeId, currentRevision())
+            val deadline = android.os.SystemClock.elapsedRealtime() + 180_000L
+            var candidate: Pair<String, String>? = null
+            val result = UmiraySmartEngine.runSmartSelection(
+                context = applicationContext,
+                trigger = "initial-verify-failed",
+                isSessionAlive = { !wasCancelled() && android.os.SystemClock.elapsedRealtime() < deadline },
+                credsOverride = creds,
+                onSwitched = { id, label -> candidate = id to label },
+            )
+            val selected = candidate
+            if (selected != null && !wasCancelled() && !protectFailed.get() &&
+                result.optJSONObject("last_decision")?.optString("kind") == "switched" &&
+                XrayBridge.selection(generation, "live", "", "") == "node_${selected.first}" &&
+                currentSnapshot()?.optJSONObject("active_target")?.optString("node_id") == selected.first
+            ) {
+                return plan.copy(nodeId = selected.first, nodeLabel = selected.second,
+                    nodeTag = "node_${selected.first}", nodeRevision = null)
+            }
+        }
+
+        throw if (wasCancelled()) TunnelFailure("network_changed", "Физическая сеть изменилась")
+        else TunnelFailure("transfer_verify", "Выход Xray не прошёл проверку передачи 64 КиБ")
+    }
+
+    private fun currentSnapshot() = JSONObject(UmirayNative.invoke("initial_snapshot", "{}")).optJSONObject("data")
+
+    private fun currentRevision() = currentSnapshot()?.optLong("revision", 1L) ?: 1L
+
+    /** Вызывается под withSwitchLock. Установка поколения атомарна относительно отмены. */
+    private fun beginAttempt(prepared: PreparedTunnel, observed: Long): Boolean {
+        synchronized(commandLock) {
+            if (sessionGen.get() != observed || destroyed.get() || revoked.get() || explicitStopRequested.get()) return false
+            cancelBackgroundSmartMonitor()
+            cancelProgressWatcher()
+            cancelDnsMaintenance()
+            publishedGeneration = 0L
+            isRunning.set(false)
+            activeCancelToken.getAndSet(prepared.token).cancel()
+            UmiraySmartEngine.cancelAllActiveProbes()
+            sessionGen.set(prepared.creds.generation)
+            stopGeneration.begin(prepared.creds.generation)
+            UmiraySmartEngine.resetCancelBarrier()
+        }
+        return true
+    }
+
+    private fun notifyPreviousTunnelDisconnected() {
+        if (tunnel != null) {
+            runCatching { UmiraySmartEngine.notifyVpnDisconnected(applicationContext) }
+                .onFailure { Log.w(TAG, "Smart недоступен при замене туннеля") }
         }
     }
 
-    private fun sha256Hex(text: String): String {
-        val digest = java.security.MessageDigest.getInstance("SHA-256")
-            .digest(text.toByteArray(Charsets.UTF_8))
-        val sb = StringBuilder(digest.size * 2)
-        for (b in digest) sb.append(String.format("%02x", b.toInt() and 0xFF))
-        return sb.toString()
+    private fun publishSuccess(prepared: PreparedTunnel, verifiedPlan: TunnelPlan) {
+        val generation = prepared.creds.generation
+        val physical = prepared.physical
+        check(!destroyed.get() && !explicitStopRequested.get() && !prepared.token.isCancelled())
+        check(!networkChanged(physical)) { "network_changed" }
+        if (prepared.plan.nodeId != verifiedPlan.nodeId) {
+            prepared.proxyDns.updateChain(UmirayDnsEngine.buildProxyRelayChain(
+                UmirayDnsEngine.loadState(applicationContext), physical.networkKey,
+                verifiedPlan.nodeId, verifiedPlan.adblockEnabled,
+            ))
+        }
+
+        currentActiveNodeId = verifiedPlan.nodeId
+        activeNodeLabel = verifiedPlan.nodeLabel
+        isInvertedDirectActive = verifiedPlan.defaultDirect
+        activeAdblockEnabled = verifiedPlan.adblockEnabled
+        activeMixedPort = verifiedPlan.mixedPort
+        val dnsStatus = prepared.proxyDns.currentStatus()
+        activeAdblockDnsDegraded = dnsStatus.adblockDegraded
+        lastAppliedProxyDnsLabel = dnsStatus.activeServerLabel
+        val dns = UmirayDnsEngine.loadState(applicationContext)
+        lastAppliedDirectDnsLabel = UmirayDnsEngine.validDirectWinner(dns, physical.networkKey, physical.networkKind)
+            ?.label ?: "Системный DNS"
+
+        check(publishConnectedStateIfCurrent(
+            generation, verifiedPlan.mixedPort, prepared.config.patchedConfigSha256, verifiedPlan.rulesetsMaterialized,
+            prepared.creds,
+        )) { "state_publish" }
+        synchronized(statePublishLock) {
+            lastGood = LastGoodSession(verifiedPlan, prepared.config.patchedConfigSha256, prepared.creds)
+        }
+        isRunning.set(true)
+        publishedGeneration = generation
+        connectedSinceMs = UmiraySessionStore.onTunnelConnected(applicationContext, verifiedPlan.nodeId, verifiedPlan.nodeLabel)
+        lifecycle.onStatsConnected()
+        UmiraySessionStore.updateCachedActiveNode(applicationContext, verifiedPlan.nodeId)
+        if (!verifiedPlan.fullProfile) {
+            val smart = UmiraySmartEngine.notifyVpnConnected(applicationContext, generation, verifiedPlan.nodeId, currentRevision())
+            scheduleBackgroundSmartMonitor(generation)
+            syncProgressWatcher(smart.optBoolean("progress_watch_enabled"))
+        }
+        alwaysOnRetryAttempt.set(0)
+        cancelAlwaysOnRetry()
+        promoteForeground("Подключено · $activeNodeLabel")
+        if (isPublishedSession(generation)) updateTileState(VpnTileState.CONNECTED)
+        registerNetworkObservers()
+        if (UmirayDnsEngine.needsDirectRefresh(dns, physical.networkKey, physical.networkKind)) {
+            scheduleDirectDnsRefresh(generation, physical.network, physical.networkKey, physical.networkKind, "connect")
+        }
+        scheduleProxyDnsRefresh(generation, physical.networkKey, verifiedPlan.nodeId, "connect")
+        scheduleDnsMaintenance(generation)
+        lifecycle.onConnected()
+        Log.i(TAG, "Xray generation $generation verified")
     }
 
     private fun startOrReloadTunnelInternal(
@@ -1095,452 +1478,351 @@ class UmirayVpnService : VpnService(), PlatformInterface, CommandServerHandler {
         reloadReason: String = "service_request",
         trigger: AlwaysOnRecoveryPolicy.TunnelStartTrigger = lastStartTrigger,
         hasPendingUserRequest: Boolean = false,
+        reuseConfirmedPlan: Boolean = false,
     ) {
-        if (destroyed.get()) return
-        val (prevGood, gen) = UmiraySmartEngine.withSwitchLock {
-            val prev = if (isReload && isRunning.get()) lastGood else null
-            prev to advanceGeneration()
+        if (destroyed.get() || explicitStopRequested.get()) return
+        sessionOwner?.takeUnless { it === this }?.let { previous ->
+            val generation = previous.cancelActiveSessionOperations()
+            previous.stopTunnelInternal(generation, explicitStop = previous.explicitStopRequested.get())
         }
-        if (isReload) {
-            SmartDevDiagnostics.recordTunnelReload(
-                applicationContext,
-                sessionGen = gen,
-                netGen = UmiraySmartEngine.currentNetworkGeneration(),
-                reason = reloadReason,
-            )
+        val observed = synchronized(commandLock) {
+            if (destroyed.get() || explicitStopRequested.get()) return
+            sessionOwner = this
+            if (stopGeneration.current() == 0L) stopGeneration.begin(nextGeneration.incrementAndGet())
+            sessionGen.get()
         }
-        cancelProgressWatcher()
-        cancelBackgroundSmartMonitor()
-        cancelDnsMaintenance()
-        val cancelTok = DnsCancelToken()
-        activeCancelToken.getAndSet(cancelTok).cancel()
-        UmiraySmartEngine.resetCancelBarrier()
-        val prevInverted = isInvertedDirectMode
-        val prevLookup = useConnectionOwnerLookup
-        val prevAdblock = activeAdblockEnabled
-
+        var attempt = observed
+        var lastVerified: LastGoodSession? = null
+        var attemptedNodeId: String? = null
+        var attemptedRevision: Long? = null
+        var replaced = false
+        var failure: TunnelFailure
         try {
             UmirayNative.ensureInitialized(applicationContext)
-            if (isReload) UmiraySmartEngine.notifyVpnDisconnected(applicationContext)
-            ensureLibboxSetup()
-            UmiraySmartEngine.rotateBoxLogIfNeeded(applicationContext)
             UmiraySubUpdateJobService.syncSchedule(applicationContext)
-
             if (!isReload) {
+                if (tileState == VpnTileState.DISCONNECTED) promoteForeground("Подключение...")
+                if (tileState != VpnTileState.RECOVERING) updateTileState(VpnTileState.CONNECTING)
                 publishConnectingState()
             }
-
-            check(UmirayNative.rulesetsVerified) { "Не удалось проверить встроенные правила и резервную копию" }
-            val compiledRaw = UmirayNative.invoke("compile_singbox_config", "{}")
-            val compiledEnv = JSONObject(compiledRaw)
-            if (!compiledEnv.optBoolean("ok", false)) {
-                val errMsg = compiledEnv.optString("error", "Не удалось собрать конфиг sing-box")
-                if (prevGood != null) {
-                    rollbackToLastGood(prevGood, gen, errMsg)
-                } else if (shouldRetryColdStart(trigger, hasPendingUserRequest, errMsg)) {
-                    publishErrorState("Повторное подключение: $errMsg")
-                    scheduleAlwaysOnRetry(trigger, errMsg)
-                } else {
-                    publishErrorState(errMsg)
-                    stopForegroundCompat()
-                    stopSelf()
-                }
-                return
+            if (!UmirayNative.rulesetsVerified) {
+                throw TunnelFailure("rulesets", "Не удалось проверить встроенные правила и резервную копию")
             }
-
-            val data = compiledEnv.getJSONObject("data")
-            val baseConfigJson = data.getString("config_json")
-            val mixedPort = data.optInt("mixed_port", 2080)
-            val rulesetsMat = data.optBoolean("rulesets_materialized", false)
-            val adblockEnabled = data.optBoolean("adblock_enabled", false)
-            val defaultDirect = data.optBoolean("default_direct", false)
-            val targetNodeLabel = data.optString("active_node_label", "sing-box")
-            val targetNodeId = data.optString("active_node_id", "").takeUnless { it == "null" } ?: ""
-            val targetNodeTag = data.optString("active_node_tag", "").takeUnless { it == "null" } ?: ""
-
-            // 1) Каноническая подтверждённая физическая сеть и Direct/Bootstrap DNS до старта ядра
-            val physInfo = UmirayNetworkHelper.findValidatedPhysicalNetwork(applicationContext)
-            defaultNetwork = physInfo?.network
-            val curNetKey = physInfo?.networkKey ?: ""
-            val curNetKind = physInfo?.networkKind ?: ""
-            lastNetworkKey = curNetKey
-            lastNetworkKind = curNetKind
-            UmiraySmartEngine.syncNetworkState(applicationContext, physInfo)
-
-            if (physInfo == null && !isReload && prevGood == null &&
-                shouldRetryColdStart(trigger, hasPendingUserRequest, "no_physical_network")
-            ) {
-                publishErrorState("Ожидание сети для восстановления Always-on VPN")
-                scheduleAlwaysOnRetry(trigger, "no_physical_network")
-                return
-            }
-
-            // Не блокируем подключение на гонке Direct DNS: сразу используем свежий профиль либо local bootstrap,
-            // а обновление выполняем асинхронно после поднятия туннеля.
-            val dnsState = UmirayDnsEngine.loadState(applicationContext)
-
-            if (sessionGen.get() != gen || destroyed.get() || cancelTok.isCancelled()) return
-
-            // 2) Запускаем/обновляем локальный отказоустойчивый релей Proxy DNS (D-020) строго по актуальному ключу!
-            val creds = UmiraySessionAuth.generate(gen)
-            relayCredsRef.set(creds)
-            val relayChain = UmirayDnsEngine.buildProxyRelayChain(
-                state = dnsState,
-                networkKey = curNetKey,
-                activeNodeId = targetNodeId,
-                adblockEnabled = adblockEnabled,
-            )
-            val relayPort = ensureProxyDnsRelay(relayChain)
-            val validDirect = UmirayDnsEngine.validDirectWinner(dnsState, curNetKey, curNetKind)
-            val proxyFresh = UmirayDnsEngine.isProxyFresh(dnsState, curNetKey, targetNodeId)
-
-            // 3) Собираем итоговую конфигурацию в одном месте (UmirayConfigPatcher) БЕЗ глотания ошибок!
-            val boxLog = File(filesDir, "libbox/work/box.log").apply { parentFile?.mkdirs() }
-            val vpnPkgs = if (defaultDirect) readAppsJson("vpn_apps.json") else emptyList()
-
-            val patched = UmirayConfigPatcher.patchConfig(
-                AndroidConfigPatchInput(
-                    baseConfigJson = baseConfigJson,
-                    adblockEnabled = adblockEnabled,
-                    defaultDirect = defaultDirect,
-                    vpnPackages = vpnPkgs,
-                    selfPackageName = packageName,
-                    directWinner = validDirect,
-                    proxyWinnerGeneral = if (proxyFresh) dnsState.proxyBest?.candidate else null,
-                    proxyWinnerAdblock = if (proxyFresh) dnsState.proxyAdblockBest?.candidate else null,
-                    boxLogPath = boxLog.absolutePath,
-                    clashSecret = creds.clashSecret,
-                    proxyUser = creds.proxyUser,
-                    proxyPass = creds.proxyPass,
-                    proxyDnsRelayPort = relayPort,
-                    dnsInPort = creds.dnsInPort,
-                    verifyPort = creds.verifyPort,
-                )
-            )
-
-            // 4) Обязательная валидация итогового JSON в libbox ДО старта/перезагрузки!
-            Libbox.parseConfig(patched.configJson)
-
-            if (patched.adblockDnsDegraded && adblockEnabled) {
-                UmiraySmartEngine.appendLog(
-                    applicationContext,
-                    "dns",
-                    "AdBlock: свежий фильтрующий Proxy DNS ещё не подтверждён; локальные правила (.srs) активны, релей проверит фильтр через VPN"
-                )
-            }
-            if (defaultDirect && vpnPkgs.isNotEmpty()) {
-                UmiraySmartEngine.appendLog(
-                    applicationContext,
-                    "vpn",
-                    "режим Direct: приложений через VPN = ${vpnPkgs.size}, AdBlock раньше правил пакетов"
-                )
-            }
-
-            // 5) Запускаем/перезагружаем libbox
-            isInvertedDirectMode = defaultDirect
-            isInvertedDirectActive = defaultDirect
-            activeAdblockEnabled = adblockEnabled
-            activeMixedPort = mixedPort
-            useConnectionOwnerLookup = patched.useConnectionOwnerLookup
-            val server = commandServer ?: CommandServer(this, this).also { commandServer = it }
-            server.startOrReloadService(patched.configJson, OverrideOptions())
-
-            if (tunPfd == null) {
-                throw IllegalStateException("TUN-интерфейс не был создан (openTun не завершился)")
-            }
-
-            // 6) Проверяем живой авторизованный clash_api и выбранный выход smart_auto
-            if (!awaitClashApiReady(creds, 2500L)) {
-                throw IllegalStateException("Локальный контроллер sing-box не ответил после запуска")
-            }
-
-            // Для начального failover учётные данные нужны до публикации Connected.
-            UmiraySessionAuth.setActive(creds)
-            var effectiveNodeId = targetNodeId
-            var effectiveNodeLabel = targetNodeLabel
-            var effectiveConfigJson = patched.configJson
-            var effectiveConfigSha = patched.patchedConfigSha256
-
-            if (targetNodeTag.isNotBlank()) {
-                val actualNow = UmiraySmartEngine.getSelectedClashOutbound("smart_auto", creds)
-                if (actualNow != targetNodeTag) {
-                    throw IllegalStateException("Выбранный выход smart_auto ($actualNow) не совпал с ожидаемым ($targetNodeTag)")
-                }
-            }
-
-            // 7) Реальная проверка передачи 64 КиБ через выбранный узел (исключает ложное Connected!)
-            if (targetNodeTag.isNotBlank()) {
-                val verify = UmiraySmartEngine.verifyActiveTransfer64KiB(
-                    context = applicationContext,
-                    targetTag = targetNodeTag,
-                    credsOverride = creds,
-                    startupRevision = if (!isReload && (physInfo?.networkKind == "cellular" || physInfo?.networkKind == "wifi"))
-                        data.optString("active_node_revision", "").takeIf { it.toULongOrNull() != null }
-                    else null,
-                    isCancelled = { sessionGen.get() != gen || destroyed.get() || cancelTok.isCancelled() },
-                )
-                if (!verify.ok && prevGood == null && sessionGen.get() == gen && !destroyed.get()) {
-                    // На первичном запуске делегируем восстановление единому модулю Smart (T-027)
-                    val smartSettings = UmiraySmartEngine.loadSettings(applicationContext)
-                    if (smartSettings.autoSwitchEnabled) {
-                        val snapRev = JSONObject(UmirayNative.invoke("initial_snapshot", "{}"))
-                            .optJSONObject("data")?.optLong("revision", 1L) ?: 1L
-                        UmiraySmartEngine.notifyVpnConnected(applicationContext, gen, targetNodeId, snapRev)
-                        // Оставляем время завершить восстановление и сообщить итог вызывающему плагину.
-                        val recoveryDeadline = android.os.SystemClock.elapsedRealtime() + 180_000L
-                        var switchedInfo: Pair<String, String>? = null
-                        val result = UmiraySmartEngine.runSmartSelection(
-                            context = applicationContext,
-                            trigger = "initial-verify-failed",
-                            isSessionAlive = {
-                                sessionGen.get() == gen && !destroyed.get() &&
-                                    android.os.SystemClock.elapsedRealtime() < recoveryDeadline
-                            },
-                            credsOverride = creds,
-                            onSwitched = { newId, newLbl -> switchedInfo = newId to newLbl },
-                        )
-                        if (result.optJSONObject("last_decision")?.optString("kind") == "switched" &&
-                            switchedInfo != null && isSmartSessionAlive(gen)) {
-                            val candId = switchedInfo!!.first
-                            val candLbl = switchedInfo!!.second
-                            val candTag = "node_$candId"
-                            // Сверяем согласованность селектора smart_auto И SQLite active_target!
-                            val selNow = UmiraySmartEngine.getSelectedClashOutbound("smart_auto", creds)
-                            val savedTargetId = JSONObject(UmirayNative.invoke("initial_snapshot", "{}"))
-                                .optJSONObject("data")
-                                ?.optJSONObject("active_target")
-                                ?.takeIf { it.optString("kind") == "node" }
-                                ?.optString("node_id", "") ?: ""
-                            if (selNow == candTag && savedTargetId == candId) {
-                                effectiveNodeId = candId
-                                effectiveNodeLabel = candLbl
-                                effectiveConfigJson = updateConfigDefaultSelector(patched.configJson, candTag)
-                                effectiveConfigSha = sha256Hex(effectiveConfigJson)
-                                // VerifyActiveRoute уже подтвердил передачу до записи в БД.
-                                refreshRelayForVerifiedNode(curNetKey, candId, adblockEnabled)
-                            } else {
-                                throw IllegalStateException(
-                                    "рассогласование при автовходе Smart: smart_auto=$selNow, sqlite=$savedTargetId, ожидалось $candTag"
-                                )
-                            }
-                        }
+            while (sessionGen.get() == observed && !destroyed.get() && !explicitStopRequested.get()) {
+                // Каждая подтверждённая смена выхода заменяет снимок lastGood.
+                val planVersion = synchronized(statePublishLock) { lastGood }
+                val physical = UmirayNetworkHelper.findValidatedPhysicalNetwork(applicationContext)
+                    ?: throw TunnelFailure("no_physical_network", "Ожидание физической сети")
+                val snapBeforeCompile = runCatching {
+                    JSONObject(UmirayNative.invoke("initial_snapshot", "{}")).optJSONObject("data")
+                }.getOrNull()
+                attemptedRevision = snapBeforeCompile?.optLong("revision", -1L)?.takeIf { it > 0L }
+                attemptedNodeId = snapBeforeCompile?.optJSONObject("active_target")
+                    ?.optString("node_id")?.takeIf { it.isNotBlank() }
+                val plan = planVersion?.plan?.takeIf { reuseConfirmedPlan } ?: compileTunnelPlan()
+                attemptedNodeId = plan.nodeId.takeIf { it.isNotBlank() } ?: attemptedNodeId
+                val prepared = prepareTunnel(plan, physical)
+                try {
+                    UmiraySmartEngine.withSwitchLock {
+                        lastVerified = synchronized(statePublishLock) { lastGood }
+                        if (lastVerified !== planVersion) return@withSwitchLock
+                        if (!beginAttempt(prepared, observed)) return
+                        replaced = true
+                        attempt = prepared.creds.generation
+                        notifyPreviousTunnelDisconnected()
                     }
-                }
-                if (!verify.ok && effectiveNodeId == targetNodeId) {
-                    throw IllegalStateException(
-                        "Узел «$effectiveNodeLabel» не прошёл проверку передачи (64 КиБ): ${verify.error ?: "таймаут"}"
-                    )
-                }
-                UmiraySmartEngine.appendLog(
-                    applicationContext,
-                    "vpn",
-                    if (verify.ok) "проверка передачи OK: ${verify.bytesRead} Б за ${verify.latencyMs} мс через $effectiveNodeLabel"
-                    else "рабочий маршрут подтверждён Smart через $effectiveNodeLabel"
-                )
-                if (verify.ok) {
-                    SmartDevDiagnostics.recordRecoveryVerified(
-                        applicationContext,
-                        sessionGen = gen,
-                        netGen = UmiraySmartEngine.currentNetworkGeneration(),
-                        runId = 0L,
-                        nodeId = effectiveNodeId,
-                        bytesRead = verify.bytesRead,
-                        elapsedMs = verify.latencyMs,
-                    )
+                    if (!replaced) continue
+                    if (isReload) {
+                        SmartDevDiagnostics.recordTunnelReload(
+                            applicationContext, attempt,
+                            UmiraySmartEngine.currentNetworkGeneration(), reloadReason,
+                        )
+                        updateTileState(VpnTileState.RECOVERING)
+                    }
+                    val verified = activateTunnel(prepared, allowStartupSmart = lastVerified == null && !isReload)
+                    publishSuccess(prepared, verified)
+                    return
+                } finally {
+                    if (tunnel !== prepared) prepared.close()
                 }
             }
-
-            if (sessionGen.get() != gen || destroyed.get() || cancelTok.isCancelled()) {
-                stopTunnelInternal()
-                return
-            }
-
-            // 8) Публикуем подтверждённое состояние Connected с хешем ИТОГОВОГО JSON после Kotlin и сохраняем lastGood
-            UmiraySessionAuth.setActive(creds)
-            activeNodeLabel = effectiveNodeLabel
-            currentActiveNodeId = effectiveNodeId
-            lastAppliedProxyDnsLabel = patched.appliedProxyDnsLabel
-            lastAppliedDirectDnsLabel = patched.appliedDirectDnsLabel
-            isRunning.set(true)
-            connectedSinceMs = UmiraySessionStore.onTunnelConnected(
-                applicationContext,
-                effectiveNodeId,
-                effectiveNodeLabel,
-            )
-            UmiraySessionStore.updateCachedActiveNode(applicationContext, effectiveNodeId)
-
-            synchronized(statePublishLock) {
-                lastGood = LastGoodSession(
-                    configJson = effectiveConfigJson,
-                    configSha = effectiveConfigSha,
-                    mixedPort = mixedPort,
-                    rulesetsMaterialized = rulesetsMat,
-                    activeNodeLabel = effectiveNodeLabel,
-                    activeNodeId = effectiveNodeId,
-                    creds = creds,
-                    adblockEnabled = adblockEnabled,
-                    isInvertedDirectMode = defaultDirect,
-                    useConnectionOwnerLookup = patched.useConnectionOwnerLookup,
-                    appliedProxyDnsLabel = patched.appliedProxyDnsLabel,
-                    appliedDirectDnsLabel = patched.appliedDirectDnsLabel,
-                    directDnsEndpoint = patched.directDnsEndpoint,
-                    networkKey = curNetKey,
-                )
-            }
-
-            if (!publishConnectedStateIfCurrent(
-                    expectedGen = gen,
-                    mixedPort = mixedPort,
-                    configSha = effectiveConfigSha,
-                    rulesetsMat = rulesetsMat,
-                    creds = creds,
-                )
-            ) {
-                stopTunnelInternal()
-                return
-            }
-            promoteForeground("Подключено · $activeNodeLabel")
-            UmirayTileService.requestSync(applicationContext)
-            val connectedRev = JSONObject(UmirayNative.invoke("initial_snapshot", "{}"))
-                .optJSONObject("data")?.optLong("revision", 1L) ?: 1L
-            val smartState = UmiraySmartEngine.notifyVpnConnected(
-                applicationContext,
-                gen,
-                effectiveNodeId,
-                connectedRev
-            )
-            publishedGeneration = gen
-            alwaysOnRetryAttempt.set(0)
-            cancelAlwaysOnRetry()
-            scheduleBackgroundSmartMonitor(gen)
-            syncProgressWatcher(smartState.optBoolean("progress_watch_enabled", false))
-            UmiraySmartEngine.appendLog(
-                applicationContext,
-                "vpn",
-                "туннель активен: $activeNodeLabel (sha=${effectiveConfigSha.take(12)}, ProxyDNS=${patched.appliedProxyDnsLabel}, DirectDNS=${patched.appliedDirectDnsLabel}, AdBlock=$adblockEnabled, relay=127.0.0.1:$relayPort)"
-            )
-            Log.i(TAG, "VPN verified & started via libbox (node=$activeNodeLabel, port=$mixedPort, relay=$relayPort)")
-
-            // 9) Фоново обновляем Direct/Proxy DNS без блокировки запуска и включаем 30-мин обслуживание.
-            if (physInfo != null && UmirayDnsEngine.needsDirectRefresh(dnsState, curNetKey, curNetKind)) {
-                scheduleDirectDnsRefresh(
-                    gen = gen,
-                    network = physInfo.network,
-                    netKey = curNetKey,
-                    netKind = curNetKind,
-                    reason = if (isReload) "reload" else "connect",
-                )
-            }
-            scheduleProxyDnsRefresh(gen, curNetKey, effectiveNodeId, reason = "connect")
-            scheduleDnsMaintenance(gen)
+            return
         } catch (e: Exception) {
-            isInvertedDirectMode = prevInverted
-            isInvertedDirectActive = prevInverted
-            activeAdblockEnabled = prevAdblock
-            useConnectionOwnerLookup = prevLookup
-            val reason = e.message ?: e.javaClass.simpleName
-            Log.e(TAG, "startOrReloadTunnelInternal failed: $reason", e)
-            UmiraySmartEngine.appendLog(applicationContext, "error", "ошибка запуска/проверки sing-box: $reason")
-            if (prevGood != null && sessionGen.get() == gen && !destroyed.get()) {
-                rollbackToLastGood(prevGood, gen, reason)
-            } else if (sessionGen.get() == gen && !destroyed.get() &&
-                shouldRetryColdStart(trigger, hasPendingUserRequest, reason)
-            ) {
-                stopTunnelInternal(explicitStop = false, keepForeground = true)
-                publishErrorState("Повторное подключение: $reason")
-                scheduleAlwaysOnRetry(trigger, reason)
-            } else if (sessionGen.get() == gen || explicitStopRequested.get() || destroyed.get()) {
-                stopTunnelInternal()
-                if (!destroyed.get()) {
-                    publishErrorState("Ошибка подключения: $reason")
+            failure = e as? TunnelFailure ?: TunnelFailure("xray_lifecycle", "Ошибка подготовки или состояния Xray")
+            Log.w(TAG, "Xray lifecycle failed (${failure.code})")
+            UmiraySmartEngine.appendLog(applicationContext, "error", "Xray: ${failure.code}")
+        }
+
+        if (destroyed.get() || explicitStopRequested.get() || sessionGen.get() != attempt) return
+        if (!replaced && isRunning.get() && failure.code != "no_physical_network") {
+            // До установки TUN редакция и её рабочие задачи ещё действуют.
+            val activeNode = synchronized(statePublishLock) { lastGood?.plan?.nodeId }
+            restorePersistedActiveTarget(activeNode, attemptedNodeId, attemptedRevision)
+            runCatching { promoteForeground("Подключено · $activeNodeLabel") }
+            return
+        }
+        val previous = lastVerified
+        var rollbackNoNetwork = false
+        if (previous != null) {
+            val restored = runCatching {
+                val physical = UmirayNetworkHelper.findValidatedPhysicalNetwork(applicationContext)
+                    ?: run {
+                        rollbackNoNetwork = true
+                        throw TunnelFailure("no_physical_network", "Ожидание физической сети")
+                    }
+                val rollback = prepareTunnel(previous.plan, physical)
+                try {
+                    UmiraySmartEngine.withSwitchLock {
+                        if (!beginAttempt(rollback, attempt)) return
+                        attempt = rollback.creds.generation
+                        notifyPreviousTunnelDisconnected()
+                    }
+                    publishSuccess(rollback, activateTunnel(rollback, allowStartupSmart = false))
+                    true
+                } finally {
+                    if (tunnel !== rollback) rollback.close()
                 }
-                stopForegroundCompat()
-                stopSelf()
+            }.getOrDefault(false)
+            if (restored) {
+                restorePersistedActiveTarget(previous.plan.nodeId, attemptedNodeId, attemptedRevision)
+                UmiraySmartEngine.appendLog(applicationContext, "vpn", "Восстановлен предыдущий выход Xray")
+                return
+            }
+        }
+
+        if (destroyed.get() || explicitStopRequested.get() || sessionGen.get() != attempt) return
+        if (reloadReason == "network_change" || failure.code == "no_physical_network" || rollbackNoNetwork ||
+            (previous != null && UmirayNetworkHelper.findValidatedPhysicalNetwork(applicationContext) == null)
+        ) lifecycle.beginRecovery()
+        val retry = failure.code !in setOf("config_policy", "config_validation") &&
+            (lifecycle.shouldRetryConfirmedSession(failure.display) ||
+                shouldRetryColdStart(trigger, hasPendingUserRequest, failure.display))
+        val generation = synchronized(commandLock) {
+            if (destroyed.get() || explicitStopRequested.get() || sessionGen.get() != attempt) return
+            cancelActiveSessionOperations(explicit = !retry)
+        }
+        stopTunnelInternal(generation, explicitStop = !retry, keepForeground = retry)
+        publishErrorState(failure.display)
+        if (retry) {
+            scheduleAlwaysOnRetry(trigger, failure.code)
+        } else {
+            stopSelf()
+        }
+    }
+
+    private fun restorePersistedActiveTarget(
+        previousNodeId: String?,
+        expectedNodeId: String?,
+        expectedRevision: Long?,
+    ) {
+        if (previousNodeId.isNullOrBlank() || expectedRevision == null || expectedRevision <= 0L) return
+        runCatching {
+            UmiraySmartEngine.withSwitchLock {
+                val snap = JSONObject(UmirayNative.invoke("initial_snapshot", "{}")).optJSONObject("data")
+                    ?: return@withSwitchLock
+                val currentRev = snap.optLong("revision", -1L)
+                val currentTarget = snap.optJSONObject("active_target")?.optString("node_id")
+                val targetMatches = expectedNodeId == null || currentTarget == expectedNodeId
+                if (currentRev == expectedRevision && currentTarget != null &&
+                    currentTarget != previousNodeId && targetMatches
+                ) {
+                    UmirayNative.invoke(
+                        "select_target",
+                        JSONObject()
+                            .put("expected_revision", currentRev)
+                            .put("target", JSONObject().put("kind", "node").put("node_id", previousNodeId))
+                            .toString(),
+                    )
+                }
             }
         }
     }
 
-    private fun refreshRelayForVerifiedNode(networkKey: String, nodeId: String, adblock: Boolean) {
-        val state = UmirayDnsEngine.loadState(applicationContext)
-        ensureProxyDnsRelay(UmirayDnsEngine.buildProxyRelayChain(state, networkKey, nodeId, adblock))
+    private fun registerNetworkObservers() = synchronized(observersLock) {
+        if (destroyed.get() || explicitStopRequested.get()) return
+        if (!packageReceiverRegistered) {
+            val filter = IntentFilter().apply {
+                addAction(Intent.ACTION_PACKAGE_ADDED)
+                addAction(Intent.ACTION_PACKAGE_REMOVED)
+                addAction(Intent.ACTION_PACKAGE_REPLACED)
+                addDataScheme("package")
+            }
+            registerReceiver(packageReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
+            packageReceiverRegistered = true
+        }
+        if (defaultNetworkCallback != null) return
+        val cm = getSystemService(ConnectivityManager::class.java)
+        val callback = object : ConnectivityManager.NetworkCallback() {
+            private fun refresh() {
+                if (defaultNetworkCallback !== this || destroyed.get()) return
+                val callback = this
+                try {
+                    networkScheduler.execute {
+                        if (defaultNetworkCallback === callback && !destroyed.get()) onPhysicalNetworkSignal()
+                    }
+                } catch (_: RejectedExecutionException) {
+                    // Служба уничтожена между проверкой и постановкой задачи.
+                }
+            }
+
+            override fun onAvailable(network: Network) = refresh()
+            override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) = refresh()
+            override fun onLinkPropertiesChanged(network: Network, lp: LinkProperties) = refresh()
+            override fun onLost(network: Network) = refresh()
+        }
+        defaultNetworkCallback = callback
+        val request = NetworkRequest.Builder().addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+            .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN).build()
+        cm.registerNetworkCallback(request, callback)
     }
 
-    private fun stopTunnelInternal(explicitStop: Boolean = true, keepForeground: Boolean = false) {
+    private fun onPhysicalNetworkSignal() {
+        if (activeServiceInstance !== this || destroyed.get()) return
+        val physical = UmirayNetworkHelper.findValidatedPhysicalNetwork(applicationContext)
+        if (activeServiceInstance !== this || destroyed.get()) return
+        val netKey = physical?.networkKey.orEmpty()
+        val kind = physical?.networkKind ?: "none"
+        val validated = physical?.isValidated ?: false
+        val metered = physical?.isMetered ?: false
+        val meta = "$kind|$validated|$metered"
+        val routeChanged = netKey != lastDiagNetKey
+        if (routeChanged || meta != lastDiagNetMeta) {
+            lastDiagNetKey = netKey
+            lastDiagNetMeta = meta
+            runCatching {
+                UmiraySmartEngine.syncNetworkState(applicationContext, physical)
+                SmartDevDiagnostics.recordNetworkChange(
+                    applicationContext, UmiraySmartEngine.currentNetworkGeneration(),
+                    kind, netKey, validated, metered, routeChanged,
+                )
+            }.onFailure { Log.w(TAG, "Не удалось опубликовать изменение сети") }
+        }
+        if (lifecycle.recoveringConfirmedSession && !isRunning.get()) {
+            if (routeChanged && physical != null) {
+                val observed = sessionGen.get()
+                executeLifecycle {
+                    if (UmirayNetworkHelper.findValidatedPhysicalNetwork(applicationContext) != null) {
+                        retryTunnelIfCurrent(observed, lastStartTrigger)
+                    }
+                }
+            }
+            return
+        }
+        if (netKey == lastNetworkKey) return
+        cancelNetDebounce()
+        val current = synchronized(statePublishLock) { lastGood } ?: return
+        netDebounceTask = networkScheduler.schedule({
+            executeLifecycle {
+                if (!isPublishedSession(current.creds.generation) || destroyed.get()) return@executeLifecycle
+                val latest = UmirayNetworkHelper.findValidatedPhysicalNetwork(applicationContext)
+                if (latest?.networkKey == lastNetworkKey) return@executeLifecycle
+                if (latest == null) {
+                    UmiraySmartEngine.withSwitchLock {
+                        if (!isPublishedSession(current.creds.generation)) return@executeLifecycle
+                        lifecycle.beginRecovery()
+                        cancelActiveSessionOperations()
+                    }
+                    stopTunnelInternal(explicitStop = false, keepForeground = true)
+                    publishErrorState("Ожидание физической сети")
+                    scheduleAlwaysOnRetry(lastStartTrigger, "no_physical_network")
+                } else {
+                    startOrReloadTunnelInternal(isReload = true, reloadReason = "network_change", reuseConfirmedPlan = true)
+                }
+            }
+        }, 600, TimeUnit.MILLISECONDS)
+    }
+
+    private fun unregisterNetworkObservers() = synchronized(observersLock) {
+        cancelNetDebounce()
+        val callback = defaultNetworkCallback
+        defaultNetworkCallback = null
+        if (callback != null) runCatching {
+            getSystemService(ConnectivityManager::class.java).unregisterNetworkCallback(callback)
+        }
+        if (packageReceiverRegistered) {
+            runCatching { unregisterReceiver(packageReceiver) }
+            packageReceiverRegistered = false
+        }
+    }
+
+    private fun stopTunnelInternal(
+        generation: Long = stopGeneration.current(),
+        explicitStop: Boolean = true,
+        keepForeground: Boolean = false,
+        permissionRevoked: Boolean = false,
+    ) {
+        val ownedSession = sessionOwner === this
+        val stopped = lifecycle.stop(
+            generation,
+            explicitStop,
+            keepForeground,
+            permissionRevoked,
+            closeTunnel = ::releaseTunnel,
+            stopStats = { explicit ->
+                if (ownedSession || sessionOwner == null) {
+                    runCatching { UmiraySessionStore.onTunnelStopped(applicationContext, explicit) }
+                        .onFailure { Log.w(TAG, "SessionStore недоступен при остановке") }
+                }
+            },
+            unregisterObservers = ::unregisterNetworkObservers,
+        )
+        if (!stopped && stopGeneration.current() != 0L) return
+        if (!keepForeground) {
+            cancelAlwaysOnRetry()
+            synchronized(statePublishLock) { lastGood = null }
+            stopForegroundCompat()
+            if (ownedSession) sessionOwner = null
+        }
+        updateTileState(if (keepForeground) VpnTileState.RECOVERING else VpnTileState.DISCONNECTED)
+        if (!stopped && !ownedSession) return
+
+        if (sessionOwner == null || sessionOwner === this) {
+            runCatching {
+                UmirayNative.ensureInitialized(applicationContext)
+                val disconn = JSONObject().put("connection", JSONObject().put("state", "disconnected"))
+                UmirayNative.invoke("set_connection_state", disconn.toString())
+            }
+        }
+        if (stopped) {
+            SmartDevDiagnostics.recordVpnState(applicationContext, generation, "disconnected")
+            SmartDevDiagnostics.flush()
+            UmiraySmartEngine.appendLog(applicationContext, "vpn", "туннель остановлен")
+            Log.i(TAG, "VPN stopped cleanly")
+        }
+    }
+
+    private fun releaseTunnel() {
         cancelBackgroundSmartMonitor()
         cancelProgressWatcher()
         cancelNetDebounce()
         cancelDnsMaintenance()
-        if (explicitStop) {
-            cancelAlwaysOnRetry()
-        }
         activeCancelToken.getAndSet(DnsCancelToken()).cancel()
-        UmiraySmartEngine.cancelAllActiveProbes()
-        runCatching { UmiraySmartEngine.notifyVpnDisconnected(applicationContext) }
-            .onFailure { Log.w(TAG, "Smart недоступен при остановке") }
-        runCatching { UmiraySessionStore.onTunnelStopped(applicationContext, explicitStop) }
-            .onFailure { Log.w(TAG, "SessionStore недоступен при остановке") }
-        relayCredsRef.set(null)
-        UmiraySessionAuth.setActive(null)
-        try {
-            proxyDnsRelay?.close()
-        } catch (_: Exception) {
+        UmiraySmartEngine.withSwitchLock {
+            isRunning.set(false)
+            publishedGeneration = 0L
+            activeFullProfile = false
+            activeAdblockEnabled = false
+            isInvertedDirectActive = false
+            activeAdblockDnsDegraded = false
+            connectedSinceMs = 0L
+            currentActiveNodeId = ""
+            UmiraySmartEngine.cancelAllActiveProbes()
+            runCatching { UmiraySmartEngine.notifyVpnDisconnected(applicationContext) }
+                .onFailure { Log.w(TAG, "Smart недоступен при остановке") }
         }
-        proxyDnsRelay = null
-        try {
-            commandServer?.closeService()
-        } catch (e: Exception) {
-            Log.w(TAG, "closeService warning: ${e.message}")
-        }
-        try {
-            commandServer?.close()
-        } catch (_: Exception) {
-        }
-        commandServer = null
-
-        try {
-            tunPfd?.close()
-        } catch (_: Exception) {
-        }
-        tunPfd = null
-        unregisterDefaultNetworkCallback()
-        synchronized(statePublishLock) {
-            lastGood = null
-        }
-        isRunning.set(false)
-        activeAdblockDnsDegraded = false
-        connectedSinceMs = 0L
-        currentActiveNodeId = ""
-
-        try {
-            UmirayNative.ensureInitialized(applicationContext)
-            val disconn = JSONObject().put(
-                "connection",
-                JSONObject().put("state", "disconnected")
-            )
-            UmirayNative.invoke("set_connection_state", disconn.toString())
-        } catch (_: Exception) {
-        }
-
-        if (!keepForeground) {
-            stopForegroundCompat()
-        }
-        UmirayTileService.requestSync(applicationContext)
-        SmartDevDiagnostics.recordVpnState(applicationContext, sessionGen.get(), "disconnected")
-        SmartDevDiagnostics.flush()
-        UmiraySmartEngine.appendLog(applicationContext, "vpn", "туннель остановлен")
-        Log.i(TAG, "VPN stopped cleanly")
-
+        stopCore()
+        closeTun()
     }
 
     private fun publishConnectingState() {
         synchronized(statePublishLock) {
-            if (destroyed.get()) return
+            if (destroyed.get() || explicitStopRequested.get()) return
             try {
                 val obj = JSONObject().put(
                     "connection",
                     JSONObject()
                         .put("state", "connecting")
-                        .put("engine", "sing-box")
+                        .put("engine", "xray")
                 )
                 UmirayNative.invoke("set_connection_state", obj.toString())
                 SmartDevDiagnostics.recordVpnState(applicationContext, sessionGen.get(), "starting")
@@ -1557,7 +1839,7 @@ class UmirayVpnService : VpnService(), PlatformInterface, CommandServerHandler {
         creds: SessionCredentials,
     ): Boolean {
         synchronized(statePublishLock) {
-            if (sessionGen.get() != expectedGen || destroyed.get()) {
+            if (sessionGen.get() != expectedGen || destroyed.get() || explicitStopRequested.get()) {
                 Log.w(TAG, "Suppressed late Connected publication (gen=$expectedGen, cur=${sessionGen.get()}, destroyed=${destroyed.get()})")
                 return false
             }
@@ -1566,7 +1848,7 @@ class UmirayVpnService : VpnService(), PlatformInterface, CommandServerHandler {
                     "connection",
                     JSONObject()
                         .put("state", "connected")
-                        .put("engine", "sing-box")
+                        .put("engine", "xray")
                         .put("pid", Process.myPid())
                         .put("mixed_port", mixedPort)
                         .put("config_sha256", configSha)
@@ -1574,7 +1856,7 @@ class UmirayVpnService : VpnService(), PlatformInterface, CommandServerHandler {
                 )
                 .put("proxy_user", creds.proxyUser)
                 .put("proxy_pass", creds.proxyPass)
-            UmirayNative.invoke("set_connection_state", connState.toString())
+            if (!JSONObject(UmirayNative.invoke("set_connection_state", connState.toString())).optBoolean("ok")) return false
             SmartDevDiagnostics.recordVpnState(applicationContext, expectedGen, "connected", currentActiveNodeId)
             return true
         }
@@ -1658,458 +1940,4 @@ class UmirayVpnService : VpnService(), PlatformInterface, CommandServerHandler {
     }
 
     // =========================================================================
-    // libbox CommandServerHandler
-    // =========================================================================
-
-    override fun serviceStop() {
-        explicitStopRequested.set(true)
-        cancelActiveSessionOperations()
-        worker.execute {
-            stopTunnelInternal(explicitStop = true)
-            stopSelf()
-        }
-    }
-
-    override fun serviceReload() {
-        worker.execute { startOrReloadTunnelInternal(isReload = isRunning.get(), reloadReason = "core_request") }
-    }
-
-    override fun getSystemProxyStatus(): SystemProxyStatus = SystemProxyStatus()
-    override fun setSystemProxyEnabled(isEnabled: Boolean) {}
-    override fun triggerNativeCrash() {}
-    override fun writeDebugMessage(message: String?) {
-        if (!message.isNullOrBlank()) Log.d(TAG, "[libbox] ${UmiraySmartEngine.scrub(message)}")
-    }
-    override fun connectSSHAgent(): Int = -1
-
-    // =========================================================================
-    // libbox PlatformInterface
-    // =========================================================================
-
-    private val androidLocalDns = object : LocalDNSTransport {
-        override fun raw(): Boolean = true
-
-        override fun exchange(ctx: ExchangeContext, message: ByteArray) {
-            val network = defaultNetwork
-                ?: UmirayNetworkHelper.findValidatedPhysicalNetwork(applicationContext)?.network
-                ?: throw IllegalStateException("нет активной физической сети для local DNS")
-
-            val reqToken = DnsCancelToken()
-            val sessionToken = activeCancelToken.get()
-            val unlinkSession = sessionToken.register { reqToken.cancel() }
-            ctx.onCancel { reqToken.cancel() }
-
-            val answer = try {
-                UmirayDnsEngine.resolveDirectWithFallback(
-                    context = applicationContext,
-                    query = message,
-                    network = network,
-                    cancelToken = reqToken,
-                    networkKey = lastNetworkKey,
-                    networkKind = lastNetworkKind,
-                )
-            } finally {
-                unlinkSession()
-            }
-            if (reqToken.isCancelled()) return
-            if (answer != null && answer.isNotEmpty()) {
-                ctx.rawSuccess(answer)
-            } else {
-                ctx.errorCode(2) // SERVFAIL
-            }
-        }
-
-        override fun lookup(ctx: ExchangeContext, network: String, domain: String) {
-            // При raw() == true libbox всегда использует exchange()
-        }
-    }
-
-    override fun localDNSTransport(): LocalDNSTransport = androidLocalDns
-
-    override fun usePlatformAutoDetectInterfaceControl(): Boolean = true
-
-    override fun autoDetectInterfaceControl(fd: Int) {
-        if (!protect(fd)) {
-            val now = System.currentTimeMillis()
-            if (now - lastProtectWarnMs.get() > 5000L) {
-                lastProtectWarnMs.set(now)
-                UmiraySmartEngine.appendLog(applicationContext, "error", "VpnService.protect(fd) вернул false")
-            }
-            throw IllegalStateException("VpnService.protect(fd=$fd) failed")
-        }
-    }
-
-    override fun openTun(options: TunOptions): Int {
-        if (prepare(this) != null) {
-            throw IllegalStateException("Нет системного разрешения Android VPN (VpnService.prepare)")
-        }
-
-        val effectiveMtu = if (options.mtu > 0) options.mtu else 1500
-        val builder = Builder()
-            .setSession("Umiray")
-            .setMtu(effectiveMtu)
-
-        var hasV4 = false
-        val v4Addrs = options.inet4Address
-        while (v4Addrs.hasNext()) {
-            val p = v4Addrs.next()
-            builder.addAddress(p.address(), p.prefix())
-            hasV4 = true
-        }
-        var hasV6 = false
-        val v6Addrs = options.inet6Address
-        while (v6Addrs.hasNext()) {
-            val p = v6Addrs.next()
-            builder.addAddress(p.address(), p.prefix())
-            hasV6 = true
-        }
-
-        if (options.autoRoute) {
-            var addedV4Route = false
-            val v4Routes = options.inet4RouteRange
-            while (v4Routes.hasNext()) {
-                val r = v4Routes.next()
-                builder.addRoute(r.address(), r.prefix())
-                addedV4Route = true
-            }
-            if (hasV4 && !addedV4Route) {
-                builder.addRoute("0.0.0.0", 0)
-            }
-            if (hasV6) {
-                var addedV6Route = false
-                val v6Routes = options.inet6RouteRange
-                while (v6Routes.hasNext()) {
-                    val r = v6Routes.next()
-                    builder.addRoute(r.address(), r.prefix())
-                    addedV6Route = true
-                }
-                if (!addedV6Route) {
-                    builder.addRoute("::", 0)
-                }
-            }
-        }
-
-        var dnsCount = 0
-        try {
-            val dnsIter = options.dnsServerAddress
-            while (dnsIter.hasNext()) {
-                val dns = dnsIter.next()
-                if (!dns.isNullOrBlank()) {
-                    builder.addDnsServer(dns)
-                    dnsCount++
-                }
-            }
-        } catch (e: Exception) {
-            Log.w(TAG, "dnsServerAddress fallback: ${e.message}")
-        }
-        if (dnsCount == 0) {
-            builder.addDnsServer("172.19.0.2")
-        }
-
-        try {
-            builder.addDisallowedApplication(packageName)
-            if (!isInvertedDirectMode) {
-                for (pkg in readAppsJson("excluded_apps.json")) {
-                    try {
-                        builder.addDisallowedApplication(pkg)
-                    } catch (e: Exception) {
-                        Log.w(TAG, "skip excluded pkg $pkg: ${e.message}")
-                    }
-                }
-            }
-        } catch (e: Exception) {
-            Log.w(TAG, "addDisallowedApplication warning: ${e.message}")
-        }
-
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            builder.setMetered(false)
-        }
-
-        // Сначала создаём новый TUN и ТОЛЬКО после успеха закрываем старый PFD (без окна разрыва при отказе)
-        val oldPfd = tunPfd
-        val newPfd = builder.establish()
-            ?: throw IllegalStateException("VpnService.Builder.establish() вернул null")
-        tunPfd = newPfd
-        if (oldPfd != null && oldPfd !== newPfd) {
-            try {
-                oldPfd.close()
-            } catch (_: Exception) {
-            }
-        }
-        Log.i(TAG, "TUN established fd=${newPfd.fd} mtu=$effectiveMtu hasV4=$hasV4 hasV6=$hasV6 dnsCount=$dnsCount")
-        return newPfd.fd
-    }
-
-    override fun registerMyInterface(name: String?) {
-        myTunName = name ?: ""
-    }
-
-    override fun startDefaultInterfaceMonitor(listener: InterfaceUpdateListener) {
-        val cm = getSystemService(ConnectivityManager::class.java) ?: return
-        unregisterDefaultNetworkCallback()
-        val monitorGen = sessionGen.get()
-
-        fun applyPhysicalNetwork() {
-            if (sessionGen.get() != monitorGen || destroyed.get()) return
-            val chosen = UmirayNetworkHelper.findValidatedPhysicalNetwork(applicationContext)
-            if (sessionGen.get() != monitorGen || destroyed.get()) return
-            defaultNetwork = chosen?.network
-            // Обновляем тип активной физической сети в модуле Smart без перезапуска туннеля (D-019)
-            UmiraySmartEngine.syncNetworkState(applicationContext, chosen)
-            val diagKey = chosen?.networkKey.orEmpty()
-            val diagKind = chosen?.networkKind ?: "none"
-            val diagValidated = chosen?.isValidated ?: false
-            val diagMetered = chosen?.isMetered ?: false
-            val diagMeta = "$diagKind|$diagValidated|$diagMetered"
-            if (diagKey != lastDiagNetKey || diagMeta != lastDiagNetMeta) {
-                val routeChanged = diagKey != lastDiagNetKey
-                lastDiagNetKey = diagKey
-                lastDiagNetMeta = diagMeta
-                SmartDevDiagnostics.recordNetworkChange(
-                    applicationContext,
-                    netGen = UmiraySmartEngine.currentNetworkGeneration(),
-                    netKind = diagKind,
-                    networkKey = diagKey,
-                    validated = diagValidated,
-                    metered = diagMetered,
-                    routeChanged = routeChanged,
-                )
-            }
-            if (chosen == null || !chosen.isValidated) {
-                if (lastNetworkKey.isNotEmpty()) {
-                    lastNetworkKey = ""
-                    cancelNetDebounce()
-                    refreshRelayFromSavedDnsState()
-                }
-            }
-            if (chosen == null) {
-                listener.updateDefaultInterface("", -1, false, false)
-                return
-            }
-
-            val ifaceName = chosen.interfaceName
-            val ifaceIndex = if (ifaceName.isNotEmpty()) {
-                try {
-                    JavaNetIf.getByName(ifaceName)?.index ?: -1
-                } catch (_: Exception) {
-                    -1
-                }
-            } else {
-                -1
-            }
-            listener.updateDefaultInterface(ifaceName, ifaceIndex, chosen.isMetered, false)
-
-            // Дебаунс и дедупликация смены физической сети (различаем разные Wi-Fi точки и LTE!).
-            // Даже если победитель Direct DNS остался прежним (например, Wi-Fi -> LTE с тем же 77.88.8.8),
-            // обязательно переподбираем Proxy DNS для новой сети и обновляем релей!
-            val newKey = chosen.networkKey
-            val newKind = chosen.networkKind
-            if (newKey.isNotEmpty() && newKey != lastNetworkKey && chosen.isValidated) {
-                lastNetworkKey = newKey
-                lastNetworkKind = newKind
-                refreshRelayFromSavedDnsState()
-                cancelNetDebounce()
-                netDebounceTask = bgScheduler.schedule({
-                    if (sessionGen.get() != monitorGen || lastNetworkKey != newKey || destroyed.get()) return@schedule
-                    val savedDns = UmirayDnsEngine.loadState(applicationContext)
-                    if (!UmirayDnsEngine.needsDirectRefresh(savedDns, newKey, newKind)) {
-                        // Применяем сохранённый профиль без новой гонки Direct DNS.
-                        queueDirectDnsApply(monitorGen, newKey, refreshProxyOnNetworkChange = true)
-                        return@schedule
-                    }
-                    scheduleDirectDnsRefresh(monitorGen, chosen.network, newKey, newKind, "network_change")
-                }, 600L, TimeUnit.MILLISECONDS)
-            }
-        }
-
-        val cb = object : ConnectivityManager.NetworkCallback() {
-            // Сеть по умолчанию для процесса может оставаться VPN при смене
-            // Wi-Fi ↔ LTE. Сигнал от резервной сети сам по себе не меняет выбор.
-            private fun refresh() {
-                if (defaultNetworkCallback === this) applyPhysicalNetwork()
-            }
-            override fun onAvailable(network: Network) = refresh()
-            override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) = refresh()
-            override fun onLinkPropertiesChanged(network: Network, lp: LinkProperties) = refresh()
-            override fun onLost(network: Network) = refresh()
-        }
-        defaultNetworkCallback = cb
-        try {
-            val request = NetworkRequest.Builder()
-                .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-                .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
-                .build()
-            cm.registerNetworkCallback(request, cb)
-            applyPhysicalNetwork()
-        } catch (e: Exception) {
-            Log.w(TAG, "registerNetworkCallback warning: ${e.message}")
-        }
-    }
-
-    override fun closeDefaultInterfaceMonitor(listener: InterfaceUpdateListener?) {
-        unregisterDefaultNetworkCallback()
-    }
-
-    private fun unregisterDefaultNetworkCallback() {
-        cancelNetDebounce()
-        val cb = defaultNetworkCallback ?: return
-        defaultNetworkCallback = null
-        try {
-            getSystemService(ConnectivityManager::class.java)?.unregisterNetworkCallback(cb)
-        } catch (_: Exception) {
-        }
-    }
-
-    override fun getInterfaces(): NetworkInterfaceIterator {
-        val cm = getSystemService(ConnectivityManager::class.java)
-        val dnsByIface = mutableMapOf<String, List<String>>()
-        val typeByIface = mutableMapOf<String, Int>()
-        val meteredByIface = mutableMapOf<String, Boolean>()
-
-        if (cm != null) {
-            for (net in cm.allNetworks) {
-                val lp = cm.getLinkProperties(net) ?: continue
-                val name = lp.interfaceName ?: continue
-                val caps = cm.getNetworkCapabilities(net)
-                if (caps?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true) continue
-                dnsByIface[name] = lp.dnsServers.mapNotNull { it.hostAddress }
-                typeByIface[name] = when {
-                    caps?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true -> Libbox.InterfaceTypeWIFI
-                    caps?.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) == true -> Libbox.InterfaceTypeCellular
-                    caps?.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) == true -> Libbox.InterfaceTypeEthernet
-                    else -> Libbox.InterfaceTypeOther
-                }
-                meteredByIface[name] =
-                    caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED) == false
-            }
-        }
-
-        val iffUp = 0x1
-        val iffBroadcast = 0x2
-        val iffLoopback = 0x8
-        val iffPointToPoint = 0x10
-        val iffRunning = 0x40
-        val iffMulticast = 0x1000
-
-        val list = mutableListOf<NetworkInterface>()
-        val enumIfs = JavaNetIf.getNetworkInterfaces()
-        while (enumIfs != null && enumIfs.hasMoreElements()) {
-            val jniIf = enumIfs.nextElement()
-            val name = jniIf.name ?: continue
-            if (name == myTunName || name.startsWith("tun")) continue
-            val isUp = try { jniIf.isUp } catch (_: Exception) { false }
-            if (!isUp) continue
-            val addrs = jniIf.interfaceAddresses.mapNotNull { ia ->
-                val host = ia.address?.hostAddress?.substringBefore('%') ?: return@mapNotNull null
-                if (ia.address is Inet4Address || ia.address is Inet6Address) {
-                    "$host/${ia.networkPrefixLength}"
-                } else null
-            }
-            if (addrs.isEmpty()) continue
-
-            var rawFlags = iffUp or iffRunning
-            if (try { jniIf.isLoopback } catch (_: Exception) { false }) rawFlags = rawFlags or iffLoopback
-            if (try { jniIf.isPointToPoint } catch (_: Exception) { false }) rawFlags = rawFlags or iffPointToPoint
-            if (try { jniIf.supportsMulticast() } catch (_: Exception) { false }) rawFlags = rawFlags or iffMulticast
-            if ((rawFlags and iffLoopback) == 0 && (rawFlags and iffPointToPoint) == 0) {
-                rawFlags = rawFlags or iffBroadcast
-            }
-
-            val nif = NetworkInterface().apply {
-                index = jniIf.index
-                mtu = if (jniIf.mtu > 0) jniIf.mtu else 1500
-                this.name = name
-                addresses = SimpleStringIterator(addrs)
-                flags = rawFlags
-                type = typeByIface[name] ?: Libbox.InterfaceTypeOther
-                dnsServer = SimpleStringIterator(dnsByIface[name] ?: emptyList())
-                gateway = SimpleStringIterator(emptyList())
-                metered = meteredByIface[name] ?: false
-            }
-            list.add(nif)
-        }
-        return SimpleNetworkInterfaceIterator(list)
-    }
-
-    override fun findConnectionOwner(
-        ipProtocol: Int,
-        sourceAddress: String?,
-        sourcePort: Int,
-        destinationAddress: String?,
-        destinationPort: Int
-    ): ConnectionOwner {
-        val owner = ConnectionOwner()
-        if (!useConnectionOwnerLookup ||
-            Build.VERSION.SDK_INT < Build.VERSION_CODES.Q ||
-            sourceAddress.isNullOrBlank() ||
-            destinationAddress.isNullOrBlank()
-        ) {
-            owner.userId = -1
-            return owner
-        }
-        return try {
-            val cm = getSystemService(ConnectivityManager::class.java)
-            val uid = cm?.getConnectionOwnerUid(
-                ipProtocol,
-                InetSocketAddress(sourceAddress, sourcePort),
-                InetSocketAddress(destinationAddress, destinationPort)
-            ) ?: Process.INVALID_UID
-            if (uid != Process.INVALID_UID && uid >= 0) {
-                owner.userId = uid
-                val pkgs = packageManager.getPackagesForUid(uid)?.toList().orEmpty()
-                if (pkgs.isNotEmpty()) {
-                    owner.setAndroidPackageNames(SimpleStringIterator(pkgs))
-                }
-            } else {
-                owner.userId = -1
-            }
-            owner
-        } catch (_: Exception) {
-            owner.userId = -1
-            owner
-        }
-    }
-
-    override fun underNetworkExtension(): Boolean = false
-    override fun underAppStore(): Boolean = false
-    override fun includeAllNetworks(): Boolean = false
-    override fun readWIFIState(): WIFIState? = null
-    override fun clearDNSCache() {}
-    override fun sendNotification(notification: io.nekohasekai.libbox.Notification?) {}
-    override fun cancelNotification(identifier: String?, typeID: Int) {}
-    override fun startNeighborMonitor(listener: NeighborUpdateListener?) {}
-    override fun closeNeighborMonitor(listener: NeighborUpdateListener?) {}
-    override fun usePlatformShell(): Boolean = false
-    override fun checkPlatformShell() {}
-    override fun openShellSession(
-        user: PlatformUser?,
-        command: String?,
-        environ: StringIterator?,
-        term: String?,
-        rows: Int,
-        cols: Int
-    ): ShellSession = throw UnsupportedOperationException("shell unsupported on Android")
-    override fun lookupUser(username: String?): PlatformUser =
-        throw UnsupportedOperationException("lookupUser unsupported on Android")
-    override fun lookupSFTPServer(): String = ""
-    override fun readSystemSSHHostKey(): String = ""
-    override fun tailscaleHostname(): String = ""
-    override fun usePlatformBridge(): Boolean = false
-    override fun createBridge(options: BridgeOptions?): BridgeSession =
-        throw UnsupportedOperationException("bridge unsupported on Android")
-}
-
-private class SimpleStringIterator(private val items: List<String>) : StringIterator {
-    private var idx = 0
-    override fun len(): Int = items.size
-    override fun hasNext(): Boolean = idx < items.size
-    override fun next(): String = items[idx++]
-}
-
-private class SimpleNetworkInterfaceIterator(
-    private val items: List<NetworkInterface>
-) : NetworkInterfaceIterator {
-    private var idx = 0
-    override fun hasNext(): Boolean = idx < items.size
-    override fun next(): NetworkInterface = items[idx++]
 }

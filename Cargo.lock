@@ -3730,6 +3730,7 @@ version = "2.0.0-alpha.0"
 dependencies = [
  "base64 0.22.1",
  "jni",
+ "rusqlite",
  "serde",
  "serde_json",
  "umiray-core",

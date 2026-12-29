@@ -368,7 +368,7 @@ pub enum SingBoxTlsFragmentMode {
     TlsRecord,
 }
 
-/// Специфичные расширенные настройки `sing-box 1.14+` (ПК и Android).
+/// Специфичные расширенные настройки `sing-box 1.14+` (ПК).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SingBoxAdvancedSettings {
     /// Linux nftables/iptables перенаправление (автоматически подавляется при `KillSwitchMode::SingleOwner`).

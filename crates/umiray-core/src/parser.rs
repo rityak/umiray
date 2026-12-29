@@ -15,6 +15,7 @@ use serde::{
     de::{MapAccess, SeqAccess, Visitor},
     Deserialize, Deserializer, Serialize,
 };
+use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -113,6 +114,19 @@ pub fn compute_node_fingerprint(cfg: &ProtocolConfig) -> String {
         hasher.update(secret_digest);
         hasher.update(b";");
     }
+    if let Some(mode) = cfg.extra.get("xhttp_mode") {
+        let transport_identity = (
+            mode,
+            cfg.extra.get("xhttp_host"),
+            cfg.extra.get("xhttp_path"),
+            cfg.extra.get(PROTOCOL_EXTRA_SECURITY_KEY),
+            &cfg.utls_fingerprint,
+            &cfg.alpn,
+            &cfg.flow,
+        );
+        hasher.update(b"xhttp:");
+        hasher.update(serde_json::to_string(&transport_identity).expect("serializable XHTTP fields"));
+    }
     let out = hasher.finalize();
     let mut hex = String::with_capacity(32);
     for byte in &out[..16] {
@@ -123,19 +137,32 @@ pub fn compute_node_fingerprint(cfg: &ProtocolConfig) -> String {
 
 /// Разбирает недоверенный текст подписки (URI, base64, Clash/Mihomo YAML, sing-box и Xray JSON).
 pub fn parse_untrusted_payload(raw: &str) -> Result<ParseOutcome, ParseError> {
+    parse_payload(raw, false)
+}
+
+/// Импорт управляемых узлов на Android. Полные профили Xray обрабатывает вызывающий код.
+pub fn parse_android_payload(raw: &str) -> Result<ParseOutcome, ParseError> {
+    parse_payload(raw, true)
+}
+
+fn parse_payload(raw: &str, android: bool) -> Result<ParseOutcome, ParseError> {
     if raw.len() > MAX_SUBSCRIPTION_BYTES {
         return Err(ParseError::PayloadTooLarge {
             actual: raw.len(),
             limit: MAX_SUBSCRIPTION_BYTES,
         });
     }
-    let trimmed = raw.trim();
+    let trimmed = if android {
+        raw.trim_start_matches('\u{feff}').trim()
+    } else {
+        raw.trim()
+    };
     if trimmed.is_empty() {
         return Err(ParseError::EmptyPayload);
     }
 
-    if trimmed.starts_with('{') {
-        return parse_json_config(trimmed);
+    if trimmed.starts_with('{') || (android && trimmed.starts_with('[')) {
+        return parse_json_config(trimmed, android);
     }
 
     // 2. Clash / Mihomo YAML (содержит ключ `proxies:`)
@@ -145,17 +172,17 @@ pub fn parse_untrusted_payload(raw: &str) -> Result<ParseOutcome, ParseError> {
 
     // 3. Явный список URI
     if looks_like_uri_list(trimmed) {
-        return parse_uri_lines(trimmed, DetectedFormat::UriList);
+        return parse_uri_lines(trimmed, DetectedFormat::UriList, android);
     }
 
     // 4. Base64-кодированный список URI, Clash YAML или sing-box JSON
     if let Some(decoded) = try_decode_base64_utf8(trimmed) {
         let dec_trim = decoded.trim_start_matches('\u{feff}').trim();
-        if dec_trim.starts_with('{') {
-            return parse_json_config(dec_trim);
+        if dec_trim.starts_with('{') || (android && dec_trim.starts_with('[')) {
+            return parse_json_config(dec_trim, android);
         }
         if looks_like_uri_list(dec_trim) {
-            return parse_uri_lines(dec_trim, DetectedFormat::Base64UriList);
+            return parse_uri_lines(dec_trim, DetectedFormat::Base64UriList, android);
         }
         if looks_like_clash_yaml(dec_trim) {
             return parse_clash_yaml(dec_trim);
@@ -198,7 +225,11 @@ fn try_decode_base64_utf8(text: &str) -> Option<String> {
     String::from_utf8(decoded).ok()
 }
 
-fn parse_uri_lines(text: &str, format: DetectedFormat) -> Result<ParseOutcome, ParseError> {
+fn parse_uri_lines(
+    text: &str,
+    format: DetectedFormat,
+    android: bool,
+) -> Result<ParseOutcome, ParseError> {
     let mut nodes = Vec::new();
     let mut warnings = Vec::new();
     let mut notices = Vec::new();
@@ -227,7 +258,7 @@ fn parse_uri_lines(text: &str, format: DetectedFormat) -> Result<ParseOutcome, P
                 limit: MAX_NODES_PER_SOURCE,
             });
         }
-        match parse_single_uri(line) {
+        match parse_single_uri(line, android) {
             Ok(node) => nodes.push(node),
             Err(reason) => warnings.push(ParseWarning {
                 index: idx + 1,
@@ -253,7 +284,7 @@ fn parse_uri_lines(text: &str, format: DetectedFormat) -> Result<ParseOutcome, P
     })
 }
 
-fn parse_single_uri(uri: &str) -> Result<ParsedNode, String> {
+fn parse_single_uri(uri: &str, android: bool) -> Result<ParsedNode, String> {
     if uri.get(..5).is_some_and(|s| s.eq_ignore_ascii_case("wg://")) {
         return wireguard::parse_xray_link(&uri[5..]);
     }
@@ -481,7 +512,7 @@ fn parse_single_uri(uri: &str) -> Result<ParsedNode, String> {
         extra.insert("congestion_control".to_string(), cc.clone());
     }
 
-    let cfg = ProtocolConfig {
+    let mut cfg = ProtocolConfig {
         protocol: protocol.to_string(),
         transport,
         server,
@@ -495,6 +526,11 @@ fn parse_single_uri(uri: &str) -> Result<ParsedNode, String> {
         extra,
         secrets,
     };
+    if android && parsed.query_pairs().any(|(key, value)| {
+        key.eq_ignore_ascii_case("type") && is_xhttp(&value)
+    }) {
+        preserve_xhttp_uri(&parsed, &mut cfg)?;
+    }
     let fingerprint = compute_node_fingerprint(&cfg);
     Ok(ParsedNode {
         display_name,
@@ -1050,9 +1086,26 @@ impl<'de> Deserialize<'de> for UniqueJsonValue {
     }
 }
 
-fn parse_json_config(raw: &str) -> Result<ParseOutcome, ParseError> {
-    let UniqueJsonValue(doc) = serde_json::from_str(raw)
-        .map_err(|_| ParseError::MalformedStructuredConfig)?;
+/// Разбор без потери повторных ключей. Вызывающий код ограничивает размер входа.
+pub fn parse_unique_json(raw: &str) -> Result<serde_json::Value, ParseError> {
+    serde_json::from_str::<UniqueJsonValue>(raw)
+        .map(|value| value.0)
+        .map_err(|_| ParseError::MalformedStructuredConfig)
+}
+
+fn parse_json_config(raw: &str, android: bool) -> Result<ParseOutcome, ParseError> {
+    let doc = parse_unique_json(raw)?;
+    if android {
+        if let Some(items) = doc.as_array() {
+            if items.iter().any(|item| item.get("outbounds").is_some()) {
+                return Err(ParseError::MalformedStructuredConfig);
+            }
+            return parse_json_nodes(items, &[], Vec::new(), true);
+        }
+        if doc.get("protocol").is_some() {
+            return parse_json_nodes(std::slice::from_ref(&doc), &[], Vec::new(), true);
+        }
+    }
     let obj = doc
         .as_object()
         .ok_or(ParseError::MalformedStructuredConfig)?;
@@ -1085,6 +1138,22 @@ fn parse_json_config(raw: &str) -> Result<ParseOutcome, ParseError> {
         .map(Vec::as_slice)
         .unwrap_or(&[]);
 
+    if android && outbounds.iter().any(|item| item.get("protocol").is_some())
+        && ["routing", "observatory", "burstObservatory", "inbounds"]
+            .iter()
+            .any(|key| obj.contains_key(*key))
+    {
+        return Err(ParseError::MalformedStructuredConfig);
+    }
+    parse_json_nodes(outbounds, endpoints, ignored, android)
+}
+
+fn parse_json_nodes(
+    outbounds: &[Value],
+    endpoints: &[Value],
+    ignored_untrusted_sections: Vec<String>,
+    android: bool,
+) -> Result<ParseOutcome, ParseError> {
     if outbounds.is_empty() && endpoints.is_empty() {
         return Err(ParseError::NoSupportedNodes);
     }
@@ -1099,9 +1168,22 @@ fn parse_json_config(raw: &str) -> Result<ParseOutcome, ParseError> {
     let mut xray = false;
 
     for (idx, item) in outbounds.iter().enumerate() {
-        if item.get("protocol").and_then(|v| v.as_str()) == Some("wireguard") {
+        if item.get("protocol").and_then(Value::as_str) == Some("wireguard")
+            || (android && item.get("protocol").is_some())
+        {
             xray = true;
-            match wireguard::parse_xray_outbound(item) {
+            if android && matches!(
+                item.get("protocol").and_then(Value::as_str),
+                Some("freedom" | "blackhole" | "dns" | "loopback")
+            ) {
+                continue;
+            }
+            let result = if android {
+                parse_xray_outbound(item)
+            } else {
+                wireguard::parse_xray_outbound(item)
+            };
+            match result {
                 Ok(node) => nodes.push(node),
                 Err(reason) => warnings.push(ParseWarning { index: idx + 1, reason }),
             }
@@ -1145,9 +1227,478 @@ fn parse_json_config(raw: &str) -> Result<ParseOutcome, ParseError> {
     Ok(ParseOutcome {
         format: if xray { DetectedFormat::XrayJson } else { DetectedFormat::SingBoxJson },
         nodes,
-        ignored_untrusted_sections: ignored,
+        ignored_untrusted_sections,
         warnings,
     })
+}
+
+// Контракт с генератором Xray (T-028 D). Общие поля адреса, TLS, flow и ALPN
+// лежат в ProtocolConfig, UUID, пароль, REALITY public_key/short_id — в secrets.
+// extra: security, xhttp_host/path/mode, ws_host/path, grpc_service_name.
+// secrets: vless_encryption (кроме none), vmess_security (кроме auto);
+// xray_settings, xray_transport, xray_tls, xray_reality — JSON-объекты с
+// оставшимися полями соответствующих блоков. В xray_transport вложенный
+// XHTTP extra сохраняется целиком, в том числе downloadSettings и xmux.
+// xray_uri_query хранит неприменённые параметры URI для совместимости импорта.
+fn preserve_xhttp_uri(url: &Url, cfg: &mut ProtocolConfig) -> Result<(), String> {
+    let mut query = BTreeMap::new();
+    for (name, value) in url.query_pairs() {
+        let name = name.to_ascii_lowercase();
+        if query.get(&name).is_some_and(|previous| previous != &value) {
+            return Err("противоречивые параметры XHTTP URI".into());
+        }
+        query.insert(name, value);
+    }
+
+    if cfg.port == 0
+        || (cfg.protocol == "vless" && url.password().is_some())
+        || !cfg.transport.as_deref().is_some_and(is_xhttp)
+    {
+        return Err("некорректный адрес или транспорт XHTTP URI".into());
+    }
+    if query.get("security").is_some_and(|security| security.eq_ignore_ascii_case("tls"))
+        && cfg.secrets.contains_key("public_key")
+    {
+        return Err("параметры TLS и REALITY в XHTTP URI конфликтуют".into());
+    }
+    cfg.resolve_tls_security()
+        .map_err(|_| "неоднозначная или неполная защита XHTTP URI")?;
+    cfg.transport = Some("xhttp".into());
+
+    let mut transport = Map::new();
+    for name in ["host", "path", "mode"] {
+        if let Some(value) = query.remove(name) {
+            transport.insert(name.into(), Value::String(value.into_owned()));
+        }
+    }
+    if let Some(raw) = query.remove("extra") {
+        let value = parse_unique_json(&raw).map_err(|_| "некорректный JSON в XHTTP extra")?;
+        if !value.is_object() {
+            return Err("XHTTP extra должен быть объектом".into());
+        }
+        validate_xray_extension(&value)?;
+        transport.insert("extra".into(), value);
+    }
+    preserve_xray_transport(cfg, "xhttp", transport)?;
+
+    if let Some(encryption) = query.remove("encryption") {
+        if cfg.protocol != "vless" || encryption.is_empty() {
+            return Err("некорректный параметр encryption в XHTTP URI".into());
+        }
+        if encryption != "none" {
+            cfg.secrets.insert("vless_encryption".into(), encryption.into_owned());
+        }
+    }
+    let mut reality = Map::new();
+    for (uri, json) in [("spx", "spiderX"), ("pqv", "mldsa65Verify")] {
+        if let Some(value) = query.remove(uri) {
+            if cfg.extra.get(PROTOCOL_EXTRA_SECURITY_KEY).map(String::as_str) != Some("reality") {
+                return Err("параметры REALITY требуют security=reality".into());
+            }
+            reality.insert(json.into(), Value::String(value.into_owned()));
+        }
+    }
+    put_xray_object(&mut cfg.secrets, "xray_reality", reality);
+
+    let mut tls = Map::new();
+    for (uri, json) in [
+        ("ech", "echConfigList"),
+        ("pcs", "pinnedPeerCertSha256"),
+        ("peerverifyname", "verifyPeerCertByName"),
+    ] {
+        if let Some(value) = query.remove(uri) {
+            tls.insert(json.into(), Value::String(value.into_owned()));
+        }
+    }
+    let allow_insecure = query.remove("allowinsecure");
+    let insecure = query.remove("insecure");
+    if let Some(value) = allow_insecure.as_deref().or(insecure.as_deref()) {
+        let parse = |value| match value {
+            "1" | "true" => Ok(true),
+            "0" | "false" => Ok(false),
+            _ => Err("некорректный параметр allowInsecure в XHTTP URI"),
+        };
+        let enabled = parse(value)?;
+        if insecure.as_deref().map(parse).transpose()?.is_some_and(|v| v != enabled) {
+            return Err("противоречивые параметры allowInsecure в XHTTP URI".into());
+        }
+        tls.insert("allowInsecure".into(), Value::Bool(enabled));
+    }
+    if !tls.is_empty() && cfg.extra.get(PROTOCOL_EXTRA_SECURITY_KEY).map(String::as_str) != Some("tls") {
+        return Err("параметры TLS требуют security=tls".into());
+    }
+    put_xray_object(&mut cfg.secrets, "xray_tls", tls);
+
+    for name in ["type", "security", "sni", "peer", "alpn", "fp", "pbk", "sid", "flow"] {
+        query.remove(name);
+    }
+    if !query.is_empty() {
+        cfg.secrets.insert(
+            "xray_uri_query".into(),
+            serde_json::to_string(&query).expect("serializable URI query"),
+        );
+    }
+    Ok(())
+}
+
+fn is_xhttp(transport: &str) -> bool {
+    transport.eq_ignore_ascii_case("xhttp") || transport.eq_ignore_ascii_case("splithttp")
+}
+
+fn put_xray_object(fields: &mut BTreeMap<String, String>, key: &str, value: Map<String, Value>) {
+    if !value.is_empty() {
+        fields.insert(key.into(), Value::Object(value).to_string());
+    }
+}
+
+fn take_xray_field(object: &mut Map<String, Value>, field: &str) -> Option<Value> {
+    let key = object.keys().find(|key| key.eq_ignore_ascii_case(field))?.clone();
+    object.remove(&key)
+}
+
+fn take_xray_string(object: &mut Map<String, Value>, field: &str) -> Result<Option<String>, String> {
+    take_xray_field(object, field).map(|value| match value {
+        Value::String(value) => Ok(value),
+        _ => Err(format!("в Xray поле {field} должно быть строкой")),
+    }).transpose()
+}
+
+fn take_xray_object(object: &mut Map<String, Value>, field: &str) -> Result<Option<Map<String, Value>>, String> {
+    take_xray_field(object, field).map(|value| match value {
+        Value::Object(value) => Ok(value),
+        _ => Err(format!("в Xray поле {field} должно быть объектом")),
+    }).transpose()
+}
+
+fn xray_single_object(value: Value, field: &str) -> Result<Map<String, Value>, String> {
+    let Some([Value::Object(item)]) = value.as_array().map(Vec::as_slice) else {
+        return Err(format!("в Xray {field} требуется ровно одна запись"));
+    };
+    Ok(item.clone())
+}
+
+// Go сопоставляет JSON-поля без учёта регистра. Проверяем коллизии и
+// системные параметры также внутри XHTTP extra/downloadSettings.
+fn validate_xray_extension(value: &Value) -> Result<(), String> {
+    match value {
+        Value::Object(object) => {
+            let mut keys = BTreeSet::new();
+            for (key, value) in object {
+                let key = key.to_ascii_lowercase();
+                if matches!(
+                    key.as_str(),
+                    "env" | "fd" | "inbounds" | "outbounds" | "dns" | "routing" | "log" | "api"
+                        | "certificatefile" | "keyfile" | "masterkeylog"
+                        | "sockopt" | "echsockopt" | "finalmask" | "proxysettings"
+                        | "masquerade" | "reverse"
+                ) {
+                    return Err("управляемый узел Xray содержит системные параметры".into());
+                }
+                if matches!(key.as_str(), "address" | "port")
+                    && value.as_str().is_some_and(|s| s.starts_with("env:"))
+                {
+                    return Err("управляемый узел Xray содержит ссылку на окружение".into());
+                }
+                if !keys.insert(key) {
+                    return Err("неоднозначный регистр полей Xray JSON".into());
+                }
+                validate_xray_extension(value)?;
+            }
+        }
+        Value::Array(values) => {
+            for value in values {
+                validate_xray_extension(value)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn preserve_xray_transport(
+    cfg: &mut ProtocolConfig,
+    transport: &str,
+    mut options: Map<String, Value>,
+) -> Result<(), String> {
+    match transport {
+        "xhttp" => {
+            if options.get("extra").is_some_and(|extra| !extra.is_object()) {
+                return Err("XHTTP extra должен быть объектом".into());
+            }
+            let path = take_xray_string(&mut options, "path")?.filter(|s| !s.is_empty());
+            let host = take_xray_string(&mut options, "host")?.filter(|s| !s.is_empty());
+            for (key, value) in [("path", path), ("host", host)] {
+                if let Some(value) = value {
+                    cfg.extra.insert(format!("ws_{key}"), value.clone());
+                    cfg.extra.insert(format!("xhttp_{key}"), value);
+                }
+            }
+            let mode = take_xray_string(&mut options, "mode")?
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "auto".into());
+            if !matches!(mode.as_str(), "auto" | "packet-up" | "stream-up" | "stream-one") {
+                return Err("неподдерживаемый mode транспорта XHTTP".into());
+            }
+            cfg.extra.insert("xhttp_mode".into(), mode);
+        }
+        "ws" | "httpupgrade" => {
+            for (field, key) in [("path", "ws_path"), ("host", "ws_host")] {
+                if let Some(value) = take_xray_string(&mut options, field)?.filter(|s| !s.is_empty()) {
+                    cfg.extra.insert(key.into(), value);
+                }
+            }
+        }
+        "grpc" => {
+            if let Some(value) = take_xray_string(&mut options, "serviceName")?.filter(|s| !s.is_empty()) {
+                cfg.extra.insert("grpc_service_name".into(), value);
+            }
+        }
+        _ => {}
+    }
+    put_xray_object(&mut cfg.secrets, "xray_transport", options);
+    Ok(())
+}
+
+fn parse_xray_outbound(item: &Value) -> Result<ParsedNode, String> {
+    validate_xray_extension(item)?;
+    if item.get("protocol").and_then(Value::as_str) == Some("wireguard") {
+        return wireguard::parse_xray_outbound(item);
+    }
+    let mut item = item.as_object().cloned().ok_or("ожидался объект Xray outbound")?;
+    let protocol = match take_xray_string(&mut item, "protocol")?.as_deref() {
+        Some("vless") => "vless",
+        Some("vmess") => "vmess",
+        Some("trojan") => "trojan",
+        Some("shadowsocks") => "shadowsocks",
+        Some("hysteria") => "hysteria2",
+        _ => return Err("неподдерживаемый protocol Xray outbound".into()),
+    };
+    let name = take_xray_string(&mut item, "tag")?;
+    let settings = take_xray_object(&mut item, "settings")?.ok_or("отсутствует settings Xray")?;
+    let stream = take_xray_object(&mut item, "streamSettings")?.unwrap_or_default();
+    if !item.is_empty() {
+        return Err("неподдерживаемые поля управляемого Xray outbound".into());
+    }
+
+    let mut settings = normalize_xray_settings(protocol, settings)?;
+    let server = take_xray_string(&mut settings, "address")?
+        .filter(|s| !s.trim().is_empty())
+        .and_then(|s| {
+            if let Ok(ip) = s.parse::<std::net::Ipv6Addr>() {
+                return Some(format!("[{ip}]"));
+            }
+            url::Host::parse(&s).ok().map(|host| host.to_string())
+        })
+        .ok_or("отсутствует или некорректно поле address Xray")?;
+    let port = take_xray_field(&mut settings, "port")
+        .and_then(|v| v.as_u64())
+        .and_then(|p| u16::try_from(p).ok())
+        .filter(|p| *p != 0)
+        .ok_or("отсутствует или некорректно поле port Xray")?;
+    let display_name = name.filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| format!("{protocol}-{server}:{port}"));
+    let mut cfg = ProtocolConfig {
+        protocol: protocol.into(),
+        transport: None,
+        server,
+        port,
+        sni: None,
+        utls_fingerprint: None,
+        alpn: Vec::new(),
+        flow: None,
+        mux_enabled: false,
+        mtu: None,
+        extra: BTreeMap::new(),
+        secrets: BTreeMap::new(),
+    };
+    let secret_fields: &[(&str, &str)] = match protocol {
+        "vless" | "vmess" => &[("id", "uuid")],
+        "trojan" => &[("password", "password")],
+        "shadowsocks" => &[("method", "method"), ("password", "password")],
+        _ => &[],
+    };
+    for &(field, key) in secret_fields {
+        let value = take_xray_string(&mut settings, field)?
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| format!("отсутствует или пустое поле {field} Xray"))?;
+        cfg.secrets.insert(key.into(), value);
+    }
+    if protocol == "vless" {
+        cfg.flow = take_xray_string(&mut settings, "flow")?.filter(|s| !s.is_empty());
+        let value = take_xray_string(&mut settings, "encryption")?
+            .filter(|s| !s.is_empty())
+            .ok_or("отсутствует или пустое поле encryption Xray VLESS")?;
+        if value != "none" {
+            cfg.secrets.insert("vless_encryption".into(), value);
+        }
+    }
+    if protocol == "vmess" {
+        if let Some(value) = take_xray_string(&mut settings, "security")?
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"))
+        {
+            cfg.secrets.insert("vmess_security".into(), value);
+        }
+    }
+    if protocol == "hysteria2" && take_xray_field(&mut settings, "version").and_then(|v| v.as_u64()) != Some(2) {
+        return Err("ожидалась версия 2 в Xray settings Hysteria".into());
+    }
+    cfg.mux_enabled = settings.keys().any(|key| key.eq_ignore_ascii_case("multiplex"));
+    put_xray_object(&mut cfg.secrets, "xray_settings", settings);
+    parse_xray_stream(&mut cfg, stream)?;
+
+    let fingerprint = compute_node_fingerprint(&cfg);
+    Ok(ParsedNode { display_name, fingerprint, protocol: cfg })
+}
+
+/// Переводит односерверные настройки старых Xray outbound в плоскую форму.
+/// Остальные поля полного профиля и его ссылки проверяет вызывающий код.
+pub fn normalize_xray_settings(
+    protocol: &str,
+    mut settings: Map<String, Value>,
+) -> Result<Map<String, Value>, String> {
+    let legacy = match protocol {
+        "vless" | "vmess" => "vnext",
+        "trojan" | "shadowsocks" => "servers",
+        _ => return Ok(settings),
+    };
+    if let Some(value) = take_xray_field(&mut settings, legacy) {
+        if !settings.is_empty() {
+            return Err("в Xray смешаны плоский и вложенный форматы settings".into());
+        }
+        settings = xray_single_object(value, legacy)?;
+        if legacy == "vnext" {
+            let users = take_xray_field(&mut settings, "users").ok_or("отсутствует vnext.users")?;
+            if settings.len() != 2 || !["address", "port"].iter().all(|field| {
+                settings.keys().any(|key| key.eq_ignore_ascii_case(field))
+            }) {
+                return Err("в Xray vnext сервер должен содержать address и port".into());
+            }
+            let user_fields: &[&str] = if protocol == "vless" {
+                &["id", "flow", "encryption", "level", "email", "testpre", "testseed"]
+            } else {
+                &["id", "security", "alterId", "level", "email", "experiments"]
+            };
+            for (key, value) in xray_single_object(users, "vnext.users")? {
+                if !user_fields.iter().any(|field| key.eq_ignore_ascii_case(field))
+                    || settings.keys().any(|other| other.eq_ignore_ascii_case(&key))
+                {
+                    return Err("неподдерживаемые или дублирующиеся поля пользователя Xray vnext".into());
+                }
+                settings.insert(key, value);
+            }
+        } else {
+            let fields: &[&str] = if protocol == "trojan" {
+                &["address", "port", "password", "level", "email"]
+            } else {
+                &["address", "port", "method", "password", "level", "email"]
+            };
+            if settings.keys().any(|key| !fields.iter().any(|field| key.eq_ignore_ascii_case(field))) {
+                return Err("неподдерживаемые поля Xray settings.servers".into());
+            }
+        }
+    }
+    if protocol == "vmess" && take_xray_field(&mut settings, "alterId").is_some_and(|v| v.as_u64() != Some(0)) {
+        return Err("устаревший VMess alterId должен равняться нулю".into());
+    }
+    Ok(settings)
+}
+
+fn parse_xray_stream(cfg: &mut ProtocolConfig, mut stream: Map<String, Value>) -> Result<(), String> {
+    let network = take_xray_string(&mut stream, "network")?;
+    let method = take_xray_string(&mut stream, "method")?;
+    if network.is_some() && method.is_some() {
+        return Err("в Xray указаны одновременно network и method".into());
+    }
+    let network = network.or(method).unwrap_or_else(|| "tcp".into()).to_ascii_lowercase();
+    let (transport, names): (&str, &[&str]) = match network.as_str() {
+        "raw" | "tcp" => ("tcp", &["rawSettings", "tcpSettings"]),
+        "xhttp" | "splithttp" => ("xhttp", &["xhttpSettings", "splithttpSettings"]),
+        "ws" | "websocket" => ("ws", &["wsSettings"]),
+        "grpc" => ("grpc", &["grpcSettings"]),
+        "httpupgrade" => ("httpupgrade", &["httpupgradeSettings"]),
+        "hysteria" => ("hysteria", &["hysteriaSettings"]),
+        "kcp" | "mkcp" => ("kcp", &["kcpSettings"]),
+        "http" | "h2" | "h3" => (network.as_str(), &["httpSettings"]),
+        _ => (network.as_str(), &[]),
+    };
+    let mut options = None;
+    for name in names {
+        if let Some(value) = take_xray_object(&mut stream, name)? {
+            if options.replace(value).is_some() {
+                return Err("дублирующиеся блоки выбранного транспорта Xray".into());
+            }
+        }
+    }
+    let mut options = options.unwrap_or_default();
+    if cfg.protocol == "hysteria2" {
+        if transport != "hysteria"
+            || take_xray_field(&mut options, "version").and_then(|v| v.as_u64()) != Some(2)
+        {
+            return Err("ожидался транспорт Xray Hysteria версии 2".into());
+        }
+        let password = take_xray_string(&mut options, "auth")?
+            .filter(|s| !s.is_empty())
+            .ok_or("отсутствует auth транспорта Xray Hysteria")?;
+        cfg.secrets.insert("password".into(), password);
+    }
+    cfg.transport = Some(transport.into());
+    preserve_xray_transport(cfg, transport, options)?;
+
+    let security = take_xray_string(&mut stream, "security")?
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "none".into())
+        .to_ascii_lowercase();
+    let tls = take_xray_object(&mut stream, "tlsSettings")?;
+    let reality = take_xray_object(&mut stream, "realitySettings")?;
+    if !stream.is_empty()
+        || (tls.is_some() && security != "tls")
+        || (reality.is_some() && security != "reality")
+    {
+        return Err("противоречивые или неподдерживаемые поля streamSettings Xray".into());
+    }
+    match security.as_str() {
+        "tls" => preserve_xray_security(cfg, tls.unwrap_or_default(), false)?,
+        "reality" => preserve_xray_security(cfg, reality.unwrap_or_default(), true)?,
+        "none" => {}
+        _ => return Err("неподдерживаемый режим защиты Xray".into()),
+    }
+    cfg.extra.insert(PROTOCOL_EXTRA_SECURITY_KEY.into(), security);
+    Ok(())
+}
+
+fn preserve_xray_security(
+    cfg: &mut ProtocolConfig,
+    mut options: Map<String, Value>,
+    reality: bool,
+) -> Result<(), String> {
+    cfg.sni = take_xray_string(&mut options, "serverName")?.filter(|s| !s.is_empty());
+    cfg.utls_fingerprint = take_xray_string(&mut options, "fingerprint")?.filter(|s| !s.is_empty());
+    if reality {
+        let password = take_xray_string(&mut options, "password")?.filter(|s| !s.trim().is_empty());
+        let public_key = take_xray_string(&mut options, "publicKey")?.filter(|s| !s.trim().is_empty());
+        if password.is_some() && public_key.is_some() && password != public_key {
+            return Err("противоречивые поля ключа Xray REALITY".into());
+        }
+        let key = password.or(public_key).ok_or("отсутствует ключ Xray REALITY")?;
+        cfg.secrets.insert("public_key".into(), key);
+        if let Some(value) = take_xray_string(&mut options, "shortId")?.filter(|s| !s.is_empty()) {
+            cfg.secrets.insert("short_id".into(), value);
+        }
+        if options.keys().any(|key| ["privateKey", "target", "dest", "mldsa65Seed", "serverNames", "shortIds"]
+            .iter().any(|field| key.eq_ignore_ascii_case(field)))
+        {
+            return Err("ожидались клиентские поля Xray REALITY".into());
+        }
+    } else if let Some(alpn) = take_xray_field(&mut options, "alpn") {
+        cfg.alpn = match alpn {
+            Value::String(alpn) => alpn.split(',').map(str::to_owned).collect(),
+            value => serde_json::from_value::<Vec<String>>(value)
+                .map_err(|_| "в Xray alpn ожидается строка или массив строк")?,
+        };
+    }
+    let key = if reality { "xray_reality" } else { "xray_tls" };
+    put_xray_object(&mut cfg.secrets, key, options);
+    Ok(())
 }
 
 fn parse_singbox_outbound(item: &serde_json::Value) -> Result<ParsedNode, String> {
@@ -1551,6 +2102,96 @@ impl ReconcilePlan {
     pub fn is_unambiguous(&self) -> bool {
         self.conflicts.is_empty() && !self.active_node_missing
     }
+}
+
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct LegacyXhttpIdentity {
+    fingerprint: String,
+    host: Option<String>,
+    path: Option<String>,
+    security: Option<String>,
+    fingerprint_tls: Option<String>,
+    alpn: Vec<String>,
+    flow: Option<String>,
+}
+
+impl LegacyXhttpIdentity {
+    fn new(cfg: &ProtocolConfig) -> Self {
+        let mut legacy = cfg.clone();
+        legacy.transport = Some("xhttp".into());
+        legacy.extra.remove("xhttp_mode");
+        legacy.secrets.retain(|key, _| {
+            !matches!(
+                key.as_str(),
+                "xray_transport" | "xray_uri_query" | "xray_settings" | "xray_tls"
+                    | "xray_reality" | "vless_encryption" | "vmess_security"
+            )
+        });
+        Self {
+            fingerprint: compute_node_fingerprint(&legacy),
+            host: cfg.extra.get("ws_host").cloned(),
+            path: cfg.extra.get("ws_path").cloned(),
+            security: cfg.extra.get(PROTOCOL_EXTRA_SECURITY_KEY).cloned(),
+            fingerprint_tls: cfg.utls_fingerprint.clone(),
+            alpn: cfg.alpn.clone(),
+            flow: cfg.flow.clone(),
+        }
+    }
+}
+
+/// Сверяет узлы Android, сохраняя ID старого XHTTP только при однозначном
+/// совпадении известных параметров. История проб должна сверять external_key.
+pub fn reconcile_android_source_nodes(
+    source_id: &str,
+    existing_source_nodes: &[Node],
+    parsed: &[ParsedNode],
+    active_node_id: Option<&str>,
+) -> ReconcilePlan {
+    let mut previous: BTreeMap<_, Vec<_>> = BTreeMap::new();
+    let mut current_keys = BTreeSet::new();
+    for (index, node) in existing_source_nodes.iter().enumerate() {
+        if node.protocol.transport.as_deref().is_some_and(is_xhttp)
+            && !node.protocol.extra.contains_key("xhttp_mode")
+        {
+            previous.entry(LegacyXhttpIdentity::new(&node.protocol))
+                .or_default()
+                .push(index);
+        } else {
+            current_keys.insert(
+                node.external_key.clone().unwrap_or_else(|| compute_node_fingerprint(&node.protocol)),
+            );
+        }
+    }
+    if previous.is_empty() {
+        return reconcile_source_nodes(source_id, existing_source_nodes, parsed, active_node_id);
+    }
+    let mut incoming: BTreeMap<_, Vec<_>> = BTreeMap::new();
+    for node in parsed.iter().filter(|n| n.protocol.extra.contains_key("xhttp_mode")) {
+        incoming.entry(LegacyXhttpIdentity::new(&node.protocol))
+            .or_default()
+            .push(&node.fingerprint);
+    }
+    let mut existing = existing_source_nodes.to_vec();
+    let mut ambiguous = false;
+    for (key, previous) in previous {
+        let Some(incoming) = incoming.get(&key) else {
+            continue;
+        };
+        match (previous.as_slice(), incoming.as_slice()) {
+            ([index], [fingerprint]) if !current_keys.contains(*fingerprint) => {
+                existing[*index].external_key = Some((*fingerprint).clone());
+            }
+            _ => ambiguous = true,
+        }
+    }
+    let mut plan = reconcile_source_nodes(source_id, &existing, parsed, active_node_id);
+    if ambiguous {
+        plan.conflicts.push(ReconcileConflict {
+            code: "ambiguous_legacy_xhttp".into(),
+            message: "Несколько записей XHTTP совпадают с параметрами старого узла".into(),
+        });
+    }
+    plan
 }
 
 /// Сопоставляет разобранные узлы подписки с существующими узлами источника (`storage.md`).

@@ -1,0 +1,45 @@
+--- a/transport/internet/system_listener.go
++++ b/transport/internet/system_listener.go
+@@ -86,12 +86,12 @@
+ 
+ func getControlFunc(ctx context.Context, sockopt *SocketConfig, controllers []func(network, address string, c syscall.RawConn) error) func(network, address string, c syscall.RawConn) error {
+ 	return func(network, address string, c syscall.RawConn) error {
++		for _, controller := range controllers {
++			if err := controller(network, address, c); err != nil {
++				return errors.New("failed to apply external controller").Base(err)
++			}
++		}
+ 		return c.Control(func(fd uintptr) {
+-			for _, controller := range controllers {
+-				if err := controller(network, address, c); err != nil {
+-					errors.LogInfoInner(ctx, err, "failed to apply external controller")
+-				}
+-			}
+ 
+ 			if sockopt != nil {
+ 				if err := applyInboundSocketOptions(network, fd, sockopt); err != nil {
+--- a/proxy/tun/tun_android.go
++++ b/proxy/tun/tun_android.go
+@@ -25,15 +25,16 @@
+ 	fd, err := strconv.Atoi(platform.NewEnvFlag(platform.TunFdKey).GetValue(func() string { return "0" }))
+ 	errors.LogInfo(context.Background(), "read Android Tun Fd ", fd, err)
+ 
+-	err = unix.SetNonblock(fd, true)
++	if err != nil || fd < 0 {
++		return nil, errors.New("invalid Android TUN descriptor")
++	}
++	// Take ownership only of the duplicate, including on failure.
++	fd, err = unix.FcntlInt(uintptr(fd), unix.F_DUPFD_CLOEXEC, 0)
+ 	if err != nil {
+-		_ = unix.Close(fd)
+ 		return nil, err
+ 	}
+-
+-	// the descriptor stays with the application, Close ends the reading of a duplicate
+-	fd, err = unix.FcntlInt(uintptr(fd), unix.F_DUPFD_CLOEXEC, 0)
+-	if err != nil {
++	if err = unix.SetNonblock(fd, true); err != nil {
++		_ = unix.Close(fd)
+ 		return nil, err
+ 	}
+ 

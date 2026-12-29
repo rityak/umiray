@@ -8,75 +8,125 @@ import android.net.VpnService
 import android.os.Build
 import android.service.quicksettings.Tile
 import android.service.quicksettings.TileService
+import android.util.Log
 
-/**
- * Плитка быстрых настроек Android (Quick Settings Tile).
- * Переключает [UmirayVpnService] напрямую БЕЗ запуска WebView / Tauri Activity.
- */
+import org.json.JSONObject
+import java.util.concurrent.Executors
+
+internal enum class VpnTileState(val text: String) {
+    DISCONNECTED("Отключено"),
+    CONNECTING("Подключение..."),
+    CONNECTED("Подключено"),
+    RECOVERING("Восстановление..."),
+}
+
+/** Плитка быстрых настроек Android. */
 class UmirayTileService : TileService() {
 
+    private var checkingProfile = false
+    private var destroyed = false
+
     companion object {
+        @Volatile private var listeningTile: UmirayTileService? = null
+
+        private val profileExecutor = Executors.newSingleThreadExecutor { task ->
+            Thread(task, "umiray-tile-profile").apply { isDaemon = true }
+        }
+
         fun requestSync(context: Context) {
-            try {
+            val service = listeningTile
+            if (service != null) {
+                context.mainExecutor.execute {
+                    if (listeningTile === service) service.syncTileState()
+                }
+                return
+            }
+            runCatching {
                 requestListeningState(
                     context.applicationContext,
-                    ComponentName(context.applicationContext, UmirayTileService::class.java)
+                    ComponentName(context.applicationContext, UmirayTileService::class.java),
                 )
-            } catch (_: Exception) {
             }
         }
     }
 
     override fun onStartListening() {
         super.onStartListening()
+        listeningTile = this
         syncTileState()
+    }
+
+    override fun onStopListening() {
+        if (listeningTile === this) listeningTile = null
+        super.onStopListening()
+    }
+
+    override fun onDestroy() {
+        destroyed = true
+        if (listeningTile === this) listeningTile = null
+        super.onDestroy()
     }
 
     override fun onClick() {
         super.onClick()
-        if (UmirayVpnService.isRunning.get()) {
-            val stopIntent = Intent(this, UmirayVpnService::class.java)
-                .setAction(UmirayVpnService.ACTION_STOP)
-            startService(stopIntent)
-            updateTile(false)
+        if (UmirayVpnService.tileState() != VpnTileState.DISCONNECTED) {
+            val stop = Intent(this, UmirayVpnService::class.java).setAction(UmirayVpnService.ACTION_STOP)
+            UmirayVpnService.cancelPendingConnections { startService(stop) }
+            return
+        }
+        if (checkingProfile) return
+        if (VpnService.prepare(this) != null) {
+            openApp()
             return
         }
 
-        val prepareIntent = VpnService.prepare(this)
-        if (prepareIntent != null) {
-            // Пользователь ещё не выдал разрешение VPN — открываем приложение.
-            val launchIntent = Intent(this, MainActivity::class.java)
-                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-                val pi = PendingIntent.getActivity(
-                    this,
-                    0,
-                    launchIntent,
-                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-                )
-                startActivityAndCollapse(pi)
-            } else {
-                @Suppress("DEPRECATION")
-                startActivityAndCollapse(launchIntent)
+        checkingProfile = true
+        val context = applicationContext
+        profileExecutor.execute {
+            val configured = runCatching {
+                UmirayNative.ensureInitialized(context)
+                val profile = JSONObject(UmirayNative.invoke("initial_snapshot", "{}")).getJSONObject("data")
+                profile.optInt("nodes_count") > 0 || profile.optInt("sources_count") > 0
+            }.getOrDefault(false)
+            mainExecutor.execute update@{
+                checkingProfile = false
+                if (destroyed || UmirayVpnService.tileState() != VpnTileState.DISCONNECTED) return@update
+                if (!configured || VpnService.prepare(this) != null) {
+                    openApp()
+                } else {
+                    val intent = Intent(this, UmirayVpnService::class.java)
+                        .setAction(UmirayVpnService.ACTION_START)
+                    try {
+                        startForegroundService(intent)
+                    } catch (e: RuntimeException) {
+                        Log.w("UmirayTileService", "Android отклонил запуск VPN: ${e.javaClass.simpleName}")
+                        syncTileState(VpnTileState.DISCONNECTED)
+                        openApp()
+                    }
+                }
             }
-            return
         }
-
-        val startIntent = Intent(this, UmirayVpnService::class.java)
-            .setAction(UmirayVpnService.ACTION_START)
-        startForegroundService(startIntent)
-        updateTile(true)
     }
 
-    private fun syncTileState() {
-        updateTile(UmirayVpnService.isRunning.get())
+    private fun openApp() {
+        val intent = Intent(this, MainActivity::class.java)
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            val pending = PendingIntent.getActivity(
+                this, 0, intent, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            )
+            startActivityAndCollapse(pending)
+        } else {
+            @Suppress("DEPRECATION")
+            startActivityAndCollapse(intent)
+        }
     }
 
-    private fun updateTile(active: Boolean) {
+    private fun syncTileState(state: VpnTileState = UmirayVpnService.tileState()) {
         val tile = qsTile ?: return
-        tile.state = if (active) Tile.STATE_ACTIVE else Tile.STATE_INACTIVE
+        tile.state = if (state == VpnTileState.CONNECTED) Tile.STATE_ACTIVE else Tile.STATE_INACTIVE
         tile.label = "Umiray VPN"
-        tile.subtitle = if (active) "Подключено" else "Отключено"
+        tile.subtitle = state.text
         tile.updateTile()
     }
 }

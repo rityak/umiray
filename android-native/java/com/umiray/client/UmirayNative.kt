@@ -86,22 +86,22 @@ object UmirayNative {
         }
     }
 
-    /**
-     * Синхронизирует встроенные `.srs` через [RulesetStore] по SHA-256 манифеста и заголовку `SRS`,
-     * обеспечивая обновление файлов одинаковой длины и откат на рабочую версию при повреждении.
-     */
+    /** Синхронизирует встроенный комплект Xray и проверяет резерв при ошибке чтения APK. */
     private fun syncBundledRulesets(context: Context, outDir: File) {
         try {
-            val assetNames = context.assets.list("rulesets") ?: return
-            if (assetNames.isEmpty()) return
+            val assetNames = runCatching { context.assets.list("rulesets") }.getOrNull().orEmpty()
             val incoming = LinkedHashMap<String, ByteArray>()
             var manifestJson: String? = null
-            for (name in assetNames) {
+            for (asset in assetNames) {
+                val name = asset.replaceFirst("_", ":")
+                if (name != RulesetStore.MANIFEST_NAME && !RulesetStore.isRulesetFilename(name)) continue
+                val data = runCatching {
+                    context.assets.open("rulesets/$asset").use { it.readBytes() }
+                }.getOrNull() ?: continue
                 if (name == RulesetStore.MANIFEST_NAME) {
-                    manifestJson = context.assets.open("rulesets/$name")
-                        .use { it.readBytes().toString(Charsets.UTF_8) }
-                } else if (name.endsWith(".srs")) {
-                    incoming[name] = context.assets.open("rulesets/$name").use { it.readBytes() }
+                    manifestJson = data.toString(Charsets.UTF_8)
+                } else {
+                    incoming[name] = data
                 }
             }
             val report = RulesetStore.syncRulesets(incoming, manifestJson, outDir)

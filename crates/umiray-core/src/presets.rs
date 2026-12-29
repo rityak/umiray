@@ -35,28 +35,30 @@ pub fn builtin_presets() -> Vec<BuiltinPresetInfo> {
     ]
 }
 
+/// Прямые маршруты для локальных подсетей IPv4 и IPv6.
+pub fn lan_direct_rules(prefix: &str) -> impl Iterator<Item = Rule> + '_ {
+    [
+        ("10", "10.0.0.0/8"),
+        ("172", "172.16.0.0/12"),
+        ("192", "192.168.0.0/16"),
+        ("ula", "fc00::/7"),
+        ("link-local", "fe80::/10"),
+    ]
+        .into_iter()
+        .map(move |(suffix, cidr)| Rule {
+            id: format!("{prefix}-lan-{suffix}"),
+            matcher: RuleMatcher::Cidr {
+                value: cidr.to_string(),
+                no_resolve: true,
+            },
+            action: RuleAction::Direct,
+            only_engines: None,
+        })
+}
+
 /// Строит готовый `RouteProfile` по ID встроенного пресета.
 pub fn build_builtin_route_profile(preset_id: &str, adblock_enabled: bool) -> Option<RouteProfile> {
-    let mut rules = vec![
-        Rule {
-            id: format!("{preset_id}-lan-10"),
-            matcher: RuleMatcher::Cidr {
-                value: "10.0.0.0/8".to_string(),
-                no_resolve: true,
-            },
-            action: RuleAction::Direct,
-            only_engines: None,
-        },
-        Rule {
-            id: format!("{preset_id}-lan-192"),
-            matcher: RuleMatcher::Cidr {
-                value: "192.168.0.0/16".to_string(),
-                no_resolve: true,
-            },
-            action: RuleAction::Direct,
-            only_engines: None,
-        },
-    ];
+    let mut rules: Vec<_> = lan_direct_rules(preset_id).collect();
 
     if adblock_enabled {
         rules.insert(

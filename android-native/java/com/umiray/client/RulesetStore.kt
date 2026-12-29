@@ -13,141 +13,149 @@ data class RulesetSyncReport(
     val usable: Boolean,
 )
 
-/**
- * Надёжное хранилище бинарных `.srs` наборов правил с проверкой SHA-256 манифеста,
- * проверкой заголовка `SRS`, обновлением при одинаковой длине и откатом при повреждении (T-025 / D-020).
- * Чистый JVM-класс без Android SDK — покрывается модульными тестами JUnit.
- */
+/** Устанавливает проверенные наборы Xray из APK и хранит предыдущий полный комплект. */
 object RulesetStore {
     const val MANIFEST_NAME = "rulesets.manifest.json"
+    private const val MANIFEST_VERSION = 3
+    private val filename = Regex("[a-z][a-z0-9-]*:[a-z0-9][a-z0-9-]*\\.json")
+    private val digest = Regex("[a-f0-9]{64}")
+    private val legacy = Regex(".*\\.srs(?:\\.bak(?:\\.sha256)?|\\.tmp)?")
+    private val domainPrefixes = listOf("domain:", "full:", "regexp:")
 
-    /** Проверяет бинарный заголовок sing-box `.srs` (`SRS` + версия 1..3, минимум 8 байт). */
-    fun isValidSrsBinary(data: ByteArray): Boolean {
-        if (data.size < 8) return false
-        if (data[0] != 'S'.code.toByte() || data[1] != 'R'.code.toByte() || data[2] != 'S'.code.toByte()) {
-            return false
-        }
-        val version = data[3].toInt() and 0xFF
-        return version in 1..3
-    }
+    private data class Snapshot(val manifest: String, val hashes: Map<String, String>)
+
+    fun isRulesetFilename(name: String): Boolean = filename.matches(name)
 
     fun sha256Hex(data: ByteArray): String {
-        val digest = MessageDigest.getInstance("SHA-256").digest(data)
-        val sb = StringBuilder(digest.size * 2)
-        for (b in digest) sb.append(String.format("%02x", b.toInt() and 0xFF))
-        return sb.toString()
+        val hash = MessageDigest.getInstance("SHA-256").digest(data)
+        return buildString(hash.size * 2) {
+            for (byte in hash) append(String.format("%02x", byte.toInt() and 0xFF))
+        }
     }
 
     /**
-     * Синхронизирует `.srs` файлы из [incomingSrs] (имя -> байты) в [outDir] по [manifestJson].
-     *
-     * Гарантии:
-     * 1. Сравнение выполняется по SHA-256 (обновление при одинаковой длине файла всегда применяется).
-     * 2. Перед заменой действующего `.srs` его копия сохраняется в `<name>.bak`.
-     * 3. Повреждённый входящий файл (битый заголовок `SRS` или несовпадение SHA-256 с манифестом)
-     *    отклоняется: рабочая версия на диске сохраняется или восстанавливается из `.bak`.
-     * 4. Повреждённый файл на диске автоматически восстанавливается из валидного входящего набора
-     *    либо из `<name>.bak`.
-     * 5. Устаревшие `.srs` файлы (отсутствующие в актуальном наборе) удаляются.
+     * Проверяет весь вход до записи. Сохраняет предыдущий комплект вместе с его манифестом,
+     * чтобы восстановить согласованные правила после сбоя установки или повреждения на диске.
      */
+    @Synchronized
     fun syncRulesets(
-        incomingSrs: Map<String, ByteArray>,
+        incoming: Map<String, ByteArray>,
         manifestJson: String?,
         outDir: File,
     ): RulesetSyncReport {
-        if (!outDir.exists()) outDir.mkdirs()
-
-        val updated = mutableListOf<String>()
-        val unchanged = mutableListOf<String>()
-        val rolledBack = mutableListOf<String>()
-        val removed = mutableListOf<String>()
-        val errors = mutableListOf<String>()
-
-        val manifest = File(outDir, MANIFEST_NAME)
-        val previous = readManifest(runCatching { manifest.readText() }.getOrNull())
+        val directory = outDir.absoluteFile
+        val parent = checkNotNull(directory.parentFile)
+        val backup = File(parent, "${directory.name}.previous")
+        val staging = File(parent, "${directory.name}.staging")
         val expected = readManifest(manifestJson)
+        val errors = mutableListOf<String>()
+        val removed = linkedSetOf<String>()
+
         if (expected.isEmpty()) errors.add("invalid_manifest")
-        if (expected.keys != incomingSrs.keys) errors.add("incomplete_rulesets")
-        // Проверяем весь вход до первой записи. Иначе при недостающем файле
-        // можно одновременно потерять старый набор и сохранить неполный новый.
+        if (expected.keys != incoming.keys) errors.add("incomplete_rulesets")
         for ((name, hash) in expected) {
-            val bytes = incomingSrs[name] ?: continue
-            if (!isValidSrsBinary(bytes)) errors.add("$name: corrupt_srs_header")
-            else if (sha256Hex(bytes) != hash) errors.add("$name: sha256_mismatch")
+            val bytes = incoming[name] ?: continue
+            if (sha256Hex(bytes) != hash) errors.add("$name: sha256_mismatch")
+            else if (!validRuleset(bytes)) errors.add("$name: invalid_ruleset_json")
         }
 
         fun recover(): RulesetSyncReport {
-            var usable = previous.isNotEmpty() && previous.keys.containsAll(expected.keys)
-            for ((name, hash) in previous) {
-                val target = File(outDir, name)
-                val backup = File(outDir, "$name.bak")
-                val restored = runCatching {
-                    if (!verified(target, hash)) {
-                        val backupHash = File(outDir, "$name.bak.sha256").readText().trim()
-                        check(verified(backup, backupHash))
-                        writeAtomic(target, backup.readBytes())
-                    }
-                }.isSuccess
-                if (restored) rolledBack.add(name) else {
-                    errors.add("$name: no_verified_copy")
-                    usable = false
-                }
+            val current = verifiedSnapshot(directory)
+            if (current != null && current.hashes.keys.containsAll(expected.keys)) {
+                return RulesetSyncReport(
+                    emptyList(), emptyList(), current.hashes.keys.toList(), emptyList(), errors, usable = true,
+                )
             }
-            return RulesetSyncReport(updated, unchanged, rolledBack, removed, errors, usable)
+            val previous = verifiedSnapshot(backup)
+            if (previous != null && previous.hashes.keys.containsAll(expected.keys)
+                && directory.deleteRecursively() && backup.renameTo(directory)
+            ) {
+                return RulesetSyncReport(
+                    emptyList(), emptyList(), previous.hashes.keys.toList(), emptyList(), errors, usable = true,
+                )
+            }
+            errors.add("no_verified_rulesets")
+            return RulesetSyncReport(emptyList(), emptyList(), emptyList(), emptyList(), errors, usable = false)
         }
 
         if (errors.isNotEmpty()) return recover()
-        try {
-            for ((name, hash) in expected) {
-                val target = File(outDir, name)
-                if (verified(target, hash)) {
-                    unchanged.add(name)
-                    continue
+        val previous = verifiedSnapshot(directory)
+        val stale = obsoleteFiles(directory, expected.keys)
+        val unchanged = expected.keys.filter { previous?.hashes?.get(it) == expected[it] }
+        if (previous?.manifest != manifestJson) {
+            try {
+                check(staging.deleteRecursively())
+                val next = File(staging, "next")
+                check(next.mkdirs())
+                for ((name, data) in incoming) writeFile(File(next, name), data)
+                writeFile(File(next, MANIFEST_NAME), requireNotNull(manifestJson).toByteArray(Charsets.UTF_8))
+
+                if (previous != null) {
+                    check(backup.deleteRecursively())
+                    check(directory.renameTo(backup))
+                } else if (directory.exists()) {
+                    check(directory.renameTo(File(staging, "retired")))
                 }
-                // Заголовка SRS недостаточно, чтобы затереть рабочий резерв.
-                val oldHash = previous[name]
-                if (oldHash != null && verified(target, oldHash)) {
-                    writeAtomic(File(outDir, "$name.bak"), target.readBytes())
-                    writeAtomic(File(outDir, "$name.bak.sha256"), oldHash.toByteArray())
-                }
-                writeAtomic(target, incomingSrs.getValue(name))
-                updated.add(name)
+                check(next.renameTo(directory))
+                removed.addAll(stale.map { it.name })
+            } catch (_: Exception) {
+                errors.add("ruleset_write_failed")
+                return recover()
+            } finally {
+                staging.deleteRecursively()
             }
-            writeAtomic(manifest, requireNotNull(manifestJson).toByteArray())
-        } catch (_: Exception) {
-            errors.add("ruleset_write_failed")
-            return recover()
         }
 
-        outDir.listFiles()?.forEach { file ->
-            if (file.name.endsWith(".srs") && file.name !in expected && file.delete()) {
-                removed.add(file.name)
-                File(outDir, "${file.name}.bak").delete()
-                File(outDir, "${file.name}.bak.sha256").delete()
-            }
+        for (file in obsoleteFiles(directory, expected.keys) + obsoleteFiles(backup)) {
+            if (file.delete()) removed.add(file.name) else errors.add("${file.name}: remove_failed")
         }
-        return RulesetSyncReport(updated, unchanged, rolledBack, removed, errors, usable = true)
+        return RulesetSyncReport(
+            expected.keys.filter { it !in unchanged }, unchanged, emptyList(), removed.toList(), errors, usable = true,
+        )
     }
 
     private fun readManifest(json: String?): Map<String, String> = runCatching {
-        val files = JSONObject(requireNotNull(json)).getJSONObject("files")
-        val digest = Regex("[0-9a-f]{64}")
+        val manifest = JSONObject(requireNotNull(json))
+        require(manifest.get("version") == MANIFEST_VERSION)
+        val files = manifest.getJSONObject("files")
         files.keys().asSequence().associateWith { name ->
-            require(name == File(name).name && name.endsWith(".srs"))
-            files.getString(name).lowercase().also { require(digest.matches(it)) }
+            require(isRulesetFilename(name))
+            val hash = files.get(name) as String
+            require(digest.matches(hash))
+            hash
         }
     }.getOrDefault(emptyMap())
 
-    private fun verified(file: File, hash: String): Boolean =
-        file.isFile && file.readBytes().let { isValidSrsBinary(it) && sha256Hex(it) == hash }
+    private fun verifiedSnapshot(dir: File): Snapshot? = runCatching {
+        val manifest = File(dir, MANIFEST_NAME).readText()
+        val hashes = readManifest(manifest)
+        check(hashes.isNotEmpty() && hashes.all { (name, hash) -> sha256Hex(File(dir, name).readBytes()) == hash })
+        Snapshot(manifest, hashes)
+    }.getOrNull()
 
-    private fun writeAtomic(target: File, data: ByteArray) {
-        val tmp = File(target.parentFile, "${target.name}.tmp")
-        try {
-            tmp.writeBytes(data)
-            check(tmp.renameTo(target))
-        } finally {
-            tmp.delete()
+    private fun validRuleset(bytes: ByteArray): Boolean = runCatching {
+        val doc = JSONObject(bytes.toString(Charsets.UTF_8))
+        val domains = doc.getJSONArray("domain")
+        val networks = doc.getJSONArray("ip")
+        require(doc.length() == 2 && domains.length() + networks.length() > 0)
+        for (index in 0 until domains.length()) {
+            val rule = domains.get(index) as String
+            require(domainPrefixes.any { rule.startsWith(it) && rule.length > it.length })
+        }
+        for (index in 0 until networks.length()) {
+            require((networks.get(index) as String).isNotBlank())
+        }
+    }.isSuccess
+
+    private fun obsoleteFiles(directory: File, keep: Set<String>? = null): List<File> =
+        directory.listFiles().orEmpty().filter {
+            legacy.matches(it.name) || (keep != null && isRulesetFilename(it.name) && it.name !in keep)
+        }
+
+    private fun writeFile(file: File, data: ByteArray) {
+        file.outputStream().use {
+            it.write(data)
+            it.fd.sync()
         }
     }
 }

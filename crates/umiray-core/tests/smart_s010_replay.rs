@@ -1553,7 +1553,7 @@ fn survey_overlaps_bounded_pings_with_one_transfer_and_shows_progress() {
                 count
             );
             assert!(view.bytes_spent_hour <= view.bytes_budget_hour);
-            assert_eq!(winner, usize::from(kind == NetworkKind::Wifi));
+            assert_eq!(winner, 0);
             assert_eq!(
                 view.winner_bytes_spent_hour,
                 winner as u64 * 4 * 1024 * 1024
@@ -1862,6 +1862,7 @@ fn winner_failure_and_metered_change_do_not_revise_the_selection() {
     for cancel in [false, true] {
         let mut engine = connected_engine(
             SmartSettings {
+                auto_winner_speed_test: true,
                 check_telegram: false,
                 check_youtube: false,
                 ..Default::default()
@@ -1912,7 +1913,10 @@ fn winner_failure_and_metered_change_do_not_revise_the_selection() {
 #[test]
 fn winner_measurement_follows_persistence_and_cannot_roll_back_a_switch() {
     let mut engine = connected_engine(
-        SmartSettings::default(),
+        SmartSettings {
+            auto_winner_speed_test: true,
+            ..Default::default()
+        },
         vec![node("a"), node("b")],
         NetworkKind::Wifi,
     );
@@ -1997,14 +2001,18 @@ fn winner_measurement_follows_persistence_and_cannot_roll_back_a_switch() {
 
 #[test]
 fn winner_requires_unmetered_wifi_and_a_foreground_survey_even_in_strict_mode() {
-    for (trigger, metered, expected) in [
-        (SelectionTrigger::BackgroundTick, false, 0),
-        (SelectionTrigger::ManualRefresh, true, 0),
-        (SelectionTrigger::ManualRefresh, false, 1),
+    for (trigger, metered, automatic, expected) in [
+        (SelectionTrigger::BackgroundTick, false, true, 0),
+        (SelectionTrigger::ManualRefresh, true, true, 0),
+        (SelectionTrigger::ManualRefresh, false, false, 0),
+        (SelectionTrigger::ManualRefresh, false, true, 1),
+        (SelectionTrigger::Startup, false, false, 0),
+        (SelectionTrigger::Startup, false, true, 1),
     ] {
         let mut engine = connected_engine(
             SmartSettings {
                 check_depth: CheckDepthSetting::Always,
+                auto_winner_speed_test: automatic,
                 ..Default::default()
             },
             vec![node("a"), node("b")],
@@ -2434,8 +2442,11 @@ fn winner_obs(
     }
 }
 
-fn setup_wifi_three_finalists(now_start: u64) -> (SmartEngine, u64) {
-    let mut engine = SmartEngine::new(SmartSettings::default());
+fn setup_wifi_three_finalists(now_start: u64, automatic: bool) -> (SmartEngine, u64) {
+    let mut engine = SmartEngine::new(SmartSettings {
+        auto_winner_speed_test: automatic,
+        ..Default::default()
+    });
     let mut now = now_start;
     engine.handle_event(
         SmartEvent::SyncNodes {
@@ -2650,15 +2661,62 @@ fn setup_wifi_three_finalists(now_start: u64) -> (SmartEngine, u64) {
             _ => {}
         }
     }
-    assert!(winner_completed, "expected initial startup winner speed");
+    assert_eq!(winner_completed, automatic);
     assert_eq!(engine.state_view(now).phase, "idle");
     (engine, now)
 }
 
 #[test]
+fn smart_explicit_winner_speed_request_works_with_automatic_measurement_disabled() {
+    let (mut engine, now) = setup_wifi_three_finalists(1_000, false);
+    engine.handle_event(
+        SmartEvent::ManualNodeSelected {
+            node_id: "b".into(),
+            profile_revision: 2,
+        },
+        now + 100,
+    );
+    let automatic = engine.handle_event(
+        SmartEvent::SmartNodeSwitchConfirmed {
+            node_id: "b".into(),
+            profile_revision: 2,
+        },
+        now + 200,
+    );
+    assert!(automatic.is_empty());
+    assert_eq!(engine.state_view(now + 200).winner_bytes_spent_hour, 0);
+
+    let command = SmartEvent::StartSelection {
+        trigger: SelectionTrigger::ManualWinnerSpeed,
+    };
+    let commands = engine.handle_event(command.clone(), now + 300);
+    let [SmartCommand::RunProbe {
+        target: ProbeTarget::WinnerSpeed,
+        node_id,
+        run_id,
+        attempt,
+        ..
+    }] = commands.as_slice() else {
+        panic!("expected one winner measurement, got {commands:?}");
+    };
+    assert_eq!(node_id, "b");
+    let sample = winner_obs(1, 1, *run_id, node_id, *attempt, true, 4 * 1024 * 1024);
+    assert!(probe_reply(&mut engine, sample, now + 800).is_empty());
+    let state = engine.state_view(now + 800);
+    assert_eq!(state.phase, "idle");
+    assert_eq!(state.winner_bytes_spent_hour, 4 * 1024 * 1024);
+    assert!(state.ranked_nodes.iter().any(|row| row.node_id == "b" && row.winner_speed_kbps.is_some()));
+
+    let mut network = net(NetworkKind::Wifi, 1);
+    network.metered = true;
+    engine.handle_event(SmartEvent::NetworkChanged { network }, now + 900);
+    assert!(engine.handle_event(command, now + 1_000).is_empty());
+}
+
+#[test]
 fn smart_user_selected_measures_winner_speed_handles_abc_aba_and_exclusions() {
     // 1) Pick reserve finalist B -> MeasuringWinner -> success populates speed, returns idle.
-    let (mut engine, mut now) = setup_wifi_three_finalists(1_000);
+    let (mut engine, mut now) = setup_wifi_three_finalists(1_000, true);
     now += 100;
     engine.handle_event(
         SmartEvent::ManualNodeSelected {
@@ -2724,7 +2782,7 @@ fn smart_user_selected_measures_winner_speed_handles_abc_aba_and_exclusions() {
     );
 
     // 3) Rapid A -> B -> C: late B rejected (bytes accounted), C accepted.
-    let (mut e2, mut t2) = setup_wifi_three_finalists(2_000);
+    let (mut e2, mut t2) = setup_wifi_three_finalists(2_000, true);
     t2 += 100;
     e2.handle_event(SmartEvent::ManualNodeSelected { node_id: "b".into(), profile_revision: 2 }, t2);
     let cmds_b2 = e2.handle_event(SmartEvent::SmartNodeSwitchConfirmed { node_id: "b".into(), profile_revision: 2 }, t2);
@@ -2767,7 +2825,7 @@ fn smart_user_selected_measures_winner_speed_handles_abc_aba_and_exclusions() {
     assert_eq!(st_c.active_node_id.as_deref(), Some("c"));
 
     // 4) Failed WinnerSpeed keeps B active, returns idle, leaves speed empty.
-    let (mut e3, mut t3) = setup_wifi_three_finalists(3_000);
+    let (mut e3, mut t3) = setup_wifi_three_finalists(3_000, true);
     t3 += 100;
     e3.handle_event(SmartEvent::ManualNodeSelected { node_id: "b".into(), profile_revision: 2 }, t3);
     let cmds_fail = e3.handle_event(SmartEvent::SmartNodeSwitchConfirmed { node_id: "b".into(), profile_revision: 2 }, t3);
@@ -2787,7 +2845,7 @@ fn smart_user_selected_measures_winner_speed_handles_abc_aba_and_exclusions() {
     assert_eq!(st_f.ranked_nodes.iter().find(|r| r.node_id == "b").unwrap().winner_speed_kbps, None);
 
     // 5) Exclusions: manual, cellular, metered wifi, ethernet, disconnected, non-finalist, mismatch.
-    let (mut e4, mut t4) = setup_wifi_three_finalists(4_000);
+    let (mut e4, mut t4) = setup_wifi_three_finalists(4_000, true);
     t4 += 100;
     e4.handle_event(SmartEvent::ManualNodeSelected { node_id: "b".into(), profile_revision: 2 }, t4);
     assert!(e4.handle_event(SmartEvent::SmartNodeSwitchConfirmed { node_id: "b".into(), profile_revision: 99 }, t4).is_empty());
@@ -2802,7 +2860,7 @@ fn smart_user_selected_measures_winner_speed_handles_abc_aba_and_exclusions() {
     e4.handle_event(SmartEvent::NetworkChanged { network: NetworkState { kind: NetworkKind::Ethernet, generation: 3, key: "eth:eth0:1".into(), validated: true, metered: false } }, t4);
     assert!(e4.handle_event(SmartEvent::SmartNodeSwitchConfirmed { node_id: "b".into(), profile_revision: 2 }, t4).is_empty());
     // Non-finalist
-    let (mut e5, mut t5) = setup_wifi_three_finalists(5_000);
+    let (mut e5, mut t5) = setup_wifi_three_finalists(5_000, true);
     t5 += 100;
     assert!(!e5.state_view(t5).ranked_nodes.iter().find(|r| r.node_id == "extra").unwrap().finalist);
     e5.handle_event(SmartEvent::ManualNodeSelected { node_id: "extra".into(), profile_revision: 2 }, t5);

@@ -9,7 +9,7 @@ function mockConnectedForDisconnect() {
   const snap = {
     revision: 1,
     active_target: { kind: "node", node_id: "n-fi" },
-    connection: { state: "connected", engine: "sing-box" },
+    connection: { state: "connected", engine: "xray" },
   };
   const mock = {
     app_meta: { version: "2.0", platform: "android" },

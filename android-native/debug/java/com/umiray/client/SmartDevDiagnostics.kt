@@ -659,6 +659,7 @@ object SmartDevDiagnostics {
         maxIdleMs: Int,
         errorCategory: String?,
         cached: Boolean = false,
+        failureStage: ProbeFailureStage? = null,
         repeatFirstByteMs: Int? = null,
         checkDepth: String? = null,
         effectiveDepth: String? = null,
@@ -681,6 +682,7 @@ object SmartDevDiagnostics {
             "err_cat" to SmartDevDiagStore.sanitizeErrorCategory(errorCategory),
             "cached" to cached,
         )
+        failureStage?.let { fields["failure_stage"] = it.wireName }
         if (repeatFirstByteMs != null && repeatFirstByteMs > 0) {
             fields["repeat_first_byte_ms"] = repeatFirstByteMs
         }

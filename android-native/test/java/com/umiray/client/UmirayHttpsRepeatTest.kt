@@ -99,7 +99,7 @@ class UmirayHttpsRepeatTest {
             val result = UmiraySessionAuth.httpsDetailedProbeViaProxy(
                 "https://localhost/generate_204", 0, expectedStatuses = 204..204,
                 totalTimeoutMs = timeoutMs,
-                credsOverride = SessionCredentials(1, "", "test", "test", probePort = listener.localPort),
+                credsOverride = SessionCredentials(1, "test", "test", probePort = listener.localPort),
                 isCancelled = cancel::isCancelled, cancelToken = cancel, canRepeat204 = { true },
             )
             val elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start)

@@ -1,317 +1,197 @@
 package com.umiray.client
 
-import org.json.JSONArray
 import org.json.JSONObject
-import org.junit.Assert.assertEquals
-import org.junit.Assert.assertFalse
-import org.junit.Assert.assertTrue
+import org.json.JSONArray
+import org.junit.Assert.*
 import org.junit.Test
 
 class UmirayConfigPatcherTest {
+    private val base = """{
+        "outbounds":[{"tag":"umiray.direct","protocol":"freedom"},{"tag":"umiray.block","protocol":"blackhole"},
+            {"tag":"umiray.SESSION.node.a","protocol":"vless"}],
+        "umiray_local_rule_count":2,
+        "routing":{"balancers":[{"tag":"umiray.SESSION.live","selector":["umiray.SESSION.node."],
+            "fallbackTag":"umiray.SESSION.node.a"},
+            {"tag":"umiray.SESSION.probe","selector":["umiray.SESSION.node."],
+            "fallbackTag":"umiray.SESSION.node.a"}],
+            "rules":[{"domain":["domain:ads.invalid"],"outboundTag":"umiray.block"},
+                {"domain":["domain:local.invalid"],"outboundTag":"umiray.direct"}]}
+    }"""
+    private val input = AndroidConfigPatchInput(base, 42, "node_a", false, null, true, true,
+        setOf(12001), 2080, "test", "token", 18080)
+    private fun patch(value: AndroidConfigPatchInput = input) = UmirayConfigPatcher.patchConfig(value)
 
-    private fun sampleBaseConfig(defaultDirect: Boolean, adblock: Boolean): String {
-        val dnsRules = JSONArray()
-        val routeRules = JSONArray()
-            .put(JSONObject().put("action", "sniff"))
-            .put(JSONObject().put("protocol", "dns").put("action", "hijack-dns"))
-            .put(JSONObject().put("inbound", JSONArray().put("probe-in")).put("action", "route").put("outbound", "probe_sel"))
-        val ruleSets = JSONArray()
-
-        if (adblock) {
-            dnsRules.put(
-                JSONObject()
-                    .put("rule_set", JSONArray().put("rs_geosite_category_ads_all"))
-                    .put("action", "reject")
-            )
-            routeRules.put(
-                JSONObject()
-                    .put("rule_set", JSONArray().put("rs_geosite_category_ads_all"))
-                    .put("action", "reject")
-            )
-            ruleSets.put(
-                JSONObject()
-                    .put("type", "local")
-                    .put("tag", "rs_geosite_category_ads_all")
-                    .put("format", "binary")
-                    .put("path", "/tmp/rs_geosite_category_ads_all.srs")
-            )
+    @Test fun protectsListenersAndIsolatesProbes() {
+        val result = patch()
+        val cfg = JSONObject(result.configJson)
+        assertFalse(result.configJson.contains("SESSION"))
+        assertFalse(cfg.has("umiray_local_rule_count"))
+        assertEquals(64, result.patchedConfigSha256.length)
+        val listeners = cfg.getJSONArray("inbounds").objects()
+        assertEquals(1, listeners.count { it.getString("protocol") == "tun" })
+        assertEquals(5, listeners.size)
+        listeners.filter { it.getString("protocol") != "tun" }.forEach {
+            assertEquals("127.0.0.1", it.getString("listen"))
+            val account = it.getJSONObject("settings").getJSONArray("accounts").getJSONObject(0)
+            assertEquals("token", account.getString("pass"))
         }
-        dnsRules.put(
-            JSONObject()
-                .put("rule_set", JSONArray().put("rs_qd_ai"))
-                .put("server", "proxy-dns")
-        )
-        routeRules.put(
-            JSONObject()
-                .put("rule_set", JSONArray().put("rs_qd_ai"))
-                .put("action", "route")
-                .put("outbound", "smart_auto")
-        )
-
-        return JSONObject()
-            .put("log", JSONObject().put("level", "info"))
-            .put(
-                "dns",
-                JSONObject()
-                    .put(
-                        "servers",
-                        JSONArray()
-                            .put(JSONObject().put("tag", "bootstrap").put("type", "local"))
-                            .put(JSONObject().put("tag", "direct-dns").put("type", "local"))
-                            .put(
-                                JSONObject()
-                                    .put("tag", "proxy-dns")
-                                    .put("type", "https")
-                                    .put("server", "1.1.1.1")
-                                    .put("path", "/dns-query")
-                                    .put("detour", "smart_auto")
-                            )
-                    )
-                    .put("rules", dnsRules)
-                    .put("final", if (defaultDirect) "direct-dns" else "proxy-dns")
-            )
-            .put(
-                "inbounds",
-                JSONArray()
-                    .put(JSONObject().put("type", "mixed").put("tag", "mixed-in").put("listen", "0.0.0.0").put("listen_port", 2080))
-                    .put(JSONObject().put("type", "http").put("tag", "probe-in").put("listen", "127.0.0.1").put("listen_port", 17899))
-            )
-            .put("outbounds", JSONArray().put(JSONObject().put("type", "direct").put("tag", "direct")))
-            .put(
-                "route",
-                JSONObject()
-                    .put("rules", routeRules)
-                    .put("rule_set", ruleSets)
-                    .put("final", if (defaultDirect) "direct" else "smart_auto")
-            )
-            .put("experimental", JSONObject().put("clash_api", JSONObject().put("external_controller", "127.0.0.1:9097")))
-            .toString()
+        val rules = cfg.getJSONObject("routing").getJSONArray("rules").objects()
+        assertEquals("umiray.42.probe", rules[0].getString("balancerTag"))
+        assertEquals("umiray.42.live", rules[1].getString("balancerTag"))
+        assertEquals("umiray.direct", rules.last().getString("outboundTag"))
+        val block = rules.indexOfFirst { it.optString("outboundTag") == "umiray.block" }
+        val app = rules.indexOfFirst { it.has("process") && !it.has("port") }
+        val domain = rules.indexOfFirst { it.optJSONArray("domain")?.optString(0) == "domain:local.invalid" }
+        assertTrue(block >= 0 && app > block && domain > app)
+        assertEquals(XrayDnsPath.BLOCK, result.dnsPolicy.path("ads.invalid"))
     }
 
-    private val yandex = DnsCandidate("yandex-udp", "Yandex 77.88.8.8", "udp", "77.88.8.8", 53, isAdblock = false)
-    private val cf = DnsCandidate("cf-doh", "Cloudflare 1.1.1.1", "https", "1.1.1.1", 443, "/dns-query", isAdblock = false)
-    private val google = DnsCandidate("google-doh", "Google 8.8.8.8", "https", "8.8.8.8", 443, "/dns-query", isAdblock = false)
-    private val adguard = DnsCandidate("adguard-doh", "AdGuard 94.140.14.14", "https", "94.140.14.14", 443, "/dns-query", isAdblock = true)
-
-    @Test
-    fun exposesEffectiveDirectDnsEndpointForReloadComparison() {
-        val input = AndroidConfigPatchInput(
-            sampleBaseConfig(false, false), false, false, emptyList(), "self",
-            yandex, cf, null, null, "session", "probe", "password",
-        )
-        val original = UmirayConfigPatcher.patchConfig(input)
-        val renamed = yandex.copy(id = "wifi-dns", label = "Wi-Fi DNS", path = "/ignored-for-udp")
-        val changed = yandex.copy(port = 5353)
-
-        assertEquals(DirectDnsEndpoint("udp", yandex.host, 53, null), original.directDnsEndpoint)
-        assertEquals(original.directDnsEndpoint, DirectDnsEndpoint.from(renamed))
-        assertFalse(original.directDnsEndpoint == DirectDnsEndpoint.from(changed))
-
-        val alternateDoh = cf.copy(path = "/alternate")
-        val patchedDoh = UmirayConfigPatcher.patchConfig(input.copy(directWinner = alternateDoh))
-        val servers = JSONObject(patchedDoh.configJson).getJSONObject("dns").getJSONArray("servers")
-        assertEquals(DirectDnsEndpoint("https", cf.host, 443, "/alternate"), patchedDoh.directDnsEndpoint)
-        assertEquals("/alternate", servers.getJSONObject(1).getString("path"))
-        assertFalse(DirectDnsEndpoint.from(cf) == patchedDoh.directDnsEndpoint)
-        assertEquals(null, UmirayConfigPatcher.patchConfig(input.copy(directWinner = adguard)).directDnsEndpoint)
-    }
-
-    @Test
-    fun verifiesLiveSelectorEvenWhenDomainOrDefaultWouldGoDirect() {
-        for (direct in listOf(false, true)) {
-            val base = JSONObject(sampleBaseConfig(direct, true))
-            base.getJSONObject("route").getJSONArray("rules").put(
-                JSONObject().put("domain", "speed.cloudflare.com").put("outbound", "direct"))
-            val input = AndroidConfigPatchInput(
-                base.toString(), true, direct, listOf("app.vpn"), "self",
-                yandex, cf, adguard, null, "session", "probe", "password",
-                proxyDnsRelayPort = 18888, verifyPort = 17896,
-            )
-            val cfg = JSONObject(UmirayConfigPatcher.patchConfig(input).configJson)
-            val ins = cfg.getJSONArray("inbounds")
-            val verify = (0 until ins.length()).map { ins.getJSONObject(it) }
-                .single { it.getString("tag") == "verify-in" }
-            assertEquals("127.0.0.1", verify.getString("listen"))
-            assertEquals(17896, verify.getInt("listen_port"))
-            assertEquals("password", verify.getJSONArray("users").getJSONObject(0).getString("password"))
-            val first = cfg.getJSONObject("route").getJSONArray("rules").getJSONObject(0)
-            assertEquals("verify-in", first.getJSONArray("inbound").getString(0))
-            assertEquals("smart_auto", first.getString("outbound"))
-            assertTrue(runCatching { UmirayConfigPatcher.patchConfig(input.copy(verifyPort = 2080)) }.isFailure)
+    @Test fun rejectsPortCollisionsAndUntrustedFields() {
+        for (invalid in listOf(input.copy(mixedPort = 17899), input.copy(proxyPass = ""),
+            input.copy(baseConfigJson = JSONObject(base).put("env", JSONObject()).toString()),
+            input.copy(activeNodeTag = "node_missing"))) {
+            assertThrows(IllegalArgumentException::class.java) { patch(invalid) }
         }
     }
 
-    @Test
-    fun selectsAdguardWhenAdblockExplicitlyEnabledAndNeverWhenDisabled() {
-        // AdBlock ON -> picks AdGuard even though tag has underscores (rs_geosite_category_ads_all)
-        val outOn = UmirayConfigPatcher.patchConfig(
-            AndroidConfigPatchInput(
-                baseConfigJson = sampleBaseConfig(defaultDirect = false, adblock = true),
-                adblockEnabled = true,
-                defaultDirect = false,
-                vpnPackages = emptyList(),
-                selfPackageName = "com.umiray.client",
-                directWinner = yandex,
-                proxyWinnerGeneral = google,
-                proxyWinnerAdblock = adguard,
-                boxLogPath = "/tmp/box.log",
-                clashSecret = "secret123",
-                proxyUser = "u1",
-                proxyPass = "p1",
-            )
-        )
-        assertFalse(outOn.adblockDnsDegraded)
-        val cfgOn = JSONObject(outOn.configJson)
-        val serversOn = cfgOn.getJSONObject("dns").getJSONArray("servers")
-        assertEquals("local", serversOn.getJSONObject(0).getString("type")) // bootstrap stays local
-        assertEquals("77.88.8.8", serversOn.getJSONObject(1).getString("server")) // direct-dns separated
-        assertEquals("94.140.14.14", serversOn.getJSONObject(2).getString("server")) // AdGuard active!
-
-        // AdBlock OFF -> MUST NEVER pick AdGuard, even if proxyWinnerAdblock is passed
-        val outOff = UmirayConfigPatcher.patchConfig(
-            AndroidConfigPatchInput(
-                baseConfigJson = sampleBaseConfig(defaultDirect = false, adblock = false),
-                adblockEnabled = false,
-                defaultDirect = false,
-                vpnPackages = emptyList(),
-                selfPackageName = "com.umiray.client",
-                directWinner = adguard, // filtering candidate must be ignored for Direct!
-                proxyWinnerGeneral = google,
-                proxyWinnerAdblock = adguard,
-                boxLogPath = "/tmp/box.log",
-                clashSecret = "secret123",
-                proxyUser = "u1",
-                proxyPass = "p1",
-            )
-        )
-        val cfgOff = JSONObject(outOff.configJson)
-        val serversOff = cfgOff.getJSONObject("dns").getJSONArray("servers")
-        assertEquals("local", serversOff.getJSONObject(1).getString("type")) // AdGuard rejected for Direct
-        assertEquals("8.8.8.8", serversOff.getJSONObject(2).getString("server")) // Non-filtering Google
-
-        // AdBlock ON with no filtering DNS -> degraded flag set, keeps non-filtering Proxy DNS (not Direct)
-        val outDeg = UmirayConfigPatcher.patchConfig(
-            AndroidConfigPatchInput(
-                baseConfigJson = sampleBaseConfig(defaultDirect = false, adblock = true),
-                adblockEnabled = true,
-                defaultDirect = false,
-                vpnPackages = emptyList(),
-                selfPackageName = "com.umiray.client",
-                directWinner = yandex,
-                proxyWinnerGeneral = cf,
-                proxyWinnerAdblock = null,
-                boxLogPath = "/tmp/box.log",
-                clashSecret = "secret123",
-                proxyUser = "u1",
-                proxyPass = "p1",
-            )
-        )
-        assertTrue(outDeg.adblockDnsDegraded)
-        assertEquals("1.1.1.1", JSONObject(outDeg.configJson).getJSONObject("dns").getJSONArray("servers").getJSONObject(2).getString("server"))
+    @Test fun rejectsDirectProfileVerification() {
+        assertThrows(IllegalArgumentException::class.java) {
+            patch(input.copy(fullProfile = true, profileTarget = JSONObject().put("outboundTag", "umiray.direct")))
+        }
     }
 
-    @Test
-    fun invertedDirectPlacesAdblockBeforePackageRulesAndProtectsLocalEndpoints() {
-        val out = UmirayConfigPatcher.patchConfig(
-            AndroidConfigPatchInput(
-                baseConfigJson = sampleBaseConfig(defaultDirect = true, adblock = true),
-                adblockEnabled = true,
-                defaultDirect = true,
-                vpnPackages = listOf("org.telegram.messenger", "com.umiray.client", "com.google.android.youtube"),
-                selfPackageName = "com.umiray.client",
-                directWinner = yandex,
-                proxyWinnerGeneral = cf,
-                proxyWinnerAdblock = adguard,
-                boxLogPath = "/tmp/box.log",
-                clashSecret = "tok-abc",
-                proxyUser = "usr-x",
-                proxyPass = "pwd-y",
-            )
-        )
-        assertTrue(out.useConnectionOwnerLookup)
-        val cfg = JSONObject(out.configJson)
-
-        // Log level downgraded from info to warn to avoid domain logging
-        assertEquals("warn", cfg.getJSONObject("log").getString("level"))
-
-        // Clash API has secret; mixed-in forced to 127.0.0.1 and both inbounds require Basic auth
-        assertEquals("tok-abc", cfg.getJSONObject("experimental").getJSONObject("clash_api").getString("secret"))
-        val inbounds = cfg.getJSONArray("inbounds")
-        for (i in 0 until inbounds.length()) {
-            val inb = inbounds.getJSONObject(i)
-            assertEquals("127.0.0.1", inb.getString("listen"))
-            assertEquals("usr-x", inb.getJSONArray("users").getJSONObject(0).getString("username"))
-            assertEquals("pwd-y", inb.getJSONArray("users").getJSONObject(0).getString("password"))
-        }
-
-        // DNS rules: AdBlock reject MUST be index 0, package_name MUST be AFTER reject (index 1)
-        val dnsRules = cfg.getJSONObject("dns").getJSONArray("rules")
-        assertEquals("reject", dnsRules.getJSONObject(0).getString("action"))
-        assertTrue(dnsRules.getJSONObject(1).has("package_name"))
-        assertEquals("proxy-dns", dnsRules.getJSONObject(1).getString("server"))
-        // Self package excluded
-        assertEquals(2, dnsRules.getJSONObject(1).getJSONArray("package_name").length())
-
-        // Route rules: reject MUST precede package_name
-        val routeRules = cfg.getJSONObject("route").getJSONArray("rules")
-        val rejectIdx = (0 until routeRules.length()).first { routeRules.getJSONObject(it).optString("action") == "reject" }
-        val pkgIdx = (0 until routeRules.length()).first { routeRules.getJSONObject(it).has("package_name") }
-        assertTrue("reject ($rejectIdx) must come before package_name ($pkgIdx)", rejectIdx < pkgIdx)
-        assertEquals("smart_auto", routeRules.getJSONObject(pkgIdx).getString("outbound"))
-        assertEquals(64, out.patchedConfigSha256.length)
+    private fun fullProfile(strategy: String, defaultDirect: Boolean = false): AndroidConfigPatchInput {
+        val cfg = JSONObject(base)
+        val outbounds = cfg.getJSONArray("outbounds")
+        val edge = outbounds.remove(2) as JSONObject
+        edge.put("tag", "edge").put("settings", JSONObject().put("address", "192.0.2.1"))
+        cfg.put("outbounds", JSONArray().put(edge).put(outbounds[0]).put(outbounds[1]))
+        val routing = cfg.getJSONObject("routing")
+        routing.remove("balancers")
+        routing.put("domainStrategy", strategy)
+        routing.getJSONArray("rules").put(JSONObject()
+            .put("ip", JSONArray().put("203.0.113.0/24")).put("outboundTag", "umiray.direct"))
+        cfg.put("bootstrapDomains", JSONArray())
+        return input.copy(baseConfigJson = cfg.toString(), fullProfile = true, defaultDirect = defaultDirect,
+            profileTarget = JSONObject().put("outboundTag", "edge"))
     }
 
-    @Test
-    fun wiresProxyDnsRelayWithDedicatedAuthenticatedDnsInOutboundAndComputesPostPatchHash() {
-        val base = sampleBaseConfig(defaultDirect = true, adblock = true)
-        val out = UmirayConfigPatcher.patchConfig(
-            AndroidConfigPatchInput(
-                baseConfigJson = base,
-                adblockEnabled = true,
-                defaultDirect = true,
-                vpnPackages = listOf("org.telegram.messenger"),
-                selfPackageName = "com.umiray.client",
-                directWinner = yandex,
-                proxyWinnerGeneral = cf,
-                proxyWinnerAdblock = adguard,
-                boxLogPath = "/tmp/box.log",
-                clashSecret = "tok-relay",
-                proxyUser = "usr-r",
-                proxyPass = "pwd-r",
-                proxyDnsRelayPort = 41234,
-                dnsInPort = 17898,
-            )
-        )
-        val cfg = JSONObject(out.configJson)
-        val servers = cfg.getJSONObject("dns").getJSONArray("servers")
-        val proxyDns = (0 until servers.length())
-            .map { servers.getJSONObject(it) }
-            .first { it.getString("tag") == "proxy-dns" }
-        assertEquals("udp", proxyDns.getString("type"))
-        assertEquals("127.0.0.1", proxyDns.getString("server"))
-        assertEquals(41234, proxyDns.getInt("server_port"))
-        assertFalse(proxyDns.has("detour"))
+    @Test fun resolvingStrategiesIsolateBootstrapFromUserDomains() {
+        for (strategy in listOf("IPOnDemand", "IPIfNonMatch")) {
+            val cfg = JSONObject(patch(fullProfile(strategy)).configJson)
+            assertFalse(cfg.has("bootstrapDomains"))
+            val dns = cfg.getJSONObject("dns")
+            val servers = dns.getJSONArray("servers")
+            assertEquals(listOf("tcp://${XrayDnsRelay.PROXY_TARGET}"), servers.strings())
 
-        val inbounds = cfg.getJSONArray("inbounds")
-        val dnsIn = (0 until inbounds.length())
-            .map { inbounds.getJSONObject(it) }
-            .first { it.getString("tag") == "dns-in" }
-        assertEquals("127.0.0.1", dnsIn.getString("listen"))
-        assertEquals(17898, dnsIn.getInt("listen_port"))
-        assertEquals("usr-r", dnsIn.getJSONArray("users").getJSONObject(0).getString("username"))
+            val rules = cfg.getJSONObject("routing").getJSONArray("rules").objects()
+            val route = rules.single { it.optJSONArray("inboundTag")?.strings() == listOf(dns.getString("tag")) }
+            assertEquals("umiray.android.dns-relay", route.getString("outboundTag"))
+            assertTrue(rules.none { "umiray.android.bootstrap" in it.optJSONArray("inboundTag")?.strings().orEmpty() })
+        }
+    }
 
-        val routeRules = cfg.getJSONObject("route").getJSONArray("rules")
-        val dnsInIdx = (0 until routeRules.length()).first {
-            routeRules.getJSONObject(it).optJSONArray("inbound")?.optString(0) == "dns-in"
+    @Test fun rejectsResolvingStrategiesWithoutAnIsolatedDnsConfiguration() {
+        val value = fullProfile("ipondemand")
+        val cfg = JSONObject(value.baseConfigJson)
+        cfg.remove("bootstrapDomains")
+        assertThrows(IllegalArgumentException::class.java) {
+            patch(value.copy(baseConfigJson = cfg.toString()))
         }
-        val rejectIdx = (0 until routeRules.length()).first {
-            routeRules.getJSONObject(it).optString("action") == "reject"
+        cfg.put("bootstrapDomains", JSONArray().put("edge.example.invalid"))
+        assertThrows(IllegalArgumentException::class.java) {
+            patch(value.copy(baseConfigJson = cfg.toString()))
         }
-        val pkgIdx = (0 until routeRules.length()).first {
-            routeRules.getJSONObject(it).has("package_name")
+        cfg.put("bootstrapDomains", JSONArray())
+        val dns = JSONObject(patch(value.copy(baseConfigJson = cfg.toString())).configJson)
+            .getJSONObject("dns")
+        assertEquals(listOf("tcp://${XrayDnsRelay.PROXY_TARGET}"), dns.getJSONArray("servers").strings())
+        cfg.put("dns", JSONObject().put("servers", JSONArray().put("localhost")))
+        assertThrows(IllegalArgumentException::class.java) {
+            patch(value.copy(baseConfigJson = cfg.toString()))
         }
-        assertEquals("smart_auto", routeRules.getJSONObject(dnsInIdx).getString("outbound"))
-        assertTrue(rejectIdx < pkgIdx)
-        assertEquals(RulesetStore.sha256Hex(out.configJson.toByteArray()), out.patchedConfigSha256)
+    }
+
+    @Test fun rejectsImplicitDirectFallbackForLiveProbeAndUserBalancers() {
+        for (poolIndex in 0..2) {
+            val cfg = JSONObject(base)
+            val routing = cfg.getJSONObject("routing")
+            val pools = routing.getJSONArray("balancers")
+            pools.put(JSONObject().put("tag", "conditional").put("fallbackTag", "umiray.block")
+                .put("selector", JSONArray().put("umiray.SESSION.node.")))
+            routing.getJSONArray("rules").put(JSONObject()
+                .put("domain", JSONArray().put("full:a.invalid")).put("balancerTag", "conditional"))
+            pools.getJSONObject(poolIndex).remove("fallbackTag")
+            val error = assertThrows(IllegalArgumentException::class.java) {
+                patch(input.copy(baseConfigJson = cfg.toString()))
+            }
+            assertTrue(error.message.orEmpty().contains("fallbackTag"))
+        }
+        val value = fullProfile("AsIs")
+        val cfg = JSONObject(value.baseConfigJson)
+        val outbounds = cfg.getJSONArray("outbounds")
+        val edge = outbounds.remove(0) as JSONObject
+        outbounds.put(edge)
+        cfg.getJSONObject("routing").put("balancers", JSONArray()
+            .put(JSONObject().put("tag", "pool").put("selector", JSONArray().put("edge"))))
+        val error = assertThrows(IllegalArgumentException::class.java) {
+            patch(value.copy(baseConfigJson = cfg.toString(), profileTarget = JSONObject().put("balancerTag", "pool")))
+        }
+        assertTrue(error.message.orEmpty().contains("fallbackTag"))
+    }
+
+    @Test fun forcesIpOnBothXhttpConnections() {
+        val value = fullProfile("AsIs")
+        val cfg = JSONObject(value.baseConfigJson)
+        val out = cfg.getJSONArray("outbounds").getJSONObject(0)
+        out.put("streamSettings", JSONObject("""{
+            "network":"xhttp","sockopt":{"domainStrategy":"UseIP"},
+            "xhttpSettings":{"extra":{"downloadSettings":{
+                "address":"192.0.2.2","port":443,"network":"xhttp","sockopt":{"tcpNoDelay":true}
+            }}}
+        }"""))
+        val result = patch(value.copy(baseConfigJson = cfg.toString()))
+        val stream = JSONObject(result.configJson).getJSONArray("outbounds").getJSONObject(0)
+            .getJSONObject("streamSettings")
+        assertEquals("ForceIP", stream.getJSONObject("sockopt").getString("domainStrategy"))
+        val socket = stream.getJSONObject("xhttpSettings").getJSONObject("extra")
+            .getJSONObject("downloadSettings").getJSONObject("sockopt")
+        assertEquals("ForceIP", socket.getString("domainStrategy"))
+        assertTrue(socket.getBoolean("tcpNoDelay"))
+    }
+
+    @Test fun onlyMarksTheRustLocalRulePrefixAsTrusted() {
+        val cfg = JSONObject(base)
+        val rules = cfg.getJSONObject("routing").getJSONArray("rules")
+        rules.getJSONObject(1).put("domain", JSONArray().put("""regexp:^local\.invalid$"""))
+        rules.put(JSONObject().put("outboundTag", "umiray.SESSION.node.a")
+            .put("domain", JSONArray().put("""regexp:^vendor\.invalid$""")))
+        val result = patch(input.copy(baseConfigJson = cfg.toString()))
+        assertEquals(XrayDnsPath.DIRECT, result.dnsPolicy.path("local.invalid"))
+        assertEquals(XrayDnsPath.PROXY, result.dnsPolicy.path("other.invalid"))
+        assertFalse(JSONObject(result.configJson).has("umiray_local_rule_count"))
+    }
+
+    @Test fun verifiedFirstLeavesTheSecondRoutingPassReachable() {
+        fun rules(strategy: String, defaultDirect: Boolean) = JSONObject(patch(fullProfile(strategy, defaultDirect))
+            .configJson).getJSONObject("routing").getJSONArray("rules").objects()
+        fun catchesAllTunAndMixed(rule: JSONObject) =
+            rule.optJSONArray("inboundTag")?.strings() ==
+                listOf(UmirayConfigPatcher.TUN_IN, UmirayConfigPatcher.MIXED_IN)
+
+        val secondPass = rules("IPIfNonMatch", false)
+        assertTrue(secondPass.none(::catchesAllTunAndMixed))
+        assertEquals(listOf("probe-in"), secondPass[0].getJSONArray("inboundTag").strings())
+        assertEquals(listOf("verify-in", "dns-in"), secondPass[1].getJSONArray("inboundTag").strings())
+        assertTrue(secondPass.any { it.optJSONArray("process")?.strings() == listOf("12001") && !it.has("port") })
+        assertTrue(secondPass.any { it.optString("outboundTag") == "umiray.block" && it.has("domain") })
+        assertTrue(secondPass.any { it.optString("outboundTag") == "umiray.direct" && it.has("domain") })
+        assertEquals(listOf("203.0.113.0/24"), secondPass.last().getJSONArray("ip").strings())
+        val directFallback = rules("IPIfNonMatch", true).last()
+        assertTrue(catchesAllTunAndMixed(directFallback))
+        assertEquals("umiray.direct", directFallback.getString("outboundTag"))
+        val ordinaryFallback = rules("AsIs", false).last()
+        assertTrue(catchesAllTunAndMixed(ordinaryFallback))
+        assertEquals("edge", ordinaryFallback.getString("outboundTag"))
     }
 }

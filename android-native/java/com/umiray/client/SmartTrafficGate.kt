@@ -1,11 +1,12 @@
 package com.umiray.client
 
-/** Решает только, нужен ли снимок локального /connections. Решения о смене остаются в Rust. */
+/** Подсказывает, когда нужен снимок пользовательских потоков TUN. */
 internal class SmartTrafficGate {
     private var rx = -1L
     private var tx = -1L
     private var peak = 0L
     private var waiting = false
+    private var probeEpoch: Long? = null
 
     @Synchronized
     fun reset() {
@@ -13,6 +14,14 @@ internal class SmartTrafficGate {
         tx = -1L
         peak = 0L
         waiting = false
+        probeEpoch = null
+    }
+
+    @Synchronized
+    fun quietWindow(epoch: Long?): Boolean {
+        val quiet = epoch != null && epoch == probeEpoch
+        probeEpoch = epoch
+        return quiet
     }
 
     @Synchronized
@@ -40,6 +49,9 @@ internal class SmartTrafficGate {
     }
 
     companion object {
+        fun hasRequiredFlowEvidence(required: Boolean, count: Int?): Boolean =
+            !required || (count != null && count > 0)
+
         // При недоступных счётчиках сохраняем пользовательское расписание.
         fun allowScheduled(previous: Long, current: Long, idle: Boolean): Boolean =
             !idle && (previous < 0 || current < 0 || current > previous)

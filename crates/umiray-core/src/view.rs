@@ -8,7 +8,7 @@ use crate::domain::{
 use crate::redaction::RedactedProtocolConfig;
 use serde::{Deserialize, Serialize};
 
-/// Текущее состояние живого подключения ядра (`umiray-service` на ПК или `libbox` на Android).
+/// Текущее состояние живого подключения ядра (`umiray-service` на ПК или `libXray` на Android).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(tag = "state", rename_all = "kebab-case")]
 pub enum ConnectionState {
@@ -120,6 +120,8 @@ pub struct RedactedSourceView {
     pub updated_at: Option<u64>,
     pub etag: Option<String>,
     pub enabled: bool,
+    #[serde(flatten)]
+    pub subscription: crate::domain::SourceSubscriptionMetadata,
 }
 
 /// Результат замера задержки отдельного узла.

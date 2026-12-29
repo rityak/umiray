@@ -159,6 +159,8 @@ pub struct SmartSettings {
     pub interval_min: u32,
     #[serde(default = "default_true")]
     pub auto_switch_enabled: bool,
+    #[serde(default)]
+    pub auto_winner_speed_test: bool,
     #[serde(default = "default_true")]
     pub keep_high_ping: bool,
     #[serde(default = "default_true")]
@@ -196,6 +198,7 @@ impl Default for SmartSettings {
             auto_check_enabled: true,
             interval_min: default_interval_min(),
             auto_switch_enabled: true,
+            auto_winner_speed_test: false,
             keep_high_ping: true,
             check_telegram: true,
             check_youtube: default_check_youtube(),
@@ -395,6 +398,8 @@ pub enum SelectionTrigger {
     InitialVerifyFailed,
     /// Пользователь выбрал финалиста внутри режима Smart (неблокирующий замер 4 МиБ на Wi-Fi).
     SmartUserSelected,
+    /// Явный запрос замера текущего рабочего выхода.
+    ManualWinnerSpeed,
 }
 
 /// Входные события для конечного автомата `SmartEngine`.

@@ -1,4 +1,4 @@
-# Umiray Android Release R8/ProGuard keep rules (T-025 / S-002)
+# Umiray Android Release R8/ProGuard keep rules (T-028 / S-013)
 
 # JNI bridge to libumiray_mobile_ffi.so
 -keep class com.umiray.client.UmirayNative { *; }
@@ -15,8 +15,8 @@
 -keep class com.umiray.client.UmirayQrCaptureActivity { *; }
 -keep class com.umiray.client.MainActivity { *; }
 
-# gomobile / libbox JNI bindings
--keep class io.nekohasekai.libbox.** { *; }
+# gomobile / Xray JNI bindings
+-keep class umirayxray.** { *; }
 -keep class go.** { *; }
--dontwarn io.nekohasekai.libbox.**
+-dontwarn umirayxray.**
 -dontwarn go.**

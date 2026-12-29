@@ -3,6 +3,7 @@
 
 pub mod mihomo;
 pub mod ruleset;
+#[cfg(not(target_os = "android"))]
 pub mod singbox;
 
 use crate::compiler::ruleset::RuleSetCatalog;
@@ -51,7 +52,7 @@ pub enum CompileError {
     EmptyGroupAfterFiltering { engine: EngineKind, group: String },
     #[error("набор правил «{id}» отсутствует в каталоге rule-set")]
     MissingRuleSet { id: String },
-    #[error("режим QD использует автономный адаптер и не компилируется общим генератором")]
+    #[error("режим QD или Xray использует автономный адаптер и не компилируется общим генератором")]
     AutonomousEngineNotCompiled,
     #[error("профиль не прошёл проверку целостности: {details:?}")]
     InvalidProfile { details: Vec<String> },
@@ -81,8 +82,6 @@ pub struct CompileOptions {
     pub mixed_port_override: Option<u16>,
     /// Переопределение включения TUN (например, loopback-тест без root); `None` берёт `vpn_settings.intercept_mode == Tun`.
     pub enable_tun_override: Option<bool>,
-    /// Адаптация конфигурации под Android `libbox` (`VpnService`, без root `auto_redirect` и `interface_name`).
-    pub android_libbox: bool,
     pub ruleset_catalog: RuleSetCatalog,
 }
 
@@ -92,7 +91,6 @@ impl Default for CompileOptions {
             engine_override: None,
             mixed_port_override: None,
             enable_tun_override: None,
-            android_libbox: false,
             ruleset_catalog: RuleSetCatalog::default(),
         }
     }
@@ -155,7 +153,7 @@ pub fn prepare_compile_plan(
     dns_target: DnsTarget,
     protection: &ProtectionPolicy,
 ) -> Result<CompilePlan, CompileError> {
-    if matches!(engine, EngineKind::Qd) {
+    if matches!(engine, EngineKind::Qd | EngineKind::Xray) {
         return Err(CompileError::AutonomousEngineNotCompiled);
     }
     Ok(CompilePlan {
@@ -178,8 +176,11 @@ pub fn compile_profile(
 
     match target_engine {
         EngineKind::Mihomo | EngineKind::Miray => mihomo::compile_mihomo(doc, opts, target_engine),
+        #[cfg(not(target_os = "android"))]
         EngineKind::SingBox => singbox::compile_singbox(doc, opts),
-        EngineKind::Qd => Err(CompileError::AutonomousEngineNotCompiled),
+        #[cfg(target_os = "android")]
+        EngineKind::SingBox => Err(CompileError::AutonomousEngineNotCompiled),
+        EngineKind::Qd | EngineKind::Xray => Err(CompileError::AutonomousEngineNotCompiled),
     }
 }
 
@@ -218,7 +219,7 @@ pub fn analyze_engine_compatibility(
     doc: &ProfileDocument,
     target_engine: EngineKind,
 ) -> EngineCompatibilityReport {
-    if matches!(target_engine, EngineKind::Qd) {
+    if matches!(target_engine, EngineKind::Qd | EngineKind::Xray) {
         return EngineCompatibilityReport {
             target_engine,
             can_activate: true,
@@ -243,10 +244,13 @@ pub fn analyze_engine_compatibility(
                 &eff.protocol,
                 eff.transport.as_deref(),
             ),
+            #[cfg(target_os = "android")]
+            EngineKind::SingBox => Some("На Android используется Xray".to_string()),
+            #[cfg(not(target_os = "android"))]
             EngineKind::SingBox => {
                 singbox::unsupported_reason_for_singbox(&eff.protocol, eff.transport.as_deref())
             }
-            EngineKind::Qd => None,
+            EngineKind::Qd | EngineKind::Xray => None,
         }
         .or_else(|| eff.resolve_tls_security().err());
         if let Some(r) = reason {
@@ -926,7 +930,6 @@ mod tests {
                     &doc,
                     &CompileOptions {
                         engine_override: Some(engine),
-                        android_libbox: engine == EngineKind::SingBox,
                         ..CompileOptions::default()
                     },
                 )
@@ -949,7 +952,6 @@ mod tests {
             &ws_doc,
             &CompileOptions {
                 engine_override: Some(EngineKind::SingBox),
-                android_libbox: true,
                 ..CompileOptions::default()
             },
         )

@@ -16,11 +16,11 @@
 //!     маршруту только если источник явно требует идентификацию (заголовок
 //!     `x-hwid-*`, заглушка Remnawave/CapyHub `@0.0.0.0:1`).
 //! - Поддерживает условный `If-None-Match` (`ETag` -> `304 Not Modified`), жёсткий лимит размера
-//!   (`MAX_SUBSCRIPTION_BYTES = 4 МиБ`), разбор заголовков `Subscription-Userinfo`, `Profile-Title`
-//!   и `Profile-Update-Interval`.
+//!   (`MAX_SUBSCRIPTION_BYTES = 4 МиБ`), разбор заголовков `Subscription-Userinfo`, `Profile-Title`,
+//!   `Profile-Update-Interval`, `Support-Url` и `Profile-Web-Page-Url`.
 //! - Никогда не включает сырой URL подписки в сообщения об ошибках.
 
-use crate::domain::SubscriptionUserinfo;
+use crate::domain::{SourceSubscriptionMetadata, SubscriptionUserinfo};
 use crate::parser::{parse_untrusted_payload, ParseError, MAX_SUBSCRIPTION_BYTES};
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
 use base64::Engine as _;
@@ -177,6 +177,8 @@ pub enum SubscriptionFetchOutcome {
     NotModified {
         transport: FetchTransportUsed,
         etag: Option<String>,
+        #[serde(default)]
+        metadata: SourceSubscriptionMetadata,
     },
     Downloaded {
         transport: FetchTransportUsed,
@@ -186,6 +188,10 @@ pub enum SubscriptionFetchOutcome {
         update_interval_hours: Option<u32>,
         #[serde(default)]
         profile_title: Option<String>,
+        #[serde(default)]
+        support_url: Option<String>,
+        #[serde(default)]
+        web_page_url: Option<String>,
     },
 }
 
@@ -489,6 +495,26 @@ fn decode_profile_title(raw: &str) -> Option<String> {
     (!clean.is_empty()).then(|| clean.to_string())
 }
 
+fn parse_metadata_url(raw: &str) -> Option<String> {
+    let raw = raw.trim();
+    let (scheme, address) = raw.split_once("://")?;
+    if raw.len() > 2048
+        || !scheme.eq_ignore_ascii_case("https")
+        || address.starts_with('/')
+        || raw.contains('\\')
+        || raw.chars().any(|ch| ch.is_control() || ch.is_whitespace())
+    {
+        return None;
+    }
+    let authority = address.split(['/', '?', '#']).next()?;
+    if authority.contains('@') {
+        return None;
+    }
+    let url = Url::parse(raw).ok()?;
+    url.host_str()?;
+    Some(url.into())
+}
+
 fn fetch_following_redirects(
     agent: &ureq::Agent,
     initial_url: &Url,
@@ -515,26 +541,13 @@ fn fetch_following_redirects(
                     .set("X-Device-Model", headers.device_model.trim());
             }
         }
-        if let Some(tag) = etag.filter(|s| !s.trim().is_empty() && !crossed_origin) {
+        let sent_etag = etag.filter(|s| !s.trim().is_empty() && !crossed_origin);
+        if let Some(tag) = sent_etag {
             req = req.set("If-None-Match", tag);
         }
 
         let resp = match req.call() {
-            Ok(r) => r,
-            Err(ureq::Error::Status(304, r)) => {
-                let new_etag = r
-                    .header("etag")
-                    .map(ToString::to_string)
-                    .or_else(|| etag.map(ToString::to_string));
-                return SingleFetchMeta {
-                    outcome: Ok(SubscriptionFetchOutcome::NotModified {
-                        transport,
-                        etag: new_etag,
-                    }),
-                    saw_hwid_hint_header,
-                    crossed_origin,
-                };
-            }
+            Ok(r) | Err(ureq::Error::Status(304, r)) => r,
             Err(ureq::Error::Status(code, r)) => {
                 if has_hwid_hint_header(&r) {
                     saw_hwid_hint_header = true;
@@ -608,29 +621,37 @@ fn fetch_following_redirects(
             continue;
         }
 
-        if status == 304 {
-            return SingleFetchMeta {
-                outcome: Ok(SubscriptionFetchOutcome::NotModified {
-                    transport,
-                    etag: resp
-                        .header("etag")
-                        .map(ToString::to_string)
-                        .or_else(|| etag.map(ToString::to_string)),
-                }),
-                saw_hwid_hint_header,
-                crossed_origin,
-            };
-        }
-
         let new_etag = resp.header("etag").filter(|_| !crossed_origin).map(ToString::to_string);
-        let userinfo = resp
-            .header("subscription-userinfo")
-            .and_then(parse_subscription_userinfo);
+        let userinfo = resp.header("subscription-userinfo").and_then(parse_subscription_userinfo);
         let profile_title = resp.header("profile-title").and_then(decode_profile_title);
         let update_interval_hours = resp
             .header("profile-update-interval")
             .and_then(|v| v.trim().parse::<u32>().ok())
             .filter(|&h| h > 0);
+        let support_url = resp.header("support-url").and_then(parse_metadata_url);
+        let web_page_url = resp.header("profile-web-page-url").and_then(parse_metadata_url);
+
+        if status == 304 {
+            return SingleFetchMeta {
+                outcome: match sent_etag {
+                    Some(tag) => Ok(SubscriptionFetchOutcome::NotModified {
+                        transport,
+                        etag: new_etag.or_else(|| Some(tag.to_owned())),
+                        metadata: SourceSubscriptionMetadata {
+                            userinfo,
+                            profile_title,
+                            update_interval_hours,
+                            support_url,
+                            web_page_url,
+                            ..Default::default()
+                        },
+                    }),
+                    None => Err(SubscriptionFetchError::HttpStatus { status }),
+                },
+                saw_hwid_hint_header,
+                crossed_origin,
+            };
+        }
 
         let mut reader = resp.into_reader().take((MAX_SUBSCRIPTION_BYTES + 1) as u64);
         let mut buf = Vec::new();
@@ -668,6 +689,8 @@ fn fetch_following_redirects(
                 userinfo,
                 update_interval_hours,
                 profile_title,
+                support_url,
+                web_page_url,
             }),
             saw_hwid_hint_header,
             crossed_origin,
@@ -727,6 +750,32 @@ mod tests {
     use std::thread;
 
     #[test]
+    fn metadata_links_accept_only_absolute_https_without_credentials() {
+        assert_eq!(
+            parse_metadata_url(" https://support.example/help?id=1 ").as_deref(),
+            Some("https://support.example/help?id=1")
+        );
+        for invalid in [
+            "http://example.org",
+            "javascript:alert(1)",
+            "//example.org",
+            "https:example.org",
+            "https:///example.org",
+            "https://",
+            "https://user:pass@example.org",
+            "https://@example.org",
+            "https://x.\nexample.org",
+            "https://example.org/a b",
+        ] {
+            assert_eq!(parse_metadata_url(invalid), None, "{invalid:?}");
+        }
+        assert_eq!(
+            parse_metadata_url(&format!("https://example.org/{}", "a".repeat(2048))),
+            None
+        );
+    }
+
+    #[test]
     fn fetches_subscription_parses_userinfo_handles_304_and_falls_back_from_dead_proxy() {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind test server");
         let port = listener.local_addr().unwrap().port();
@@ -743,13 +792,13 @@ mod tests {
                 assert!(!lower.contains("x-hwid:"), "unexpected X-Hwid leak to non-identifying source: {req_text}");
                 assert!(!lower.contains("x-device-model:"), "unexpected X-Device-Model leak: {req_text}");
                 if req_text.contains("If-None-Match: \"v1\"") {
-                    let resp = "HTTP/1.1 304 Not Modified\r\nETag: \"v1\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let resp = "HTTP/1.1 304 Not Modified\r\nETag: \"v2\"\r\nProfile-Title: Renewed\r\nSubscription-Userinfo: total=2000\r\nProfile-Update-Interval: 24\r\nSupport-Url: https://help.example/new\r\nProfile-Web-Page-Url: http://unsafe.example/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
                     let _ = stream.write_all(resp.as_bytes());
                 } else {
                     let body =
                         "vless://11111111-2222-3333-4444-555555555555@example.com:443?security=tls#Node-1\n";
                     let resp = format!(
-                        "HTTP/1.1 200 OK\r\nETag: \"v1\"\r\nProfile-Title: base64:Q2FweUh1Yg==\r\nSubscription-Userinfo: upload=100; download=200; total=1000; expire=1800000000\r\nProfile-Update-Interval: 12\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        "HTTP/1.1 200 OK\r\nETag: \"v1\"\r\nProfile-Title: base64:Q2FweUh1Yg==\r\nSubscription-Userinfo: upload=100; download=200; total=1000; expire=1800000000\r\nProfile-Update-Interval: 12\r\nSupport-Url: https://help.example/contact\r\nProfile-Web-Page-Url: https://portal.example/\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                         body.len(),
                         body
                     );
@@ -768,6 +817,8 @@ mod tests {
                 userinfo,
                 update_interval_hours,
                 profile_title,
+                support_url,
+                web_page_url,
             } => {
                 assert_eq!(transport, FetchTransportUsed::Direct);
                 assert!(body.contains("vless://"));
@@ -779,18 +830,23 @@ mod tests {
                 assert_eq!(ui.total_bytes, 1000);
                 assert_eq!(ui.expire_unix, Some(1800000000));
                 assert_eq!(update_interval_hours, Some(12));
+                assert_eq!(support_url.as_deref(), Some("https://help.example/contact"));
+                assert_eq!(web_page_url.as_deref(), Some("https://portal.example/"));
             }
             other => panic!("expected Downloaded, got {other:?}"),
         }
 
         let second = fetch_subscription_auto(&url, Some("\"v1\""), None).expect("second fetch");
-        assert!(matches!(
-            second,
-            SubscriptionFetchOutcome::NotModified {
-                transport: FetchTransportUsed::Direct,
-                ..
-            }
-        ));
+        let SubscriptionFetchOutcome::NotModified { transport, etag, metadata } = second else {
+            panic!("expected NotModified, got {second:?}");
+        };
+        assert_eq!(transport, FetchTransportUsed::Direct);
+        assert_eq!(etag.as_deref(), Some("\"v2\""));
+        assert_eq!(metadata.userinfo.unwrap().total_bytes, 2000);
+        assert_eq!(metadata.profile_title.as_deref(), Some("Renewed"));
+        assert_eq!(metadata.update_interval_hours, Some(24));
+        assert_eq!(metadata.support_url.as_deref(), Some("https://help.example/new"));
+        assert_eq!(metadata.web_page_url, None);
 
         server.join().unwrap();
     }

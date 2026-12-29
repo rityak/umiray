@@ -64,6 +64,7 @@ object SmartDevDiagnostics {
         maxIdleMs: Int,
         errorCategory: String?,
         cached: Boolean = false,
+        failureStage: ProbeFailureStage? = null,
         repeatFirstByteMs: Int? = null,
         checkDepth: String? = null,
         effectiveDepth: String? = null,

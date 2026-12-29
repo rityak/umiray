@@ -3,7 +3,6 @@ package com.umiray.client
 import java.io.BufferedInputStream
 import java.io.ByteArrayOutputStream
 import java.io.InputStream
-import java.net.HttpURLConnection
 import java.net.InetSocketAddress
 import java.net.Socket
 import java.net.URL
@@ -19,20 +18,22 @@ import javax.net.ssl.SSLSocket
 import javax.net.ssl.SSLSocketFactory
 
 /**
- * Сессионные криптографические учётные данные локальных интерфейсов `sing-box`
- * (`clash_api` Bearer-токен и Basic-авторизация `probe-in`/`mixed-in`).
+ * Сессионные учётные данные авторизованных HTTP-входов на loopback.
  * Генерируются заново на каждый запуск, живут строго в памяти и не пишутся на диск.
  */
 data class SessionCredentials(
     val generation: Long,
-    val clashSecret: String,
     val proxyUser: String,
     val proxyPass: String,
-    val clashPort: Int = 9097,
     val probePort: Int = 17899,
     val verifyPort: Int = 17897,
     val dnsInPort: Int = 17898,
-)
+    val fullProfile: Boolean = false,
+) {
+    internal val revoked = DnsCancelToken()
+
+    override fun toString(): String = "SessionCredentials(generation=$generation)"
+}
 
 data class AuthProxyHttpResponse(
     val statusCode: Int,
@@ -40,6 +41,15 @@ data class AuthProxyHttpResponse(
     val firstByteNs: Long,
     val endNs: Long,
 )
+
+enum class ProbeFailureStage(val wireName: String) {
+    SELECT_OUTBOUND("select_outbound"),
+    LOCAL_PROXY_CONNECT("local_proxy_connect"),
+    PROXY_CONNECT_RESPONSE("proxy_connect_response"),
+    TARGET_TLS("target_tls"),
+    RESPONSE_READ("response_read"),
+    UNKNOWN("unknown"),
+}
 
 /**
  * Подробная монотонная телеметрия одной контрольной HTTPS-пробы для модуля Smart (T-027 / S-010).
@@ -60,6 +70,7 @@ data class DetailedProbeMetrics(
     val bodyWindowBytes: Int? = null,
     val bodyWindowUs: Long? = null,
     val repeatFirstByteMs: Int? = null,
+    val failureStage: ProbeFailureStage? = if (failureReason == null) null else ProbeFailureStage.UNKNOWN,
 )
 
 internal class BodyWindowAccumulator {
@@ -87,28 +98,32 @@ object UmiraySessionAuth {
 
     fun generate(
         generation: Long,
-        clashPort: Int = 9097,
         probePort: Int = 17899,
         verifyPort: Int = 17897,
         dnsInPort: Int = 17898,
+        fullProfile: Boolean = false,
     ): SessionCredentials {
         return SessionCredentials(
             generation = generation,
-            clashSecret = randomHex(24),
             proxyUser = "u" + randomHex(8),
             proxyPass = randomHex(20),
-            clashPort = clashPort,
             probePort = probePort,
             verifyPort = verifyPort,
             dnsInPort = dnsInPort,
+            fullProfile = fullProfile,
         )
     }
 
     fun setActive(creds: SessionCredentials?) {
-        active.set(creds)
+        check(creds?.revoked?.isCancelled() != true)
+        val previous = active.getAndSet(creds)
+        if (previous !== creds) previous?.revoked?.cancel()
     }
 
     fun current(): SessionCredentials? = active.get()
+
+    internal fun isCurrent(creds: SessionCredentials): Boolean =
+        active.get() === creds && !creds.revoked.isCancelled()
 
     private fun randomHex(numBytes: Int): String {
         val buf = ByteArray(numBytes)
@@ -118,24 +133,6 @@ object UmiraySessionAuth {
             sb.append(String.format("%02x", b.toInt() and 0xFF))
         }
         return sb.toString()
-    }
-
-    /** Открывает авторизованное соединение к loopback `clash_api` с заголовком `Authorization: Bearer`. */
-    fun openClashConnection(
-        pathAndQuery: String,
-        method: String = "GET",
-        connectTimeoutMs: Int = 1500,
-        readTimeoutMs: Int = 2000,
-        credsOverride: SessionCredentials? = null,
-    ): HttpURLConnection? {
-        val creds = credsOverride ?: active.get() ?: return null
-        val url = URL("http://127.0.0.1:${creds.clashPort}$pathAndQuery")
-        return (url.openConnection() as HttpURLConnection).apply {
-            connectTimeout = connectTimeoutMs
-            readTimeout = readTimeoutMs
-            requestMethod = method
-            setRequestProperty("Authorization", "Bearer ${creds.clashSecret}")
-        }
     }
 
     /**
@@ -156,8 +153,9 @@ object UmiraySessionAuth {
         cancelToken: DnsCancelToken? = null,
         totalBudgetMs: Int? = null,
     ): AuthProxyHttpResponse? {
-        if (cancelToken?.isCancelled() == true) return null
         val creds = credsOverride ?: active.get() ?: return null
+        fun stopped() = cancelToken?.isCancelled() == true || creds.revoked.isCancelled()
+        if (stopped()) return null
         val url = URL(urlStr)
         if (!url.protocol.equals("https", ignoreCase = true)) return null
         val host = url.host
@@ -181,6 +179,7 @@ object UmiraySessionAuth {
         // SO_TIMEOUT ограничивает паузу между байтами. Общий таймер прерывает
         // и медленные заголовки CONNECT, и handshake, и чтение chunked-тела.
         val unregisterCancel = cancelToken?.register { rawSock.close() }
+        val unregisterRevocation = creds.revoked.register { rawSock.close() }
         val deadlineTask = deadlineNs?.let { deadline ->
             probeDeadlineExecutor.schedule({
                 runCatching { rawSock.close() }
@@ -188,7 +187,7 @@ object UmiraySessionAuth {
         }
         UmiraySmartEngine.beginProbeTraffic()
         return try {
-            if (cancelToken?.isCancelled() == true) return null
+            if (stopped()) return null
             val cTimeout = minOf(connectTimeoutMs, remainingMs(connectTimeoutMs))
             if (deadlineNs != null && System.nanoTime() >= deadlineNs) return null
             rawSock.connect(InetSocketAddress("127.0.0.1", targetProxyPort), cTimeout)
@@ -209,7 +208,7 @@ object UmiraySessionAuth {
             val firstLine = connectLine.lineSequence().firstOrNull() ?: return null
             val connectCode = firstLine.split(' ').getOrNull(1)?.toIntOrNull() ?: return null
             if (connectCode !in 200..299) return null
-            if (cancelToken?.isCancelled() == true) return null
+            if (stopped()) return null
             if (deadlineNs != null && System.nanoTime() >= deadlineNs) return null
 
             val factory = SSLSocketFactory.getDefault() as SSLSocketFactory
@@ -226,7 +225,7 @@ object UmiraySessionAuth {
             if (!HttpsURLConnection.getDefaultHostnameVerifier().verify(host, sslSock.session)) {
                 return null
             }
-            if (cancelToken?.isCancelled() == true) return null
+            if (stopped()) return null
             if (deadlineNs != null && System.nanoTime() >= deadlineNs) return null
             sslSock.soTimeout = minOf(readTimeoutMs, remainingMs(readTimeoutMs))
 
@@ -267,7 +266,7 @@ object UmiraySessionAuth {
                 val buf = ByteArray(16384)
                 var total = 0
                 while (total < maxResponseBytes) {
-                    if (cancelToken?.isCancelled() == true) return null
+                    if (stopped()) return null
                     if (deadlineNs != null) {
                         val rem = remainingMs(deadlineNs)
                         if (rem <= 0) return null
@@ -282,7 +281,7 @@ object UmiraySessionAuth {
                 }
             }
             val endNs = System.nanoTime()
-            if (cancelToken?.isCancelled() == true || (deadlineNs != null && endNs >= deadlineNs)) return null
+            if (stopped() || (deadlineNs != null && endNs >= deadlineNs)) return null
             if (firstByteNs == 0L) firstByteNs = endNs
             AuthProxyHttpResponse(statusCode, bodyOut.toByteArray(), firstByteNs, endNs)
         } catch (_: Exception) {
@@ -290,6 +289,7 @@ object UmiraySessionAuth {
         } finally {
             deadlineTask?.cancel(false)
             unregisterCancel?.invoke()
+            unregisterRevocation()
             try {
                 sslSock?.close()
             } catch (_: Exception) {
@@ -303,7 +303,7 @@ object UmiraySessionAuth {
     }
 
     /**
-     * Выполняет точную контрольную HTTPS-пробу через локальный прокси (`probe-in` или `mixed-in`)
+     * Выполняет точную контрольную HTTPS-пробу через локальный прокси (`probe-in` или `verify-in`)
      * на свежем TLS-соединении без сжатия и без следования редиректам (T-027 / S-010).
      *
      * Измеряет монотонное время от старта до TLS, первого байта, 16 КиБ, 32 КиБ и завершения,
@@ -332,6 +332,9 @@ object UmiraySessionAuth {
 
         val creds = credsOverride ?: active.get()
             ?: return DetailedProbeMetrics(false, null, 0, targetBytes, null, null, null, null, sinceStartMs(), 0, "no_session_creds")
+        val worker = Thread.currentThread()
+        fun stopped() = worker.isInterrupted || cancelToken?.isCancelled() == true ||
+            creds.revoked.isCancelled() || isCancelled()
         val url = try {
             URL(urlStr)
         } catch (_: Exception) {
@@ -353,6 +356,7 @@ object UmiraySessionAuth {
 
         val rawSock = Socket()
         val unregister = cancelToken?.register { rawSock.close() }
+        val unregisterRevocation = creds.revoked.register { rawSock.close() }
         var sslSock: SSLSocket? = null
         var deadlineTask: ScheduledFuture<*>? = null
         var cancelTask: ScheduledFuture<*>? = null
@@ -368,23 +372,26 @@ object UmiraySessionAuth {
         val deadlineNs = startNs + totalTimeoutMs.coerceAtLeast(1).toLong() * 1_000_000L
         val responsePolicy = responsePolicy(url, targetBytes)
 
+        var stage = ProbeFailureStage.UNKNOWN
         UmiraySmartEngine.beginProbeTraffic()
         return try {
             // Во время блокирующего CONNECT/TLS/read смена сессии тоже должна прервать сокет.
             cancelTask = probeDeadlineExecutor.scheduleWithFixedDelay({
-                if (isCancelled()) try { rawSock.close() } catch (_: Exception) { }
+                if (stopped()) try { rawSock.close() } catch (_: Exception) { }
             }, 250L, 250L, TimeUnit.MILLISECONDS)
             deadlineTask = probeDeadlineExecutor.schedule({
                 try { rawSock.close() } catch (_: Exception) { }
             }, (deadlineNs - System.nanoTime()).coerceAtLeast(1L), TimeUnit.NANOSECONDS)
-            if (isCancelled()) {
-                return DetailedProbeMetrics(false, null, 0, targetBytes, null, null, null, null, sinceStartMs(), 0, "cancelled")
+            if (stopped()) {
+                return DetailedProbeMetrics(false, null, 0, targetBytes, null, null, null, null, sinceStartMs(), 0, "cancelled", failureStage = stage)
             }
+            stage = ProbeFailureStage.LOCAL_PROXY_CONNECT
             val connectBudgetMs = remainingMs(deadlineNs)
-            if (connectBudgetMs <= 0) return DetailedProbeMetrics(false, null, 0, targetBytes, null, null, null, null, sinceStartMs(), 0, "budget_exceeded")
+            if (connectBudgetMs <= 0) return DetailedProbeMetrics(false, null, 0, targetBytes, null, null, null, null, sinceStartMs(), 0, "budget_exceeded", failureStage = stage)
             rawSock.connect(InetSocketAddress("127.0.0.1", proxyPort), minOf(connectTimeoutMs, connectBudgetMs))
             rawSock.soTimeout = socketTimeout(deadlineNs, maxIdleTimeoutMs)
 
+            stage = ProbeFailureStage.PROXY_CONNECT_RESPONSE
             val authToken = Base64.getEncoder()
                 .encodeToString("${creds.proxyUser}:${creds.proxyPass}".toByteArray(Charsets.UTF_8))
             val connectReq = buildString {
@@ -397,18 +404,19 @@ object UmiraySessionAuth {
             rawSock.getOutputStream().flush()
 
             val connectLine = readHeaderBlock(rawSock.getInputStream())
-                ?: return DetailedProbeMetrics(false, null, 0, targetBytes, null, null, null, null, sinceStartMs(), 0, "connect_eof")
+                ?: return DetailedProbeMetrics(false, null, 0, targetBytes, null, null, null, null, sinceStartMs(), 0, "connect_eof", failureStage = stage)
             val firstLine = connectLine.lineSequence().firstOrNull() ?: ""
             val connectCode = firstLine.split(' ').getOrNull(1)?.toIntOrNull() ?: 0
             if (connectCode !in 200..299) {
-                return DetailedProbeMetrics(false, null, 0, targetBytes, null, null, null, null, sinceStartMs(), 0, "connect_http_$connectCode")
+                return DetailedProbeMetrics(false, null, 0, targetBytes, null, null, null, null, sinceStartMs(), 0, "connect_http_$connectCode", failureStage = stage)
             }
 
-            if (isCancelled()) {
-                return DetailedProbeMetrics(false, null, 0, targetBytes, null, null, null, null, sinceStartMs(), 0, "cancelled")
+            if (stopped()) {
+                return DetailedProbeMetrics(false, null, 0, targetBytes, null, null, null, null, sinceStartMs(), 0, "cancelled", failureStage = stage)
             }
             rawSock.soTimeout = socketTimeout(deadlineNs, maxIdleTimeoutMs)
 
+            stage = ProbeFailureStage.TARGET_TLS
             val factory = SSLSocketFactory.getDefault() as SSLSocketFactory
             sslSock = (factory.createSocket(rawSock, host, port, true) as SSLSocket).apply {
                 soTimeout = socketTimeout(deadlineNs, maxIdleTimeoutMs)
@@ -421,12 +429,13 @@ object UmiraySessionAuth {
                 startHandshake()
             }
             if (!HttpsURLConnection.getDefaultHostnameVerifier().verify(host, sslSock.session)) {
-                return DetailedProbeMetrics(false, null, 0, targetBytes, sinceStartMs(), null, null, null, sinceStartMs(), 0, "tls_hostname_mismatch")
+                return DetailedProbeMetrics(false, null, 0, targetBytes, sinceStartMs(), null, null, null, sinceStartMs(), 0, "tls_hostname_mismatch", failureStage = stage)
             }
             tlsMs = sinceStartMs()
             if (BuildConfig.DEBUG) UmiraySmartEngine.baselineHttpPhase("tls_ready")
             lastProgressNs = System.nanoTime()
 
+            stage = ProbeFailureStage.RESPONSE_READ
             val reqOut = sslSock.outputStream
             val repeat = targetBytes == 0 && expectedStatuses == (204..204) && canRepeat204()
             val req = buildString {
@@ -443,7 +452,7 @@ object UmiraySessionAuth {
             val input = BufferedInputStream(sslSock.inputStream)
             var coldFirstByteMs: Int? = null
             val respHeaders = readHeaderBlock(input) { coldFirstByteMs = sinceStartMs() }
-                ?: return DetailedProbeMetrics(false, null, 0, targetBytes, tlsMs, null, null, null, sinceStartMs(), 0, "headers_eof")
+                ?: return DetailedProbeMetrics(false, null, 0, targetBytes, tlsMs, null, null, null, sinceStartMs(), 0, "headers_eof", failureStage = stage)
             val statusLine = respHeaders.lineSequence().firstOrNull() ?: ""
             val statusCode = statusLine.split(' ').getOrNull(1)?.toIntOrNull()
             httpStatus = statusCode
@@ -452,18 +461,18 @@ object UmiraySessionAuth {
             val statusFailure = if ((targetBytes == 0 || host == "telegram.org") && hasChallenge(respHeaders)) "challenge"
                 else statusFailure(statusCode, expectedStatuses, extraAllowedStatuses)
             if (statusFailure != null) {
-                return DetailedProbeMetrics(false, statusCode, 0, targetBytes, tlsMs, null, null, null, sinceStartMs(), 0, statusFailure)
+                return DetailedProbeMetrics(false, statusCode, 0, targetBytes, tlsMs, null, null, null, sinceStartMs(), 0, statusFailure, failureStage = stage)
             }
 
             val headerProblem = validateResponseHeaders(respHeaders, responsePolicy)
                 ?: serviceHeaderProblem(host, respHeaders)
             if (headerProblem != null) {
-                return DetailedProbeMetrics(false, statusCode, 0, targetBytes, tlsMs, null, null, null, sinceStartMs(), 0, headerProblem)
+                return DetailedProbeMetrics(false, statusCode, 0, targetBytes, tlsMs, null, null, null, sinceStartMs(), 0, headerProblem, failureStage = stage)
             }
 
             if (targetBytes <= 0) {
                 val reason = when {
-                    isCancelled() -> "cancelled"
+                    stopped() -> "cancelled"
                     System.nanoTime() >= deadlineNs -> "budget_exceeded"
                     else -> null
                 }
@@ -472,7 +481,7 @@ object UmiraySessionAuth {
                 val repeatMs = if (reason == null && repeat) {
                     try {
                         if (isReusable204(respHeaders) && input.available() == 0 &&
-                            !isCancelled() && System.nanoTime() < deadlineNs && canRepeat204()
+                            !stopped() && System.nanoTime() < deadlineNs && canRepeat204()
                         ) {
                             sslSock.soTimeout = minOf(750, socketTimeout(deadlineNs, maxIdleTimeoutMs))
                             val repeatStartNs = System.nanoTime()
@@ -485,7 +494,7 @@ object UmiraySessionAuth {
                             }
                             measuredMs.takeIf {
                                 headers != null && isReusable204(headers) && !hasChallenge(headers) &&
-                                    input.available() == 0 && !isCancelled() &&
+                                    input.available() == 0 && !stopped() &&
                                     System.nanoTime() < deadlineNs && canRepeat204()
                             }
                         } else null
@@ -493,10 +502,11 @@ object UmiraySessionAuth {
                         null
                     }
                 } else null
-                val finalReason = if (isCancelled()) "cancelled" else reason
+                val finalReason = if (stopped()) "cancelled" else reason
                 return DetailedProbeMetrics(
                     finalReason == null, statusCode, 0, 0, tlsMs, coldFirstByteMs,
                     null, null, coldElapsedMs, 0, finalReason, repeatFirstByteMs = repeatMs,
+                    failureStage = stage.takeIf { finalReason != null },
                 )
             }
 
@@ -536,16 +546,16 @@ object UmiraySessionAuth {
                 val chunkResult = consumeChunkedBody(input, targetBytes, responsePolicy.exactLength, checkpointBytes) { chunk, n ->
                     if (bodyPrefix.size() < 256) bodyPrefix.write(chunk, 0, minOf(n, 256 - bodyPrefix.size()))
                     onChunk(n)
-                    if (isCancelled()) throw java.io.InterruptedIOException()
+                    if (stopped()) throw java.io.InterruptedIOException()
                     sslSock.soTimeout = socketTimeout(deadlineNs, maxIdleTimeoutMs)
                 }
                 if (!chunkResult.complete) {
                     val reason = chunkResult.failureReason ?: "chunked_incomplete"
-                    return DetailedProbeMetrics(false, statusCode, bytesRead, targetBytes, tlsMs, firstByteMs, bytes16kMs, bytes32kMs, sinceStartMs(), maxIdleMs, reason)
+                    return DetailedProbeMetrics(false, statusCode, bytesRead, targetBytes, tlsMs, firstByteMs, bytes16kMs, bytes32kMs, sinceStartMs(), maxIdleMs, reason, failureStage = stage)
                 }
             } else {
                 while (bytesRead < targetBytes) {
-                    if (isCancelled()) break
+                    if (stopped()) break
                     val remMs = remainingMs(deadlineNs)
                     if (remMs <= 0) break
                     sslSock.soTimeout = minOf(maxIdleTimeoutMs.coerceAtLeast(1), remMs).coerceAtLeast(1)
@@ -559,7 +569,7 @@ object UmiraySessionAuth {
             }
 
             val elapsed = sinceStartMs()
-            val cancelledNow = isCancelled()
+            val cancelledNow = stopped()
             val reason = when {
                 cancelledNow -> "cancelled"
                 System.nanoTime() >= deadlineNs -> "budget_exceeded"
@@ -580,6 +590,7 @@ object UmiraySessionAuth {
                 elapsedMs = elapsed,
                 maxIdleMs = maxIdleMs,
                 failureReason = reason,
+                failureStage = stage.takeIf { reason != null },
                 bodyWindowBytes = bodyWindow.bytes.takeIf { reason == null && bodyWindow.elapsedUs != null },
                 bodyWindowUs = bodyWindow.elapsedUs.takeIf { reason == null },
             )
@@ -592,7 +603,7 @@ object UmiraySessionAuth {
             val headersVerified = httpStatus != null && (httpStatus!! in expectedStatuses || httpStatus!! in extraAllowedStatuses)
             val budgetExpired = now >= deadlineNs
             DetailedProbeMetrics(
-                verified = headersVerified && bytesRead < targetBytes && !isCancelled() && !budgetExpired,
+                verified = headersVerified && bytesRead < targetBytes && !stopped() && !budgetExpired,
                 httpStatus = httpStatus,
                 bytesRead = bytesRead,
                 targetBytes = targetBytes,
@@ -603,11 +614,12 @@ object UmiraySessionAuth {
                 elapsedMs = sinceStartMs(),
                 maxIdleMs = maxIdleMs,
                 failureReason = when {
-                    isCancelled() -> "cancelled"
+                    stopped() -> "cancelled"
                     budgetExpired -> "budget_exceeded"
                     headersVerified -> "read_stall_timeout"
-                    else -> "connect_or_tls_timeout"
+                    else -> "probe_timeout"
                 },
+                failureStage = stage,
             )
         } catch (e: Exception) {
             val expired = System.nanoTime() >= deadlineNs
@@ -622,21 +634,23 @@ object UmiraySessionAuth {
                 bytes32kMs = bytes32kMs,
                 elapsedMs = sinceStartMs(),
                 maxIdleMs = maxIdleMs,
-                failureReason = if (isCancelled()) "cancelled" else if (expired) "budget_exceeded" else e.javaClass.simpleName,
+                failureReason = if (stopped()) "cancelled" else if (expired) "budget_exceeded" else e.javaClass.simpleName,
+                failureStage = stage,
             )
         } finally {
             if (BuildConfig.DEBUG) UmiraySmartEngine.baselineHttpPhase(
-                "https_end", " bytes=$bytesRead cancelled=${isCancelled() || Thread.currentThread().isInterrupted}",
+                "https_end", " bytes=$bytesRead cancelled=${stopped() || Thread.currentThread().isInterrupted}",
             )
             cancelTask?.cancel(false)
             deadlineTask?.cancel(false)
             try {
-                if (cancelToken != null) rawSock.close()
+                rawSock.close()
                 sslSock?.close()
             } catch (_: Exception) {
             } finally {
                 try { rawSock.close() } catch (_: Exception) { }
                 unregister?.invoke()
+                unregisterRevocation()
             }
             UmiraySmartEngine.endProbeTraffic()
         }

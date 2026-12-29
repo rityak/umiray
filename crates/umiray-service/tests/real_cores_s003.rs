@@ -688,7 +688,6 @@ fn real_cores_multi_protocol_wireguard_detour_and_binary_mrs_srs_parity() {
             mixed_port_override: Some(port),
             enable_tun_override: Some(false),
             ruleset_catalog: catalog.clone(),
-            android_libbox: false,
         },
     )
     .expect("compile mihomo full multi-protocol");
@@ -702,7 +701,6 @@ fn real_cores_multi_protocol_wireguard_detour_and_binary_mrs_srs_parity() {
             mixed_port_override: Some(port),
             enable_tun_override: Some(false),
             ruleset_catalog: catalog,
-            android_libbox: false,
         },
     )
     .expect("compile singbox full multi-protocol");

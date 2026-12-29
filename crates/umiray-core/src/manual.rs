@@ -14,6 +14,7 @@ fn allowed(engine: EngineKind) -> Result<Value, String> {
         EngineKind::SingBox => Ok(
             json!({"/log/level":["error","warn","info","debug","trace"],"/log/timestamp":[true,false]}),
         ),
+        EngineKind::Xray => Err("Параметры Xray задаются профилем Android".into()),
         EngineKind::Qd => Err("QD использует отдельные настройки".into()),
     }
 }

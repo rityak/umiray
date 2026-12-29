@@ -1,28 +1,31 @@
 //! Единый мобильный runtime профиля Umiray поверх `umiray-core` (D-013, D-016, T-018).
 //!
 //! Владеет локальной SQLite-базой (`StorageCipher::Plaintext`, `allowBackup="false"`),
-//! общим компилятором `sing-box 1.14+`, загрузчиком подписок и пресетами маршрутов.
+//! генератором Xray, загрузчиком подписок и пресетами маршрутов.
 //! Вызывается через JNI из Kotlin `UmirayVpnService` (без WebView) и `UmirayAndroidPlugin` (Tauri UI).
 
+#[path = "xray_profiles.rs"]
+mod profiles;
+use crate::xray_config;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine as _;
+use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{hash_map::Entry, BTreeMap, BTreeSet, HashMap};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
+use std::sync::{atomic::{AtomicBool, Ordering}, Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use umiray_core::compiler::ruleset::RuleSetCatalog;
-use umiray_core::compiler::{compile_profile, CompileOptions};
 use umiray_core::crypto::{BackupKdfParams, StorageCipher};
 use umiray_core::domain::{
     DnsAuthority, DnsPolicy, EngineKind, ProfileDocument, Revision, RouteProfile, Rule, RuleAction,
-    RuleMatcher, Source, SourceKind, SubscriptionUserinfo,
+    RuleMatcher, Source, SourceKind, SourceSubscriptionMetadata, SubscriptionUserinfo,
 };
 use umiray_core::parser::{
-    compute_node_fingerprint, parse_untrusted_payload, reconcile_source_nodes, ParsedNode,
+    compute_node_fingerprint, reconcile_android_source_nodes, ParsedNode, MAX_SUBSCRIPTION_BYTES,
 };
-use umiray_core::presets::{build_builtin_route_profile, builtin_presets, BuiltinPresetInfo};
+use umiray_core::presets::{build_builtin_route_profile, builtin_presets, lan_direct_rules, BuiltinPresetInfo};
 use umiray_core::redaction::RedactedProtocolConfig;
 use umiray_core::settings::{
     compute_effective_overrides, validate_advanced_settings, validate_vpn_settings,
@@ -35,7 +38,7 @@ use umiray_core::smart::{
 use umiray_core::storage::ProfileStore;
 use umiray_core::subscription::{
     default_device_headers, fetch_subscription_auto_with_options, is_valid_hwid,
-    FetchTransportUsed, SubscriptionDeviceHeaders, SubscriptionFetchOutcome,
+    FetchTransportUsed, SubscriptionDeviceHeaders, SubscriptionFetchError, SubscriptionFetchOutcome,
 };
 use umiray_core::verify::sha256_hex;
 use umiray_core::view::{
@@ -47,6 +50,65 @@ const MAX_PING_BATCH: usize = 24;
 const MAX_CLIPBOARD_BYTES: usize = 512 * 1024;
 const PING_TIMEOUT: Duration = Duration::from_millis(1800);
 const DEFAULT_ANDROID_MIXED_PORT: u16 = 2080;
+const DUPLICATE: &str = "эта подписка уже добавлена";
+const UNSUPPORTED: &str = "в профиле не найдено поддерживаемых узлов";
+const TOO_LARGE: &str = "размер профиля превышает 4 МиБ";
+const SAVE_FAILED: &str = "не удалось сохранить профиль";
+const SUBSCRIPTION_DOWNLOAD: &str = "android_subscription_download";
+const ACTIVE_NODE_REMOVED: &str =
+    "Активный сервер больше отсутствует в подписке — выберите другой сервер перед обновлением";
+
+#[derive(Debug)]
+pub(crate) struct ImportFailure {
+    pub code: &'static str,
+    pub message: String,
+    pub http_status: Option<u16>,
+}
+
+impl ImportFailure {
+    fn new(code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+            http_status: None,
+        }
+    }
+
+    pub(crate) fn from_runtime(message: String) -> Self {
+        let code = match message.as_str() {
+            DUPLICATE => "duplicate",
+            text if text.starts_with(UNSUPPORTED) => "unsupported_format",
+            TOO_LARGE => "payload_too_large",
+            ACTIVE_NODE_REMOVED => "active_node_removed",
+            _ => "import_failed",
+        };
+        Self::new(code, message)
+    }
+}
+
+impl From<SubscriptionFetchError> for ImportFailure {
+    fn from(error: SubscriptionFetchError) -> Self {
+        match error {
+            SubscriptionFetchError::DeviceLimitReached => {
+                Self::new("device_limit", error.to_string())
+            }
+            SubscriptionFetchError::PayloadTooLarge => Self::new("payload_too_large", TOO_LARGE),
+            SubscriptionFetchError::HttpStatus { status } => Self {
+                code: "http_status",
+                message: format!("сервер подписки вернул HTTP {status}"),
+                http_status: Some(status),
+            },
+            SubscriptionFetchError::UnsupportedScheme | SubscriptionFetchError::InvalidUtf8 => {
+                Self::new("unsupported_format", UNSUPPORTED)
+            }
+            SubscriptionFetchError::Network { .. }
+            | SubscriptionFetchError::ResponseInterrupted { .. }
+            | SubscriptionFetchError::TooManyRedirects => {
+                Self::new("network", "не удалось загрузить подписку")
+            }
+        }
+    }
+}
 
 fn normalized_subscription_url(raw: &str) -> Option<Url> {
     let raw = raw.trim();
@@ -63,6 +125,14 @@ fn normalized_subscription_url(raw: &str) -> Option<Url> {
     url.host_str()?;
     url.set_fragment(None);
     Some(url)
+}
+
+fn automatic_subscription_name(source_id: &str, url: &str, title: Option<&str>) -> String {
+    title.map(str::to_owned).or_else(|| {
+        let url = Url::parse(url).ok()?;
+        let host = url.host_str()?;
+        Some(host.strip_prefix("www.").unwrap_or(host).to_owned())
+    }).unwrap_or_else(|| source_id.to_owned())
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -97,6 +167,9 @@ struct StoredSmartSettings {
 
 pub struct MobileRuntime {
     store: ProfileStore,
+    subscription_db: Option<Connection>,
+    subscription_metadata: BTreeMap<String, SourceSubscriptionMetadata>,
+    xray_routes: Option<crate::xray_routing::Drafts>,
     doc: ProfileDocument,
     data_dir: Option<PathBuf>,
     rulesets_dir: PathBuf,
@@ -115,6 +188,14 @@ pub struct MobileRuntime {
 #[derive(Debug, Serialize)]
 struct SubscriptionRefreshResult {
     snapshot: ServiceSnapshot,
+    #[serde(flatten)]
+    change: SubscriptionChange,
+    #[serde(flatten)]
+    compatibility: ImportCompatibility,
+}
+
+#[derive(Debug, Serialize)]
+struct SubscriptionChange {
     not_modified: bool,
     added: usize,
     updated: usize,
@@ -123,12 +204,20 @@ struct SubscriptionRefreshResult {
     userinfo: Option<SubscriptionUserinfo>,
 }
 
+#[derive(Debug, Default, Serialize)]
+struct ImportCompatibility {
+    compatible_count: usize,
+    incompatible_count: usize,
+    incompatibility_reasons: BTreeSet<String>,
+}
+
 #[derive(Debug, Serialize)]
 struct RefreshAllResult {
     snapshot: ServiceSnapshot,
     refreshed: usize,
     not_modified: usize,
     failed: Vec<String>,
+    failure_codes: Vec<&'static str>,
 }
 
 #[derive(Debug, Serialize)]
@@ -144,7 +233,7 @@ struct NodesPingResult {
 }
 
 #[derive(Debug, Serialize)]
-pub struct CompiledSingBoxPayload {
+pub struct CompiledXrayPayload {
     pub config_json: String,
     pub config_sha256: String,
     pub mixed_port: u16,
@@ -155,6 +244,11 @@ pub struct CompiledSingBoxPayload {
     pub active_node_revision: Option<String>,
     pub adblock_enabled: bool,
     pub default_direct: bool,
+    pub ipv6: bool,
+    pub mtu: u16,
+    pub full_profile: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub profile_target: Option<Value>,
 }
 
 #[derive(Debug, Clone)]
@@ -164,18 +258,102 @@ pub(crate) struct PreparedSubscriptionFetch {
     pub source_name: String,
     pub url: String,
     pub etag: Option<String>,
+    updating: bool,
+    conditional: bool,
+    manual_name: bool,
     pub active_proxy_port: Option<u16>,
     pub proxy_auth: Option<(String, String)>,
     pub device_headers: SubscriptionDeviceHeaders,
 }
 
+impl PreparedSubscriptionFetch {
+    pub(crate) fn fetch(&self) -> Result<SubscriptionFetchOutcome, ImportFailure> {
+        let proxy_auth = self
+            .proxy_auth
+            .as_ref()
+            .map(|(user, pass)| (user.as_str(), pass.as_str()));
+        fetch_subscription_auto_with_options(
+            &self.url,
+            self.etag.as_deref(),
+            self.active_proxy_port,
+            proxy_auth,
+            Some(&self.device_headers),
+        )
+        .map_err(ImportFailure::from)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct PreparedRefreshAll {
     pub expected_revision: Revision,
-    pub sources: Vec<(String, String, String, Option<String>)>,
-    pub active_proxy_port: Option<u16>,
-    pub proxy_auth: Option<(String, String)>,
-    pub device_headers: SubscriptionDeviceHeaders,
+    pub sources: Vec<PreparedSubscriptionFetch>,
+}
+
+type FetchedSubscription = (PreparedSubscriptionFetch, Result<SubscriptionFetchOutcome, ImportFailure>);
+
+static REFRESH_CANCELLATIONS: LazyLock<Mutex<HashMap<String, Arc<AtomicBool>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+pub(crate) struct RefreshCancellation {
+    registered: Option<(String, Arc<AtomicBool>)>,
+}
+
+impl RefreshCancellation {
+    pub(crate) fn start(args: &Value) -> Result<Self, String> {
+        #[derive(Deserialize)]
+        struct Args {
+            cancel_token: Option<String>,
+        }
+        let args: Args = serde_json::from_value(args.clone()).map_err(|e| e.to_string())?;
+        let registered = if let Some(token) = args.cancel_token {
+            let mut registry = REFRESH_CANCELLATIONS.lock().map_err(|e| e.to_string())?;
+            let Entry::Vacant(entry) = registry.entry(token.clone()) else {
+                return Err("обновление с этим токеном уже выполняется".into());
+            };
+            let cancelled = entry.insert(Arc::new(AtomicBool::new(false))).clone();
+            Some((token, cancelled))
+        } else {
+            None
+        };
+        Ok(Self { registered })
+    }
+
+    pub(crate) fn cancel(args: &Value) -> Result<Value, String> {
+        let token = args.get("token").and_then(Value::as_str).ok_or("ожидался токен отмены")?;
+        let registry = REFRESH_CANCELLATIONS.lock().map_err(|e| e.to_string())?;
+        let cancelled = registry.get(token).is_some_and(|flag| {
+            flag.store(true, Ordering::Relaxed);
+            true
+        });
+        Ok(json!({ "cancelled": cancelled }))
+    }
+
+    pub(crate) fn check(&self) -> Result<(), String> {
+        if self.registered.as_ref().is_some_and(|(_, flag)| flag.load(Ordering::Relaxed)) {
+            return Err("обновление подписок отменено".into());
+        }
+        Ok(())
+    }
+}
+
+impl Drop for RefreshCancellation {
+    fn drop(&mut self) {
+        if let Some((token, _)) = &self.registered {
+            if let Ok(mut registry) = REFRESH_CANCELLATIONS.lock() {
+                registry.remove(token);
+            }
+        }
+    }
+}
+
+impl PreparedRefreshAll {
+    pub(crate) fn fetch(self, cancellation: &RefreshCancellation) -> Result<Vec<FetchedSubscription>, String> {
+        self.sources.into_iter().map(|source| {
+            cancellation.check()?;
+            let outcome = source.fetch();
+            Ok((source, outcome))
+        }).collect()
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -267,15 +445,6 @@ impl MobileRuntime {
             .any(|word| matches!(word, "ru" | "msk" | "russia" | "рф" | "россия"))
     }
 
-    fn is_singbox_compatible(proto: &str, transport: Option<&str>) -> bool {
-        let p = proto.to_ascii_lowercase();
-        let tr = transport.unwrap_or("").to_ascii_lowercase();
-        if tr == "xhttp" {
-            return false;
-        }
-        !matches!(p.as_str(), "amneziawg" | "qd" | "snell" | "mieru" | "ssr")
-    }
-
     fn node_param_revision(node: &umiray_core::domain::Node) -> u64 {
         // Хешируем все эффективные поля, включая смену учётных данных.
         // В команду исполнителя попадает только непрозрачная ревизия.
@@ -286,19 +455,16 @@ impl MobileRuntime {
     }
 
     fn build_smart_node_descriptors(&self) -> Vec<NodeDescriptor> {
+        let outbounds = xray_config::managed_outbounds(&self.doc);
         self.doc
             .nodes
             .iter()
             .map(|n| {
-                let eff = n.effective_protocol();
                 NodeDescriptor {
                     id: n.id.clone(),
                     revision: Self::node_param_revision(n),
                     is_ru: Self::is_ru_node_name(n.effective_display_name()),
-                    compatible: Self::is_singbox_compatible(
-                        &eff.protocol,
-                        eff.transport.as_deref(),
-                    ),
+                    compatible: matches!(outbounds.get(n.id.as_str()), Some(Ok(_))),
                 }
             })
             .collect()
@@ -359,8 +525,15 @@ impl MobileRuntime {
         let changed = Self::normalize_for_android(&mut doc);
         let custom_hwid = Self::load_custom_hwid(data_dir.as_deref());
         let smart_settings = Self::load_smart_settings(data_dir.as_deref());
+        let subscription_db = data_dir.as_ref()
+            .map(|dir| Self::open_subscription_db(&dir.join("umiray.db"), &doc))
+            .transpose()?;
+        let subscription_metadata = Self::load_subscription_metadata(subscription_db.as_ref(), &doc)?;
         let mut runtime = Self {
             store,
+            subscription_db,
+            subscription_metadata,
+            xray_routes: None,
             doc,
             data_dir,
             rulesets_dir,
@@ -386,7 +559,145 @@ impl MobileRuntime {
         Ok(runtime)
     }
 
-    /// Гарантирует мобильные инварианты D-013: единственное ядро `sing-box`, режим `TUN`, без MCP/KillSwitch ПК.
+    fn open_subscription_db(path: &Path, doc: &ProfileDocument) -> Result<Connection, String> {
+        let mut db = Connection::open(path).map_err(|_| SAVE_FAILED)?;
+        db.busy_timeout(Duration::from_secs(3))
+            .map_err(|_| SAVE_FAILED)?;
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|_| SAVE_FAILED)?;
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS android_subscription_metadata (
+                source_id TEXT PRIMARY KEY, url_hash TEXT NOT NULL, metadata TEXT NOT NULL,
+                manual_name INTEGER NOT NULL DEFAULT 0 CHECK (manual_name IN (0, 1))
+            );
+            CREATE TABLE IF NOT EXISTS android_subscription_pending (
+                revision INTEGER PRIMARY KEY, source_id TEXT NOT NULL,
+                url_hash TEXT NOT NULL, metadata TEXT NOT NULL,
+                manual_name INTEGER NOT NULL DEFAULT 0 CHECK (manual_name IN (0, 1))
+            );",
+        ).map_err(|_| SAVE_FAILED)?;
+        for table in ["android_subscription_metadata", "android_subscription_pending"] {
+            let has_manual_name: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?1) WHERE name = 'manual_name')",
+                [table], |row| row.get(0),
+            ).map_err(|_| SAVE_FAILED)?;
+            if has_manual_name {
+                continue;
+            }
+            tx.execute_batch(&format!(
+                "ALTER TABLE {table} ADD COLUMN manual_name INTEGER NOT NULL DEFAULT 0
+                 CHECK (manual_name IN (0, 1));"
+            )).map_err(|_| SAVE_FAILED)?;
+            if table == "android_subscription_metadata" {
+                // Старый формат не различал имена. Сохраняем имена, которые
+                // отличаются от домена и последнего заголовка провайдера.
+                for source in &doc.sources {
+                    if let Some(url) = source.url.as_deref() {
+                        tx.execute(
+                            "UPDATE android_subscription_metadata SET manual_name = 1
+                             WHERE source_id = ?1 AND url_hash = ?2 AND ?3 != ?4
+                               AND ?3 != COALESCE(json_extract(metadata, '$.profile_title'), '')",
+                            params![
+                                source.id, sha256_hex(url.as_bytes()), source.name,
+                                automatic_subscription_name(&source.id, url, None)
+                            ],
+                        ).map_err(|_| SAVE_FAILED)?;
+                    }
+                }
+            }
+        }
+        // Публикуем метаданные в той же транзакции, что и узлы. ProfileStore
+        // записывает change_history последним и пересоздаёт строки sources целиком.
+        tx.execute_batch(&format!(
+            r#"
+            DROP TRIGGER IF EXISTS android_subscription_commit;
+            CREATE TRIGGER android_subscription_commit AFTER INSERT ON change_history
+            BEGIN
+                INSERT OR REPLACE INTO android_subscription_metadata
+                    (source_id, url_hash, metadata, manual_name)
+                SELECT source_id, url_hash, metadata, manual_name FROM android_subscription_pending
+                WHERE revision = NEW.revision AND NEW.actor = 'android'
+                    AND NEW.summary = '{SUBSCRIPTION_DOWNLOAD}';
+                DELETE FROM android_subscription_pending WHERE revision <= NEW.revision;
+                DELETE FROM android_subscription_metadata
+                WHERE source_id NOT IN (SELECT id FROM sources)
+                    OR NEW.summary = 'restore_encrypted_backup';
+            END;
+            DELETE FROM android_subscription_pending;
+        "#
+        ))
+        .map_err(|_| SAVE_FAILED)?;
+        tx.commit().map_err(|_| SAVE_FAILED)?;
+        Ok(db)
+    }
+
+    fn load_subscription_metadata(
+        db: Option<&Connection>,
+        doc: &ProfileDocument,
+    ) -> Result<BTreeMap<String, SourceSubscriptionMetadata>, String> {
+        let mut metadata = BTreeMap::new();
+        if let Some(db) = db {
+            let mut statement = db
+                .prepare("SELECT source_id, url_hash, metadata, manual_name FROM android_subscription_metadata")
+                .map_err(|_| SAVE_FAILED)?;
+            let rows = statement
+                .query_map([], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, bool>(3)?,
+                    ))
+                })
+                .map_err(|_| SAVE_FAILED)?;
+            let urls: BTreeMap<_, _> = doc
+                .sources
+                .iter()
+                .filter_map(|s| Some((s.id.as_str(), s.url.as_deref()?)))
+                .collect();
+            for row in rows {
+                let (id, hash, encoded, manual_name) = row.map_err(|_| SAVE_FAILED)?;
+                if urls
+                    .get(id.as_str())
+                    .is_some_and(|url| sha256_hex(url.as_bytes()) == hash)
+                {
+                    let mut info: SourceSubscriptionMetadata =
+                        serde_json::from_str(&encoded).map_err(|_| SAVE_FAILED)?;
+                    info.manual_name = manual_name;
+                    metadata.insert(id, info);
+                }
+            }
+        }
+        Ok(metadata)
+    }
+
+    fn save_subscription_check(
+        &mut self,
+        source_id: &str,
+        metadata: SourceSubscriptionMetadata,
+    ) -> Result<(), String> {
+        let url = self
+            .doc
+            .sources
+            .iter()
+            .find(|s| s.id == source_id)
+            .and_then(|s| s.url.as_deref())
+            .ok_or(SAVE_FAILED)?;
+        if let Some(db) = &self.subscription_db {
+            let encoded = serde_json::to_string(&metadata).map_err(|_| SAVE_FAILED)?;
+            db.execute(
+                "INSERT OR REPLACE INTO android_subscription_metadata
+                    (source_id, url_hash, metadata, manual_name) VALUES (?1, ?2, ?3, ?4)",
+                params![source_id, sha256_hex(url.as_bytes()), encoded, metadata.manual_name],
+            )
+            .map_err(|_| SAVE_FAILED)?;
+        }
+        self.subscription_metadata
+            .insert(source_id.to_owned(), metadata);
+        Ok(())
+    }
+
+    /// Гарантирует мобильные инварианты D-022: единственное ядро Xray, режим `TUN`, без MCP/KillSwitch ПК.
     fn normalize_for_android(doc: &mut ProfileDocument) -> bool {
         let mut changed = false;
         let is_fresh_empty = doc.revision == Revision(1) && doc.nodes.is_empty();
@@ -404,8 +715,8 @@ impl MobileRuntime {
             .iter_mut()
             .find(|c| c.id == active_id)
         {
-            if conn.engine != EngineKind::SingBox {
-                conn.engine = EngineKind::SingBox;
+            if conn.engine != EngineKind::Xray {
+                conn.engine = EngineKind::Xray;
                 changed = true;
             }
             if conn.vpn_settings.intercept_mode != InterceptMode::Tun {
@@ -421,6 +732,32 @@ impl MobileRuntime {
             if is_fresh_empty && conn.advanced.dns_mode == DnsMode::FakeIp {
                 conn.advanced.dns_mode = DnsMode::RealIp;
                 changed = true;
+            }
+        }
+        for profile in &mut doc.route_profiles {
+            let has_direct_cidr = |cidr: &str| profile.rules.iter().rposition(|rule| {
+                rule.action == RuleAction::Direct
+                    && rule.only_engines.as_ref().is_none_or(|engines| engines.contains(&EngineKind::Xray))
+                    && matches!(&rule.matcher, RuleMatcher::Cidr { value, .. } if value == cidr)
+            });
+            let insertion = if profile.id == "route-default" && profile.rules.is_empty() {
+                Some(0)
+            } else {
+                has_direct_cidr("10.0.0.0/8").zip(has_direct_cidr("192.168.0.0/16"))
+                    .map(|(first, second)| first.max(second) + 1)
+            };
+            if let Some(index) = insertion {
+                let prefix = if profile.id.starts_with("mobile-routing") { "mob" } else { &profile.id };
+                let missing: Vec<_> = lan_direct_rules(prefix)
+                    .filter(|rule| match &rule.matcher {
+                        RuleMatcher::Cidr { value, .. } => has_direct_cidr(value.as_str()).is_none(),
+                        _ => false,
+                    })
+                    .collect();
+                if !missing.is_empty() {
+                    profile.rules.splice(index..index, missing);
+                    changed = true;
+                }
             }
         }
         changed
@@ -495,6 +832,7 @@ impl MobileRuntime {
                 updated_at: s.updated_at,
                 etag: s.etag.clone(),
                 enabled: s.enabled,
+                subscription: self.subscription_metadata.get(&s.id).cloned().unwrap_or_default(),
             })
             .collect()
     }
@@ -503,7 +841,7 @@ impl MobileRuntime {
         if raw.len() > MAX_CLIPBOARD_BYTES {
             return None;
         }
-        let mut nodes = parse_untrusted_payload(raw).ok()?.nodes;
+        let mut nodes = profiles::parse(raw).ok()?;
         if nodes.is_empty() {
             return None;
         }
@@ -544,6 +882,26 @@ impl MobileRuntime {
         })
     }
 
+    fn import_compatibility(&self, source_id: &str) -> ImportCompatibility {
+        let outbounds = xray_config::managed_outbounds(&self.doc);
+        let mut counts = ImportCompatibility::default();
+        for node in self.doc.nodes.iter().filter(|n| n.source_id == source_id) {
+            if node.protocol.protocol == "xray-profile"
+                || matches!(outbounds.get(node.id.as_str()), Some(Ok(_)))
+            {
+                counts.compatible_count += 1;
+            } else {
+                counts.incompatible_count += 1;
+                if let Some(Err(reason)) = outbounds.get(node.id.as_str()) {
+                    if counts.incompatibility_reasons.len() < 3 {
+                        counts.incompatibility_reasons.insert(reason.clone());
+                    }
+                }
+            }
+        }
+        counts
+    }
+
     fn preview_clipboard_import(&self, raw: &str) -> Value {
         let (kind, added, existing) = if raw.len() > MAX_CLIPBOARD_BYTES {
             ("invalid", 0, 0)
@@ -565,52 +923,78 @@ impl MobileRuntime {
         source_name: String,
         raw: &str,
     ) -> Result<Value, String> {
-        let (nodes, existing) = self.partition_clipboard_nodes(raw)
-            .ok_or("в буфере обмена не найдено поддерживаемых узлов")?;
+        if raw.len() > MAX_CLIPBOARD_BYTES {
+            return Err(TOO_LARGE.into());
+        }
+        let (nodes, existing) = self.partition_clipboard_nodes(raw).ok_or(UNSUPPORTED)?;
         let added = nodes.len();
+        let mut compatibility = ImportCompatibility::default();
         if added > 0 {
             if self.doc.sources.iter().any(|source| source.id == source_id) {
-                return Err("источник с таким идентификатором уже существует".into());
+                return Err(DUPLICATE.into());
             }
-            self.save_parsed_subscription(expected, source_id, source_name, None, &nodes, None)
-                .map_err(|_| "не удалось сохранить узлы из буфера обмена")?;
+            self.save_parsed_subscription(
+                expected,
+                &source_id,
+                source_name,
+                None,
+                &nodes,
+                None,
+                None,
+            )?;
+            compatibility = self.import_compatibility(&source_id);
         }
-        Ok(json!({ "snapshot": self.snapshot(), "added": added, "existing": existing }))
+        let mut result = serde_json::to_value(compatibility).map_err(|_| SAVE_FAILED)?;
+        result["snapshot"] = json!(self.snapshot());
+        result["added"] = json!(added);
+        result["existing"] = json!(existing);
+        Ok(result)
     }
 
     fn apply_parsed_subscription(
         &mut self,
         expected: Revision,
-        source_id: String,
+        source_id: &str,
         source_name: String,
         source_url: Option<String>,
         raw_payload: &str,
         etag: Option<String>,
+        metadata: Option<SourceSubscriptionMetadata>,
     ) -> Result<(usize, usize, usize), String> {
-        let parsed = parse_untrusted_payload(raw_payload)
-            .map_err(|e| format!("ошибка разбора подписки: {e}"))?;
-        if parsed.nodes.is_empty() {
-            return Err("в подписке не найдено ни одного поддерживаемого узла".to_string());
+        if raw_payload.len() > MAX_SUBSCRIPTION_BYTES {
+            return Err(TOO_LARGE.into());
         }
-
+        let parsed = profiles::parse(raw_payload).map_err(|reason| {
+            // Обычный парсер может вернуть текст уведомления провайдера.
+            if reason.starts_with("Ошибка разбора подписки: ") {
+                UNSUPPORTED.to_owned()
+            } else {
+                format!("{UNSUPPORTED}: {reason}")
+            }
+        })?;
+        if parsed.is_empty() {
+            return Err(UNSUPPORTED.into());
+        }
         self.save_parsed_subscription(
             expected,
             source_id,
             source_name,
             source_url,
-            &parsed.nodes,
+            &parsed,
             etag,
+            metadata,
         )
     }
 
     fn save_parsed_subscription(
         &mut self,
         expected: Revision,
-        source_id: String,
+        source_id: &str,
         source_name: String,
         source_url: Option<String>,
         nodes: &[ParsedNode],
         etag: Option<String>,
+        metadata: Option<SourceSubscriptionMetadata>,
     ) -> Result<(usize, usize, usize), String> {
         let mut next_doc = self.doc.clone();
         let kind = if source_url.as_deref().is_some_and(|u| !u.trim().is_empty()) {
@@ -618,23 +1002,24 @@ impl MobileRuntime {
         } else {
             SourceKind::LocalManual
         };
+        let mut is_url_subscription = kind == SourceKind::SubscriptionUrl;
 
         if let Some(src) = next_doc.sources.iter_mut().find(|s| s.id == source_id) {
+            is_url_subscription |= src.kind == SourceKind::SubscriptionUrl;
             if !source_name.trim().is_empty() {
                 src.name = source_name;
             }
             if source_url.is_some() {
                 src.url = source_url;
-            }
-            src.updated_at = Some(now_unix());
-            if etag.is_some() {
+                src.kind = kind;
                 src.etag = etag;
             }
+            src.updated_at = Some(now_unix());
         } else {
             next_doc.sources.push(Source {
-                id: source_id.clone(),
+                id: source_id.to_owned(),
                 name: if source_name.trim().is_empty() {
-                    source_id.clone()
+                    source_id.to_owned()
                 } else {
                     source_name
                 },
@@ -658,122 +1043,153 @@ impl MobileRuntime {
             .filter(|n| n.source_id == source_id)
             .cloned()
             .collect();
-        let plan = reconcile_source_nodes(
-            &source_id,
+        let mut plan = reconcile_android_source_nodes(
+            source_id,
             &existing_source_nodes,
             nodes,
             active_node_id.as_deref(),
         );
+        if plan.active_node_missing && is_url_subscription {
+            return Err(ACTIVE_NODE_REMOVED.into());
+        }
+        if plan
+            .conflicts
+            .iter()
+            .any(|c| c.code == "ambiguous_legacy_xhttp")
+        {
+            return Err("Неоднозначное обновление XHTTP. Сохранён прежний профиль".into());
+        }
+        profiles::preserve_flags(&existing_source_nodes, &mut plan.resulting_nodes)
+            .map_err(|_| SAVE_FAILED)?;
         let removed_count = plan.removed_ids.len();
         next_doc.nodes.retain(|n| n.source_id != source_id);
         next_doc.nodes.extend(plan.resulting_nodes);
 
-        let active_id = next_doc.active_connection_id.clone();
-        if let Some(conn) = next_doc
-            .connection_profiles
-            .iter_mut()
-            .find(|c| c.id == active_id)
+        if plan.active_node_missing
+            || next_doc.active_connection().is_some_and(|conn| conn.active_target.is_none())
         {
-            let target_valid = match &conn.active_target {
-                Some(RuleAction::Node { node_id }) => {
-                    next_doc.nodes.iter().any(|n| n.id == *node_id)
-                }
-                Some(RuleAction::Group { group_id }) => {
-                    next_doc.groups.iter().any(|g| g.id == *group_id)
-                }
-                Some(RuleAction::Direct) => true,
-                _ => false,
+            let outbounds = xray_config::managed_outbounds(&next_doc);
+            let candidates = || {
+                next_doc.nodes.iter().filter(|node| !plan.active_node_missing || node.source_id == source_id)
             };
-            if !target_valid {
-                if let Some(first_node) = next_doc.nodes.first() {
-                    conn.active_target = Some(RuleAction::Node {
-                        node_id: first_node.id.clone(),
-                    });
-                }
+            let target = candidates().find(|node| {
+                node.protocol.protocol == "xray-profile"
+                    || matches!(outbounds.get(node.id.as_str()), Some(Ok(_)))
+            }).or_else(|| {
+                // При явной замене локального набора оставляем выбор в том же
+                // источнике, чтобы компиляция сообщила причину несовместимости.
+                if plan.active_node_missing { candidates().next() } else { None }
+            }).map(|node| RuleAction::Node { node_id: node.id.clone() });
+            if let Some(conn) = next_doc.connection_profiles.iter_mut()
+                .find(|conn| conn.id == next_doc.active_connection_id)
+            {
+                conn.active_target = target;
             }
         }
 
-        let next_revision = self
-            .store
-            .save_profile(expected, next_doc.clone(), "android", "import_subscription")
-            .map_err(|error| error.to_string())?;
-        next_doc.revision = next_revision;
-        self.doc = next_doc;
+        self.save_subscription_document(expected, source_id, next_doc, metadata)?;
         Ok((plan.added_count, plan.updated_count, removed_count))
     }
 
-    pub fn compile_singbox_config(&self) -> Result<CompiledSingBoxPayload, String> {
-        if self.doc.nodes.is_empty() {
-            return Err("нет импортированных узлов — добавьте подписку или конфиг".to_string());
-        }
-
-        let catalog = RuleSetCatalog::default().with_base_dir(&self.rulesets_dir);
-        let rulesets_materialized = catalog
-            .iter()
-            .all(|spec| Path::new(&spec.singbox_path).is_file());
-
-        let opts = CompileOptions {
-            engine_override: Some(EngineKind::SingBox),
-            mixed_port_override: None,
-            enable_tun_override: Some(true),
-            android_libbox: true,
-            ruleset_catalog: catalog,
+    fn save_subscription_document(
+        &mut self,
+        expected: Revision,
+        source_id: &str,
+        mut next_doc: ProfileDocument,
+        metadata: Option<SourceSubscriptionMetadata>,
+    ) -> Result<(), String> {
+        let summary = if let Some(info) = &metadata {
+            if let Some(db) = &self.subscription_db {
+                let url = next_doc
+                    .sources
+                    .iter()
+                    .find(|s| s.id == source_id)
+                    .and_then(|s| s.url.as_deref())
+                    .ok_or(SAVE_FAILED)?;
+                let encoded = serde_json::to_string(info).map_err(|_| SAVE_FAILED)?;
+                db.execute(
+                    "INSERT OR REPLACE INTO android_subscription_pending
+                        (revision, source_id, url_hash, metadata, manual_name) VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![
+                        expected.next().0 as i64,
+                        source_id,
+                        sha256_hex(url.as_bytes()),
+                        encoded,
+                        info.manual_name
+                    ],
+                )
+                .map_err(|_| SAVE_FAILED)?;
+            }
+            SUBSCRIPTION_DOWNLOAD
+        } else {
+            "import_subscription"
         };
+        let next_revision = self
+            .store
+            .save_profile(expected, next_doc.clone(), "android", summary)
+            .map_err(|_| SAVE_FAILED)?;
+        next_doc.revision = next_revision;
+        self.doc = next_doc;
+        if let Some(info) = metadata {
+            self.subscription_metadata
+                .insert(source_id.to_owned(), info);
+        }
+        Ok(())
+    }
 
-        let compiled = compile_profile(&self.doc, &opts)
-            .map_err(|e| format!("не удалось скомпилировать конфиг sing-box: {e}"))?;
-        let mixed_port = self
-            .doc
-            .active_connection()
-            .map(|c| c.vpn_settings.mixed_port)
-            .filter(|&p| p > 0)
-            .unwrap_or(DEFAULT_ANDROID_MIXED_PORT);
-        let config_sha256 = sha256_hex(compiled.rendered.as_bytes());
-        let active_node_label = self.active_target_label();
-        let adblock_enabled = self
-            .doc
-            .active_connection()
-            .map(|c| c.vpn_settings.adblock_enabled)
-            .unwrap_or(false);
+    pub fn compile_xray_config(&self) -> Result<CompiledXrayPayload, String> {
+        if let Some(payload) = self.compile_full_profile()? {
+            return Ok(payload);
+        }
+        let conn = self.doc.active_connection().ok_or("Нет активного профиля подключения")?;
         let default_direct = self.get_mobile_routing().default_direct;
-        let parsed_cfg: Value = serde_json::from_str(&compiled.rendered).unwrap_or(Value::Null);
-        let active_node_tag = parsed_cfg
-            .get("outbounds")
-            .and_then(Value::as_array)
-            .and_then(|arr| {
-                arr.iter()
-                    .find(|o| o.get("tag").and_then(Value::as_str) == Some("smart_auto"))
-            })
-            .and_then(|o| o.get("default"))
-            .and_then(Value::as_str)
-            .map(ToString::to_string);
-        let active_node_id = active_node_tag
-            .as_deref()
-            .and_then(|t| t.strip_prefix("node_"))
-            .map(ToString::to_string)
-            .or_else(|| {
-                self.doc
-                    .active_connection()
-                    .and_then(|c| match &c.active_target {
-                        Some(RuleAction::Node { node_id }) => Some(node_id.clone()),
-                        _ => None,
-                    })
-            });
-
-        Ok(CompiledSingBoxPayload {
-            config_json: compiled.rendered,
-            config_sha256,
-            mixed_port,
-            rulesets_materialized,
-            active_node_label,
-            active_node_revision: self.doc.nodes.iter()
-                .find(|node| Some(&node.id) == active_node_id.as_ref())
-                .map(|node| Self::node_param_revision(node).to_string()),
-            active_node_id,
-            active_node_tag,
-            adblock_enabled,
+        let managed = xray_config::compile_managed(
+            &self.doc,
+            &self.rulesets_dir,
             default_direct,
+        ).map_err(|error| {
+            if conn.active_target.is_none() && !self.doc.nodes.is_empty() {
+                let outbounds = xray_config::managed_outbounds(&self.doc);
+                if outbounds.values().all(Result::is_err) {
+                    if let Some(Err(reason)) = outbounds.get(self.doc.nodes[0].id.as_str()) {
+                        return reason.clone();
+                    }
+                }
+            }
+            error
+        })?;
+        let config_json = managed.config.to_string();
+        let config_sha256 = sha256_hex(config_json.as_bytes());
+        let active_node_tag = Some(format!("node_{}", managed.active.id));
+
+        Ok(CompiledXrayPayload {
+            config_json,
+            config_sha256,
+            mixed_port: conn.vpn_settings.mixed_port,
+            ipv6: conn.vpn_settings.ipv6,
+            mtu: conn.vpn_settings.tun_mtu.unwrap_or(1500),
+            rulesets_materialized: xray_config::rulesets_materialized(&self.rulesets_dir),
+            active_node_label: managed.active.effective_display_name().to_owned(),
+            active_node_id: Some(managed.active.id.clone()),
+            active_node_tag,
+            active_node_revision: Some(Self::node_param_revision(managed.active).to_string()),
+            adblock_enabled: conn.vpn_settings.adblock_enabled,
+            default_direct,
+            full_profile: false,
+            profile_target: None,
         })
+    }
+
+    pub(crate) fn compile_full_profile(&self) -> Result<Option<CompiledXrayPayload>, String> {
+        profiles::compile(self)
+    }
+
+    /// Конкретные локальные правила без маршрута по умолчанию.
+    pub(crate) fn compile_local_xray_rules(
+        &self,
+        resolve_target: impl FnMut(&Rule) -> Result<Value, String>,
+    ) -> Result<Vec<Value>, String> {
+        xray_config::local_rules(&self.doc, &self.rulesets_dir, resolve_target)
     }
 
     /// Возвращает домен (не IP) ТОЛЬКО активного выбранного узла для внутренней проверки bootstrap DNS.
@@ -997,91 +1413,226 @@ impl MobileRuntime {
         serde_json::to_value(results).unwrap_or(Value::Null)
     }
 
+    fn prepare_subscription(
+        &self,
+        expected_revision: Revision,
+        source_id: String,
+        source_name: String,
+        url: String,
+        etag: Option<String>,
+        conditional: bool,
+    ) -> PreparedSubscriptionFetch {
+        let existing = self.doc.sources.iter().find(|source| source.id == source_id);
+        let manual_name = if existing.is_some() {
+            self.subscription_metadata_for(&source_id).manual_name
+        } else {
+            !source_name.trim().is_empty()
+        };
+        PreparedSubscriptionFetch {
+            expected_revision,
+            source_id,
+            source_name,
+            url,
+            etag,
+            updating: existing.is_some(),
+            conditional,
+            manual_name,
+            active_proxy_port: self.active_proxy_port(),
+            proxy_auth: self.active_proxy_auth(),
+            device_headers: self.effective_device_headers(),
+        }
+    }
+
     pub(crate) fn prepare_fetch_subscription_url(
         &self,
         args: &Value,
-    ) -> Result<PreparedSubscriptionFetch, String> {
+    ) -> Result<PreparedSubscriptionFetch, ImportFailure> {
+        self.prepare_new_subscription_url(args, false)
+    }
+
+    pub(crate) fn prepare_replace_source_url(
+        &self,
+        args: &Value,
+    ) -> Result<PreparedSubscriptionFetch, ImportFailure> {
+        self.prepare_new_subscription_url(args, true)
+    }
+
+    fn prepare_new_subscription_url(
+        &self,
+        args: &Value,
+        replacing: bool,
+    ) -> Result<PreparedSubscriptionFetch, ImportFailure> {
         #[derive(Deserialize)]
         struct Args {
             expected_revision: u64,
             source_id: String,
+            #[serde(default)]
             source_name: String,
             url: String,
         }
-        let a: Args = serde_json::from_value(args.clone()).map_err(|e| e.to_string())?;
-        let rev = self.check_revision(a.expected_revision)?;
-        let url = a.url.trim();
-        if !self.doc.sources.iter().any(|source| source.id == a.source_id)
-            && normalized_subscription_url(url).is_some_and(|url| self.has_subscription_url(&url))
-        {
-            return Err("эта подписка уже добавлена".into());
+        let a: Args = serde_json::from_value(args.clone())
+            .map_err(|_| ImportFailure::new("unsupported_format", UNSUPPORTED))?;
+        let rev = self
+            .check_revision(a.expected_revision)
+            .map_err(ImportFailure::from_runtime)?;
+        if a.url.len() > MAX_SUBSCRIPTION_BYTES {
+            return Err(ImportFailure::new("payload_too_large", TOO_LARGE));
         }
-        Ok(PreparedSubscriptionFetch {
-            expected_revision: rev,
-            source_id: a.source_id,
-            source_name: a.source_name,
-            url: url.to_owned(),
-            etag: None,
-            active_proxy_port: self.active_proxy_port(),
-            proxy_auth: self.active_proxy_auth(),
-            device_headers: self.effective_device_headers(),
-        })
+        let url = normalized_subscription_url(&a.url)
+            .ok_or_else(|| ImportFailure::new("unsupported_format", UNSUPPORTED))?;
+        if self.doc.sources.iter().any(|source| {
+            source.id != a.source_id
+                && source
+                    .url
+                    .as_deref()
+                    .and_then(normalized_subscription_url)
+                    .as_ref()
+                    == Some(&url)
+        }) {
+            return Err(ImportFailure::new("duplicate", DUPLICATE));
+        }
+        let source = self.doc.sources.iter().find(|source| source.id == a.source_id);
+        if replacing && !source.is_some_and(|source| source.url.is_some()) {
+            return Err(ImportFailure::new("unsupported_format", "у этого источника нет URL подписки"));
+        }
+        let source_name = source.map_or(a.source_name, |source| source.name.clone());
+        Ok(self.prepare_subscription(rev, a.source_id, source_name, url.into(), None, false))
     }
 
     pub(crate) fn prepare_refresh_subscription(
         &self,
         args: &Value,
-    ) -> Result<PreparedSubscriptionFetch, String> {
+    ) -> Result<PreparedSubscriptionFetch, ImportFailure> {
         #[derive(Deserialize)]
         struct Args {
             expected_revision: u64,
             source_id: String,
         }
-        let a: Args = serde_json::from_value(args.clone()).map_err(|e| e.to_string())?;
-        let rev = self.check_revision(a.expected_revision)?;
+        let a: Args = serde_json::from_value(args.clone())
+            .map_err(|_| ImportFailure::new("unsupported_format", UNSUPPORTED))?;
+        let rev = self
+            .check_revision(a.expected_revision)
+            .map_err(ImportFailure::from_runtime)?;
         let src = self
             .doc
             .sources
             .iter()
             .find(|s| s.id == a.source_id)
-            .cloned()
-            .ok_or_else(|| format!("источник «{}» не найден", a.source_id))?;
+            .ok_or_else(|| ImportFailure::new("import_failed", "источник не найден"))?;
         let url = src
             .url
             .clone()
             .filter(|u| !u.trim().is_empty())
-            .ok_or_else(|| "у этого источника нет URL подписки".to_string())?;
-        Ok(PreparedSubscriptionFetch {
-            expected_revision: rev,
-            source_id: src.id,
-            source_name: src.name,
+            .ok_or_else(|| {
+                ImportFailure::new("unsupported_format", "у этого источника нет URL подписки")
+            })?;
+        Ok(self.prepare_subscription(
+            rev,
+            src.id.clone(),
+            src.name.clone(),
             url,
-            etag: src.etag,
-            active_proxy_port: self.active_proxy_port(),
-            proxy_auth: self.active_proxy_auth(),
-            device_headers: self.effective_device_headers(),
-        })
+            src.etag.clone(),
+            true,
+        ))
     }
 
-    pub(crate) fn commit_subscription_fetch(
+    fn subscription_metadata_for(&self, source_id: &str) -> SourceSubscriptionMetadata {
+        self.subscription_metadata
+            .get(source_id)
+            .cloned()
+            .unwrap_or_else(|| SourceSubscriptionMetadata {
+                manual_name: self.doc.sources.iter().find(|source| source.id == source_id)
+                    .is_some_and(|source| source.url.as_deref().is_some_and(|url| {
+                        source.name != automatic_subscription_name(source_id, url, None)
+                    })),
+                ..Default::default()
+            })
+    }
+
+    pub(crate) fn complete_subscription_fetch(
+        &mut self,
+        prep: PreparedSubscriptionFetch,
+        outcome: Result<SubscriptionFetchOutcome, ImportFailure>,
+    ) -> Result<Value, ImportFailure> {
+        let source_id = prep.source_id.clone();
+        let change = self.apply_subscription_fetch(prep, outcome)?;
+        serde_json::to_value(SubscriptionRefreshResult {
+            snapshot: self.snapshot(),
+            change,
+            compatibility: self.import_compatibility(&source_id),
+        })
+        .map_err(|_| ImportFailure::from_runtime(SAVE_FAILED.into()))
+    }
+
+    fn apply_subscription_fetch(
+        &mut self,
+        prep: PreparedSubscriptionFetch,
+        outcome: Result<SubscriptionFetchOutcome, ImportFailure>,
+    ) -> Result<SubscriptionChange, ImportFailure> {
+        self.check_revision(prep.expected_revision.0)
+            .map_err(ImportFailure::from_runtime)?;
+        let source_id = prep.source_id.clone();
+        let same_source = prep.updating
+            && self.doc.sources.iter().any(|source| {
+                source.id == source_id && source.url.as_deref() == Some(prep.url.as_str())
+            });
+        let result = outcome.and_then(|outcome| self.commit_subscription_fetch(prep, outcome));
+        if let Err(failure) = &result {
+            if same_source {
+                let mut metadata = self.subscription_metadata_for(&source_id);
+                metadata.last_error = Some(failure.code.to_owned());
+                self.save_subscription_check(&source_id, metadata)
+                    .map_err(ImportFailure::from_runtime)?;
+            }
+        }
+        result
+    }
+
+    fn commit_subscription_fetch(
         &mut self,
         prep: PreparedSubscriptionFetch,
         outcome: SubscriptionFetchOutcome,
-    ) -> Result<Value, String> {
-        // Повторно сверяем ревизию перед записью после завершения сетевого I/O вне mutex!
-        let rev = self.check_revision(prep.expected_revision.0)?;
+    ) -> Result<SubscriptionChange, ImportFailure> {
+        let source_id = prep.source_id.as_str();
         match outcome {
-            SubscriptionFetchOutcome::NotModified { transport, .. } => {
-                let res = SubscriptionRefreshResult {
-                    snapshot: self.snapshot(),
+            SubscriptionFetchOutcome::NotModified { transport, etag, metadata: received } => {
+                if !prep.conditional || prep.etag.is_none() {
+                    return Err(SubscriptionFetchError::HttpStatus { status: 304 }.into());
+                }
+                let mut metadata = self.subscription_metadata_for(source_id);
+                metadata.userinfo = received.userinfo.or(metadata.userinfo);
+                metadata.profile_title = received.profile_title.or(metadata.profile_title);
+                metadata.update_interval_hours =
+                    received.update_interval_hours.or(metadata.update_interval_hours);
+                metadata.support_url = received.support_url.or(metadata.support_url);
+                metadata.web_page_url = received.web_page_url.or(metadata.web_page_url);
+                metadata.last_checked_at = Some(now_unix());
+                metadata.last_error = None;
+                let userinfo = metadata.userinfo.clone();
+                let mut next_doc = self.doc.clone();
+                let source = next_doc.sources.iter_mut().find(|s| s.id == source_id)
+                    .ok_or_else(|| ImportFailure::from_runtime(SAVE_FAILED.into()))?;
+                let next_name = if metadata.manual_name {
+                    source.name.clone()
+                } else {
+                    automatic_subscription_name(source_id, &prep.url, metadata.profile_title.as_deref())
+                };
+                let next_etag = etag.or_else(|| source.etag.clone());
+                if next_name != source.name || next_etag != source.etag {
+                    source.name = next_name;
+                    source.etag = next_etag;
+                    self.save_subscription_document(prep.expected_revision, source_id, next_doc, Some(metadata))
+                } else {
+                    self.save_subscription_check(source_id, metadata)
+                }.map_err(ImportFailure::from_runtime)?;
+                Ok(SubscriptionChange {
                     not_modified: true,
                     added: 0,
                     updated: 0,
                     removed: 0,
                     transport,
-                    userinfo: None,
-                };
-                serde_json::to_value(res).map_err(|e| e.to_string())
+                    userinfo,
+                })
             }
             SubscriptionFetchOutcome::Downloaded {
                 transport,
@@ -1089,31 +1640,44 @@ impl MobileRuntime {
                 etag,
                 userinfo,
                 profile_title,
-                ..
+                update_interval_hours,
+                support_url,
+                web_page_url,
             } => {
-                let effective_name = if prep.source_name.trim().is_empty() {
-                    profile_title.unwrap_or_else(|| prep.source_id.clone())
-                } else {
+                let effective_name = if prep.manual_name {
                     prep.source_name
+                } else {
+                    automatic_subscription_name(source_id, &prep.url, profile_title.as_deref())
                 };
-                let (added, updated, removed) = self.apply_parsed_subscription(
-                    rev,
-                    prep.source_id,
-                    effective_name,
-                    Some(prep.url),
-                    &body,
-                    etag,
-                )?;
-                let res = SubscriptionRefreshResult {
-                    snapshot: self.snapshot(),
+                let metadata = SourceSubscriptionMetadata {
+                    userinfo: userinfo.clone(),
+                    profile_title,
+                    update_interval_hours,
+                    support_url,
+                    web_page_url,
+                    last_checked_at: Some(now_unix()),
+                    last_error: None,
+                    manual_name: prep.manual_name,
+                };
+                let (added, updated, removed) = self
+                    .apply_parsed_subscription(
+                        prep.expected_revision,
+                        source_id,
+                        effective_name,
+                        Some(prep.url),
+                        &body,
+                        etag,
+                        Some(metadata),
+                    )
+                    .map_err(ImportFailure::from_runtime)?;
+                Ok(SubscriptionChange {
                     not_modified: false,
                     added,
                     updated,
                     removed,
                     transport,
                     userinfo,
-                };
-                serde_json::to_value(res).map_err(|e| e.to_string())
+                })
             }
         }
     }
@@ -1125,94 +1689,62 @@ impl MobileRuntime {
         }
         let a: Args = serde_json::from_value(args.clone()).map_err(|e| e.to_string())?;
         let rev = self.check_revision(a.expected_revision)?;
-        let sources: Vec<_> = self
+        let sources = self
             .doc
             .sources
             .iter()
+            .filter(|s| s.enabled)
             .filter_map(|s| {
                 let url = s.url.clone().filter(|u| !u.trim().is_empty())?;
-                if !s.enabled {
-                    return None;
-                }
-                Some((s.id.clone(), s.name.clone(), url, s.etag.clone()))
+                Some(self.prepare_subscription(
+                    rev,
+                    s.id.clone(),
+                    s.name.clone(),
+                    url,
+                    s.etag.clone(),
+                    true,
+                ))
             })
             .collect();
         Ok(PreparedRefreshAll {
             expected_revision: rev,
             sources,
-            active_proxy_port: self.active_proxy_port(),
-            proxy_auth: self.active_proxy_auth(),
-            device_headers: self.effective_device_headers(),
         })
     }
 
     pub(crate) fn commit_refresh_all(
         &mut self,
         expected_revision: Revision,
-        fetched: Vec<(String, String, String, Result<SubscriptionFetchOutcome, String>)>,
+        fetched: Vec<FetchedSubscription>,
+        cancellation: &RefreshCancellation,
     ) -> Result<Value, String> {
         self.check_revision(expected_revision.0)?;
-        let mut refreshed = 0usize;
-        let mut not_modified = 0usize;
+        let mut refreshed = 0;
+        let mut not_modified = 0;
         let mut failed = Vec::new();
-        for (src_id, src_name, url, outcome) in fetched {
-            match outcome {
-                Ok(SubscriptionFetchOutcome::NotModified { .. }) => {
-                    not_modified += 1;
+        let mut failure_codes = Vec::new();
+        for (mut prep, outcome) in fetched {
+            cancellation.check()?;
+            // Следующая запись выполняется поверх принятых результатов этой же пачки.
+            prep.expected_revision = self.doc.revision;
+            let name = prep.source_name.clone();
+            match self.apply_subscription_fetch(prep, outcome) {
+                Ok(change) if change.not_modified => not_modified += 1,
+                Ok(_) => refreshed += 1,
+                Err(error) => {
+                    failed.push(format!("{name}: {}", error.message));
+                    failure_codes.push(error.code);
                 }
-                Ok(SubscriptionFetchOutcome::Downloaded { body, etag, .. }) => {
-                    let cur_rev = self.doc.revision;
-                    if let Err(e) = self.apply_parsed_subscription(
-                        cur_rev,
-                        src_id,
-                        src_name.clone(),
-                        Some(url),
-                        &body,
-                        etag,
-                    ) {
-                        failed.push(format!("{src_name}: {e}"));
-                    } else {
-                        refreshed += 1;
-                    }
-                }
-                Err(e) => failed.push(format!("{src_name}: {e}")),
             }
         }
-        let res = RefreshAllResult {
+        serde_json::to_value(RefreshAllResult {
             snapshot: self.snapshot(),
             refreshed,
             not_modified,
             failed,
-        };
-        serde_json::to_value(res).map_err(|e| e.to_string())
-    }
-
-    fn active_target_label(&self) -> String {
-        let Some(target) = self
-            .doc
-            .active_connection()
-            .and_then(|c| c.active_target.as_ref())
-        else {
-            return "AUTO".to_string();
-        };
-        match target {
-            RuleAction::Direct => "DIRECT".to_string(),
-            RuleAction::Block => "BLOCK".to_string(),
-            RuleAction::Group { group_id } => self
-                .doc
-                .groups
-                .iter()
-                .find(|g| g.id == *group_id)
-                .map(|g| g.name.clone())
-                .unwrap_or_else(|| "AUTO".to_string()),
-            RuleAction::Node { node_id } => self
-                .doc
-                .nodes
-                .iter()
-                .find(|n| n.id == *node_id)
-                .map(|n| n.display_name.clone())
-                .unwrap_or_else(|| node_id.clone()),
-        }
+            failure_codes,
+        })
+        .map_err(|e| e.to_string())
     }
 
     fn ping_nodes_impl(&self, node_ids: &[String]) -> NodesPingResult {
@@ -1396,7 +1928,7 @@ impl MobileRuntime {
             let has_lan = rp.rules.iter().any(|r| {
                 matches!(&r.matcher, RuleMatcher::Cidr { value, .. } if value == "192.168.0.0/16")
             });
-            lan_direct = has_lan || rp.rules.is_empty();
+            lan_direct = has_lan;
 
             for r in &rp.rules {
                 match &r.matcher {
@@ -1456,24 +1988,7 @@ impl MobileRuntime {
             });
         }
         if state.lan_direct {
-            rules.push(Rule {
-                id: "mob-lan-10".to_string(),
-                matcher: RuleMatcher::Cidr {
-                    value: "10.0.0.0/8".to_string(),
-                    no_resolve: true,
-                },
-                action: RuleAction::Direct,
-                only_engines: None,
-            });
-            rules.push(Rule {
-                id: "mob-lan-192".to_string(),
-                matcher: RuleMatcher::Cidr {
-                    value: "192.168.0.0/16".to_string(),
-                    no_resolve: true,
-                },
-                action: RuleAction::Direct,
-                only_engines: None,
-            });
+            rules.extend(lan_direct_rules("mob"));
         }
 
         // Категории из заготовок QD (если для категории выбран маршрут)
@@ -1584,9 +2099,32 @@ impl MobileRuntime {
         Ok((self.snapshot(), self.get_mobile_routing()))
     }
 
+    fn xray_routes(&mut self) -> Result<&mut crate::xray_routing::Drafts, String> {
+        if self.xray_routes.is_none() {
+            self.xray_routes = Some(crate::xray_routing::Drafts::open(self.data_dir.as_deref())?);
+        }
+        self.xray_routes.as_mut().ok_or_else(|| "Недоступны правила Xray".into())
+    }
+
+    /// Только для адаптера ядра. Не отдавать содержимое правил в WebView.
+    pub fn xray_routing_plan(
+        &mut self,
+        id: i64,
+        version: i64,
+        session: &crate::xray_routing::SessionRoutes,
+        default: crate::xray_routing::DefaultRoute<'_>,
+    ) -> Result<Value, String> {
+        let profile = self.doc.active_route_profile().ok_or("Нет активного профиля маршрутов")?;
+        let local = session.merge(&profile.rules)?;
+        self.xray_routes()?.plan(id, version, &local, default)
+    }
+
     pub fn dispatch_json(&mut self, op: &str, args_json: &str) -> String {
         match self.dispatch_inner(op, args_json) {
             Ok(v) => ok_json(v),
+            Err(e) if e == ACTIVE_NODE_REMOVED || matches!(op, "import_subscription" | "import_clipboard_nodes") => {
+                crate::import_error_envelope(ImportFailure::from_runtime(e))
+            }
             Err(e) => err_json(e),
         }
     }
@@ -1600,8 +2138,25 @@ impl MobileRuntime {
         };
 
         match op {
+            "xray_routes" => {
+                profiles::edit(self, args)
+            }
             "initial_snapshot" => Ok(serde_json::to_value(self.snapshot()).map_err(|e| e.to_string())?),
-            "list_nodes" => Ok(serde_json::to_value(self.list_nodes()).map_err(|e| e.to_string())?),
+            "list_nodes" => {
+                let views = self.list_nodes();
+                let outbounds = xray_config::managed_outbounds(&self.doc);
+                let mut summaries = Vec::with_capacity(views.len());
+                for (view, node) in views.into_iter().zip(&self.doc.nodes) {
+                    let mut summary = serde_json::to_value(view).map_err(|e| e.to_string())?;
+                    let reason = match outbounds.get(node.id.as_str()) {
+                        Some(Err(reason)) if node.protocol.protocol != "xray-profile" => Some(reason),
+                        _ => None,
+                    };
+                    summary["incompatibility_reason"] = json!(reason);
+                    summaries.push(summary);
+                }
+                Ok(Value::Array(summaries))
+            }
             "list_sources" => Ok(serde_json::to_value(self.list_sources()).map_err(|e| e.to_string())?),
             "preview_clipboard_import" => {
                 let raw = args["raw_payload"].as_str().ok_or("нет текста буфера обмена")?;
@@ -1629,70 +2184,58 @@ impl MobileRuntime {
                     source_url: Option<String>,
                     raw_payload: String,
                 }
-                let a: Args = serde_json::from_value(args).map_err(|e| e.to_string())?;
+                let a: Args = serde_json::from_value(args).map_err(|_| UNSUPPORTED)?;
                 let rev = self.check_revision(a.expected_revision)?;
+                if let Some(url) = a.source_url.as_deref() {
+                    let url = normalized_subscription_url(url).ok_or(UNSUPPORTED)?;
+                    if self.doc.sources.iter().any(|s| {
+                        s.id != a.source_id
+                            && s.url
+                                .as_deref()
+                                .and_then(normalized_subscription_url)
+                                .as_ref()
+                                == Some(&url)
+                    }) {
+                        return Err(DUPLICATE.into());
+                    }
+                }
                 self.apply_parsed_subscription(
                     rev,
-                    a.source_id,
+                    &a.source_id,
                     a.source_name,
                     a.source_url,
                     &a.raw_payload,
                     None,
+                    None,
                 )?;
-                Ok(serde_json::to_value(self.snapshot()).map_err(|e| e.to_string())?)
+                let mut snapshot =
+                    serde_json::to_value(self.snapshot()).map_err(|_| SAVE_FAILED)?;
+                let counts = self.import_compatibility(&a.source_id);
+                snapshot["compatible_count"] = json!(counts.compatible_count);
+                snapshot["incompatible_count"] = json!(counts.incompatible_count);
+                snapshot["incompatibility_reasons"] = json!(counts.incompatibility_reasons);
+                Ok(snapshot)
             }
-            "fetch_subscription_url" => {
-                let prep = self.prepare_fetch_subscription_url(&args)?;
-                let auth_ref = prep
-                    .proxy_auth
-                    .as_ref()
-                    .map(|(u, p)| (u.as_str(), p.as_str()));
-                let outcome = fetch_subscription_auto_with_options(
-                    &prep.url,
-                    prep.etag.as_deref(),
-                    prep.active_proxy_port,
-                    auth_ref,
-                    Some(&prep.device_headers),
-                )
-                .map_err(|e| e.to_string())?;
-                self.commit_subscription_fetch(prep, outcome)
-            }
-            "refresh_subscription" => {
-                let prep = self.prepare_refresh_subscription(&args)?;
-                let auth_ref = prep
-                    .proxy_auth
-                    .as_ref()
-                    .map(|(u, p)| (u.as_str(), p.as_str()));
-                let outcome = fetch_subscription_auto_with_options(
-                    &prep.url,
-                    prep.etag.as_deref(),
-                    prep.active_proxy_port,
-                    auth_ref,
-                    Some(&prep.device_headers),
-                )
-                .map_err(|e| e.to_string())?;
-                self.commit_subscription_fetch(prep, outcome)
+            "fetch_subscription_url" | "refresh_subscription" | "replace_source_url" => {
+                let prep = match op {
+                    "fetch_subscription_url" => self.prepare_fetch_subscription_url(&args),
+                    "replace_source_url" => self.prepare_replace_source_url(&args),
+                    _ => self.prepare_refresh_subscription(&args),
+                }
+                .map_err(|error| error.message)?;
+                let outcome = prep.fetch();
+                self.complete_subscription_fetch(prep, outcome)
+                    .map_err(|error| error.message)
             }
             "refresh_all_subscriptions" => {
+                let cancellation = RefreshCancellation::start(&args)?;
                 let prep = self.prepare_refresh_all(&args)?;
-                let auth_ref = prep
-                    .proxy_auth
-                    .as_ref()
-                    .map(|(u, p)| (u.as_str(), p.as_str()));
-                let mut fetched = Vec::with_capacity(prep.sources.len());
-                for (id, name, url, etag) in prep.sources {
-                    let res = fetch_subscription_auto_with_options(
-                        &url,
-                        etag.as_deref(),
-                        prep.active_proxy_port,
-                        auth_ref,
-                        Some(&prep.device_headers),
-                    )
-                    .map_err(|e| e.to_string());
-                    fetched.push((id, name, url, res));
-                }
-                self.commit_refresh_all(prep.expected_revision, fetched)
+                let revision = prep.expected_revision;
+                let fetched = prep.fetch(&cancellation)?;
+                cancellation.check()?;
+                self.commit_refresh_all(revision, fetched, &cancellation)
             }
+            "cancel_refresh_all" => RefreshCancellation::cancel(&args),
             "delete_source" => {
                 #[derive(Deserialize)]
                 struct Args {
@@ -1722,8 +2265,10 @@ impl MobileRuntime {
                         }
                     }
                 }
+                next.revision = self.store.save_profile(rev, next.clone(), "android", "delete_source")
+                    .map_err(|e| e.to_string())?;
                 self.doc = next;
-                self.persist(rev, "delete_source")?;
+                self.subscription_metadata.remove(&a.source_id);
                 Ok(serde_json::to_value(self.snapshot()).map_err(|e| e.to_string())?)
             }
             "select_target" => {
@@ -1909,6 +2454,7 @@ impl MobileRuntime {
                     .restore_encrypted_backup(&raw, &a.password, "android")
                     .map_err(|e| e.to_string())?;
                 self.doc = self.store.load_profile().map_err(|e| e.to_string())?;
+                self.subscription_metadata.clear();
                 if Self::normalize_for_android(&mut self.doc) {
                     let cur = self.doc.revision;
                     self.persist(cur, "android_normalize_after_backup")?;
@@ -1916,28 +2462,17 @@ impl MobileRuntime {
                 Ok(serde_json::to_value(self.snapshot()).map_err(|e| e.to_string())?)
             }
             "preview_config" => {
-                let catalog = RuleSetCatalog::default().with_base_dir(&self.rulesets_dir);
-                let compiled = compile_profile(
-                    &self.doc,
-                    &CompileOptions {
-                        engine_override: Some(EngineKind::SingBox),
-                        mixed_port_override: None,
-                        enable_tun_override: Some(true),
-                        android_libbox: true,
-                        ruleset_catalog: catalog,
-                    },
-                )
-                .map_err(|e| e.to_string())?;
+                let compiled = self.compile_xray_config()?;
                 Ok(json!({
-                    "engine": compiled.plan.engine,
-                    "format": compiled.format,
-                    "redacted_preview": compiled.redacted_preview,
-                    "disable_engine_firewall": compiled.plan.disable_engine_firewall,
-                    "warnings": compiled.plan.warnings,
+                    "engine": "xray",
+                    "format": "json",
+                    "redacted_preview": xray_config::redacted_preview(&compiled.config_json)?,
+                    "disable_engine_firewall": true,
+                    "warnings": [],
                 }))
             }
-            "compile_singbox_config" => {
-                let compiled = self.compile_singbox_config()?;
+            "compile_xray_config" => {
+                let compiled = self.compile_xray_config()?;
                 Ok(serde_json::to_value(compiled).map_err(|e| e.to_string())?)
             }
             "set_connection_state" => {
@@ -2344,6 +2879,324 @@ mod tests {
         assert!(rt.doc.sources.is_empty());
     }
 
+    fn subscription_download(body: &str, title: &str) -> SubscriptionFetchOutcome {
+        SubscriptionFetchOutcome::Downloaded {
+            transport: FetchTransportUsed::Direct,
+            body: body.to_owned(),
+            etag: Some("test-etag".into()),
+            userinfo: Some(SubscriptionUserinfo {
+                total_bytes: 4096,
+                ..Default::default()
+            }),
+            update_interval_hours: Some(12),
+            profile_title: Some(title.into()),
+            support_url: Some("https://help.example/contact".into()),
+            web_page_url: Some("https://account.example/".into()),
+        }
+    }
+
+    #[test]
+    fn subscription_metadata_survives_reopen_refresh_and_http_304() {
+        let dir = std::env::temp_dir().join(format!(
+            "umiray-subscription-metadata-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut rt = MobileRuntime::open(&dir, &dir).unwrap();
+        let initial = rt.doc.revision.0;
+        let prep = rt
+            .prepare_fetch_subscription_url(&json!({
+                "expected_revision": initial, "source_id": "test", "source_name": "",
+                "url": "https://vpn.example/sub?token=test-token",
+            }))
+            .unwrap();
+        let imported = rt
+            .complete_subscription_fetch(
+                prep,
+                Ok(subscription_download(CLIPBOARD_URI, "Panel title")),
+            )
+            .unwrap();
+        assert_eq!(imported["compatible_count"], 1);
+        assert_eq!(imported["incompatible_count"], 0);
+        let source = rt.list_sources().pop().unwrap();
+        assert_eq!(source.name, "Panel title");
+        assert!(!source.subscription.manual_name);
+        assert_eq!(source.subscription.update_interval_hours, Some(12));
+        assert_eq!(
+            source.subscription.support_url.as_deref(),
+            Some("https://help.example/contact")
+        );
+        assert!(!serde_json::to_string(&source)
+            .unwrap()
+            .contains("test-token"));
+
+        drop(rt);
+        let mut rt = MobileRuntime::open(&dir, &dir).unwrap();
+        assert_eq!(rt.list_sources()[0], source);
+        let prepared = rt
+            .prepare_refresh_all(&json!({ "expected_revision": rt.doc.revision.0 }))
+            .unwrap();
+        let no_cancel = RefreshCancellation::start(&json!({})).unwrap();
+        let refreshed = rt
+            .commit_refresh_all(
+                prepared.expected_revision,
+                vec![(
+                    prepared.sources[0].clone(),
+                    Ok(subscription_download(CLIPBOARD_URI, "New title")),
+                )],
+                &no_cancel,
+            )
+            .unwrap();
+        assert_eq!(refreshed["refreshed"], 1);
+        let source = rt.list_sources().pop().unwrap();
+        assert_eq!(source.name, "New title");
+        assert_eq!(
+            source.subscription.profile_title.as_deref(),
+            Some("New title")
+        );
+        assert_eq!(
+            source.subscription.web_page_url.as_deref(),
+            Some("https://account.example/")
+        );
+        assert_eq!(
+            source.subscription.userinfo.as_ref().unwrap().total_bytes,
+            4096
+        );
+
+        let mut stale = source.subscription.clone();
+        stale.last_checked_at = Some(1);
+        rt.save_subscription_check(&source.id, stale).unwrap();
+        let revision = rt.doc.revision;
+        let args = json!({ "expected_revision": revision.0, "source_id": source.id });
+        let prep = rt.prepare_refresh_subscription(&args).unwrap();
+        let error = ImportFailure::from(SubscriptionFetchError::Network {
+            reason: "secret".into(),
+        });
+        assert!(rt.complete_subscription_fetch(prep, Err(error)).is_err());
+        let failed = rt.list_sources().pop().unwrap();
+        assert_eq!(failed.subscription.last_checked_at, Some(1));
+        assert_eq!(failed.subscription.last_error.as_deref(), Some("network"));
+
+        let prepared = rt.prepare_refresh_all(&args).unwrap();
+        let repeated = rt
+            .commit_refresh_all(
+                prepared.expected_revision,
+                vec![(
+                    prepared.sources[0].clone(),
+                    Ok(SubscriptionFetchOutcome::NotModified {
+                        transport: FetchTransportUsed::Direct,
+                        etag: Some("new-etag".into()),
+                        metadata: SourceSubscriptionMetadata {
+                            userinfo: Some(SubscriptionUserinfo { total_bytes: 8192, ..Default::default() }),
+                            profile_title: Some("Title from 304".into()),
+                            update_interval_hours: Some(24),
+                            support_url: Some("https://help.example/new".into()),
+                            ..Default::default()
+                        },
+                    }),
+                )],
+                &no_cancel,
+            )
+            .unwrap();
+        assert_eq!(repeated["not_modified"], 1);
+        assert_eq!(rt.doc.revision, revision.next());
+        drop(rt);
+        let mut rt = MobileRuntime::open(&dir, &dir).unwrap();
+        let checked = rt.list_sources().pop().unwrap();
+        assert_eq!(checked.updated_at, source.updated_at);
+        assert!(checked.subscription.last_checked_at.unwrap() > 1);
+        assert_eq!(checked.subscription.last_error, None);
+        assert_eq!(checked.subscription.userinfo.unwrap().total_bytes, 8192);
+        assert_eq!(checked.etag.as_deref(), Some("new-etag"));
+        assert_eq!(checked.name, "Title from 304");
+        assert_eq!(checked.subscription.update_interval_hours, Some(24));
+        assert_eq!(checked.subscription.support_url.as_deref(), Some("https://help.example/new"));
+        assert_eq!(checked.subscription.web_page_url, source.subscription.web_page_url);
+        let prep = rt.prepare_replace_source_url(&json!({
+            "expected_revision": rt.doc.revision.0, "source_id": source.id,
+            "url": "https://www.new-provider.example/sub",
+        })).unwrap();
+        let mut outcome = subscription_download(CLIPBOARD_URI, "Unused");
+        if let SubscriptionFetchOutcome::Downloaded { profile_title, .. } = &mut outcome {
+            *profile_title = None;
+        }
+        rt.complete_subscription_fetch(prep, Ok(outcome)).unwrap();
+        assert_eq!(rt.list_sources()[0].name, "new-provider.example");
+        drop(rt);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn replacing_subscription_url_preserves_identity_and_ignores_failed_download() {
+        let dir = std::env::temp_dir().join(format!(
+            "umiray-subscription-manual-{}-{}", std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos(),
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut rt = MobileRuntime::open(&dir, &dir).unwrap();
+        let prep = rt.prepare_fetch_subscription_url(&json!({
+            "expected_revision": rt.doc.revision.0, "source_id": "test", "source_name": "My name",
+            "url": "https://vpn.example/first",
+        })).unwrap();
+        rt.complete_subscription_fetch(
+            prep,
+            Ok(subscription_download(CLIPBOARD_URI, "Provider name")),
+        )
+        .unwrap();
+        let node_id = rt.doc.nodes[0].id.clone();
+        rt.doc.nodes[0].favorite = true;
+        rt.doc.sources[0].enabled = false;
+        rt.persist(rt.doc.revision, "test settings").unwrap();
+        drop(rt);
+        let mut rt = MobileRuntime::open(&dir, &dir).unwrap();
+        assert!(rt.subscription_metadata_for("test").manual_name);
+
+        let args = json!({
+            "expected_revision": rt.doc.revision.0, "source_id": "test", "url": "https://vpn.example/new",
+        });
+        let prep = rt.prepare_replace_source_url(&args).unwrap();
+        assert_eq!(prep.etag, None);
+        let failure = rt
+            .complete_subscription_fetch(prep, Ok(subscription_download("<html>", "Ignored")))
+            .unwrap_err();
+        assert_eq!(failure.code, "unsupported_format");
+        assert_eq!(
+            rt.doc.sources[0].url.as_deref(),
+            Some("https://vpn.example/first")
+        );
+
+        let prep = rt.prepare_replace_source_url(&args).unwrap();
+        rt.complete_subscription_fetch(
+            prep,
+            Ok(subscription_download(CLIPBOARD_URI, "Replacement title")),
+        )
+        .unwrap();
+        assert_eq!(
+            rt.doc.sources[0].url.as_deref(),
+            Some("https://vpn.example/new")
+        );
+        assert_eq!(rt.doc.sources[0].id, "test");
+        assert_eq!(rt.doc.sources[0].name, "My name");
+        assert!(!rt.doc.sources[0].enabled);
+        assert_eq!(rt.doc.nodes[0].id, node_id);
+        assert!(rt.doc.nodes[0].favorite);
+        drop(rt);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn refresh_or_replacement_cannot_fall_back_to_another_subscription() {
+        let mut rt = MobileRuntime::open_in_memory(Default::default()).unwrap();
+        for (id, body, url) in [
+            ("a", CLIPBOARD_URI, "https://a.example/old"),
+            ("b", CLIPBOARD_URI_OTHER, "https://b.example/sub"),
+        ] {
+            let prep = rt.prepare_fetch_subscription_url(&json!({
+                "expected_revision": rt.doc.revision.0, "source_id": id, "url": url,
+            })).unwrap();
+            rt.complete_subscription_fetch(prep, Ok(subscription_download(body, id))).unwrap();
+        }
+        let before = rt.store.load_profile().unwrap();
+        let active = rt.compile_xray_config().unwrap();
+        assert_eq!(rt.doc.nodes[0].source_id, "a");
+        assert_eq!(active.active_node_id.as_deref(), Some(rt.doc.nodes[0].id.as_str()));
+        let args = json!({
+            "expected_revision": before.revision.0, "source_id": "a", "url": "https://a.example/new",
+        });
+        for prep in [
+            rt.prepare_refresh_subscription(&args).unwrap(),
+            rt.prepare_replace_source_url(&args).unwrap(),
+        ] {
+            let failure = rt.complete_subscription_fetch(
+                prep, Ok(subscription_download(CLIPBOARD_URI_OTHER, "Changed")),
+            ).unwrap_err();
+            assert_eq!(failure.code, "active_node_removed");
+            let stored = rt.store.load_profile().unwrap();
+            assert_eq!(stored.revision, before.revision);
+            assert_eq!(stored.nodes, before.nodes);
+            assert_eq!(stored.sources, before.sources);
+            assert_eq!(stored.active_connection(), before.active_connection());
+            assert_eq!(rt.compile_xray_config().unwrap().config_json, active.config_json);
+        }
+    }
+
+    #[test]
+    fn lan_direct_compiles_on_fresh_legacy_and_explicit_mobile_profiles() {
+        let dir = std::env::temp_dir().join(format!(
+            "umiray-lan-routing-{}-{}", std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos(),
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let assert_lan = |rt: &MobileRuntime| {
+            assert!(rt.get_mobile_routing().lan_direct);
+            let config: Value =
+                serde_json::from_str(&rt.compile_xray_config().unwrap().config_json).unwrap();
+            let rules = config["routing"]["rules"].as_array().unwrap();
+            for cidr in ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7", "fe80::/10"] {
+                assert!(rules.iter().any(|rule| {
+                    rule["ip"] == json!([cidr]) && rule["outboundTag"] == "umiray.direct"
+                }), "missing LAN Direct for {cidr}");
+            }
+        };
+        let mut rt = MobileRuntime::open(&dir, &dir).unwrap();
+        rt.apply_parsed_subscription(
+            rt.doc.revision, "a", "A".into(), None, CLIPBOARD_URI, None, None,
+        ).unwrap();
+        assert_lan(&rt);
+        rt.doc.route_profiles[0].rules.retain(|rule| {
+            matches!(&rule.matcher, RuleMatcher::Cidr { value, .. }
+                if matches!(value.as_str(), "10.0.0.0/8" | "192.168.0.0/16"))
+        });
+        rt.persist(rt.doc.revision, "legacy LAN Direct").unwrap();
+        drop(rt);
+
+        let mut rt = MobileRuntime::open(&dir, &dir).unwrap();
+        assert_lan(&rt);
+        for lan_direct in [false, true] {
+            rt.dispatch_inner("set_mobile_routing", &json!({
+                "expected_revision": rt.doc.revision.0,
+                "routing": {"lan_direct": lan_direct, "adblock": false, "ru_direct": false},
+            }).to_string()).unwrap();
+            assert_eq!(rt.get_mobile_routing().lan_direct, lan_direct);
+        }
+        assert_lan(&rt);
+        drop(rt);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn import_reports_xray_incompatibility_and_safe_error_codes() {
+        let mut rt = MobileRuntime::open_in_memory(Default::default()).unwrap();
+        let rev = rt.doc.revision;
+        let raw =
+            "tuic://11111111-2222-3333-4444-555555555555:example-password@node.example:443#TUIC";
+        let result = rt
+            .dispatch_inner(
+                "import_subscription",
+                &clipboard_args(rev, "unsupported", raw),
+            )
+            .unwrap();
+        assert_eq!(result["compatible_count"], 0);
+        assert_eq!(result["incompatible_count"], 1);
+        assert!(result["incompatibility_reasons"][0]
+            .as_str()
+            .unwrap()
+            .contains("TUIC"));
+        assert!(!result.to_string().contains("example-password"));
+
+        let response = rt.dispatch_json(
+            "import_subscription",
+            &clipboard_args(rt.doc.revision, "invalid", "invalid-secret-payload"),
+        );
+        let value: Value = serde_json::from_str(&response).unwrap();
+        assert_eq!(value["error_code"], "unsupported_format");
+        assert!(!response.contains("invalid-secret-payload"));
+    }
+
     #[test]
     fn clipboard_duplicate_url_fails_before_network_and_preserves_refresh() {
         let mut rt = MobileRuntime::open_in_memory(PathBuf::from("/tmp/nonexistent-rulesets"))
@@ -2351,11 +3204,12 @@ mod tests {
         let url = "https://example.com/sub?token=clipboard-secret";
         rt.apply_parsed_subscription(
             rt.snapshot().revision,
-            "saved".to_string(),
+            "saved",
             "Saved".to_string(),
             Some(url.to_string()),
             CLIPBOARD_URI,
             Some("etag-1".to_string()),
+            None,
         )
         .unwrap();
         let revision = rt.snapshot().revision;
@@ -2382,11 +3236,11 @@ mod tests {
     }
 
     #[test]
-    fn mobile_runtime_imports_compiles_singbox_tun_and_tracks_connection() {
+    fn mobile_runtime_imports_xhttp_and_tracks_connection() {
         let mut rt = MobileRuntime::open_in_memory(PathBuf::from("/tmp/nonexistent-rulesets"))
             .expect("open in memory");
         let snap = rt.snapshot();
-        assert_eq!(snap.active_engine, EngineKind::SingBox);
+        assert_eq!(snap.active_engine, EngineKind::Xray);
         assert!(!snap.mcp_enabled);
 
         let import_res: Value = serde_json::from_str(&rt.dispatch_json(
@@ -2395,252 +3249,178 @@ mod tests {
                 "expected_revision": snap.revision.0,
                 "source_id": "src-test",
                 "source_name": "Test Sub",
-                "source_url": null,
-                "raw_payload": "vless://11111111-2222-3333-4444-555555555555@example.com:443?security=reality&sni=example.com&fp=chrome&pbk=abc123&type=tcp#Finland-1"
-            })
-            .to_string(),
-        ))
-        .unwrap();
+                "raw_payload": "vless://11111111-2222-3333-4444-555555555555@example.invalid:443?security=reality&sni=front.invalid&fp=chrome&pbk=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA&sid=abcd&type=xhttp&mode=stream-one&path=%2Fprobe%3Fkey%3Ddemo#Finland-1"
+            }).to_string(),
+        )).unwrap();
         assert_eq!(import_res["ok"], true, "{import_res}");
         assert_eq!(import_res["data"]["nodes_count"], 1);
 
         let compiled_res: Value =
-            serde_json::from_str(&rt.dispatch_json("compile_singbox_config", "{}")).unwrap();
+            serde_json::from_str(&rt.dispatch_json("compile_xray_config", "{}")).unwrap();
         assert_eq!(compiled_res["ok"], true, "{compiled_res}");
-        let cfg: Value =
-            serde_json::from_str(compiled_res["data"]["config_json"].as_str().unwrap()).unwrap();
-        let inbounds = cfg["inbounds"].as_array().unwrap();
-        let tun = inbounds.iter().find(|i| i["type"] == "tun").expect("tun inbound");
-        assert_eq!(tun["auto_route"], true);
-        assert_eq!(tun["auto_redirect"], false);
-        assert!(tun.get("interface_name").is_none());
+        let data = &compiled_res["data"];
+        assert_eq!(data["full_profile"], false);
+        assert_eq!(data["active_node_tag"], format!("node_{}", rt.doc.nodes[0].id));
+        let cfg: Value = serde_json::from_str(data["config_json"].as_str().unwrap()).unwrap();
+        assert!(cfg.get("inbounds").is_none());
+        assert!(cfg.get("dns").is_none());
+        assert_eq!(cfg["outbounds"][0]["protocol"], "blackhole");
+        let outbound = &cfg["outbounds"][2];
+        assert_eq!(outbound["protocol"], "vless");
+        assert_eq!(outbound["settings"]["encryption"], "none");
+        assert!(outbound["settings"].get("vnext").is_none());
+        assert_eq!(outbound["streamSettings"]["network"], "xhttp");
+        assert_eq!(outbound["streamSettings"]["xhttpSettings"]["path"], "/probe?key=demo");
+        assert_eq!(outbound["streamSettings"]["xhttpSettings"]["mode"], "stream-one");
+        assert_eq!(outbound["streamSettings"]["realitySettings"]["serverName"], "front.invalid");
+        assert_eq!(outbound["streamSettings"]["realitySettings"]["shortId"], "abcd");
+        assert_eq!(rt.build_smart_node_descriptors().len(), 1);
+        assert!(rt.build_smart_node_descriptors()[0].compatible);
+
+        let preview = rt.dispatch_json("preview_config", "{}");
+        assert!(!preview.contains("front.invalid"));
+        assert!(!preview.contains("key=demo"));
+        assert!(!preview.contains("11111111-2222-3333-4444-555555555555"));
 
         let state_res: Value = serde_json::from_str(&rt.dispatch_json(
             "set_connection_state",
             &json!({
                 "connection": {
                     "state": "connected",
-                    "engine": "sing-box",
+                    "engine": "xray",
                     "pid": 1,
                     "mixed_port": 2080,
-                    "config_sha256": compiled_res["data"]["config_sha256"],
+                    "config_sha256": data["config_sha256"],
                     "rulesets_materialized": false
                 }
-            })
-            .to_string(),
-        ))
-        .unwrap();
+            }).to_string(),
+        )).unwrap();
         assert_eq!(state_res["ok"], true);
         assert_eq!(state_res["data"]["connection"]["state"], "connected");
     }
 
     #[test]
-    fn mobile_runtime_default_direct_inverted_routing_uses_smart_auto_for_categories_and_proxy_dns() {
-        let mut rt = MobileRuntime::open_in_memory(PathBuf::from("/tmp/nonexistent-rulesets"))
-            .expect("open in memory");
-        let snap = rt.snapshot();
-        let imp: Value = serde_json::from_str(&rt.dispatch_json(
+    fn mobile_runtime_direct_keeps_selected_smart_target_and_splits_local_sets() {
+        let dir = std::env::temp_dir().join(format!(
+            "umiray-t028-routing-{}-{}",
+            std::process::id(),
+            UNIX_EPOCH.elapsed().unwrap().as_nanos(),
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let mut rt = MobileRuntime::open_in_memory(dir.clone()).unwrap();
+        let payload = "\
+vless://11111111-2222-3333-4444-555555555550@node0.invalid:443?security=tls&type=ws&path=%2Ftunnel&host=front.invalid#Node0
+\
+vless://11111111-2222-3333-4444-555555555551@node1.invalid:443?security=tls&type=tcp#Node1NoSni
+\
+vless://11111111-2222-3333-4444-555555555552@node2.invalid:80?security=none&type=tcp#Node2Plain";
+        let imported: Value = serde_json::from_str(&rt.dispatch_json(
             "import_subscription",
             &json!({
-                "expected_revision": snap.revision.0,
+                "expected_revision": rt.snapshot().revision.0,
                 "source_id": "src-test",
-                "source_name": "Test Sub",
-                "source_url": null,
-                "raw_payload": "vless://11111111-2222-3333-4444-555555555555@example.com:443?security=reality&sni=example.com&fp=chrome&pbk=abc123&type=tcp#NL-1"
-            })
-            .to_string(),
-        ))
-        .unwrap();
-        let rev = imp["data"]["revision"].as_u64().unwrap();
+                "source_name": "Test",
+                "raw_payload": payload
+            }).to_string(),
+        )).unwrap();
+        assert_eq!(imported["ok"], true, "{imported}");
+        let nodes = rt.list_nodes();
+        assert_eq!(nodes.len(), 3);
+        assert!(!serde_json::to_string(&nodes).unwrap().contains("node0.invalid"));
+        let selected = rt.dispatch_inner("select_target", &json!({
+            "expected_revision": rt.snapshot().revision.0,
+            "target": {"kind": "node", "node_id": nodes[1].id},
+        }).to_string());
+        assert!(selected.is_ok());
+        let set = rt.dispatch_inner("set_mobile_routing", &json!({
+            "expected_revision": rt.snapshot().revision.0,
+            "routing": {
+                "adblock": true, "ru_direct": false, "lan_direct": true, "default_direct": true,
+                "categories": {"games": "smart"},
+            }
+        }).to_string()).unwrap();
+        assert_eq!(set["routing"]["categories"]["games"], "smart");
 
-        let set_res: Value = serde_json::from_str(&rt.dispatch_json(
-            "set_mobile_routing",
-            &json!({
-                "expected_revision": rev,
-                "routing": {
-                    "adblock": true,
-                    "ru_direct": true,
-                    "lan_direct": true,
-                    "default_direct": true,
-                    "categories": {
-                        "ai": "smart"
-                    }
-                }
-            })
-            .to_string(),
-        ))
-        .unwrap();
-        assert_eq!(set_res["ok"], true, "{set_res}");
-        assert_eq!(set_res["data"]["routing"]["default_direct"], true);
-        assert_eq!(set_res["data"]["routing"]["categories"]["ai"], "smart");
+        assert!(rt.compile_xray_config().err().unwrap().contains("category-ads-all"));
+        std::fs::write(dir.join("geosite:category-ads-all.json"), r#"{"domain":["domain:ads.invalid"],"ip":[]}"#).unwrap();
+        std::fs::write(dir.join("qd:games.json"), r#"{"domain":["domain:game.invalid"],"ip":["192.0.2.0/24","2001:db8::/32"]}"#).unwrap();
 
-        let compiled_res: Value =
-            serde_json::from_str(&rt.dispatch_json("compile_singbox_config", "{}")).unwrap();
-        assert_eq!(compiled_res["ok"], true, "{compiled_res}");
-        let cfg: Value =
-            serde_json::from_str(compiled_res["data"]["config_json"].as_str().unwrap()).unwrap();
-        assert_eq!(cfg["route"]["final"], "direct");
-        assert_eq!(cfg["dns"]["final"], "direct-dns");
+        let boot_dom = rt.dispatch_inner("internal_bootstrap_domain", "{}").unwrap();
+        assert_eq!(boot_dom["domain"], "node1.invalid");
+        let compiled = rt.compile_xray_config().expect("compile");
+        assert!(compiled.adblock_enabled);
+        assert!(compiled.default_direct);
+        assert_eq!(compiled.active_node_tag, Some(format!("node_{}", nodes[1].id)));
+        let cfg: Value = serde_json::from_str(&compiled.config_json).unwrap();
+        let groups = cfg["routing"]["balancers"].as_array().unwrap();
+        let selected_tag = format!("umiray.SESSION.node.{}", nodes[1].id);
+        assert_eq!(groups.len(), 2);
+        for (group, tag) in groups.iter().zip(["umiray.SESSION.live", "umiray.SESSION.probe"]) {
+            assert_eq!(group["tag"], tag);
+            assert_eq!(group["fallbackTag"], selected_tag);
+            assert_eq!(group["selector"], json!(["umiray.SESSION.node."]));
+        }
+        let by_id = |id: &str| cfg["outbounds"].as_array().unwrap().iter()
+            .find(|outbound| outbound["tag"] == format!("umiray.SESSION.node.{id}")).unwrap();
+        let ws = &by_id(&nodes[0].id)["streamSettings"];
+        assert_eq!(ws["network"], "ws");
+        assert_eq!(ws["wsSettings"]["path"], "/tunnel");
+        assert_eq!(ws["wsSettings"]["host"], "front.invalid");
+        assert_eq!(ws["security"], "tls");
+        let no_sni = &by_id(&nodes[1].id)["streamSettings"];
+        assert_eq!(no_sni["security"], "tls");
+        assert!(no_sni["tlsSettings"].get("serverName").is_none());
+        assert_eq!(by_id(&nodes[2].id)["streamSettings"]["security"], "none");
 
-        let proxy_dns = cfg["dns"]["servers"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|s| s["tag"] == "proxy-dns")
-            .expect("proxy-dns");
-        assert_eq!(proxy_dns["detour"], "smart_auto");
-
-        let expected_ai_tag = RuleSetCatalog::safe_tag("qd:ai");
-        let ai_rule = cfg["route"]["rules"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|r| {
-                r.get("rule_set")
-                    .and_then(Value::as_array)
-                    .is_some_and(|a| a.iter().any(|v| v.as_str() == Some(expected_ai_tag.as_str())))
-            })
-            .expect("qd:ai route rule");
-        assert_eq!(ai_rule["outbound"], "smart_auto");
-        assert_eq!(compiled_res["data"]["adblock_enabled"], true);
-        assert_eq!(compiled_res["data"]["default_direct"], true);
+        let rules = cfg["routing"]["rules"].as_array().unwrap();
+        assert_eq!(rules[0]["outboundTag"], "umiray.block");
+        assert_eq!(rules[0]["domain"], json!(["domain:ads.invalid"]));
+        for cidr in ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7", "fe80::/10"] {
+            assert!(rules.iter().any(|rule| {
+                rule["outboundTag"] == "umiray.direct" && rule["ip"] == json!([cidr])
+            }), "{cidr} is missing from LAN Direct");
+        }
+        let game_domain = rules.iter().find(|r| r["domain"] == json!(["domain:game.invalid"])).unwrap();
+        let game_ip = rules.iter().find(|r| r["ip"] == json!(["192.0.2.0/24","2001:db8::/32"])).unwrap();
+        assert_eq!(game_domain["balancerTag"], "umiray.SESSION.live");
+        assert_eq!(game_ip["balancerTag"], "umiray.SESSION.live");
+        assert!(game_domain.get("ip").is_none());
+        assert!(game_ip.get("domain").is_none());
+        assert_eq!(rules.last().unwrap()["outboundTag"], "umiray.direct");
+        assert_eq!(rules.last().unwrap()["network"], "tcp,udp");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
-    fn t025_direct_preserves_second_node_ws_host_tls_no_sni_and_fakeip_rules() {
-        let mut rt = MobileRuntime::open_in_memory(PathBuf::from("/tmp/nonexistent-rulesets"))
-            .expect("open in memory");
-        let snap = rt.snapshot();
+    fn incompatible_nodes_stay_visible_and_do_not_enter_smart() {
+        let mut rt = MobileRuntime::open_in_memory(PathBuf::from("/tmp/nonexistent-rulesets")).unwrap();
         let payload = "\
-vless://11111111-2222-3333-4444-555555555550@node0.example.com:443?security=tls&type=ws&path=%2Ftunnel&host=ws-cdn.example.com#Node0\n\
-vless://11111111-2222-3333-4444-555555555551@node1.example.com:443?security=tls&type=tcp#Node1NoSni\n\
-vless://11111111-2222-3333-4444-555555555552@node2.example.com:80?security=none&type=tcp#Node2Plain";
-        let imp: Value = serde_json::from_str(&rt.dispatch_json(
-            "import_subscription",
-            &json!({
-                "expected_revision": snap.revision.0,
-                "source_id": "src-t025",
-                "source_name": "T025",
-                "source_url": null,
-                "raw_payload": payload,
-            })
-            .to_string(),
-        ))
-        .unwrap();
-        assert_eq!(imp["ok"], true, "{imp}");
-        let nodes = rt.list_nodes();
-        assert_eq!(nodes.len(), 3);
-        // list_nodes не раскрывает server
-        let nodes_json = serde_json::to_string(&nodes).unwrap();
-        assert!(!nodes_json.contains("node0.example.com"));
-
-        // Выбираем 2-й узел (без SNI, но с security=tls) и включаем Direct по умолчанию
-        let rev = rt.snapshot().revision.0;
-        let sel: Value = serde_json::from_str(&rt.dispatch_json(
-            "select_target",
-            &json!({
-                "expected_revision": rev,
-                "target": {"kind": "node", "node_id": nodes[1].id},
-            })
-            .to_string(),
-        ))
-        .unwrap();
-        assert_eq!(sel["ok"], true, "{sel}");
-
-        let rev = rt.snapshot().revision.0;
-        let route_res: Value = serde_json::from_str(&rt.dispatch_json(
-            "set_mobile_routing",
-            &json!({
-                "expected_revision": rev,
-                "routing": {
-                    "adblock": true,
-                    "ru_direct": true,
-                    "lan_direct": true,
-                    "default_direct": true,
-                    "categories": {"ai": "smart", "games": "smart"}
-                }
-            })
-            .to_string(),
-        ))
-        .unwrap();
-        assert_eq!(route_res["ok"], true, "{route_res}");
-
-        // internal_bootstrap_domain отдаёт домен ТОЛЬКО активного узла
-        let boot_dom: Value =
-            serde_json::from_str(&rt.dispatch_json("internal_bootstrap_domain", "{}")).unwrap();
-        assert_eq!(boot_dom["data"]["domain"], "node1.example.com");
-
-        let compiled = rt.compile_singbox_config().expect("compile");
-        assert!(compiled.adblock_enabled);
-        assert!(compiled.default_direct);
-        let expected_tag = format!("node_{}", nodes[1].id);
-        assert_eq!(compiled.active_node_tag.as_deref(), Some(expected_tag.as_str()));
-
-        let cfg: Value = serde_json::from_str(&compiled.config_json).unwrap();
-        let outbounds = cfg["outbounds"].as_array().unwrap();
-        // smart_auto и probe_sel сохранили второй узел в режиме Direct!
-        let smart_auto = outbounds.iter().find(|o| o["tag"] == "smart_auto").unwrap();
-        assert_eq!(smart_auto["default"], expected_tag);
-        let probe_sel = outbounds.iter().find(|o| o["tag"] == "probe_sel").unwrap();
-        assert_eq!(probe_sel["default"], expected_tag);
-
-        // Node0 WS Host перенесён в transport.headers.Host
-        let n0 = outbounds
-            .iter()
-            .find(|o| o["tag"] == format!("node_{}", nodes[0].id))
-            .unwrap();
-        assert_eq!(n0["transport"]["type"], "ws");
-        assert_eq!(n0["transport"]["path"], "/tunnel");
-        assert_eq!(n0["transport"]["headers"]["Host"], "ws-cdn.example.com");
-        assert_eq!(n0["tls"]["enabled"], true);
-
-        // Node1 без SNI имеет tls.enabled = true
-        let n1 = outbounds.iter().find(|o| o["tag"] == expected_tag).unwrap();
-        assert_eq!(n1["tls"]["enabled"], true);
-
-        // Node2 контрольный security=none не имеет tls
-        let n2 = outbounds
-            .iter()
-            .find(|o| o["tag"] == format!("node_{}", nodes[2].id))
-            .unwrap();
-        assert!(n2.get("tls").is_none());
-
-        // Смешанный qd:games использует отдельный доменный rs_qd_games_domain в dns.rules
-        let dns_rules = cfg["dns"]["rules"].as_array().unwrap();
-        assert!(dns_rules.iter().any(|r| {
-            r.get("rule_set")
-                .and_then(Value::as_array)
-                .is_some_and(|a| a.iter().any(|v| v == "rs_qd_games_domain"))
-        }));
-
-        // Включаем Fake-IP + IPv6 и проверяем правила fakeip в dns.rules
-        let rev = rt.snapshot().revision.0;
-        let mut settings: Value = serde_json::from_str(&rt.dispatch_json("get_settings", "{}")).unwrap();
-        settings["data"]["vpn"]["ipv6"] = json!(true);
-        let _ = rt.dispatch_json(
-            "update_vpn_settings",
-            &json!({"expected_revision": rev, "settings": settings["data"]["vpn"]}).to_string(),
-        );
-        let rev = rt.snapshot().revision.0;
-        settings["data"]["advanced"]["dns_mode"] = json!("fake-ip");
-        let _ = rt.dispatch_json(
-            "update_advanced_settings",
-            &json!({"expected_revision": rev, "settings": settings["data"]["advanced"]}).to_string(),
-        );
-        let fip_cfg: Value =
-            serde_json::from_str(&rt.compile_singbox_config().unwrap().config_json).unwrap();
-        assert!(fip_cfg["dns"]["rules"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|r| r["server"] == "fakeip"));
-        let fip_srv = fip_cfg["dns"]["servers"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|s| s["tag"] == "fakeip")
-            .unwrap();
-        assert_eq!(fip_srv["inet6_range"], "fc00::/18");
+tuic://11111111-2222-3333-4444-555555555550@test.invalid:443#TUIC
+\
+vless://11111111-2222-3333-4444-555555555551@test.invalid:443?security=tls&type=http#Legacy
+\
+vless://11111111-2222-3333-4444-555555555552@test.invalid:443?security=tls&type=httpupgrade#HTTPUpgrade";
+        let prep = rt.prepare_fetch_subscription_url(&json!({
+            "expected_revision": rt.doc.revision.0,
+            "source_id": "src-test",
+            "url": "https://provider.example/sub",
+        })).unwrap();
+        let result = rt.complete_subscription_fetch(prep, Ok(subscription_download(payload, "Test"))).unwrap();
+        assert_eq!(result["compatible_count"], 1);
+        assert_eq!(result["incompatible_count"], 2);
+        let listed = rt.dispatch_inner("list_nodes", "{}").unwrap();
+        let listed = listed.as_array().unwrap();
+        assert_eq!(listed.len(), 3);
+        let reason = |i: usize| listed[i]["incompatibility_reason"].as_str().unwrap_or("");
+        assert!(reason(0).contains("TUIC"));
+        assert!(reason(1).contains("HTTP/2"));
+        assert!(listed[2]["incompatibility_reason"].is_null());
+        let smart = rt.build_smart_node_descriptors();
+        assert!(!smart[0].compatible);
+        assert!(!smart[1].compatible);
+        assert!(smart[2].compatible);
+        let compiled = rt.compile_xray_config().expect("choose the first compatible Xray node");
+        assert_eq!(compiled.active_node_id.as_deref(), listed[2]["id"].as_str());
     }
 
     #[test]
@@ -2661,7 +3441,9 @@ vless://11111111-2222-3333-4444-555555555552@node2.example.com:80?security=none&
         ))
         .unwrap();
         assert_eq!(imp["ok"], true, "{imp}");
-        let err = rt.compile_singbox_config().expect_err("must reject ambiguous TLS");
+        rt.compile_xray_config().expect_err("must reject ambiguous TLS");
+        let listed = rt.dispatch_inner("list_nodes", "{}").unwrap();
+        let err = listed[0]["incompatibility_reason"].as_str().unwrap();
         assert!(
             err.contains("явный режим защиты") || err.contains("TLS"),
             "unexpected error: {err}"

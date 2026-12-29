@@ -273,7 +273,7 @@ data class DnsState(
  *    - отмена и общий бюджет времени (4500 мс) с первой попытки, ограниченный пул потоков;
  *    - объединение одновременных проб по ключу сети и отбрасывание устаревших результатов.
  * 2) Proxy DNS (внутри активного выхода через авторизованный `probe-in`):
- *    - синхронизирует `probe_sel` на текущий активный узел перед замером;
+ *    - синхронизирует `probe` на текущий активный узел перед замером;
  *    - привязывает кэш к паре `(networkKey, activeNodeId)` и не продлевает кэш при пустом результате;
  *    - строго разделяет обычные и фильтрующие (AdBlock) кандидаты + держит резервный сервер внутри выхода.
  */
@@ -693,12 +693,13 @@ object UmirayDnsEngine {
             if (network != null) {
                 network.bindSocket(sock)
             }
-            val addr = InetAddress.getByName(host)
+            val addr = android.net.InetAddresses.parseNumericAddress(host)
+            val deadlineNs = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs.toLong())
             sock.connect(InetSocketAddress(addr, port))
             if (cancelToken?.isCancelled() == true) return null
             val sendPkt = DatagramPacket(query, query.size)
             sock.send(sendPkt)
-            val buf = ByteArray(2048)
+            val buf = ByteArray(65_535)
             val recvPkt = DatagramPacket(buf, buf.size)
             sock.receive(recvPkt)
             if (cancelToken?.isCancelled() == true) return null
@@ -711,7 +712,11 @@ object UmirayDnsEngine {
                 actualSource = recvPkt.address,
                 actualPort = recvPkt.port,
             )
-            if (validation.validPacket) raw else null
+            when {
+                !validation.validPacket -> null
+                !validation.truncated -> raw
+                else -> exchangeTcp(addr, port, query, network, deadlineNs, cancelToken)
+            }
         } catch (_: Exception) {
             null
         } finally {
@@ -722,6 +727,42 @@ object UmirayDnsEngine {
             }
         }
     }
+
+    private fun exchangeTcp(
+        addr: InetAddress, port: Int, query: ByteArray, network: Network?, deadlineNs: Long,
+        cancelToken: DnsCancelToken?,
+    ): ByteArray? {
+        fun remaining() = TimeUnit.NANOSECONDS.toMillis(deadlineNs - System.nanoTime()).toInt()
+        return runCatching {
+            java.net.Socket().use { socket ->
+                val unregister = cancelToken?.register { runCatching { socket.close() } }
+                try {
+                    val available = remaining()
+                    if (available <= 0 || cancelToken?.isCancelled() == true) return null
+                    network?.bindSocket(socket)
+                    socket.connect(InetSocketAddress(addr, port), available)
+                    val output = java.io.DataOutputStream(socket.getOutputStream())
+                    output.writeShort(query.size)
+                    output.write(query)
+                    val readBudget = remaining()
+                    if (readBudget <= 0) return null
+                    socket.soTimeout = readBudget
+                    val input = java.io.DataInputStream(socket.getInputStream())
+                    val answer = ByteArray(input.readUnsignedShort())
+                    input.readFully(answer)
+                    answer.takeIf {
+                        cancelToken?.isCancelled() != true && remaining() >= 0 &&
+                            DnsPacketCodec.validateResponse(query, it).validPacket
+                    }
+                } finally {
+                    unregister?.invoke()
+                }
+            }
+        }.getOrNull()
+    }
+
+    internal fun resolveBootstrap(query: ByteArray, network: Network, cancelToken: DnsCancelToken): ByteArray? =
+        exchangeSystemLocal(query, network, 2000, cancelToken)
 
     private fun exchangeDoHDirect(
         host: String,
@@ -920,7 +961,7 @@ object UmirayDnsEngine {
     /**
      * Отказоустойчивый резолв для `LocalDNSTransport.exchange()` (bootstrap / local DNS):
      * - соблюдает мгновенную отмену (закрывает активный сокет/соединение) с первой попытки;
-     * - укладывается в жёсткий общий бюджет [LIVE_TOTAL_BUDGET_MS] (4500 мс < 10 с sing-box);
+     * - укладывается в жёсткий общий бюджет [LIVE_TOTAL_BUDGET_MS] (4500 мс);
      * - проверяет ответы по RFC 5452 §9.1 и не повторяет `system-local` дважды;
      * - использует строго нефильтрующих кандидатов актуальной сети.
      */
@@ -1181,8 +1222,8 @@ object UmirayDnsEngine {
     }
 
     /**
-     * Подбор Proxy DNS через текущий активный выход VPN (`probe-in` с проверенным `probe_sel`).
-     * - Проверяет успех выбора `probe_sel` до и после замера и обязательно восстанавливает его.
+     * Подбор Proxy DNS через текущий активный выход VPN (`probe-in` с проверенным `probe`).
+     * - Проверяет успех выбора `probe` до и после замера и обязательно восстанавливает его.
      * - Проверяет актуальность сессии/сети/узла ([isStillValid]) до применения и перед сохранением.
      * - При частичном замере НЕ переносит устаревшего победителя под новый ключ/срок!
      * - При пустом результате НЕ продлевает старый кэш.
@@ -1200,9 +1241,9 @@ object UmirayDnsEngine {
         if (!force && !needsProxyRefresh(prev, networkKey, activeNodeId)) return prev
         if (isStillValid != null && !isStillValid()) return prev
         if (cancelToken?.isCancelled() == true) return prev
-        if (!UmiraySmartEngine.isClashApiAlive()) return prev
-
         val creds = UmiraySessionAuth.current() ?: return prev
+        if (!UmiraySmartEngine.isXrayAlive(creds)) return prev
+        val fullProfile = UmirayVpnService.usesFullProfile(creds.generation)
         val effectiveNodeId = activeNodeId.ifBlank { UmiraySmartEngine.getCurrentActiveNodeId(context) }
         val targetTag = if (effectiveNodeId.isNotBlank()) "node_$effectiveNodeId" else ""
         val coalesceKey = "${creds.generation}|$networkKey|$effectiveNodeId"
@@ -1225,7 +1266,7 @@ object UmirayDnsEngine {
         }
 
         try {
-            // Синхронизируем и ПРОВЕРЯЕМ probe_sel под общим probeLock, чтобы конкуренция со Smart
+            // Синхронизируем и ПРОВЕРЯЕМ probe под общим probeLock, чтобы конкуренция со Smart
             // не могла исказить или подменить выход во время замера Proxy DNS.
             val results = mutableListOf<DnsProbeResult>()
             val proxyStartNs = System.nanoTime()
@@ -1233,21 +1274,21 @@ object UmirayDnsEngine {
             UmiraySmartEngine.withProbeLock {
                 if (isStillValid != null && !isStillValid()) return@withProbeLock
                 if (UmiraySessionAuth.current()?.generation != creds.generation || targetTag.isBlank()) return@withProbeLock
-                if (UmiraySmartEngine.getSelectedClashOutbound("smart_auto", creds) != targetTag) return@withProbeLock
-                val prevSel = UmiraySmartEngine.getSelectedClashOutbound("probe_sel", creds)
+                if (!fullProfile && UmiraySmartEngine.getSelectedXrayOutbound("live", creds) != targetTag) return@withProbeLock
+                val prevSel = if (fullProfile) null else UmiraySmartEngine.getSelectedXrayOutbound("probe", creds)
                     ?: return@withProbeLock
                 val batchCancel = DnsCancelToken()
                 val detachCancel = cancelToken?.register { batchCancel.cancel() }
                 try {
-                    if (targetTag.isNotBlank()) {
-                        val setOk = UmiraySmartEngine.selectProbeOutbound(targetTag, creds)
+                    if (!fullProfile) {
+                        val setOk = UmiraySmartEngine.selectXrayGroup("probe", targetTag, creds)
                         val confirmedBefore = setOk &&
-                            UmiraySmartEngine.getSelectedClashOutbound("probe_sel", creds) == targetTag
+                            UmiraySmartEngine.getSelectedXrayOutbound("probe", creds) == targetTag
                         if (!confirmedBefore) {
                             UmiraySmartEngine.appendLog(
                                 context,
                                 "dns",
-                                "Proxy DNS: не удалось переключить probe_sel на $targetTag — замер отменён"
+                                "Proxy DNS: не удалось переключить probe на $targetTag — замер отменён"
                             )
                             return@withProbeLock
                         }
@@ -1288,21 +1329,24 @@ object UmirayDnsEngine {
                         }
                     }
 
-                    val confirmedAfter = UmiraySmartEngine.getSelectedClashOutbound("probe_sel", creds) == targetTag &&
-                        UmiraySmartEngine.getSelectedClashOutbound("smart_auto", creds) == targetTag
+                    val confirmedAfter = fullProfile ||
+                        (UmiraySmartEngine.getSelectedXrayOutbound("probe", creds) == targetTag &&
+                            UmiraySmartEngine.getSelectedXrayOutbound("live", creds) == targetTag)
                     selectorVerified = confirmedAfter
                     if (!confirmedAfter) {
                         UmiraySmartEngine.appendLog(
                             context,
                             "dns",
-                            "Proxy DNS: probe_sel изменился во время замера — результат отброшен"
+                            "Proxy DNS: probe изменился во время замера — результат отброшен"
                         )
                     }
                 } finally {
                     batchCancel.cancel()
                     detachCancel?.invoke()
-                    val restored = UmiraySmartEngine.selectProbeOutbound(prevSel, creds) &&
-                        UmiraySmartEngine.getSelectedClashOutbound("probe_sel", creds) == prevSel
+                    val restored = prevSel == null || (
+                        UmiraySmartEngine.selectXrayGroup("probe", prevSel, creds) &&
+                            UmiraySmartEngine.getSelectedXrayOutbound("probe", creds) == prevSel
+                    )
                     selectorVerified = selectorVerified && restored && UmiraySessionAuth.current()?.generation == creds.generation
                 }
             }

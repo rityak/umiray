@@ -7,6 +7,8 @@
 #[cfg(target_os = "android")]
 mod jni_bridge;
 pub mod runtime;
+pub mod xray_config;
+pub mod xray_routing;
 
 use crate::runtime::MobileRuntime;
 use serde::Deserialize;
@@ -15,7 +17,7 @@ use std::ffi::{c_char, CString};
 use std::path::Path;
 use std::sync::{Mutex, OnceLock};
 use umiray_core::domain::{DnsAuthority, DnsPolicy, EngineKind};
-use umiray_core::subscription::fetch_subscription_auto_with_options;
+use runtime::{ImportFailure, RefreshCancellation};
 
 static GLOBAL_RUNTIME: OnceLock<Mutex<Option<MobileRuntime>>> = OnceLock::new();
 
@@ -31,6 +33,16 @@ fn ok_envelope(data: Value) -> String {
 fn err_envelope(msg: impl Into<String>) -> String {
     serde_json::to_string(&json!({ "ok": false, "error": msg.into() }))
         .unwrap_or_else(|_| r#"{"ok":false,"error":"internal serialization error"}"#.to_string())
+}
+
+fn import_error_envelope(error: ImportFailure) -> String {
+    json!({
+        "ok": false,
+        "error": error.message,
+        "error_code": error.code,
+        "http_status": error.http_status,
+    })
+    .to_string()
 }
 
 /// Инициализирует единый мобильный runtime для процесса Android (идемпотентно).
@@ -53,7 +65,7 @@ pub fn global_init(data_dir: &str, rulesets_dir: &str) -> String {
 
 /// Выполняет операцию `op` с JSON-аргументами `args_json` в едином `MobileRuntime`.
 ///
-/// Сетевые операции (`fetch_subscription_url`, `refresh_subscription`, `refresh_all_subscriptions`,
+/// Сетевые операции (`fetch_subscription_url`, `refresh_subscription`, `replace_source_url`, `refresh_all_subscriptions`,
 /// `ping_nodes`, `internal_ping_cold_warm`, `measure_nodes_speed`) выполняют I/O строго ВНЕ
 /// блокировки `GLOBAL_RUNTIME`, чтобы отзыв разрешения (`onRevoke`) и UI-запросы не зависали.
 pub fn global_invoke(op: &str, args_json: &str) -> String {
@@ -75,7 +87,7 @@ pub(crate) fn dispatch_on_slot(
     };
 
     match op {
-        "fetch_subscription_url" | "refresh_subscription" => {
+        "fetch_subscription_url" | "refresh_subscription" | "replace_source_url" => {
             let prep = {
                 let guard = match slot.lock() {
                     Ok(g) => g,
@@ -84,32 +96,17 @@ pub(crate) fn dispatch_on_slot(
                 let Some(rt) = guard.as_ref() else {
                     return err_envelope("Umiray mobile runtime не инициализирован");
                 };
-                if op == "fetch_subscription_url" {
-                    rt.prepare_fetch_subscription_url(&args)
-                } else {
-                    rt.prepare_refresh_subscription(&args)
+                match op {
+                    "fetch_subscription_url" => rt.prepare_fetch_subscription_url(&args),
+                    "replace_source_url" => rt.prepare_replace_source_url(&args),
+                    _ => rt.prepare_refresh_subscription(&args),
                 }
             };
             let prep = match prep {
                 Ok(p) => p,
-                Err(e) => return err_envelope(e),
+                Err(error) => return import_error_envelope(error),
             };
-
-            // Фаза 2: сетевая загрузка ВНЕ mutex (с заголовками X-Hwid / User-Agent umiray/<ver>)
-            let auth_ref = prep
-                .proxy_auth
-                .as_ref()
-                .map(|(u, p)| (u.as_str(), p.as_str()));
-            let outcome = match fetch_subscription_auto_with_options(
-                &prep.url,
-                prep.etag.as_deref(),
-                prep.active_proxy_port,
-                auth_ref,
-                Some(&prep.device_headers),
-            ) {
-                Ok(o) => o,
-                Err(e) => return err_envelope(e.to_string()),
-            };
+            let outcome = prep.fetch();
 
             // Фаза 3: повторная сверка ревизии и запись в SQLite под короткой блокировкой
             let mut guard = match slot.lock() {
@@ -119,12 +116,20 @@ pub(crate) fn dispatch_on_slot(
             let Some(rt) = guard.as_mut() else {
                 return err_envelope("Umiray mobile runtime не инициализирован");
             };
-            match rt.commit_subscription_fetch(prep, outcome) {
+            match rt.complete_subscription_fetch(prep, outcome) {
                 Ok(v) => ok_envelope(v),
-                Err(e) => err_envelope(e),
+                Err(error) => import_error_envelope(error),
             }
         }
+        "cancel_refresh_all" => match RefreshCancellation::cancel(&args) {
+            Ok(v) => ok_envelope(v),
+            Err(e) => err_envelope(e),
+        },
         "refresh_all_subscriptions" => {
+            let cancellation = match RefreshCancellation::start(&args) {
+                Ok(flag) => flag,
+                Err(e) => return err_envelope(e),
+            };
             let prep = {
                 let guard = match slot.lock() {
                     Ok(g) => g,
@@ -140,22 +145,11 @@ pub(crate) fn dispatch_on_slot(
                 Err(e) => return err_envelope(e),
             };
 
-            let auth_ref = prep
-                .proxy_auth
-                .as_ref()
-                .map(|(u, p)| (u.as_str(), p.as_str()));
-            let mut fetched = Vec::with_capacity(prep.sources.len());
-            for (id, name, url, etag) in prep.sources {
-                let res = fetch_subscription_auto_with_options(
-                    &url,
-                    etag.as_deref(),
-                    prep.active_proxy_port,
-                    auth_ref,
-                    Some(&prep.device_headers),
-                )
-                .map_err(|e| e.to_string());
-                fetched.push((id, name, url, res));
-            }
+            let revision = prep.expected_revision;
+            let fetched = match prep.fetch(&cancellation) {
+                Ok(fetched) => fetched,
+                Err(e) => return err_envelope(e),
+            };
 
             let mut guard = match slot.lock() {
                 Ok(g) => g,
@@ -164,7 +158,10 @@ pub(crate) fn dispatch_on_slot(
             let Some(rt) = guard.as_mut() else {
                 return err_envelope("Umiray mobile runtime не инициализирован");
             };
-            match rt.commit_refresh_all(prep.expected_revision, fetched) {
+            if let Err(e) = cancellation.check() {
+                return err_envelope(e);
+            }
+            match rt.commit_refresh_all(revision, fetched, &cancellation) {
                 Ok(v) => ok_envelope(v),
                 Err(e) => err_envelope(e),
             }
@@ -237,7 +234,7 @@ pub fn mobile_runtime_summary_json() -> String {
     let target = DnsAuthority::EngineManaged.resolve_target(&policy);
     serde_json::json!({
         "core_version": umiray_core::CORE_VERSION,
-        "engine": EngineKind::SingBox,
+        "engine": "xray",
         "qd_enabled": EngineKind::Qd.supported_on_android(),
         "dns_target": target,
     })
@@ -269,7 +266,7 @@ mod tests {
     use std::ffi::CStr;
 
     #[test]
-    fn mobile_ffi_exposes_singbox_only_summary_and_frees_safely() {
+    fn mobile_ffi_exposes_xray_only_summary_and_frees_safely() {
         let ptr = umiray_mobile_runtime_summary();
         assert!(!ptr.is_null());
         let text = unsafe { CStr::from_ptr(ptr) }
@@ -279,7 +276,7 @@ mod tests {
         unsafe { umiray_mobile_free_str(ptr) };
 
         let parsed: serde_json::Value = serde_json::from_str(&text).expect("valid json");
-        assert_eq!(parsed["engine"], "sing-box");
+        assert_eq!(parsed["engine"], "xray");
         assert_eq!(parsed["qd_enabled"], false);
     }
 
@@ -387,6 +384,109 @@ mod tests {
     }
 
     #[test]
+    fn cancelled_batch_refresh_skips_remaining_sources_and_discards_downloads() {
+        use std::{io::{Read, Write}, net::TcpListener, sync::mpsc, time::Duration};
+
+        const BODY: &str =
+            "vless://11111111-2222-3333-4444-555555555555@node.example:443?security=tls#Node";
+        for source_count in [1, 2] {
+            let first = TcpListener::bind("127.0.0.1:0").unwrap();
+            let second = TcpListener::bind("127.0.0.1:0").unwrap();
+            let mut rt = MobileRuntime::open_in_memory(Default::default()).unwrap();
+            for (index, listener) in [&first, &second].into_iter().take(source_count).enumerate() {
+                let result = rt.dispatch_json("import_subscription", &json!({
+                    "expected_revision": rt.snapshot().revision.0,
+                    "source_id": format!("s{index}"), "source_name": "Test",
+                    "source_url": format!("http://{}/sub", listener.local_addr().unwrap()),
+                    "raw_payload": BODY,
+                }).to_string());
+                assert_eq!(serde_json::from_str::<Value>(&result).unwrap()["ok"], true);
+            }
+            let revision = rt.snapshot().revision.0;
+            let before = rt.list_sources();
+            let slot = Mutex::new(Some(rt));
+            let token = format!("ffi-cancel-test-{source_count}");
+            let args = json!({ "expected_revision": revision, "cancel_token": token }).to_string();
+            let cancel = json!({ "token": token }).to_string();
+            std::thread::scope(|scope| {
+                let (started_tx, started_rx) = mpsc::channel();
+                let (resume_tx, resume_rx) = mpsc::channel();
+                let server = scope.spawn(move || {
+                    let (mut stream, _) = first.accept().unwrap();
+                    stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                    let mut request = [0; 2048];
+                    assert!(stream.read(&mut request).unwrap() > 0);
+                    started_tx.send(()).unwrap();
+                    resume_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                    write!(stream, "HTTP/1.1 200 OK\r\nETag: changed\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{BODY}", BODY.len()).unwrap();
+                });
+                let worker = scope.spawn(|| dispatch_on_slot(&slot, "refresh_all_subscriptions", &args));
+                started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                let result = dispatch_on_slot(&slot, "cancel_refresh_all", &cancel);
+                resume_tx.send(()).unwrap();
+                assert_eq!(serde_json::from_str::<Value>(&result).unwrap()["data"]["cancelled"], true);
+                let result = serde_json::from_str::<Value>(&worker.join().unwrap()).unwrap();
+                assert_eq!(result["error"], "обновление подписок отменено");
+                server.join().unwrap();
+            });
+            second.set_nonblocking(true).unwrap();
+            assert_eq!(second.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+            let result = dispatch_on_slot(&slot, "cancel_refresh_all", &cancel);
+            assert_eq!(serde_json::from_str::<Value>(&result).unwrap()["data"]["cancelled"], false);
+            let rt = slot.into_inner().unwrap().unwrap();
+            assert_eq!(rt.snapshot().revision.0, revision);
+            assert_eq!(rt.list_sources(), before);
+        }
+    }
+
+    #[test]
+    fn commit_refresh_all_stops_when_token_is_cancelled_before_commit_loop() {
+        const BODY: &str =
+            "vless://11111111-2222-3333-4444-555555555555@node.example:443?security=tls#Node";
+        let mut rt = MobileRuntime::open_in_memory(Default::default()).unwrap();
+        for id in ["s1", "s2"] {
+            let res = rt.dispatch_json(
+                "import_subscription",
+                &json!({
+                    "expected_revision": rt.snapshot().revision.0,
+                    "source_id": id,
+                    "source_name": id,
+                    "source_url": format!("https://{id}.example/sub"),
+                    "raw_payload": BODY,
+                })
+                .to_string(),
+            );
+            assert_eq!(serde_json::from_str::<Value>(&res).unwrap()["ok"], true);
+        }
+        let rev = rt.snapshot().revision;
+        let prep = rt
+            .prepare_refresh_all(&json!({ "expected_revision": rev.0 }))
+            .unwrap();
+        let token = "commit-cancel-test";
+        let cancel_guard =
+            runtime::RefreshCancellation::start(&json!({ "cancel_token": token })).unwrap();
+        let fetched: Vec<_> = prep
+            .sources
+            .into_iter()
+            .map(|s| {
+                (
+                    s,
+                    Ok(umiray_core::subscription::SubscriptionFetchOutcome::NotModified {
+                        transport: umiray_core::subscription::FetchTransportUsed::Direct,
+                        etag: Some("v2".into()),
+                        metadata: Default::default(),
+                    }),
+                )
+            })
+            .collect();
+        let cancel_res = runtime::RefreshCancellation::cancel(&json!({ "token": token })).unwrap();
+        assert_eq!(cancel_res["cancelled"], true);
+        let err = rt.commit_refresh_all(rev, fetched, &cancel_guard).unwrap_err();
+        assert!(err.contains("отменено"), "unexpected err: {err}");
+        assert_eq!(rt.snapshot().revision, rev);
+    }
+
+    #[test]
     fn mobile_ffi_subscription_preserves_device_limit_without_direct_retry_and_supports_bg_refresh() {
         use std::io::{Read, Write};
         use std::net::TcpListener;
@@ -445,7 +545,7 @@ mod tests {
             &json!({
                 "connection": {
                     "state": "connected",
-                    "engine": "sing-box",
+                    "engine": "xray",
                     "pid": 123,
                     "mixed_port": proxy_port,
                     "config_sha256": "abc",
@@ -473,6 +573,7 @@ mod tests {
         );
         let limit_v: Value = serde_json::from_str(&limit_raw).unwrap();
         assert_eq!(limit_v["ok"], false);
+        assert_eq!(limit_v["error_code"], "device_limit");
         assert!(
             limit_v["error"]
                 .as_str()

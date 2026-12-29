@@ -50,6 +50,7 @@ pub fn probe_binary_version(engine: EngineKind, binary_path: &Path) -> Result<St
         EngineKind::Mihomo | EngineKind::Miray => &["-v"],
         EngineKind::SingBox => &["version"],
         EngineKind::Qd => &["--help"],
+        EngineKind::Xray => return Err("Xray доступен только на Android".into()),
     };
     let out = Command::new(binary_path)
         .args(args)

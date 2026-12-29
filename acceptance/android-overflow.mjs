@@ -143,7 +143,7 @@ function createMockInit({ smartPhase = "проверка передачи 64 К�
   const snap = {
     revision: 5,
     active_connection_id: "default",
-    active_engine: "sing-box",
+    active_engine: "xray",
     active_route_profile_id: "preset-smart-ru",
     active_target: { kind: "node", node_id: "n-fi" },
     sources_count: 1,
@@ -160,7 +160,7 @@ function createMockInit({ smartPhase = "проверка передачи 64 К�
     },
     connection: {
       state: "connected",
-      engine: "sing-box",
+      engine: "xray",
       pid: 1234,
       mixed_port: 2080,
       config_sha256: "abc",
@@ -173,6 +173,7 @@ function createMockInit({ smartPhase = "проверка передачи 64 К�
     list_nodes: nodes,
     list_sources: [{ id: "src", name: "Main", kind: "subscription-url", has_url: true, nodes_count: 2, enabled: true }],
     get_mobile_routing: { adblock: true, ru_direct: true, lan_direct: true, default_direct: false, categories: {} },
+    xray_routes: [{ id: 21, version: 1, total: 4096, included: 4096, enabled: true, balancers: 12 }],
     get_excluded_apps: [],
     get_smart_settings: {
       auto_check_enabled: true,
@@ -710,13 +711,18 @@ try {
         const tabs = [...document.querySelectorAll(".umm-b-tab")];
         tabs[1]?.click();
         await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        const toggle = document.querySelector('section[aria-busy] button[role="switch"]');
+        const preview = toggle?.closest("section");
+        const previewFits = toggle?.getAttribute("aria-checked") === "true"
+          && preview.scrollWidth <= preview.clientWidth + 1
+          && toggle.scrollWidth <= toggle.clientWidth + 1;
         const sections = [...document.querySelectorAll("[data-route-section]")];
         const order = sections.map((s) => s.dataset.routeSection);
         const tops = sections.map((s) => s.getBoundingClientRect().top);
         const monotonic = tops.every((t, i) => i === 0 || t > tops[i - 1]);
         tabs[0]?.click();
         await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
-        return { order, monotonic, ok: order.join(",") === "quick,apps,categories,default-traffic" && monotonic };
+        return { order, monotonic, previewFits, ok: previewFits && order.join(",") === "quick,apps,categories,default-traffic" && monotonic };
       });
       assert.equal(routesCheck.ok, true, `${JSON.stringify({ field: "routes-order", width, lang: "ru", scale })} ${JSON.stringify(routesCheck)}`);
       console.log(`overflow matrix ${width}x${height} @ ${scale * 100}% OK (${SMART_STATUS_CASES.length} status, ${CONNECTION_CASES.length} conn cases)`);

@@ -7,12 +7,12 @@
 use std::env;
 use std::fs;
 use std::path::PathBuf;
-use umiray_core::compiler::analyze_engine_compatibility;
 use umiray_core::crypto::StorageCipher;
 use umiray_core::domain::{EngineKind, ProfileDocument, RuleAction};
 use umiray_core::migration::{import_legacy_v1_into_profile, LegacyImportOptions};
 use umiray_core::settings::InterceptMode;
 use umiray_core::storage::ProfileStore;
+use umiray_mobile_ffi::xray_config::incompatibility_reason;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = env::args().collect();
@@ -33,7 +33,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut doc: ProfileDocument = store.load_profile()?;
     let rev = doc.revision;
 
-    // На Android импортируем источники и узлы; пресеты оставляем встроенные Android/sing-box.
+    // На Android импортируем источники и узлы; пресеты оставляем встроенные Android.
     let report = import_legacy_v1_into_profile(
         &src_db,
         &mut doc,
@@ -47,11 +47,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         },
     )?;
 
-    // Нормализуем под D-013 (sing-box + TUN + без ПК Kill Switch/MCP)
+    // Нормализуем под D-022 (Xray + TUN, отключены ПК Kill Switch и MCP)
     doc.mcp_enabled = false;
     doc.protection.kill_switch_enabled = false;
-    let compat = analyze_engine_compatibility(&doc, EngineKind::SingBox);
-    let first_compat_node = compat.compatible_node_ids.first().cloned();
+    let compatible_nodes: Vec<_> = doc.nodes.iter()
+        .filter(|node| incompatibility_reason(node).is_none())
+        .map(|node| node.id.clone())
+        .collect();
+    let first_compat_node = compatible_nodes.first().cloned();
 
     let active_id = doc.active_connection_id.clone();
     if let Some(conn) = doc
@@ -59,7 +62,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .iter_mut()
         .find(|c| c.id == active_id)
     {
-        conn.engine = EngineKind::SingBox;
+        conn.engine = EngineKind::Xray;
         conn.vpn_settings.intercept_mode = InterceptMode::Tun;
         if conn.vpn_settings.mixed_port == 0 {
             conn.vpn_settings.mixed_port = 2080;
@@ -71,11 +74,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     drop(store);
 
     println!(
-        "Seed complete: sources={} nodes_total={} singbox_compatible={} singbox_incompatible={} warnings={}",
+        "Seed complete: sources={} nodes_total={} xray_compatible={} xray_incompatible={} warnings={}",
         doc.sources.len(),
         doc.nodes.len(),
-        compat.compatible_node_ids.len(),
-        compat.incompatible_nodes.len(),
+        compatible_nodes.len(),
+        doc.nodes.len() - compatible_nodes.len(),
         report.warnings.len(),
     );
     for w in &report.warnings {

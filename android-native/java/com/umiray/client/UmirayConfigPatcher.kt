@@ -2,372 +2,300 @@ package com.umiray.client
 
 import org.json.JSONArray
 import org.json.JSONObject
+import java.security.MessageDigest
 
-/**
- * Параметры финальной сборки конфигурации `sing-box` для Android `libbox`.
- * Чистый Kotlin-модуль без Android SDK, покрывается модульными тестами JUnit
- * и проверяется реальным `sing-box check`.
- */
-data class AndroidConfigPatchInput(
+internal data class AndroidConfigPatchInput(
     val baseConfigJson: String,
+    val generation: Long,
+    val activeNodeTag: String,
+    val fullProfile: Boolean,
+    val profileTarget: JSONObject?,
     val adblockEnabled: Boolean,
     val defaultDirect: Boolean,
-    val vpnPackages: List<String>,
-    val selfPackageName: String,
-    val directWinner: DnsCandidate?,
-    val proxyWinnerGeneral: DnsCandidate?,
-    val proxyWinnerAdblock: DnsCandidate?,
-    val boxLogPath: String?,
-    val clashSecret: String,
+    val vpnUids: Set<Int>,
+    val mixedPort: Int,
     val proxyUser: String,
     val proxyPass: String,
-    val proxyDnsRelayPort: Int? = null,
+    val dnsRelayPort: Int,
+    val probePort: Int = 17899,
     val dnsInPort: Int = 17898,
     val verifyPort: Int = 17897,
+    val mtu: Int = 1500,
 )
 
-data class AndroidConfigPatchOutput(
+internal data class AndroidConfigPatchOutput(
     val configJson: String,
     val patchedConfigSha256: String,
-    val useConnectionOwnerLookup: Boolean,
-    val appliedProxyDnsLabel: String,
-    val appliedDirectDnsLabel: String,
-    val adblockDnsDegraded: Boolean,
-    val directDnsEndpoint: DirectDnsEndpoint?,
+    val dnsPolicy: XrayDnsPolicy,
 )
 
-data class DirectDnsEndpoint(val type: String, val host: String, val port: Int, val path: String?) {
-    companion object {
-        fun from(candidate: DnsCandidate?): DirectDnsEndpoint? {
-            if (candidate == null || candidate.isAdblock || candidate.host.isBlank()) return null
-            return when (candidate.type) {
-                "udp" -> DirectDnsEndpoint(candidate.type, candidate.host, candidate.port, null)
-                "https" -> DirectDnsEndpoint(candidate.type, candidate.host, candidate.port, candidate.path)
-                else -> null
-            }
-        }
-    }
-}
-
-object UmirayConfigPatcher {
+internal object UmirayConfigPatcher {
+    const val MTU = 1500
+    const val TUN_V4 = "172.19.0.1"
+    const val TUN_V6 = "fdfe:dcba:9876::1"
+    const val DNS_V4 = "172.19.0.2"
+    const val DNS_V6 = "fdfe:dcba:9876::2"
+    const val UNKNOWN_UID = -1
+    const val TUN_IN = "tun-in"
+    const val MIXED_IN = "mixed-in"
+    private const val BOOTSTRAP_IN = "umiray.android.bootstrap"
+    private const val ROUTER_DNS_IN = "umiray.android.router-dns"
+    private const val BOOTSTRAP_DOMAINS = "bootstrapDomains"
+    private const val LOCAL_RULE_COUNT = "umiray_local_rule_count"
+    private const val DNS_LOCAL_OUT = "umiray.android.dns-relay"
+    private const val DNS_POLICY_OUT = "umiray.android.dns-policy"
+    private const val DNS_PROXY_OUT = "umiray.android.dns-proxy"
+    private const val DIRECT = "umiray.direct"
+    private const val BLOCK = "umiray.block"
+    private const val TEMPLATE_PREFIX = "umiray.SESSION."
 
     fun patchConfig(input: AndroidConfigPatchInput): AndroidConfigPatchOutput {
-        val rootObj = JSONObject(input.baseConfigJson)
-
-        // 1. Логирование: пишем в boxLogPath, без info-дампов доменов
-        if (!input.boxLogPath.isNullOrBlank()) {
-            val logObj = rootObj.optJSONObject("log") ?: JSONObject()
-            logObj.put("output", input.boxLogPath)
-            logObj.put("timestamp", true)
-            if (logObj.optString("level", "") == "info") {
-                logObj.put("level", "warn")
-            }
-            rootObj.put("log", logObj)
+        require(input.generation > 0)
+        require(input.proxyUser.isNotBlank() && input.proxyPass.isNotBlank())
+        val ports = listOf(input.mixedPort, input.probePort, input.verifyPort, input.dnsInPort, input.dnsRelayPort)
+        require(ports.all { it in 1..65535 } && ports.distinct().size == ports.size) {
+            "Конфликт локальных портов Xray"
+        }
+        val root = JSONObject(input.baseConfigJson)
+        require(root.keys().asSequence().all {
+            it in setOf("outbounds", "routing", "dns", "fakedns", "observatory", "burstObservatory",
+                BOOTSTRAP_DOMAINS, LOCAL_RULE_COUNT)
+        }) {
+            "Xray: профиль содержит защищённое поле конфигурации"
         }
 
-        // 2. Авторизация локальных слушателей (clash_api, probe-in, mixed-in) и запрет 0.0.0.0 на Android
-        require(input.clashSecret.isNotBlank()) { "clashSecret must not be blank" }
-        require(input.proxyUser.isNotBlank() && input.proxyPass.isNotBlank()) {
-            "proxy credentials must not be blank"
-        }
-
-        val expObj = rootObj.optJSONObject("experimental") ?: JSONObject()
-        val clashObj = expObj.optJSONObject("clash_api") ?: JSONObject()
-        clashObj.put("external_controller", "127.0.0.1:9097")
-        clashObj.put("secret", input.clashSecret)
-        expObj.put("clash_api", clashObj)
-        rootObj.put("experimental", expObj)
-
-        val authUsers = JSONArray().put(
-            JSONObject()
-                .put("username", input.proxyUser)
-                .put("password", input.proxyPass)
-        )
-        val inbounds = rootObj.optJSONArray("inbounds")
-            ?: throw IllegalStateException("sing-box config missing inbounds")
-        for (i in 0 until inbounds.length()) {
-            val inb = inbounds.optJSONObject(i) ?: continue
-            val tag = inb.optString("tag", "")
-            val type = inb.optString("type", "")
-            if (tag == "mixed-in" || tag == "probe-in" || tag == "dns-in" || type == "mixed" || type == "http") {
-                inb.put("listen", "127.0.0.1")
-                inb.put("users", JSONArray(authUsers.toString()))
+        val routing = root.getJSONObject("routing")
+        val outbounds = root.getJSONArray("outbounds")
+        val baseRules = routing.optJSONArray("rules") ?: JSONArray()
+        val localRuleCount = root.remove(LOCAL_RULE_COUNT)?.let {
+            require(it is Int && it in 0..baseRules.length()) { "Xray: некорректное число локальных правил" }
+            it
+        } ?: 0
+        val pools = routing.optJSONArray("balancers") ?: JSONArray()
+        val prefix = "umiray.${input.generation}."
+        fun sessionTag(tag: String) = if (tag.startsWith(TEMPLATE_PREFIX)) {
+            prefix + tag.removePrefix(TEMPLATE_PREFIX)
+        } else tag
+        fun replaceField(obj: JSONObject, field: String) {
+            obj.optString(field).takeIf { it.startsWith(TEMPLATE_PREFIX) }?.let {
+                obj.put(field, sessionTag(it))
             }
         }
-        // Контроль рабочего выхода не зависит от тестового селектора и правил Direct.
-        require(input.verifyPort in 1..65535 && (0 until inbounds.length()).none {
-            val inbound = inbounds.getJSONObject(it)
-            inbound.optString("tag") == "verify-in" || inbound.optInt("listen_port") == input.verifyPort
-        }) { "Конфликт порта контрольного входа Smart" }
-        inbounds.put(JSONObject().put("type", "http").put("tag", "verify-in")
-            .put("listen", "127.0.0.1").put("listen_port", input.verifyPort)
-            .put("users", JSONArray(authUsers.toString())))
-        val useRelay = input.proxyDnsRelayPort != null && input.proxyDnsRelayPort in 1..65535
-        if (useRelay) {
-            var hasDnsIn = false
-            for (i in 0 until inbounds.length()) {
-                if (inbounds.optJSONObject(i)?.optString("tag", "") == "dns-in") {
-                    hasDnsIn = true
-                    break
+        fun replaceArray(obj: JSONObject, field: String) {
+            obj.optJSONArray(field)?.let { arr ->
+                if ((0 until arr.length()).any { arr.optString(it).startsWith(TEMPLATE_PREFIX) }) {
+                    obj.put(field, JSONArray((0 until arr.length()).map { sessionTag(arr.getString(it)) }))
                 }
             }
-            if (!hasDnsIn) {
-                inbounds.put(
-                    JSONObject()
-                        .put("type", "http")
-                        .put("tag", "dns-in")
-                        .put("listen", "127.0.0.1")
-                        .put("listen_port", input.dnsInPort)
-                        .put("users", JSONArray(authUsers.toString()))
-                )
-            }
         }
 
-        // 3. Разделённые DNS-серверы:
-        //    - bootstrap: всегда нефильтрующий `local` (физическая сеть)
-        //    - direct-dns: нефильтрующий Direct-победитель (udp/https) либо `local`
-        //    - proxy-dns: при AdBlock ON -> фильтрующий AdGuard (или деградация на обычный с флагом),
-        //                 при AdBlock OFF -> СТРОГО нефильтрующий кандидат (никогда AdGuard!)
-        val dnsObj = rootObj.optJSONObject("dns")
-            ?: throw IllegalStateException("sing-box config missing dns")
-        val dnsServers = dnsObj.optJSONArray("servers")
-            ?: throw IllegalStateException("sing-box config missing dns.servers")
-
-        var adblockDnsDegraded = false
-        val chosenProxyDns: DnsCandidate? = if (input.adblockEnabled) {
-            val adCand = input.proxyWinnerAdblock?.takeIf { it.isAdblock && it.type == "https" && it.host.isNotBlank() }
-            if (adCand != null) {
-                adCand
-            } else {
-                // Фильтрующий DNS недоступен: сохраняем локальный .srs reject и не уводим Proxy в Direct
-                adblockDnsDegraded = true
-                input.proxyWinnerGeneral?.takeIf { !it.isAdblock && it.type == "https" && it.host.isNotBlank() }
+        if (!input.fullProfile) {
+            for (out in outbounds.objects()) {
+                replaceField(out, "tag")
+                out.optJSONObject("proxySettings")?.let { replaceField(it, "tag") }
+                out.optJSONObject("streamSettings")?.optJSONObject("sockopt")?.let { replaceField(it, "dialerProxy") }
             }
+            for (pool in pools.objects()) {
+                replaceField(pool, "tag")
+                replaceField(pool, "fallbackTag")
+                replaceArray(pool, "selector")
+            }
+            for (rule in baseRules.objects()) {
+                replaceField(rule, "outboundTag")
+                replaceField(rule, "balancerTag")
+            }
+            for (section in listOf("observatory", "burstObservatory")) {
+                root.optJSONObject(section)?.let { replaceArray(it, "subjectSelector") }
+            }
+        }
+        val outs = outbounds.objects().associateBy { it.getString("tag") }
+        val balancers = pools.objects().associateBy { it.getString("tag") }
+        require(outs.size == outbounds.length() && balancers.size == pools.length())
+        require(outs.keys.none { it.startsWith("umiray.android.") } && balancers.keys.none { it.startsWith("umiray.android.") })
+        require(outs[DIRECT]?.optString("protocol") == "freedom" && outs[BLOCK]?.optString("protocol") == "blackhole") {
+            "Xray: отсутствуют служебные выходы"
+        }
+
+        val live = if (input.fullProfile) {
+            require(input.profileTarget != null) { "Xray: не задан проверяемый маршрут профиля" }
+            verifyProfileTarget(input.profileTarget, outs, balancers)
+            JSONObject(input.profileTarget.toString())
         } else {
-            // При выключенном AdBlock запрещено подставлять фильтрующий DNS
-            input.proxyWinnerGeneral?.takeIf { !it.isAdblock && it.type == "https" && it.host.isNotBlank() }
+            val node = input.activeNodeTag.takeIf { it.startsWith("node_") && it.length > 5 }?.removePrefix("node_")
+            require(node != null && outs.containsKey("${prefix}node.$node") &&
+                balancers.containsKey("${prefix}live") && balancers.containsKey("${prefix}probe")) {
+                "Xray: отсутствует выбранный узел или группа"
+            }
+            target("balancerTag", "${prefix}live")
         }
-
-        val chosenDirectDns = DirectDnsEndpoint.from(input.directWinner)
-
-        var appliedProxyLabel = "1.1.1.1"
-        var appliedDirectLabel = "local"
-        var hasFakeIp = false
-
-        for (i in 0 until dnsServers.length()) {
-            val srv = dnsServers.optJSONObject(i) ?: continue
-            val tag = srv.optString("tag", "")
-            when (tag) {
-                "bootstrap" -> {
-                    srv.put("type", "local")
-                    srv.remove("server")
-                    srv.remove("server_port")
-                    srv.remove("path")
-                    srv.remove("detour")
-                }
-                "direct-dns" -> {
-                    if (chosenDirectDns != null) {
-                        srv.put("type", chosenDirectDns.type)
-                        srv.put("server", chosenDirectDns.host)
-                        if (chosenDirectDns.type == "udp" || chosenDirectDns.port != 443) {
-                            srv.put("server_port", chosenDirectDns.port)
-                        } else {
-                            srv.remove("server_port")
-                        }
-                        srv.put("path", chosenDirectDns.path)
-                        srv.remove("detour")
-                        appliedDirectLabel = input.directWinner?.label.orEmpty().ifBlank { chosenDirectDns.host }
-                    } else {
-                        srv.put("type", "local")
-                        appliedDirectLabel = "local"
-                    }
-                }
-                "proxy-dns" -> {
-                    if (useRelay) {
-                        srv.put("type", "udp")
-                        srv.put("server", "127.0.0.1")
-                        srv.put("server_port", input.proxyDnsRelayPort!!)
-                        srv.remove("path")
-                        srv.remove("detour")
-                        appliedProxyLabel = chosenProxyDns?.label?.ifBlank { chosenProxyDns.host }
-                            ?: if (input.adblockEnabled) "AdGuard 94.140.14.14" else "Cloudflare 1.1.1.1"
-                    } else if (chosenProxyDns != null) {
-                        srv.put("type", "https")
-                        srv.put("server", chosenProxyDns.host)
-                        if (chosenProxyDns.port != 443) {
-                            srv.put("server_port", chosenProxyDns.port)
-                        } else {
-                            srv.remove("server_port")
-                        }
-                        srv.put("path", chosenProxyDns.path)
-                        appliedProxyLabel = chosenProxyDns.label.ifBlank { chosenProxyDns.host }
-                    } else {
-                        appliedProxyLabel = srv.optString("server", "1.1.1.1")
-                    }
-                }
-                "fakeip" -> {
-                    hasFakeIp = true
-                }
+        val probe = if (input.fullProfile) live else target("balancerTag", "${prefix}probe")
+        val usedPools = (baseRules.objects() + live + probe).mapNotNull { it.opt("balancerTag") as? String }.toSet()
+        for (tag in usedPools) {
+            val pool = requireNotNull(balancers[tag]) { "Xray: отсутствует используемый балансировщик" }
+            val fallback = pool.opt("fallbackTag") as? String
+            require(!fallback.isNullOrBlank() || isProxy(outbounds.getJSONObject(0))) {
+                "Xray: балансировщику требуется fallbackTag, поскольку первый выход не является прокси"
             }
         }
 
-        // 4. Инвертированный режим («По умолчанию Direct»): правила выбранных VPN-приложений.
-        //    AdBlock (action == "reject") ВСЕГДА остаётся РАНЬШЕ правил пакетов и в DNS, и в route!
-        val routeObj = rootObj.optJSONObject("route")
-            ?: throw IllegalStateException("sing-box config missing route")
-
-        // Выделенный маршрут для релея Proxy DNS (`dns-in -> smart_auto`) работает и в Direct, и в Proxy,
-        // и полностью изолирован от `probe-in`/`probe_sel` (Smart/спидтест).
-        if (useRelay) {
-            val rules = routeObj.optJSONArray("rules") ?: JSONArray()
-            val hasDnsInRule = (0 until rules.length()).any { idx ->
-                rules.optJSONObject(idx)?.optJSONArray("inbound")?.optString(0) == "dns-in"
+        val routingRules = JSONArray()
+        routingRules.put(route(listOf("probe-in"), probe))
+        routingRules.put(route(listOf("verify-in", "dns-in"), live))
+        val strategy = routing.optString("domainStrategy")
+        val secondPass = strategy.equals("IPIfNonMatch", ignoreCase = true)
+        val resolvesRouteDomains = secondPass || strategy.equals("IPOnDemand", ignoreCase = true)
+        val bootstrapDomains = root.remove(BOOTSTRAP_DOMAINS) as? JSONArray
+        val providerDns = root.has("dns")
+        if (resolvesRouteDomains) {
+            require(input.fullProfile && !providerDns && bootstrapDomains != null) {
+                "Xray: $strategy требует изоляции bootstrap DNS"
             }
-            if (!hasDnsInRule) {
-                val rebuilt = JSONArray()
-                var inserted = false
-                for (i in 0 until rules.length()) {
-                    val r = rules.optJSONObject(i)
-                    val action = r?.optString("action", "") ?: ""
-                    val isPrelude = action == "sniff" ||
-                        action == "hijack-dns" ||
-                        action == "route-options" ||
-                        r?.optJSONArray("inbound")?.optString(0) == "probe-in"
-                    if (!inserted && !isPrelude) {
-                        rebuilt.put(
-                            JSONObject()
-                                .put("inbound", JSONArray().put("dns-in"))
-                                .put("action", "route")
-                                .put("outbound", "smart_auto")
-                        )
-                        inserted = true
-                    }
-                    rebuilt.put(rules.get(i))
-                }
-                if (!inserted) {
-                    rebuilt.put(
-                        JSONObject()
-                            .put("inbound", JSONArray().put("dns-in"))
-                            .put("action", "route")
-                            .put("outbound", "smart_auto")
-                    )
-                }
-                routeObj.put("rules", rebuilt)
+            require(bootstrapDomains.length() == 0) {
+                "Xray: $strategy требует IP-адреса всех используемых прокси-выходов"
+            }
+            val servers = JSONArray().put("tcp://${XrayDnsRelay.PROXY_TARGET}")
+            routingRules.put(route(listOf(ROUTER_DNS_IN), target("outboundTag", DNS_LOCAL_OUT)))
+            root.put("dns", JSONObject().put("tag", ROUTER_DNS_IN).put("servers", servers))
+        } else if (!providerDns) {
+            root.put("dns", JSONObject().put("tag", BOOTSTRAP_IN)
+                .put("servers", JSONArray().put("tcp://${XrayDnsRelay.BOOTSTRAP_TARGET}")))
+            routingRules.put(route(listOf(BOOTSTRAP_IN), target("outboundTag", DNS_LOCAL_OUT)))
+        }
+        root.put("log", JSONObject().put("loglevel", "none"))
+
+        val mandatory = baseRules.objects().take(localRuleCount).takeWhile {
+            it.optString("outboundTag") == BLOCK && it.has("domain") &&
+                it.keys().asSequence().all { key -> key in setOf("type", "domain", "outboundTag") }
+        }
+        val adblockRules = if (input.adblockEnabled) mandatory else emptyList()
+        require(!input.adblockEnabled || adblockRules.isNotEmpty()) { "Xray: отсутствуют проверенные домены AdBlock" }
+        val blockedDomains = adblockRules.flatMap { it.getJSONArray("domain").strings() }
+        val fallback = if (input.defaultDirect) target("outboundTag", DIRECT) else live
+
+        fun dnsRoute(tag: String) = route(listOf(TUN_IN), target("outboundTag", tag))
+            .put("network", "tcp,udp").put("port", 53)
+        if (input.vpnUids.isNotEmpty()) {
+            routingRules.put(dnsRoute(DNS_PROXY_OUT).put("process", JSONArray(input.vpnUids.sorted().map(Int::toString))))
+        }
+        // Системный резолвер и потоки без UID не могут доказать, что приложению разрешён Direct.
+        routingRules.put(dnsRoute(DNS_PROXY_OUT).put("process", JSONArray(listOf(
+            UNKNOWN_UID.toString(), "0", "1000", "1051", "1073",
+        ))))
+        routingRules.put(dnsRoute(DNS_POLICY_OUT))
+
+        adblockRules.forEach { routingRules.put(it) }
+        if (input.vpnUids.isNotEmpty()) {
+            routingRules.put(
+                route(listOf(TUN_IN), live).put("process", JSONArray(input.vpnUids.sorted().map(Int::toString)))
+            )
+            if (input.defaultDirect) {
+                routingRules.put(route(listOf(TUN_IN), live).put("process", JSONArray().put(UNKNOWN_UID.toString())))
+            }
+        }
+        val userRules = baseRules.objects().drop(adblockRules.size)
+        userRules.forEach { routingRules.put(it) }
+        val verifiedFirst = input.fullProfile && live.optString("outboundTag") ==
+            outbounds.getJSONObject(0).getString("tag")
+        // Xray повторяет поиск с IP только если ни одно правило не подошло.
+        if (!secondPass || input.defaultDirect || !verifiedFirst) {
+            routingRules.put(route(listOf(TUN_IN, MIXED_IN), fallback))
+        }
+        routing.put("rules", routingRules)
+
+        outbounds.put(dnsOutbound(DNS_POLICY_OUT, XrayDnsRelay.POLICY_HOST, blockedDomains))
+        outbounds.put(dnsOutbound(DNS_PROXY_OUT, XrayDnsRelay.PROXY_HOST, blockedDomains))
+        outbounds.put(JSONObject().put("tag", DNS_LOCAL_OUT).put("protocol", "http")
+            .put("settings", JSONObject().put("address", XrayDnsRelay.LOOPBACK).put("port", input.dnsRelayPort)
+                .put("user", input.proxyUser).put("pass", input.proxyPass)))
+
+        // Отдельный DNS resolver платформы используется только для адресов, которые Xray сам набирает.
+        if (!input.fullProfile || !providerDns) {
+            for (out in outs.values) {
+                if (out.optString("protocol") == "blackhole") continue
+                val stream = out.optJSONObject("streamSettings") ?: JSONObject().also { out.put("streamSettings", it) }
+                forceIp(stream)
             }
         }
 
-        val isDirectDefault = input.defaultDirect || routeObj.optString("final", "") == "direct"
-        val cleanVpnPkgs = input.vpnPackages
-            .map { it.trim() }
-            .filter { it.isNotEmpty() && it != input.selfPackageName }
-            .distinct()
-            .sorted()
+        val inbounds = JSONArray().put(
+            JSONObject().put("tag", TUN_IN).put("protocol", "tun")
+                .put("settings", JSONObject().put("name", "tun0").put("mtu", input.mtu))
+                .put("sniffing", sniff())
+        )
+        inbounds.put(listener(MIXED_IN, "mixed", input.mixedPort, input).put("sniffing", sniff()))
+        inbounds.put(listener("probe-in", "http", input.probePort, input))
+        inbounds.put(listener("verify-in", "http", input.verifyPort, input))
+        inbounds.put(listener("dns-in", "http", input.dnsInPort, input))
+        root.put("inbounds", inbounds)
 
-        var useOwnerLookup = false
-        if (isDirectDefault && cleanVpnPkgs.isNotEmpty()) {
-            useOwnerLookup = true
-
-            // 4a. DNS-правила: сохраняем все reject-правила (AdBlock) ДО package_name
-            val oldDnsRules = dnsObj.optJSONArray("rules") ?: JSONArray()
-            val newDnsRules = JSONArray()
-            var dnsInserted = false
-            val addPkgDnsRules = {
-                if (hasFakeIp) {
-                    val hasV6 = dnsServers.let { arr ->
-                        (0 until arr.length()).any { idx ->
-                            val s = arr.optJSONObject(idx)
-                            s?.optString("tag") == "fakeip" && s.has("inet6_range")
-                        }
-                    }
-                    val qtypes = JSONArray().put("A").apply { if (hasV6) put("AAAA") }
-                    newDnsRules.put(
-                        JSONObject()
-                            .put("package_name", JSONArray(cleanVpnPkgs))
-                            .put("query_type", qtypes)
-                            .put("server", "fakeip")
-                            .put("rewrite_ttl", 1)
-                    )
-                }
-                newDnsRules.put(
-                    JSONObject()
-                        .put("package_name", JSONArray(cleanVpnPkgs))
-                        .put("server", "proxy-dns")
-                )
-            }
-            for (i in 0 until oldDnsRules.length()) {
-                val r = oldDnsRules.optJSONObject(i)
-                val isReject = r?.optString("action", "") == "reject"
-                if (!dnsInserted && !isReject) {
-                    addPkgDnsRules()
-                    dnsInserted = true
-                }
-                newDnsRules.put(oldDnsRules.get(i))
-            }
-            if (!dnsInserted) {
-                addPkgDnsRules()
-            }
-            dnsObj.put("rules", newDnsRules)
-
-            // 4b. Route-правила: сохраняем sniff / hijack-dns / route-options / probe-in / reject ДО package_name
-            val oldRouteRules = routeObj.optJSONArray("rules") ?: JSONArray()
-            val newRouteRules = JSONArray()
-            var routeInserted = false
-            for (i in 0 until oldRouteRules.length()) {
-                val r = oldRouteRules.optJSONObject(i)
-                val action = r?.optString("action", "") ?: ""
-                val isPreludeOrBlock = action == "sniff" ||
-                    action == "hijack-dns" ||
-                    action == "route-options" ||
-                    action == "reject" ||
-                    r?.optJSONArray("inbound")?.optString(0) == "probe-in" ||
-                    r?.optJSONArray("inbound")?.optString(0) == "dns-in"
-                if (!routeInserted && !isPreludeOrBlock) {
-                    newRouteRules.put(
-                        JSONObject()
-                            .put("package_name", JSONArray(cleanVpnPkgs))
-                            .put("action", "route")
-                            .put("outbound", "smart_auto")
-                    )
-                    routeInserted = true
-                }
-                newRouteRules.put(oldRouteRules.get(i))
-            }
-            if (!routeInserted) {
-                newRouteRules.put(
-                    JSONObject()
-                        .put("package_name", JSONArray(cleanVpnPkgs))
-                        .put("action", "route")
-                        .put("outbound", "smart_auto")
-                )
-            }
-            routeObj.put("rules", newRouteRules)
-        }
-
-        val existing = routeObj.optJSONArray("rules") ?: JSONArray()
-        val withVerify = JSONArray().put(JSONObject()
-            .put("inbound", JSONArray().put("verify-in"))
-            .put("action", "route").put("outbound", "smart_auto"))
-        for (i in 0 until existing.length()) withVerify.put(existing.get(i))
-        routeObj.put("rules", withVerify)
-
-        val finalJson = rootObj.toString()
-        val finalSha = sha256Hex(finalJson)
+        val json = root.toString()
         return AndroidConfigPatchOutput(
-            configJson = finalJson,
-            patchedConfigSha256 = finalSha,
-            useConnectionOwnerLookup = useOwnerLookup,
-            appliedProxyDnsLabel = appliedProxyLabel,
-            appliedDirectDnsLabel = appliedDirectLabel,
-            adblockDnsDegraded = adblockDnsDegraded,
-            directDnsEndpoint = chosenDirectDns,
+            configJson = json,
+            patchedConfigSha256 = MessageDigest.getInstance("SHA-256")
+                .digest(json.toByteArray()).joinToString("") { "%02x".format(it.toInt() and 0xff) },
+            dnsPolicy = XrayDnsPolicy(
+                rules = userRules,
+                directTags = outs.filterValues { it.optString("protocol") == "freedom" }.keys,
+                blockTags = outs.filterValues { it.optString("protocol") == "blackhole" }.keys,
+                defaultDirect = fallback.optString("outboundTag") == DIRECT,
+                adblockRules = adblockRules,
+                localRuleCount = localRuleCount - adblockRules.size,
+            ),
         )
     }
 
-    private fun sha256Hex(text: String): String {
-        val digest = java.security.MessageDigest.getInstance("SHA-256")
-            .digest(text.toByteArray(Charsets.UTF_8))
-        val sb = StringBuilder(digest.size * 2)
-        for (b in digest) sb.append(String.format("%02x", b.toInt() and 0xFF))
-        return sb.toString()
+    private fun forceIp(stream: JSONObject) {
+        val sockopt = stream.optJSONObject("sockopt") ?: JSONObject().also { stream.put("sockopt", it) }
+        sockopt.put("domainStrategy", "ForceIP")
+        val xhttp = stream.optJSONObject("xhttpSettings") ?: stream.optJSONObject("splithttpSettings")
+        val parameters = xhttp?.optJSONObject("extra") ?: xhttp
+        parameters?.optJSONObject("downloadSettings")?.let(::forceIp)
+    }
+
+    private fun listener(tag: String, protocol: String, port: Int, input: AndroidConfigPatchInput): JSONObject =
+        JSONObject().put("tag", tag).put("protocol", protocol).put("listen", XrayDnsRelay.LOOPBACK)
+            .put("port", port).put("settings", JSONObject()
+                .put("auth", "password")
+                .put("accounts", JSONArray().put(JSONObject().put("user", input.proxyUser).put("pass", input.proxyPass))))
+
+    private fun sniff() = JSONObject().put("enabled", true).put("routeOnly", true)
+        .put("destOverride", JSONArray(listOf("http", "tls", "quic", "fakedns")))
+
+    private fun target(key: String, value: String) = JSONObject().put(key, value)
+
+    private fun route(inbounds: List<String>, target: JSONObject) = JSONObject(target.toString())
+        .put("type", "field").put("inboundTag", JSONArray(inbounds))
+
+    private fun dnsOutbound(tag: String, host: String, blockedDomains: List<String>): JSONObject {
+        val rules = JSONArray()
+        if (blockedDomains.isNotEmpty()) {
+            rules.put(JSONObject().put("action", "return").put("domain", JSONArray(blockedDomains)).put("rCode", 3))
+        }
+        rules.put(JSONObject().put("action", "direct"))
+        return JSONObject().put("tag", tag).put("protocol", "dns")
+            .put("settings", JSONObject().put("rewriteNetwork", "tcp").put("rewriteAddress", host)
+                .put("rewritePort", 53).put("rules", rules))
+            .put("streamSettings", JSONObject().put("sockopt", JSONObject().put("dialerProxy", DNS_LOCAL_OUT)))
+    }
+
+    private fun isProxy(outbound: JSONObject?): Boolean =
+        outbound?.optString("protocol") in setOf("vless", "vmess", "trojan", "shadowsocks", "wireguard",
+            "hysteria", "socks", "http")
+
+    private fun verifyProfileTarget(target: JSONObject, outbounds: Map<String, JSONObject>, pools: Map<String, JSONObject>) {
+        require(target.length() == 1) { "Xray: неоднозначная проверяемая цель" }
+        val outbound = target.optString("outboundTag")
+        val pool = pools[target.optString("balancerTag")]
+        require(if (outbound.isNotBlank()) isProxy(outbounds[outbound]) else {
+            val selectors = pool?.optJSONArray("selector")?.strings().orEmpty()
+            val fallback = pool?.optString("fallbackTag").orEmpty()
+            val selected = outbounds.keys.filter { tag -> selectors.any { tag.startsWith(it) } }
+            selectors.none { "umiray.android.".startsWith(it) } &&
+                selected.isNotEmpty() && selected.all { isProxy(outbounds[it]) } &&
+                (fallback.isEmpty() || isProxy(outbounds[fallback]) || outbounds[fallback]?.optString("protocol") == "blackhole")
+        }) { "Xray: проверяемая цель может выйти напрямую или недоступна" }
     }
 }
+
+internal fun JSONArray.objects() = (0 until length()).map { getJSONObject(it) }
+internal fun JSONArray.strings() = (0 until length()).map { getString(it) }

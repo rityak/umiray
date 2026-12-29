@@ -73,12 +73,18 @@ object DnsPacketCodec {
         return baos.toByteArray()
     }
 
-    /**
-     * Формирует корректный RFC 1035 ответ `SERVFAIL` (RCODE 2) с тем же TXID и секцией Question,
-     * чтобы `sing-box` завершил неудачный Proxy DNS запрос без утечки в Direct/bootstrap.
-     */
-    fun buildServfail(query: ByteArray): ByteArray? {
-        if (query.size < 12) return null
+    fun queryName(query: ByteArray): String? {
+        if (query.size < 12 || readU16(query, 2) and 0xf800 != 0 || readU16(query, 4) != 1) return null
+        val (name, end) = readName(query, 12) ?: return null
+        return name.takeIf { end + 4 <= query.size }
+    }
+
+    /** Возвращает исходный TXID и Question без запроса к другому резолверу. */
+    fun buildServfail(query: ByteArray): ByteArray? = buildError(query, 2)
+
+    fun buildError(query: ByteArray, rcode: Int): ByteArray? {
+        require(rcode in 0..15)
+        if (queryName(query) == null) return null
         val qParsed = readName(query, 12) ?: return null
         val qEnd = qParsed.second + 4
         if (qEnd > query.size) return null
@@ -88,8 +94,8 @@ object DnsPacketCodec {
         dos.write(query[1].toInt() and 0xFF)
         val qFlags = readU16(query, 2)
         val rd = qFlags and 0x0100
-        // QR=1, OPCODE=0, RA=1, RCODE=2 (SERVFAIL)
-        dos.writeShort(0x8082 or rd)
+        // QR=1, OPCODE=0, RA=1
+        dos.writeShort(0x8080 or rd or rcode)
         dos.writeShort(1) // QDCOUNT
         dos.writeShort(0) // ANCOUNT
         dos.writeShort(0) // NSCOUNT

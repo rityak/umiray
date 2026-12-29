@@ -20,7 +20,7 @@ class SmartComparisonTest {
             val calls = mutableListOf<String>()
             val result = runPair { id ->
                 assertEquals("initial", selector)
-                val attempt = verifiedSelectorProbe(id, { selector }, { selector = it; true }) {
+                val attempt = verifiedSelectorProbe(id, { selector }, { _, it -> selector = it; true }) {
                     calls.add(selector)
                     sample(if (selector == "A") a else b)
                 }
@@ -66,7 +66,7 @@ class SmartComparisonTest {
         assertThrows(IllegalStateException::class.java) {
             runPair {
                 assertEquals("A", it)
-                sample(false).put("failure_reason", "probe_sel_not_verified_or_restored")
+                sample(false).put("failure_reason", "probe_selection_not_verified_or_restored")
             }
         }
         runPair {

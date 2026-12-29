@@ -1,10 +1,12 @@
 package com.umiray.client
 
+import android.content.Intent
 import android.content.pm.ActivityInfo
 import android.content.res.Configuration
 import android.graphics.Color
 import android.os.Bundle
 import android.view.Surface
+import android.webkit.WebView
 import androidx.activity.SystemBarStyle
 import androidx.activity.enableEdgeToEdge
 
@@ -30,6 +32,32 @@ class MainActivity : TauriActivity() {
       )
     }
     requestedOrientation = lockedOrientation
+    consumeImportIntent(intent, allowImport = savedInstanceState == null)
+  }
+
+  override fun onNewIntent(intent: Intent) {
+    setIntent(intent)
+    super.onNewIntent(intent)
+    consumeImportIntent(intent)
+  }
+
+  private fun consumeImportIntent(intent: Intent, allowImport: Boolean = true) {
+    if (!UmirayImportIntent.isImportAction(intent.action)) return
+    try {
+      if (allowImport) UmirayImportIntent.receive(this, intent)
+    } finally {
+      setIntent(Intent(Intent.ACTION_MAIN))
+    }
+  }
+
+  override fun onWebViewCreate(webView: WebView) {
+    super.onWebViewCreate(webView)
+    UmirayImportIntent.attach(webView)
+  }
+
+  override fun onResume() {
+    super.onResume()
+    UmirayImportIntent.signal()
   }
 
   override fun onStart() {

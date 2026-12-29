@@ -32,7 +32,7 @@ internal class SmartComparison {
             fun measure(id: String): JSONObject {
                 val obs = probe(id)
                 val reason = obs.optString("failure_reason")
-                check(!reason.startsWith("probe_sel") && reason !in listOf("cancelled", "unknown_service"))
+                check(!reason.startsWith("probe_selection_") && reason !in listOf("cancelled", "unknown_service"))
                 validate(state())
                 return JSONObject().put("ok", obs.getBoolean("verified")).put("ms", obs.getLong("elapsed_ms"))
             }

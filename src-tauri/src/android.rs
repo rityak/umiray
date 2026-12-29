@@ -2,7 +2,7 @@
 //!
 //! Не владеет SQLite и не держит вторую копию `umiray-core`: делегирует все команды в
 //! Kotlin-плагин `UmirayAndroidPlugin`, который работает с единым `UmirayNative`
-//! (`libumiray_mobile_ffi.so`) и фоновым `UmirayVpnService` (`libbox.aar`).
+//! (`libumiray_mobile_ffi.so`) и фоновым `UmirayVpnService` (`libXray.aar`).
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -32,6 +32,10 @@ struct CoreEnvelope {
     data: Value,
     #[serde(default)]
     error: Option<String>,
+    #[serde(default)]
+    error_code: Option<String>,
+    #[serde(default)]
+    http_status: Option<u16>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -47,11 +51,11 @@ struct AppMeta {
 
 // Wry удерживает блокировку обработчика IPC до возврата команды. Ожидание
 // Kotlin на этом пути блокирует уничтожение WebView при пересоздании Activity.
-async fn call_core<R: Runtime>(
+async fn request_core<R: Runtime>(
     bridge: &AndroidBridge<R>,
     op: &str,
     args: Value,
-) -> Result<Value, String> {
+) -> Result<CoreEnvelope, String> {
     let payload = CoreInvokeReq {
         op,
         args_json: args.to_string(),
@@ -61,12 +65,38 @@ async fn call_core<R: Runtime>(
         .run_mobile_plugin_async("invokeCore", payload)
         .await
         .map_err(|e| format!("ошибка вызова Android-плагина ({op}): {e}"))?;
-    let env: CoreEnvelope = serde_json::from_str(&resp.raw_json)
-        .map_err(|e| format!("некорректный ответ мобильного ядра ({op}): {e}"))?;
+    serde_json::from_str(&resp.raw_json)
+        .map_err(|e| format!("некорректный ответ мобильного ядра ({op}): {e}"))
+}
+
+async fn call_core<R: Runtime>(
+    bridge: &AndroidBridge<R>,
+    op: &str,
+    args: Value,
+) -> Result<Value, String> {
+    let env = request_core(bridge, op, args).await?;
     if env.ok {
         Ok(env.data)
     } else {
         Err(env.error.unwrap_or_else(|| format!("ошибка операции {op}")))
+    }
+}
+
+async fn call_import<R: Runtime>(
+    bridge: &AndroidBridge<R>,
+    op: &str,
+    args: Value,
+) -> Result<Value, Value> {
+    let env = request_core(bridge, op, args)
+        .await
+        .map_err(|_| json!({ "code": "import_failed" }))?;
+    if env.ok {
+        Ok(env.data)
+    } else {
+        Err(json!({
+            "code": env.error_code.as_deref().unwrap_or("import_failed"),
+            "http_status": env.http_status,
+        }))
     }
 }
 
@@ -130,8 +160,8 @@ async fn import_subscription(
     source_name: String,
     source_url: Option<String>,
     raw_payload: String,
-) -> Result<Value, String> {
-    call_core(
+) -> Result<Value, Value> {
+    call_import(
         &bridge,
         "import_subscription",
         json!({
@@ -160,13 +190,13 @@ async fn import_clipboard_nodes(
     source_id: String,
     source_name: String,
     raw_payload: String,
-) -> Result<Value, String> {
-    call_core(&bridge, "import_clipboard_nodes", json!({
+) -> Result<Value, Value> {
+    call_import(&bridge, "import_clipboard_nodes", json!({
         "expected_revision": expected_revision,
         "source_id": source_id,
         "source_name": source_name,
         "raw_payload": raw_payload,
-    })).await.map_err(|_| "Не удалось импортировать содержимое буфера обмена".to_string())
+    })).await
 }
 
 #[tauri::command]
@@ -176,8 +206,8 @@ async fn fetch_subscription_url(
     source_id: String,
     source_name: String,
     url: String,
-) -> Result<Value, String> {
-    call_core(
+) -> Result<Value, Value> {
+    call_import(
         &bridge,
         "fetch_subscription_url",
         json!({
@@ -194,8 +224,8 @@ async fn refresh_subscription(
     bridge: State<'_, AndroidBridge<tauri::Wry>>,
     expected_revision: u64,
     source_id: String,
-) -> Result<Value, String> {
-    call_core(
+) -> Result<Value, Value> {
+    call_import(
         &bridge,
         "refresh_subscription",
         json!({
@@ -203,6 +233,25 @@ async fn refresh_subscription(
             "source_id": source_id,
         }),
     ).await
+}
+
+#[tauri::command]
+async fn replace_source_url(
+    bridge: State<'_, AndroidBridge<tauri::Wry>>,
+    expected_revision: u64,
+    source_id: String,
+    url: String,
+) -> Result<Value, Value> {
+    call_import(
+        &bridge,
+        "replace_source_url",
+        json!({
+            "expected_revision": expected_revision,
+            "source_id": source_id,
+            "url": url,
+        }),
+    )
+    .await
 }
 
 #[tauri::command]
@@ -377,6 +426,11 @@ async fn disconnect_vpn(bridge: State<'_, AndroidBridge<tauri::Wry>>) -> Result<
 }
 
 #[tauri::command]
+async fn cancel_connect_vpn(bridge: State<'_, AndroidBridge<tauri::Wry>>) -> Result<Value, String> {
+    call_plugin_json(&bridge, "cancelConnectVpn", json!({})).await
+}
+
+#[tauri::command]
 async fn open_vpn_settings(bridge: State<'_, AndroidBridge<tauri::Wry>>) -> Result<Value, String> {
     call_plugin_json(&bridge, "openVpnSettings", json!({})).await
 }
@@ -407,6 +461,14 @@ async fn measure_nodes_speed(
     node_ids: Vec<String>,
 ) -> Result<Value, String> {
     call_core(&bridge, "measure_nodes_speed", json!({ "node_ids": node_ids })).await
+}
+
+#[tauri::command]
+async fn xray_routes(
+    bridge: State<'_, AndroidBridge<tauri::Wry>>,
+    edit: Value,
+) -> Result<Value, String> {
+    call_core(&bridge, "xray_routes", edit).await
 }
 
 #[tauri::command]
@@ -498,6 +560,23 @@ async fn set_excluded_apps(
 #[tauri::command]
 async fn scan_qr_code(bridge: State<'_, AndroidBridge<tauri::Wry>>) -> Result<Value, String> {
     call_plugin_json(&bridge, "scanQrCode", json!({})).await
+}
+
+#[tauri::command]
+async fn take_pending_import(
+    bridge: State<'_, AndroidBridge<tauri::Wry>>,
+) -> Result<Value, String> {
+    call_plugin_json(&bridge, "takePendingImport", json!({})).await
+}
+
+#[tauri::command]
+async fn pick_qr_image(bridge: State<'_, AndroidBridge<tauri::Wry>>) -> Result<Value, String> {
+    call_plugin_json(&bridge, "pickQrImage", json!({})).await
+}
+
+#[tauri::command]
+async fn pick_import_file(bridge: State<'_, AndroidBridge<tauri::Wry>>) -> Result<Value, String> {
+    call_plugin_json(&bridge, "pickImportFile", json!({})).await
 }
 
 #[tauri::command]
@@ -684,6 +763,7 @@ pub fn run() {
             import_clipboard_nodes,
             fetch_subscription_url,
             refresh_subscription,
+            replace_source_url,
             refresh_all_subscriptions,
             delete_source,
             select_target,
@@ -698,10 +778,12 @@ pub fn run() {
             preview_config,
             connect_vpn,
             disconnect_vpn,
+            cancel_connect_vpn,
             open_vpn_settings,
             get_android_system_settings,
             open_android_system_settings,
             measure_nodes_speed,
+            xray_routes,
             get_mobile_routing,
             set_mobile_routing,
             get_traffic_stats,
@@ -713,6 +795,9 @@ pub fn run() {
             get_excluded_apps,
             set_excluded_apps,
             scan_qr_code,
+            take_pending_import,
+            pick_qr_image,
+            pick_import_file,
             read_clipboard,
             copy_to_clipboard,
             get_smart_settings,

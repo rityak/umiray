@@ -7,8 +7,8 @@
 
 use crate::smart::history::ObservationHistory;
 use crate::smart::policy::{
-    allows_auto_switch, allows_background_checks, allows_progress_watcher, classify_observation,
-    compute_backoff_ms, compute_policy, effective_depth, is_network_ready,
+    allows_auto_switch, allows_background_checks, allows_progress_watcher, allows_winner_speed,
+    classify_observation, compute_backoff_ms, compute_policy, effective_depth, is_network_ready,
     ACTIVE_TX_PROGRESS_THRESHOLD_BYTES, FAILOVER_COOLDOWN_MS, MAX_SLOW_256K_MS,
     MAX_SLOW_TRANSFER_MS, PING_TIMEOUT_MS, SERVICE_TIMEOUT_MS, STALL_IDLE_MS,
     STALL_WATCH_CONSECUTIVE_TICKS, TRANSFER_64K_BYTES,
@@ -302,7 +302,12 @@ impl SmartEngine {
                     && self.run_trigger.is_some_and(Self::is_background_trigger);
                 let rights_revoked =
                     previous.auto_switch_enabled && !self.settings.auto_switch_enabled;
+                let automatic_speed_disabled = previous.auto_winner_speed_test
+                    && !self.settings.auto_winner_speed_test
+                    && matches!(self.phase, Phase::MeasuringWinner { .. })
+                    && self.run_trigger != Some(SelectionTrigger::ManualWinnerSpeed);
                 if previous_depth != self.effective_depth()
+                    || automatic_speed_disabled
                     || background_disabled
                     || rights_revoked
                     || previous.services() != self.settings.services()
@@ -481,12 +486,15 @@ impl SmartEngine {
                 node_id,
                 profile_revision,
             } => {
-                self.handle_smart_node_switch_confirmed(
-                    node_id,
-                    profile_revision,
-                    now_ms,
-                    &mut cmds,
-                );
+                if self.settings.auto_winner_speed_test {
+                    self.measure_selected_node(
+                        &node_id,
+                        profile_revision,
+                        SelectionTrigger::SmartUserSelected,
+                        now_ms,
+                        &mut cmds,
+                    );
+                }
             }
             SmartEvent::CancelSelection { reason } => {
                 self.cancel_inflight_if_needed(&reason, now_ms, &mut cmds);
@@ -1061,6 +1069,12 @@ impl SmartEngine {
             return;
         }
 
+        if trigger == SelectionTrigger::ManualWinnerSpeed {
+            if let Some(node_id) = self.active_node_id.clone() {
+                self.measure_selected_node(&node_id, self.profile_revision, trigger, now_ms, cmds);
+            }
+            return;
+        }
         if trigger == SelectionTrigger::SmartUserSelected {
             return;
         }
@@ -2401,9 +2415,8 @@ impl SmartEngine {
     }
 
     fn measure_winner(&mut self, run_id: u64, now_ms: u64, cmds: &mut Vec<SmartCommand>) {
-        if !self.unmetered_wifi()
-            || !self.connected
-            || self.manual_mode
+        if !self.settings.auto_winner_speed_test
+            || !allows_winner_speed(&self.network, self.connected, self.manual_mode)
             || !matches!(
                 self.run_trigger,
                 Some(SelectionTrigger::Startup | SelectionTrigger::ManualRefresh)
@@ -2427,19 +2440,19 @@ impl SmartEngine {
         self.issue_probe(run_id, node, ProbeTarget::WinnerSpeed, now_ms, cmds);
     }
 
-    fn handle_smart_node_switch_confirmed(
+    fn measure_selected_node(
         &mut self,
-        node_id: String,
+        node_id: &str,
         profile_revision: u64,
+        trigger: SelectionTrigger,
         now_ms: u64,
         cmds: &mut Vec<SmartCommand>,
     ) {
-        if !self.connected
-            || self.manual_mode
-            || !self.unmetered_wifi()
-            || self.active_node_id.as_deref() != Some(node_id.as_str())
+        let explicit = trigger == SelectionTrigger::ManualWinnerSpeed;
+        if !allows_winner_speed(&self.network, self.connected, self.manual_mode)
+            || self.active_node_id.as_deref() != Some(node_id)
             || self.profile_revision != profile_revision
-            || !self.finalists.contains(&node_id)
+            || (!explicit && !self.finalists.iter().any(|id| id == node_id))
             || !matches!(self.phase, Phase::Idle | Phase::MeasuringWinner { .. })
         {
             return;
@@ -2494,19 +2507,20 @@ impl SmartEngine {
         }) {
             return;
         }
-        if self
-            .history
-            .latest(
-                self.network.generation,
-                &node.id,
-                node.revision,
-                ProbeTarget::WinnerSpeed,
-                now_ms,
-            )
-            .is_some_and(|rate| {
-                rate.obs.attempt > t64.obs.attempt
-                    && crate::smart::selection::body_speed_kbps(rate).is_some()
-            })
+        if !explicit
+            && self
+                .history
+                .latest(
+                    self.network.generation,
+                    &node.id,
+                    node.revision,
+                    ProbeTarget::WinnerSpeed,
+                    now_ms,
+                )
+                .is_some_and(|rate| {
+                    rate.obs.attempt > t64.obs.attempt
+                        && crate::smart::selection::body_speed_kbps(rate).is_some()
+                })
         {
             return;
         }
@@ -2514,7 +2528,7 @@ impl SmartEngine {
             self.cancel_inflight_if_needed("смена выбранного сервера Smart", now_ms, cmds);
         }
         let run_id = self.alloc_run_id();
-        self.run_trigger = Some(SelectionTrigger::SmartUserSelected);
+        self.run_trigger = Some(trigger);
         self.run_profile_revision = self.profile_revision;
         self.phase = Phase::MeasuringWinner { run_id };
         self.issue_probe(run_id, node, ProbeTarget::WinnerSpeed, now_ms, cmds);

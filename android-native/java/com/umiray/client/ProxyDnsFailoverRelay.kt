@@ -10,7 +10,7 @@ import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 
 /**
- * Транспортный слой одного upstream DoH-запроса через активный VPN-выход (`dns-in -> smart_auto`).
+ * Транспортный слой одного upstream DoH-запроса через активный VPN-выход (`dns-in -> live`).
  * Вынесен в интерфейс для чистых JVM-тестов отказов и восстановления (T-025 / D-020).
  */
 fun interface ProxyDnsUpstreamTransport {
@@ -43,12 +43,12 @@ data class ProxyDnsRelayStatus(
  *
  * Гарантии:
  * - Слушает строго на `127.0.0.1:<ephemeralPort>` и принимает пакеты только от loopback.
- * - Все upstream DoH-запросы идут строго через выделенный авторизованный `dns-in` (`smart_auto`),
- *   никогда не используя Direct, bootstrap и не конкурируя с `probe_sel`/Smart.
+ * - Все upstream DoH-запросы идут строго через выделенный авторизованный `dns-in` (`live`),
+ *   никогда не используя Direct, bootstrap и не конкурируя с `probe`/Smart.
  * - При `adblockEnabled = true`:
  *   1) пробует фильтрующие серверы по порядку (основной -> резервный фильтр);
  *   2) при отказе всех фильтрующих серверов помечает частичную защиту (`adblockDegraded = true`),
- *      сохраняет локальные `.srs`-правила в `sing-box` и использует обычный Proxy DNS через тот же выход;
+ *      сохраняет локальные правила Xray и использует обычный Proxy DNS через тот же выход;
  *   3) после окна восстановления ([filterRecoveryCooldownMs]) вновь проверяет фильтр и снимает деградацию.
  * - При `adblockEnabled = false`: использует строго нефильтрующие серверы (`!isAdblock`).
  * - Валидный `NXDOMAIN` (RCODE 3) возвращается сразу и НЕ считается отказом фильтра (D-020).
@@ -136,7 +136,7 @@ class ProxyDnsFailoverRelay(
         return port
     }
 
-    /** Обновляет цепочку кандидатов на лету (после подбора DNS, смены узла или сети) без перезапуска sing-box. */
+    /** Обновляет цепочку кандидатов на лету (после подбора DNS, смены узла или сети) без перезапуска Xray. */
     fun updateChain(newChain: ProxyDnsRelayChain) {
         val clean = sanitizeChain(newChain)
         val obsolete = synchronized(stateLock) {

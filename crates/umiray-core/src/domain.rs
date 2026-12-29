@@ -28,14 +28,16 @@ pub enum EngineKind {
     Mihomo,
     Miray,
     SingBox,
+    /// Встроенное ядро Android (D-022).
+    Xray,
     /// Автономный режим QuickDive (MIT, только ПК, отдельная `client.db`).
     Qd,
 }
 
 impl EngineKind {
-    /// Движок разрешён на Android (D-013: только `sing-box` через `libbox`).
+    /// Движок разрешён на Android (D-022).
     pub fn supported_on_android(self) -> bool {
-        matches!(self, Self::SingBox)
+        matches!(self, Self::Xray)
     }
 
     /// Движок входит в поставку `Desktop Full` (D-015: только `Mihomo`).
@@ -49,10 +51,13 @@ impl EngineKind {
         {
             matches!(self, Self::Mihomo | Self::SingBox)
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(target_os = "android")]
         {
-            let _ = self;
-            true
+            self.supported_on_android()
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "android")))]
+        {
+            !matches!(self, Self::Xray)
         }
     }
 }
@@ -78,6 +83,22 @@ pub struct SubscriptionUserinfo {
     pub total_bytes: u64,
     #[serde(default)]
     pub expire_unix: Option<u64>,
+}
+
+/// Метаданные HTTP-подписки, связанные с источником и его текущим адресом.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SourceSubscriptionMetadata {
+    pub userinfo: Option<SubscriptionUserinfo>,
+    pub profile_title: Option<String>,
+    pub update_interval_hours: Option<u32>,
+    pub support_url: Option<String>,
+    pub web_page_url: Option<String>,
+    pub last_checked_at: Option<u64>,
+    pub last_error: Option<String>,
+    /// На Android хранится отдельным столбцом SQLite.
+    #[serde(skip)]
+    pub manual_name: bool,
 }
 
 /// Ссылка на источник или локальную коллекцию узлов.
@@ -1038,7 +1059,9 @@ mod tests {
 
     #[test]
     fn engine_delivery_and_android_rules_match_decisions() {
-        assert!(EngineKind::SingBox.supported_on_android());
+        assert!(!EngineKind::SingBox.supported_on_android());
+        assert!(EngineKind::Xray.supported_on_android());
+        assert!(!EngineKind::Xray.bundled_in_desktop_full());
         assert!(!EngineKind::Qd.supported_on_android());
         assert!(!EngineKind::Mihomo.supported_on_android());
 

@@ -11,6 +11,41 @@ import org.junit.Test
 
 class UmiraySessionAuthTest {
     @Test
+    fun recordsStageOfLocalProxyAndTargetTlsFailures() {
+        val creds = UmiraySessionAuth.generate(1)
+        val loopback = java.net.InetAddress.getByName("127.0.0.1")
+        fun probe(port: Int) = UmiraySessionAuth.httpsDetailedProbeViaProxy(
+            urlStr = "https://example.test/",
+            targetBytes = 0,
+            totalTimeoutMs = 2_000,
+            proxyPortOverride = port,
+            credsOverride = creds,
+        )
+        val closedPort = java.net.ServerSocket(0, 1, loopback).use { it.localPort }
+        assertEquals(ProbeFailureStage.LOCAL_PROXY_CONNECT, probe(closedPort).failureStage)
+        val stages = mapOf(
+            "HTTP/1.1 407 Proxy Authentication Required" to ProbeFailureStage.PROXY_CONNECT_RESPONSE,
+            "HTTP/1.1 200 Connection Established" to ProbeFailureStage.TARGET_TLS,
+        )
+        for ((status, stage) in stages) {
+            java.net.ServerSocket(0, 1, loopback).use { server ->
+                val responder = Thread {
+                    server.accept().use { socket ->
+                        val request = socket.getInputStream().bufferedReader()
+                        while (request.readLine()?.isNotEmpty() == true) { /* CONNECT headers */ }
+                        socket.getOutputStream().write("$status\r\n\r\n".toByteArray(Charsets.US_ASCII))
+                    }
+                }.apply { isDaemon = true }
+                responder.start()
+                val result = probe(server.localPort)
+                responder.join(1_000)
+                assertFalse(result.verified)
+                assertEquals(stage, result.failureStage)
+            }
+        }
+    }
+
+    @Test
     fun onlyUnambiguousPersistent204AllowsRepeat() {
         val ok = "HTTP/1.1 204 No Content\r\n"
         assertTrue(UmiraySessionAuth.isReusable204(ok + "\r\n"))
@@ -83,7 +118,7 @@ class UmiraySessionAuthTest {
     fun generatedCredentialsReserveDistinctVerifyPort() {
         val credentials = UmiraySessionAuth.generate(1)
         assertTrue(credentials.verifyPort in 1..65535)
-        assertTrue(setOf(credentials.clashPort, credentials.probePort, credentials.dnsInPort).none { it == credentials.verifyPort })
+        assertTrue(setOf(credentials.probePort, credentials.dnsInPort).none { it == credentials.verifyPort })
         assertEquals(17897, credentials.verifyPort)
     }
 

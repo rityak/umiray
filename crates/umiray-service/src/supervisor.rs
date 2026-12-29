@@ -394,6 +394,12 @@ impl CoreSupervisor {
                 .arg("-c")
                 .arg(cfg_guard.path())
                 .output()?,
+            EngineKind::Xray => {
+                return Err(SupervisorError::CoreValidationFailed {
+                    engine: EngineKind::Xray,
+                    stderr: "Xray доступен только на Android".to_string(),
+                });
+            }
             EngineKind::Qd => {
                 return Err(SupervisorError::CoreValidationFailed {
                     engine: EngineKind::Qd,
@@ -458,6 +464,12 @@ impl CoreSupervisor {
             }
             EngineKind::SingBox => {
                 cmd.arg("run").arg("-c").arg(cfg_guard.path());
+            }
+            EngineKind::Xray => {
+                return Err(SupervisorError::CoreValidationFailed {
+                    engine: EngineKind::Xray,
+                    stderr: "Xray доступен только на Android".to_string(),
+                });
             }
             EngineKind::Qd => {
                 return Err(SupervisorError::CoreValidationFailed {

@@ -17,6 +17,9 @@ vi.mock("./v2Api", async (load) => {
     importClipboardNodes: vi.fn(),
     fetchSubscriptionUrl: vi.fn(),
     scanQrCode: vi.fn(),
+    takePendingImport: vi.fn(async () => null),
+    pickQrImage: vi.fn(),
+    pickImportFile: vi.fn(),
     initialSnapshot: vi.fn(),
     listNodes: vi.fn(),
     listSources: vi.fn(),
@@ -37,6 +40,8 @@ vi.mock("./v2Api", async (load) => {
     switchActiveProxy: vi.fn(),
     setSmartManualMode: vi.fn(),
     disconnectVpn: vi.fn(),
+    cancelConnectVpn: vi.fn(),
+    deleteSource: vi.fn(),
     connectVpn: vi.fn(),
     refreshAllSubscriptions: vi.fn(),
     flushStatsCheckpoint: vi.fn(),
@@ -48,7 +53,7 @@ function setupConnectedMocks() {
   const connectedSnap: api.ServiceSnapshot = {
     revision: 5,
     active_connection_id: "default",
-    active_engine: "sing-box",
+    active_engine: "xray",
     active_route_profile_id: "preset-smart-ru",
     active_target: { kind: "node", node_id: "n-fi" },
     sources_count: 1,
@@ -65,7 +70,7 @@ function setupConnectedMocks() {
     },
     connection: {
       state: "connected",
-      engine: "sing-box",
+      engine: "xray",
       pid: 1234,
       mixed_port: 2080,
       config_sha256: "abc",
@@ -222,6 +227,72 @@ function setupConnectedMocks() {
 }
 
 describe("MobileAppV2 cache restore & inline stats", () => {
+  it.each(["switched", "reload_required", "cancelled", "stale_session"] as const)(
+    "обрабатывает %s при смене активного сервера",
+    async (status) => {
+      vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+      const { cache, connectedSnap } = setupConnectedMocks();
+      cache.updated_at_ms = Date.now();
+      vi.mocked(api.connectVpn).mockClear().mockResolvedValue(connectedSnap);
+      vi.mocked(api.selectTarget).mockResolvedValue({
+        ...connectedSnap, revision: 6, active_target: { kind: "node", node_id: "n-de" },
+      });
+      vi.mocked(api.switchActiveProxy).mockResolvedValue({ status });
+      const el = document.createElement("div");
+      const root = createRoot(el);
+      try {
+        await act(async () => { root.render(<ToastProvider><MobileAppV2 /></ToastProvider>); });
+        vi.mocked(api.initialSnapshot).mockClear();
+        const row = Array.from(el.querySelectorAll<HTMLButtonElement>(".umm-anim-row"))
+          .find((button) => button.textContent?.includes("Germany #2"))!;
+        await act(async () => { row.click(); });
+        expect(api.switchActiveProxy).toHaveBeenLastCalledWith("n-de", "Germany #2");
+        expect(api.connectVpn).toHaveBeenCalledTimes(status === "reload_required" ? 1 : 0);
+        expect(api.initialSnapshot).toHaveBeenCalledTimes(
+          status === "cancelled" || status === "stale_session" ? 1 : 0,
+        );
+        if (status === "cancelled") {
+          expect(el.textContent).toContain("Finland #1");
+        }
+      } finally {
+        await act(async () => root.unmount());
+        vi.unstubAllGlobals();
+      }
+    },
+  );
+
+  it("синхронизирует UI при is_running=false в ежесекундном опросе трафика", async () => {
+    vi.useFakeTimers();
+    vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+    const { connectedSnap } = setupConnectedMocks();
+    const recoveringSnap = {
+      ...connectedSnap,
+      connection: { state: "error" as const, message: "Ожидание физической сети" },
+    };
+    vi.mocked(api.getTrafficStats).mockResolvedValue({
+      rx_bytes: 0,
+      tx_bytes: 0,
+      session_rx_bytes: 0,
+      session_tx_bytes: 0,
+      connected_since_ms: 0,
+      session_duration_ms: 0,
+      is_running: false,
+    });
+    const el = document.createElement("div");
+    const root = createRoot(el);
+    try {
+      await act(async () => { root.render(<ToastProvider><MobileAppV2 /></ToastProvider>); });
+      expect(el.querySelector(".umm-shell")?.getAttribute("data-state")).toBe("connected");
+      vi.mocked(api.initialSnapshot).mockResolvedValueOnce(recoveringSnap);
+      await act(async () => { await vi.advanceTimersByTimeAsync(1100); });
+      expect(el.querySelector(".umm-shell")?.getAttribute("data-state")).not.toBe("connected");
+    } finally {
+      await act(async () => root.unmount());
+      vi.useRealTimers();
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("подключает VPN до фонового подбора и не ждёт устаревшие подписки", async () => {
     vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
     const { connectedSnap } = setupConnectedMocks();
@@ -813,8 +884,9 @@ describe("Clipboard autofill", () => {
       input: () => HTMLTextAreaElement;
       name: () => HTMLInputElement;
     }) => Promise<void>,
+    configure: (fixture: ReturnType<typeof setupConnectedMocks>) => void = () => {},
   ) {
-    setupConnectedMocks();
+    configure(setupConnectedMocks());
     vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
     const el = document.createElement("div");
     document.body.append(el);
@@ -938,8 +1010,87 @@ describe("Clipboard autofill", () => {
       await open();
       await act(async () => vi.waitFor(() => expect(preview).toHaveBeenCalledExactlyOnceWith(url)));
       await act(async () => el.querySelector<HTMLButtonElement>(".umm-sheet-add .umm-cta-btn")!.click());
-      expect(fetch).toHaveBeenCalledExactlyOnceWith(snapshot.revision, expect.any(String), "example.org", url);
+      expect(fetch).toHaveBeenCalledExactlyOnceWith(snapshot.revision, expect.any(String), "", url);
       expect(el.querySelector(".umm-sheet-add")).toBeNull();
+    });
+  });
+
+  it("previews a pending deep link on mount and the next one on the native signal", async () => {
+    const take = vi.mocked(api.takePendingImport).mockReset()
+      .mockResolvedValue(null)
+      .mockResolvedValueOnce({ text: url, name: "Team VPN", error: null });
+    const fetch = vi.mocked(api.fetchSubscriptionUrl).mockReset();
+    await withAddSheet(async ({ close, input, name }) => {
+      expect(input().value).toBe(url);
+      expect(name().value).toBe("Team VPN");
+      expect(fetch).not.toHaveBeenCalled();
+
+      await close();
+      take.mockResolvedValueOnce({ text: uri, name: null, error: null });
+      await act(async () => window.dispatchEvent(new Event("umiray:pending-import")));
+      expect(input().value).toBe(uri);
+      expect(name().value).toBe("Clipboard");
+      expect(fetch).not.toHaveBeenCalled();
+    });
+  });
+
+  it("previews a selected local configuration and keeps the sheet open on a safe error", async () => {
+    vi.mocked(api.readClipboard).mockReset().mockResolvedValue("");
+    const config = '{"outbounds":[]}';
+    const pick = vi.mocked(api.pickImportFile).mockReset()
+      .mockResolvedValueOnce({ cancelled: false, text: config })
+      .mockResolvedValueOnce({ cancelled: false, error: "payload_too_large" });
+    await withAddSheet(async ({ el, open, input }) => {
+      await open();
+      const button = Array.from(el.querySelectorAll<HTMLButtonElement>(".umm-add-tile"))
+        .find((tile) => tile.textContent === t("From file", undefined, "ru"))!;
+      await act(async () => button.click());
+      expect(input().value).toBe(config);
+      await act(async () => button.click());
+      expect(pick).toHaveBeenCalledTimes(2);
+      expect(input().value).toBe(config);
+      expect(document.body.textContent).toContain(t("The imported data exceeds the size limit", undefined, "ru"));
+    });
+  });
+
+  it("cancels a pending connection and ignores the stale connect reply", async () => {
+    let finishConnect: (snapshot: api.ServiceSnapshot) => void = () => {};
+    let connectedSnapshot: api.ServiceSnapshot;
+    const connect = vi.mocked(api.connectVpn).mockReset()
+      .mockImplementationOnce(() => new Promise((resolve) => { finishConnect = resolve; }));
+    const cancel = vi.mocked(api.cancelConnectVpn).mockReset().mockResolvedValue(undefined);
+    await withAddSheet(async ({ el }) => {
+      const power = el.querySelector<HTMLButtonElement>(".umm-power-row")!;
+      await act(async () => power.click());
+      expect(connect).toHaveBeenCalledTimes(1);
+      expect(power.getAttribute("aria-label")).toBe(t("Cancel VPN connection", undefined, "ru"));
+      await act(async () => power.click());
+      expect(cancel).toHaveBeenCalledTimes(1);
+      await act(async () => finishConnect(connectedSnapshot));
+      expect(power.getAttribute("aria-label")).toBe(t("Connect VPN", undefined, "ru"));
+    }, ({ connectedSnap, smartState }) => {
+      connectedSnapshot = connectedSnap;
+      vi.mocked(api.initialSnapshot).mockResolvedValue({ ...connectedSnap, connection: { state: "disconnected" } });
+      vi.mocked(api.getSmartState).mockResolvedValue({ ...smartState, connected: false });
+    });
+  });
+
+  it("requires explicit confirmation before deleting a subscription", async () => {
+    const remove = vi.mocked(api.deleteSource).mockReset();
+    await withAddSheet(async ({ el }) => {
+      const settings = Array.from(el.querySelectorAll<HTMLButtonElement>(".umm-b-tab"))
+        .find((button) => button.textContent === t("Settings", undefined, "ru"))!;
+      await act(async () => settings.click());
+      const trash = el.querySelector<HTMLButtonElement>(".umm-trash-btn")!;
+      await act(async () => trash.click());
+      expect(remove).not.toHaveBeenCalled();
+      expect(el.textContent).toContain(t("Delete this subscription and its servers?", undefined, "ru"));
+      const confirm = Array.from(el.querySelectorAll<HTMLButtonElement>(".umm-link-btn"))
+        .find((button) => button.textContent === t("Confirm", undefined, "ru"))!;
+      await act(async () => confirm.click());
+      expect(remove).toHaveBeenCalledExactlyOnceWith(5, "s1");
+    }, ({ connectedSnap }) => {
+      remove.mockResolvedValue(connectedSnap);
     });
   });
 

@@ -580,7 +580,7 @@ impl ServiceRuntime {
                 None,
                 Some((installed.binary_path.as_path(), installed.binary_sha256.as_str())),
             ),
-            EngineKind::Qd => (None, None),
+            EngineKind::Qd | EngineKind::Xray => (None, None),
         };
         let resolved_catalog =
             materialize_catalog(&base_catalog, &self.rulesets_dir, mihomo_bin, singbox_bin)
@@ -591,7 +591,6 @@ impl ServiceRuntime {
             engine_override: Some(engine),
             mixed_port_override: None,
             enable_tun_override: enable_tun,
-            android_libbox: false,
             ruleset_catalog: resolved_catalog,
         };
         let compiled =
@@ -2022,6 +2021,7 @@ impl ServiceRuntime {
                     updated_at: s.updated_at,
                     etag: s.etag.clone(),
                     enabled: s.enabled,
+                    subscription: Default::default(),
                 }
             })
             .collect();

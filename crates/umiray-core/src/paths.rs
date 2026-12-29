@@ -66,6 +66,7 @@ pub fn core_binary_name(engine: EngineKind) -> &'static str {
         (EngineKind::SingBox, false, true) => "sing-box.exe",
         (EngineKind::SingBox, false, false) => "sing-box",
 
+        (EngineKind::Xray, _, _) => "libgojni.so",
         (EngineKind::Qd, true, true) => "qd-client-dev.exe",
         (EngineKind::Qd, true, false) => "qd-client-dev",
         (EngineKind::Qd, false, true) => "qd-client.exe",

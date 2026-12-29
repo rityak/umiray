@@ -1,3 +1,4 @@
+import AndroidXrayRoutes from "./AndroidXrayRoutes";
 import {
   ArrowLeft,
   ArrowLeftRight,
@@ -65,6 +66,7 @@ import * as splash from "./splash";
 import {
   type AdvancedEngineSettings,
   appMeta,
+  cancelConnectVpn,
   clearAppLogs,
   connectVpn,
   copyToClipboard,
@@ -90,6 +92,8 @@ import {
   getVpnStats,
   importClipboardNodes,
   importSubscription,
+  type ImportCommandError,
+  type ImportCompatibility,
   initialSnapshot,
   type InstalledAppInfo,
   isSnapshotConnected,
@@ -101,15 +105,20 @@ import {
   type MobileDnsState,
   type MobileRoutingState,
   type MobileSmartSettings,
+  type PendingImport,
+  pickImportFile,
+  pickQrImage,
   probeDns,
   previewClipboardImport,
   readClipboard,
   type RedactedNodeView,
   type RedactedSourceView,
   refreshAllSubscriptions,
+  type RefreshAllResult,
   resetVpnStats,
   runSmartSelection as runNativeSmartSelection,
   scanQrCode,
+  takePendingImport,
   selectTarget,
   type ServiceSnapshot,
   setCustomHwid,
@@ -122,6 +131,7 @@ import {
   smartProbePing,
   type SmartStateView,
   switchActiveProxy,
+  ACTIVE_NODE_REMOVED,
   updateAdvancedSettings,
   updateVpnSettings,
   type VpnSettings,
@@ -401,24 +411,58 @@ function getNodeProtocol(node: RedactedNodeView): string {
   return "proxy";
 }
 
-function getNodeTransport(node: RedactedNodeView): string | null {
-  if (typeof node.transport === "string") return node.transport;
-  const p = node.protocol as unknown;
-  if (p && typeof p === "object" && "transport" in p) {
-    const t = (p as { transport?: string | null }).transport;
-    return typeof t === "string" ? t : null;
+function importErrorMessage(error: unknown): string {
+  const details = typeof error === "object" && error !== null ? error as ImportCommandError : null;
+  switch (typeof error === "string" ? error : details?.code) {
+    case "duplicate":
+      return t("This subscription or its servers are already added", undefined, "ru");
+    case ACTIVE_NODE_REMOVED:
+      return t("The active server is missing from this subscription. Choose another server before updating.", undefined, "ru");
+    case "device_limit":
+      return t("Subscription device limit reached. Free a slot with your provider.", undefined, "ru");
+    case "network":
+      return t("Could not load the subscription. Check your connection and try again.", undefined, "ru");
+    case "unsupported_format":
+      return t("The profile contains no supported keys or configurations", undefined, "ru");
+    case "payload_too_large":
+      return t("The imported data exceeds the size limit", undefined, "ru");
+    case "http_status":
+      return typeof details?.http_status === "number"
+        ? t("Subscription server returned HTTP {status}", { status: details.http_status }, "ru")
+        : t("The subscription server returned an error", undefined, "ru");
+    case "qr_not_found":
+      return t("No QR code found in the photo", undefined, "ru");
+    case "qr_image_unreadable":
+      return t("Could not open the QR photo", undefined, "ru");
+    case "import_read_failed":
+      return t("Could not read the file", undefined, "ru");
+    default:
+      return t("Could not add the profile", undefined, "ru");
   }
-  return null;
 }
 
-function unsupportedSingBoxReason(node: RedactedNodeView): string | null {
-  const proto = getNodeProtocol(node).toLowerCase();
-  const tr = getNodeTransport(node)?.toLowerCase() ?? null;
-  if (tr === "xhttp") return t("xhttp incompatible", undefined, "ru");
-  if (["amneziawg", "qd", "snell", "mieru", "ssr"].includes(proto)) {
-    return t("{proto} incompatible", { proto }, "ru");
+function shouldRetrySubscriptionRefresh(result: RefreshAllResult): boolean {
+  return result.failed.some((_, index) => result.failure_codes?.[index] !== ACTIVE_NODE_REMOVED);
+}
+
+function incompatibleImportMessage(reasons?: string[]): string {
+  if (reasons?.length) {
+    return t("No servers compatible with Xray: {reasons}", { reasons: reasons.join(" · ") }, "ru");
   }
-  return null;
+  return t(
+    "The imported servers use protocols or settings unsupported by Xray on Android. Choose a compatible server from your provider.",
+    undefined,
+    "ru",
+  );
+}
+
+function isStaleSubscription(source: RedactedSourceView, now: number, maxAge: number): boolean {
+  const lastChecked = source.last_checked_at ?? source.updated_at;
+  return !lastChecked || now - lastChecked >= maxAge;
+}
+
+function unsupportedXrayReason(node: RedactedNodeView): string | null {
+  return node.incompatibility_reason ?? null;
 }
 
 function formatRate(bytesPerSec: number): string {
@@ -466,7 +510,7 @@ function ServerTextScale() {
   return <span aria-hidden="true" ref={marker} className="umm-scale-marker">0</span>;
 }
 
-function PowerButton({ connected, onToggle }: { connected: boolean; onToggle: () => void }) {
+function PowerButton({ label, onToggle }: { label: string; onToggle: () => void }) {
   const [powerWave, setPowerWave] = useState<{ id: number; x: number; y: number } | null>(null);
   const press = (event: React.MouseEvent<HTMLButtonElement>) => {
     const rect = event.currentTarget.getBoundingClientRect();
@@ -485,7 +529,7 @@ function PowerButton({ connected, onToggle }: { connected: boolean; onToggle: ()
       type="button"
       className="umm-power-row"
       onClick={press}
-      aria-label={connected ? t("Disconnect VPN", undefined, "ru") : t("Connect VPN", undefined, "ru")}
+      aria-label={label}
     >
       <span className="umm-orb-aura umm-orb-aura-idle" aria-hidden="true" />
       <span className="umm-orb-aura umm-orb-aura-conn" aria-hidden="true" />
@@ -526,6 +570,15 @@ export default function MobileAppV2() {
   const [mode, setMode] = useState<ConnectMode>("smart");
   const modePending = useRef(false);
   const smartRequest = useRef(0);
+  const smartPolls = useRef(new Set<number>());
+  useEffect(() => {
+    const polls = smartPolls.current;
+    return () => {
+      ++smartRequest.current;
+      for (const id of polls) window.clearInterval(id);
+      polls.clear();
+    };
+  }, []);
   const [version, setVersion] = useState("2.0");
 
   const [snapshot, setSnapshot] = useState<ServiceSnapshot | null>(null);
@@ -569,6 +622,8 @@ export default function MobileAppV2() {
   const [disconnecting, setDisconnecting] = useState(false);
   const [manualProbing, setManualProbing] = useState(false);
   const [busyRefreshSubs, setBusyRefreshSubs] = useState(false);
+  const [confirmDeleteSource, setConfirmDeleteSource] = useState<string | null>(null);
+  const [deletingSource, setDeletingSource] = useState<string | null>(null);
   const [collapsedSubs, setCollapsedSubs] = useState<Record<string, boolean>>({});
   const [lastError, setLastError] = useState<string | null>(null);
 
@@ -582,6 +637,10 @@ export default function MobileAppV2() {
   const autoInput = useRef(false);
   const autoName = useRef(false);
   const [busyImport, setBusyImport] = useState(false);
+  const [pendingImport, setPendingImport] = useState<PendingImport | null>(null);
+  const pendingImportRead = useRef(false);
+  const recheckPendingImport = useRef(false);
+  const canTakePendingImport = useRef(false);
 
   const [activeCatSheet, setActiveCatSheet] = useState<string | null>(null);
   const [sheetAppsOpen, setSheetAppsOpen] = useState(false);
@@ -698,14 +757,14 @@ export default function MobileAppV2() {
         const maxAgeSec = Math.max(1, smartCfg.sub_auto_update_hours) * 3600;
         const nowSec = Math.floor(Date.now() / 1000);
         const hasStale = srcList.some(
-          (s) => s.has_url && s.enabled && (!s.updated_at || nowSec - s.updated_at >= maxAgeSec),
+          (s) => s.has_url && s.enabled && isStaleSubscription(s, nowSec, maxAgeSec),
         );
         if (hasStale) {
           void (async () => {
             try {
               const res = await refreshAllSubscriptions(extractRevision(snap.revision));
               setSnapshot(res.snapshot);
-              if (res.failed.length > 0) {
+              if (shouldRetrySubscriptionRefresh(res)) {
                 const freshDns = await probeDns(true, false).catch(() => null);
                 if (freshDns) setDnsState(freshDns);
                 const latest = await initialSnapshot();
@@ -817,6 +876,13 @@ export default function MobileAppV2() {
       try {
         const st = await getTrafficStats();
         if (!active) return;
+        if (st.is_running === false) {
+          const fresh = await initialSnapshot().catch(() => null);
+          if (active && fresh) {
+            setSnapshot(fresh);
+          }
+          return;
+        }
         const now = Date.now();
         if (st.connected_since_ms > 0) {
           connectedSinceRef.current = st.connected_since_ms;
@@ -902,7 +968,7 @@ export default function MobileAppV2() {
   }, [snapshot, nodes]);
 
   const compatNodes = useMemo(
-    () => nodes.filter((n) => !unsupportedSingBoxReason(n)),
+    () => nodes.filter((n) => !unsupportedXrayReason(n)),
     [nodes],
   );
 
@@ -1011,8 +1077,8 @@ export default function MobileAppV2() {
     }
     for (const g of byId.values()) {
       g.nodes.sort((a, b) => {
-        const ab = unsupportedSingBoxReason(a) ? 1 : 0;
-        const bb = unsupportedSingBoxReason(b) ? 1 : 0;
+        const ab = unsupportedXrayReason(a) ? 1 : 0;
+        const bb = unsupportedXrayReason(b) ? 1 : 0;
         if (ab !== bb) return ab - bb;
         const al = latencies[a.id] ?? 99999;
         const bl = latencies[b.id] ?? 99999;
@@ -1032,7 +1098,7 @@ export default function MobileAppV2() {
         if (!smartSettings.sub_auto_update_enabled) return compatNodes;
         const maxAgeSec = Math.max(1, smartSettings.sub_auto_update_hours) * 3600;
         const nowSec = Math.floor(Date.now() / 1000);
-        const stale = urlSources.some((s) => !s.updated_at || nowSec - s.updated_at >= maxAgeSec);
+        const stale = urlSources.some((s) => isStaleSubscription(s, nowSec, maxAgeSec));
         if (!stale) return compatNodes;
       }
       const attemptRefresh = async () => {
@@ -1045,7 +1111,7 @@ export default function MobileAppV2() {
       };
       try {
         const res = await attemptRefresh();
-        if (res && res.failed.length > 0) {
+        if (res && shouldRetrySubscriptionRefresh(res)) {
           const freshDns = await probeDns(true, false).catch(() => null);
           if (freshDns) setDnsState(freshDns);
           await attemptRefresh().catch(() => {});
@@ -1064,7 +1130,7 @@ export default function MobileAppV2() {
       if (cancelled()) return compatNodes;
       setNodes(freshNodes);
       setSources(freshSources);
-      return freshNodes.filter((n) => !unsupportedSingBoxReason(n));
+      return freshNodes.filter((n) => !unsupportedXrayReason(n));
     },
     [sources, nodes, compatNodes, smartSettings],
   );
@@ -1131,6 +1197,7 @@ export default function MobileAppV2() {
             .finally(() => { polling = false; });
         }, 450);
 
+        smartPolls.current.add(pollId);
         const trigger = refreshSubsMode === "force" ? "manual-refresh" : "startup";
         const result = await runNativeSmartSelection(trigger);
         if (request !== smartRequest.current) return;
@@ -1161,7 +1228,7 @@ export default function MobileAppV2() {
         setLastError(msg);
         notifyErr(msg);
       } finally {
-        if (pollId !== null) window.clearInterval(pollId);
+        if (pollId !== null && smartPolls.current.delete(pollId)) window.clearInterval(pollId);
         pollId = null;
         if (request === smartRequest.current) {
           setSmartPhase(null);
@@ -1271,11 +1338,31 @@ export default function MobileAppV2() {
   };
 
   const handleTogglePower = async () => {
-    if (connecting || disconnecting || modePending.current) return;
+    if (disconnecting || modePending.current) return;
+    if (connecting) {
+      ++smartRequest.current;
+      setSmartPhase(null);
+      setDisconnecting(true);
+      try {
+        await cancelConnectVpn();
+        setSnapshot(await initialSnapshot());
+      } catch (e) {
+        notifyErr(String(e));
+      } finally {
+        setConnecting(false);
+        setDisconnecting(false);
+      }
+      return;
+    }
     setShowStatsPanel(false);
     setConfirmResetStats(false);
     if (!connected && compatNodes.length === 0) {
-      setSheetAddOpen(true);
+      if (nodes.length > 0) {
+        const reasons = [...new Set(nodes.map(unsupportedXrayReason).filter((reason): reason is string => !!reason))];
+        notifyErr(incompatibleImportMessage(reasons.slice(0, 3)));
+      } else {
+        setSheetAddOpen(true);
+      }
       return;
     }
     if (connected) {
@@ -1297,14 +1384,21 @@ export default function MobileAppV2() {
     if (import.meta.env.VITE_SMART_BASELINE === "1") {
       (window as Window & { UmirayBaselineTap?: { mark(): void } }).UmirayBaselineTap?.mark();
     }
-    if (mode === "smart") {
+    if (mode === "smart" && activeNode?.protocol !== "xray-profile") {
       await runSmartSelection(true, "stale");
     } else {
+      const request = ++smartRequest.current;
       setConnecting(true);
       setLastError(null);
       try {
-        await refreshSubsAndReloadNodes(true);
+        const freshNodes = await refreshSubsAndReloadNodes(true, request);
+        if (request !== smartRequest.current) return;
+        if (!freshNodes.length) {
+          notifyErr(incompatibleImportMessage());
+          return;
+        }
         const next = await connectVpn(true, false);
+        if (request !== smartRequest.current) return;
         setSnapshot(next);
         getDnsState().then(setDnsState).catch(() => {});
         if (next.connection?.state === "error") {
@@ -1314,11 +1408,12 @@ export default function MobileAppV2() {
           connectedSinceRef.current = Date.now();
         }
       } catch (e) {
+        if (request !== smartRequest.current) return;
         const msg = String(e);
         setLastError(msg);
         notifyErr(msg);
       } finally {
-        setConnecting(false);
+        if (request === smartRequest.current) setConnecting(false);
       }
     }
   };
@@ -1342,12 +1437,18 @@ export default function MobileAppV2() {
       const next = await selectTarget(rev, { kind: "node", node_id: nodeId });
       setSnapshot(next);
       // Android синхронизирует выбор с автоматом под общей блокировкой select_target.
-      if (isSnapshotConnected(next) && !await switchActiveProxy(nodeId, label)) {
-        const reloaded = await connectVpn(true, false);
-        setSnapshot(reloaded);
-        if (reloaded.connection?.state === "error") {
-          setLastError(reloaded.connection.message);
-          notifyErr(reloaded.connection.message);
+      if (isSnapshotConnected(next)) {
+        const result = await switchActiveProxy(nodeId, label);
+        const status = typeof result === "boolean" ? (result ? "switched" : "reload_required") : result.status;
+        if (status === "reload_required") {
+          const reloaded = await connectVpn(true, false);
+          setSnapshot(reloaded);
+          if (reloaded.connection?.state === "error") {
+            setLastError(reloaded.connection.message);
+            notifyErr(reloaded.connection.message);
+          }
+        } else if (status === "cancelled" || status === "stale_session") {
+          setSnapshot(await initialSnapshot());
         }
       }
       const state = await getSmartState();
@@ -1451,6 +1552,62 @@ export default function MobileAppV2() {
     }
   };
 
+  const canPreviewImport = !sheetAddOpen || !subInput.trim();
+
+  const takeImport = useCallback(function take() {
+    if (!canTakePendingImport.current) return;
+    if (pendingImportRead.current) {
+      recheckPendingImport.current = true;
+      return;
+    }
+    pendingImportRead.current = true;
+    recheckPendingImport.current = false;
+    void takePendingImport().catch(() => null).then((request) => {
+      pendingImportRead.current = false;
+      if (request) {
+        canTakePendingImport.current = false;
+        setPendingImport(request);
+      } else if (recheckPendingImport.current) {
+        take();
+      }
+    });
+  }, []);
+
+  useEffect(() => {
+    canTakePendingImport.current = canPreviewImport && !busyImport && !pendingImport;
+    takeImport();
+  }, [canPreviewImport, busyImport, pendingImport, takeImport]);
+
+  useEffect(() => {
+    const onVisible = () => {
+      if (document.visibilityState === "visible") takeImport();
+    };
+    window.addEventListener("umiray:pending-import", takeImport);
+    window.addEventListener("focus", takeImport);
+    document.addEventListener("visibilitychange", onVisible);
+    return () => {
+      window.removeEventListener("umiray:pending-import", takeImport);
+      window.removeEventListener("focus", takeImport);
+      document.removeEventListener("visibilitychange", onVisible);
+    };
+  }, [takeImport]);
+
+  useEffect(() => {
+    if (!pendingImport || !canPreviewImport || busyImport) return;
+    setPendingImport(null);
+    if (pendingImport.error) {
+      notifyErr(importErrorMessage(pendingImport.error));
+      return;
+    }
+    if (!pendingImport.text) return;
+    ++addInputRequest.current;
+    autoInput.current = false;
+    autoName.current = !pendingImport.name;
+    setSubInput(pendingImport.text);
+    setSubName(pendingImport.name || detectSubscriptionInput(pendingImport.text).suggestedName);
+    setSheetAddOpen(true);
+  }, [canPreviewImport, busyImport, pendingImport, notifyErr]);
+
   const detectedInput = useMemo(() => detectSubscriptionInput(subInput), [subInput]);
 
   const openAddSheet = () => {
@@ -1498,7 +1655,7 @@ export default function MobileAppV2() {
     setSubInput(text);
     const detected = detectSubscriptionInput(text);
     if (autoName.current || !subName.trim()) {
-      autoName.current = false;
+      autoName.current = true;
       setSubName(detected.suggestedName);
     }
     return detected.badge;
@@ -1532,20 +1689,39 @@ export default function MobileAppV2() {
     }
   };
 
+  const handlePickImport = async (image: boolean) => {
+    const request = ++addInputRequest.current;
+    try {
+      const result = await (image ? pickQrImage() : pickImportFile());
+      if (request !== addInputRequest.current || result.cancelled) return;
+      if (result.error || !result.text) {
+        notifyErr(importErrorMessage(result.error ?? "import_read_failed"));
+        return;
+      }
+      applyExplicitInput(result.text);
+    } catch {
+      if (request === addInputRequest.current) notifyErr(importErrorMessage("import_read_failed"));
+    }
+  };
+
   const handleImportSource = async () => {
     const raw = subInput.trim();
-    if (!raw) return;
+    if (!raw || busyImport) return;
     const isAutoInput = autoInput.current;
     ++addInputRequest.current;
     setBusyImport(true);
     try {
       const srcId = `src-${Date.now()}`;
       const det = detectSubscriptionInput(raw);
-      const name = subName.trim() || det.suggestedName || t("Subscription", undefined, "ru");
+      const manualName = autoName.current ? "" : subName.trim();
+      const name = manualName || det.suggestedName || t("Subscription", undefined, "ru");
+      let result: ImportCompatibility;
+      let successMessage: string;
       if (det.kind === "url") {
-        const res = await fetchSubscriptionUrl(rev, srcId, name, raw);
+        const res = await fetchSubscriptionUrl(rev, srcId, manualName, raw);
         setSnapshot(res.snapshot);
-        notifyOk(t("Servers added: {count}", { count: res.added }, "ru"));
+        result = res;
+        successMessage = t("Servers added: {count}", { count: res.added }, "ru");
       } else if (isAutoInput) {
         const res = await importClipboardNodes({
           expectedRevision: rev,
@@ -1554,11 +1730,14 @@ export default function MobileAppV2() {
           rawPayload: raw,
         });
         setSnapshot(res.snapshot);
-        if (res.added > 0) {
-          notifyOk(res.existing > 0
-            ? t("Nodes added: +{added} ({existing} already present)", { added: res.added, existing: res.existing }, "ru")
-            : t("Nodes added: +{added}", { added: res.added }, "ru"));
+        if (!res.added && res.existing > 0) {
+          notifyErr(importErrorMessage("duplicate"));
+          return;
         }
+        result = res;
+        successMessage = res.existing > 0
+          ? t("Nodes added: +{added} ({existing} already present)", { added: res.added, existing: res.existing }, "ru")
+          : t("Nodes added: +{added}", { added: res.added }, "ru");
       } else {
         const next = await importSubscription({
           expectedRevision: rev,
@@ -1568,7 +1747,18 @@ export default function MobileAppV2() {
           rawPayload: raw,
         });
         setSnapshot(next);
-        notifyOk(t("Servers added", undefined, "ru"));
+        result = next;
+        successMessage = t("Servers added", undefined, "ru");
+      }
+      if (result.compatible_count === 0) {
+        notifyErr(incompatibleImportMessage(result.incompatibility_reasons));
+      } else if (result.incompatible_count) {
+        notifyOk(t("Xray compatibility: {compatible} supported, {incompatible} unsupported", {
+          compatible: result.compatible_count ?? 0,
+          incompatible: result.incompatible_count,
+        }, "ru"));
+      } else {
+        notifyOk(successMessage);
       }
       setSubName("");
       setSubInput("");
@@ -1577,19 +1767,27 @@ export default function MobileAppV2() {
       setConfirmResetStats(false);
       setManualPing(null);
       await loadAll();
-    } catch {
-      notifyErr(t("Could not add the profile", undefined, "ru"));
+    } catch (error) {
+      notifyErr(importErrorMessage(error));
     } finally {
       setBusyImport(false);
     }
   };
 
   const handleRefreshAllSubs = async () => {
+    const reportFailures = (result: RefreshAllResult) => {
+      if (result.failed.length === 0) return false;
+      const message = shouldRetrySubscriptionRefresh(result)
+        ? t("Errors: {errors}", { errors: result.failed.join("; ") }, "ru")
+        : importErrorMessage(ACTIVE_NODE_REMOVED);
+      notifyErr(message);
+      return true;
+    };
     setBusyRefreshSubs(true);
     try {
       let res = await refreshAllSubscriptions(rev);
       setSnapshot(res.snapshot);
-      if (res.failed.length > 0) {
+      if (shouldRetrySubscriptionRefresh(res)) {
         const freshDns = await probeDns(true, false).catch(() => null);
         if (freshDns) setDnsState(freshDns);
         const latest = await initialSnapshot();
@@ -1597,9 +1795,7 @@ export default function MobileAppV2() {
         setSnapshot(res.snapshot);
       }
       await loadAll();
-      if (res.failed.length > 0) {
-        notifyErr(t("Errors: {errors}", { errors: res.failed.join("; ") }, "ru"));
-      } else {
+      if (!reportFailures(res)) {
         notifyOk(t("Updated: {count}", { count: res.refreshed }, "ru"));
       }
     } catch (e) {
@@ -1610,7 +1806,9 @@ export default function MobileAppV2() {
         const retry = await refreshAllSubscriptions(extractRevision(latest.revision));
         setSnapshot(retry.snapshot);
         await loadAll();
-        notifyOk(t("Updated after DNS retest: {count}", { count: retry.refreshed }, "ru"));
+        if (!reportFailures(retry)) {
+          notifyOk(t("Updated after DNS retest: {count}", { count: retry.refreshed }, "ru"));
+        }
       } catch {
         notifyErr(String(e));
       }
@@ -1620,6 +1818,13 @@ export default function MobileAppV2() {
   };
 
   const handleDeleteSource = async (sourceId: string) => {
+    if (deletingSource) return;
+    if (confirmDeleteSource !== sourceId) {
+      setConfirmDeleteSource(sourceId);
+      return;
+    }
+    setConfirmDeleteSource(null);
+    setDeletingSource(sourceId);
     try {
       const next = await deleteSource(rev, sourceId);
       setSnapshot(next);
@@ -1630,6 +1835,8 @@ export default function MobileAppV2() {
       notifyOk(t("Subscription deleted", undefined, "ru"));
     } catch (e) {
       notifyErr(String(e));
+    } finally {
+      setDeletingSource(null);
     }
   };
 
@@ -1728,7 +1935,6 @@ export default function MobileAppV2() {
     const updated: AdvancedEngineSettings = {
       ...advancedSettings,
       ...patch,
-      singbox: { ...advancedSettings.singbox, ...(patch.singbox ?? {}) },
     };
     setAdvancedSettings(updated);
     try {
@@ -2258,7 +2464,12 @@ export default function MobileAppV2() {
                     </button>
                   )}
 
-                  <PowerButton connected={connected} onToggle={handleTogglePower} />
+                  <PowerButton
+                    label={connecting
+                      ? t("Cancel VPN connection", undefined, "ru")
+                      : connected ? t("Disconnect VPN", undefined, "ru") : t("Connect VPN", undefined, "ru")}
+                    onToggle={handleTogglePower}
+                  />
                 </div>
 
                 <div className="umm-hero-caption">
@@ -2593,7 +2804,7 @@ export default function MobileAppV2() {
                                 </button>
                                 {isOpen &&
                                   grp.nodes.map((n) => {
-                                    const bad = unsupportedSingBoxReason(n);
+                                    const bad = unsupportedXrayReason(n);
                                     const isSel = activeNode?.id === n.id;
                                     const rawName = n.display_name ?? n.name ?? n.id;
                                     const name = stripLeadingFlag(rawName);
@@ -2815,6 +3026,7 @@ export default function MobileAppV2() {
                   : t("All traffic goes through VPN, except RU direct and selected exclusions.", undefined, "ru")}
               </div>
             </div>
+            <AndroidXrayRoutes revision={rev} onChanged={loadAll} />
           </div>
         )}
 
@@ -3201,7 +3413,7 @@ export default function MobileAppV2() {
 
             {vpnSettings && (
               <div>
-                <div className="umm-group-label">{t("sing-box engine", undefined, "ru")}</div>
+                <div className="umm-group-label">{t("Xray engine", undefined, "ru")}</div>
                 <button
                   type="button"
                   className="umm-setting-row"
@@ -3234,16 +3446,32 @@ export default function MobileAppV2() {
                 <div key={s.id} className="umm-setting-row">
                   <div>
                     <div className="umm-sr-name">{s.name}</div>
-                    <div className="umm-sr-meta">{t("Servers:", undefined, "ru")} {s.nodes_count}</div>
+                    <div className="umm-sr-meta">
+                      {confirmDeleteSource === s.id
+                        ? t("Delete this subscription and its servers?", undefined, "ru")
+                        : <>{t("Servers:", undefined, "ru")} {s.nodes_count}</>}
+                    </div>
                   </div>
-                  <button
-                    type="button"
-                    className="umm-trash-btn"
-                    onClick={() => void handleDeleteSource(s.id)}
-                    aria-label={t("Delete subscription", undefined, "ru")}
-                  >
-                    <Trash2 size={15} />
-                  </button>
+                  {confirmDeleteSource === s.id ? (
+                    <>
+                      <button type="button" className="umm-link-btn" onClick={() => setConfirmDeleteSource(null)}>
+                        {t("Cancel", undefined, "ru")}
+                      </button>
+                      <button type="button" className="umm-link-btn" onClick={() => void handleDeleteSource(s.id)}>
+                        {t("Confirm", undefined, "ru")}
+                      </button>
+                    </>
+                  ) : (
+                    <button
+                      type="button"
+                      disabled={deletingSource !== null}
+                      className="umm-trash-btn"
+                      onClick={() => void handleDeleteSource(s.id)}
+                      aria-label={t("Delete subscription", undefined, "ru")}
+                    >
+                      <Trash2 size={15} />
+                    </button>
+                  )}
                 </div>
               ))}
 
@@ -3357,7 +3585,7 @@ export default function MobileAppV2() {
               </button>
             </div>
 
-            <div className="umm-version-foot">Umiray {version} · sing-box v1.14.10</div>
+            <div className="umm-version-foot">Umiray {version} · Xray-core v26.12.22</div>
           </div>
         )}
 
@@ -3442,6 +3670,16 @@ export default function MobileAppV2() {
                     <ScanQrCode size={19} strokeWidth={1.9} />
                   </span>
                   <span>{t("QR code", undefined, "ru")}</span>
+                </button>
+              </div>
+              <div className="umm-add-actions">
+                <button type="button" className="umm-add-tile" onClick={() => void handlePickImport(true)}>
+                  <span className="umm-add-tile-ico"><ScanQrCode size={19} strokeWidth={1.9} /></span>
+                  <span>{t("QR from photo", undefined, "ru")}</span>
+                </button>
+                <button type="button" className="umm-add-tile" onClick={() => void handlePickImport(false)}>
+                  <span className="umm-add-tile-ico"><FileText size={19} strokeWidth={1.9} /></span>
+                  <span>{t("From file", undefined, "ru")}</span>
                 </button>
               </div>
 
@@ -3533,7 +3771,7 @@ export default function MobileAppV2() {
                   <div>
                     <div className="umm-help-title">{t("Connection key", undefined, "ru")}</div>
                     <div className="umm-help-desc">
-                      {t("Supports VLESS, VMess, Trojan, Shadowsocks, Hysteria2, TUIC, and WireGuard.", undefined, "ru")}
+                      {t("Supports VLESS, VMess, Trojan, Shadowsocks, Hysteria2, and WireGuard.", undefined, "ru")}
                     </div>
                   </div>
                 </div>

@@ -139,7 +139,7 @@ class AlwaysOnRecoveryPolicyTest {
                 hasPendingUserRequest = false,
                 explicitStopRequested = false,
                 destroyed = false,
-                reason = "Локальный контроллер sing-box не ответил после запуска",
+                reason = "Движок Xray не ответил после запуска",
             )
         )
     }

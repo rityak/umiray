@@ -2,7 +2,7 @@ import { t } from "./i18n";
 import type { Changes, ManualConfig, Scalar } from "./manualDiff";
 import { invoke } from "@tauri-apps/api/core";
 
-export type EngineKind = "mihomo" | "miray" | "sing-box" | "qd";
+export type EngineKind = "mihomo" | "miray" | "sing-box" | "qd" | "xray";
 
 export type InterceptMode = "local-proxy" | "system-proxy" | "tun";
 export type CoreLogLevel = "silent" | "error" | "warn" | "info" | "debug";
@@ -105,6 +105,7 @@ export interface ServiceSnapshot {
 }
 
 export interface RedactedNodeView {
+  incompatibility_reason?: string | null;
   id: string;
   source_id?: string;
   display_name?: string;
@@ -196,6 +197,13 @@ export interface RedactedSourceView {
   updated_at?: number | null;
   etag?: string | null;
   enabled: boolean;
+  userinfo?: SubscriptionUserinfo | null;
+  profile_title?: string | null;
+  update_interval_hours?: number | null;
+  support_url?: string | null;
+  web_page_url?: string | null;
+  last_checked_at?: number | null;
+  last_error?: string | null;
 }
 
 export interface NodePingResult {
@@ -214,6 +222,7 @@ export interface RefreshAllResult {
   refreshed: number;
   not_modified: number;
   failed: string[];
+  failure_codes?: string[];
 }
 
 export interface JournalPage {
@@ -238,13 +247,34 @@ export interface RoutePresetsResult {
   presets: BuiltinPresetInfo[];
 }
 
-export interface SubscriptionRefreshResult {
+export interface SubscriptionUserinfo {
+  upload_bytes: number;
+  download_bytes: number;
+  total_bytes: number;
+  expire_unix: number | null;
+}
+
+export interface ImportCompatibility {
+  compatible_count?: number;
+  incompatible_count?: number;
+  incompatibility_reasons?: string[];
+}
+
+export interface ImportCommandError {
+  code?: string;
+  http_status?: number | null;
+}
+
+export const ACTIVE_NODE_REMOVED = "active_node_removed";
+
+export interface SubscriptionRefreshResult extends ImportCompatibility {
   snapshot: ServiceSnapshot;
   not_modified: boolean;
   added: number;
   updated: number;
   removed: number;
   transport: "local-proxy" | "direct";
+  userinfo?: SubscriptionUserinfo | null;
 }
 
 export interface VpnSettings {
@@ -315,7 +345,7 @@ export interface ClipboardNodesImportParams {
   rawPayload: string;
 }
 
-export interface ClipboardNodesImportResult {
+export interface ClipboardNodesImportResult extends ImportCompatibility {
   snapshot: ServiceSnapshot;
   added: number;
   existing: number;
@@ -340,6 +370,7 @@ export function extractRevision(value: unknown): number {
 
 export function normalizeEngine(value: unknown): EngineKind {
   const raw = String(value ?? "mihomo").toLowerCase();
+  if (raw === "xray") return "xray";
   if (raw.includes("sing")) return "sing-box";
   if (raw.includes("miray")) return "miray";
   if (raw === "qd") return "qd";
@@ -506,7 +537,7 @@ export async function listNodes(): Promise<RedactedNodeView[]> {
 
 export async function importSubscription(
   params: ImportSubscriptionParams,
-): Promise<ServiceSnapshot> {
+): Promise<ServiceSnapshot & ImportCompatibility> {
   if (!isTauriRuntime()) {
     bumpRev();
     previewState.nodes.push({
@@ -517,9 +548,9 @@ export async function importSubscription(
       compatible: true,
       source_name: params.sourceName,
     });
-    return structuredClone(previewState.snapshot);
+    return { ...structuredClone(previewState.snapshot), compatible_count: 1, incompatible_count: 0 };
   }
-  return invoke<ServiceSnapshot>("import_subscription", {
+  return invoke<ServiceSnapshot & ImportCompatibility>("import_subscription", {
     expectedRevision: params.expectedRevision,
     sourceId: params.sourceId,
     sourceName: params.sourceName,
@@ -562,6 +593,14 @@ export async function connectVpn(
     enableTun,
     verifyTunnel,
   });
+}
+
+export async function cancelConnectVpn(): Promise<void> {
+  if (!isTauriRuntime()) {
+    await disconnectVpn();
+    return;
+  }
+  await invoke("cancel_connect_vpn");
 }
 
 export async function disconnectVpn(): Promise<ServiceSnapshot> {
@@ -768,6 +807,8 @@ export async function fetchSubscriptionUrl(
     return {
       snapshot: structuredClone(previewState.snapshot),
       not_modified: false,
+      compatible_count: 1,
+      incompatible_count: 0,
       added: 1,
       updated: 0,
       removed: 0,
@@ -842,6 +883,14 @@ export async function refreshSubscription(
     expectedRevision,
     sourceId,
   });
+}
+
+export async function replaceSourceUrl(
+  expectedRevision: number,
+  sourceId: string,
+  url: string,
+): Promise<SubscriptionRefreshResult> {
+  return invoke<SubscriptionRefreshResult>("replace_source_url", { expectedRevision, sourceId, url });
 }
 
 export async function refreshAllSubscriptions(
@@ -936,7 +985,9 @@ export async function windowClose(): Promise<void> {
 }
 
 export type AndroidSystemSettingsSection = "notifications" | "battery" | "vpn" | "autostart";
-export type AndroidSystemSettingsState = Record<AndroidSystemSettingsSection, boolean | null>;
+export type AndroidSystemSettingsState = Record<AndroidSystemSettingsSection, boolean | null> & {
+  vpn_lockdown?: boolean | null;
+};
 export type AndroidSystemSettingsResult = "opened" | "app_details" | "unavailable";
 
 export async function getAndroidSystemSettings(): Promise<AndroidSystemSettingsState | null> {
@@ -1210,6 +1261,33 @@ export async function scanQrCode(): Promise<QrScanResult> {
   return invoke<QrScanResult>("scan_qr_code");
 }
 
+export interface PendingImport {
+  text: string | null;
+  name: string | null;
+  error: string | null;
+}
+
+export async function takePendingImport(): Promise<PendingImport | null> {
+  if (!isTauriRuntime()) return null;
+  return invoke<PendingImport | null>("take_pending_import");
+}
+
+export interface ImportPickerResult {
+  text?: string | null;
+  cancelled: boolean;
+  error?: string;
+}
+
+export async function pickQrImage(): Promise<ImportPickerResult> {
+  if (!isTauriRuntime()) return { cancelled: true };
+  return invoke<ImportPickerResult>("pick_qr_image");
+}
+
+export async function pickImportFile(): Promise<ImportPickerResult> {
+  if (!isTauriRuntime()) return { cancelled: true };
+  return invoke<ImportPickerResult>("pick_import_file");
+}
+
 export async function readClipboard(options: { automatic?: boolean } = {}): Promise<string> {
   if (!isTauriRuntime()) {
     try {
@@ -1475,9 +1553,13 @@ export async function notifyManualNodeSelected(
   return invoke<SmartStateView>("notify_manual_node_selected", { nodeId, revision });
 }
 
-export async function switchActiveProxy(nodeId: string, label: string): Promise<boolean> {
+export type SwitchActiveProxyResult = {
+  status: "switched" | "reload_required" | "cancelled" | "stale_session";
+};
+
+export async function switchActiveProxy(nodeId: string, label: string): Promise<SwitchActiveProxyResult | boolean> {
   if (!isTauriRuntime()) return false;
-  return invoke<boolean>("switch_active_proxy", { nodeId, label });
+  return invoke<SwitchActiveProxyResult | boolean>("switch_active_proxy", { nodeId, label });
 }
 
 export async function getAppLogs(): Promise<MobileAppLogs> {
@@ -1556,4 +1638,29 @@ export function compareSmartService(service: string, active: string, reserve: st
   return invoke<{ service: string; active: ServiceMeasurement; reserve: ServiceMeasurement }>(
     "compare_smart_service", { service, active, reserve },
   );
+}
+
+export interface XrayRoutesSummary {
+  node_id?: string;
+  name?: string;
+  id: number;
+  version: number;
+  enabled: boolean;
+  total: number;
+  included: number;
+  balancers: number;
+}
+
+type XrayRoutesRef = Pick<XrayRoutesSummary, "id" | "version">;
+export type XrayRoutesEdit =
+  | { action: "set_profile_rules"; node_id: string; version: number; enabled: boolean }
+  | { action: "list" }
+  | { action: "add"; raw: string }
+  | ({ action: "refresh"; raw: string } & XrayRoutesRef)
+  | ({ action: "remove" } & XrayRoutesRef)
+  | ({ action: "toggle"; enabled: boolean } & XrayRoutesRef);
+
+export async function editXrayRoutes(edit: XrayRoutesEdit): Promise<XrayRoutesSummary[]> {
+  if (!isTauriRuntime() && edit.action === "list") return [];
+  return invoke<XrayRoutesSummary[]>("xray_routes", { edit });
 }

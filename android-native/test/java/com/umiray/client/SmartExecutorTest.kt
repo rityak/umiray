@@ -117,7 +117,7 @@ class SmartExecutorTest {
                 val firstDone = CountDownLatch(1)
                 var selected = "dns"
                 val start = System.nanoTime()
-                val result = verifiedSelectorProbe("candidate", { selected }, { selected = it; true }) {
+                val result = verifiedSelectorProbe("candidate", { selected }, { _, it -> selected = it; true }) {
                     executeSmartPair(parallel, executor, {
                         assertEquals("candidate", selected)
                         started.countDown()
@@ -162,7 +162,7 @@ class SmartExecutorTest {
                 }
             }
             val result = UmiraySmartEngine.withProbeLock {
-                verifiedSelectorProbe("candidate", { selected }, { selected = it; true }) {
+                verifiedSelectorProbe("candidate", { selected }, { _, it -> selected = it; true }) {
                     executeSmartPair(true, executor, {
                         pairStarted.countDown()
                         assertTrue(dnsWaiting.await(1, TimeUnit.SECONDS))
@@ -198,7 +198,7 @@ class SmartExecutorTest {
             val transfer = command().put("target", JSONObject().put("kind", "transfer64-k"))
             queue.submit(transfer, token) {
                 val result = UmiraySmartEngine.withProbeLock {
-                    verifiedSelectorProbe("candidate", { selected }, { selected = it; true }) {
+                    verifiedSelectorProbe("candidate", { selected }, { _, it -> selected = it; true }) {
                         started.countDown()
                         check(stopped.await(2, TimeUnit.SECONDS))
                         8192
@@ -251,7 +251,7 @@ class SmartExecutorTest {
         val stopped = CountDownLatch(1)
         var selected = "dns"
         try {
-            val result = verifiedSelectorProbe("candidate", { selected }, {
+            val result = verifiedSelectorProbe("candidate", { selected }, { _, it ->
                 if (it == "dns") assertEquals(0L, stopped.count)
                 selected = it
                 true
@@ -278,7 +278,7 @@ class SmartExecutorTest {
     @Test
     fun selectorLeaseRestoresPreviousDnsSelectionAfterSuccessfulProbe() {
         var selected = "dns-current"
-        val result = verifiedSelectorProbe("candidate", { selected }, { selected = it; true }) {
+        val result = verifiedSelectorProbe("candidate", { selected }, { _, it -> selected = it; true }) {
             assertEquals("candidate", selected)
             65536
         }
@@ -290,7 +290,7 @@ class SmartExecutorTest {
     @Test
     fun selectorCannotBeProbedWithoutKnownPreviousSelection() {
         var touched = false
-        val result = verifiedSelectorProbe("candidate", { null }, { touched = true; true }) { touched = true }
+        val result = verifiedSelectorProbe("candidate", { null }, { _, _ -> touched = true; true }) { touched = true }
         assertFalse(touched)
         assertFalse(result.verified)
     }
@@ -298,7 +298,7 @@ class SmartExecutorTest {
     @Test
     fun selectorSelectFailureDoesNotRunNetworkProbe() {
         var calls = 0
-        val result = verifiedSelectorProbe("candidate", { "previous" }, { it == "previous" }) { calls++ }
+        val result = verifiedSelectorProbe("candidate", { "previous" }, { _, it -> it == "previous" }) { calls++ }
         assertEquals(0, calls)
         assertFalse(result.verified)
     }
@@ -307,7 +307,7 @@ class SmartExecutorTest {
     fun changedSelectorOrFailedRestoreRejectsResultAndKeepsByteAccounting() {
         for (failRestore in listOf(false, true)) {
             var selected = "previous"
-            val result = verifiedSelectorProbe("candidate", { selected }, {
+            val result = verifiedSelectorProbe("candidate", { selected }, { _, it ->
                 if (it == "previous" && failRestore) false else { selected = it; true }
             }) {
                 if (!failRestore) selected = "unexpected"
@@ -322,7 +322,7 @@ class SmartExecutorTest {
     fun thrownProbeStillRestoresPreviousSelection() {
         var selected = "previous"
         try {
-            verifiedSelectorProbe("candidate", { selected }, { selected = it; true }) {
+            verifiedSelectorProbe("candidate", { selected }, { _, it -> selected = it; true }) {
                 throw IllegalStateException("network")
             }
             fail("exception must propagate")

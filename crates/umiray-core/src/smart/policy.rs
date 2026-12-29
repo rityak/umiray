@@ -134,6 +134,15 @@ pub fn allows_auto_switch(settings: &SmartSettings, manual_mode: bool) -> bool {
     !manual_mode && settings.auto_switch_enabled
 }
 
+/// Длинная проба разрешена только в Smart на проверенном безлимитном Wi-Fi.
+pub(super) fn allows_winner_speed(network: &NetworkState, connected: bool, manual_mode: bool) -> bool {
+    connected
+        && !manual_mode
+        && network.kind == NetworkKind::Wifi
+        && network.validated
+        && !network.metered
+}
+
 /// Вычисляет активную политику проб для текущей пары `(settings, network)`.
 pub fn compute_policy(
     settings: &SmartSettings,
