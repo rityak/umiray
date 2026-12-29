@@ -1,0 +1,175 @@
+name: Rulesets OTA (Xray v4)
+
+on:
+  schedule:
+    # Ежедневная проверка апстримов (ipverse/rir-ip + AdGuardSDNSFilter) в 03:17 UTC.
+    - cron: '17 3 * * *'
+  workflow_dispatch:
+    inputs:
+      force:
+        description: 'Опубликовать даже если хеши geosite.dat/geoip.dat не изменились'
+        type: boolean
+        default: false
+
+concurrency:
+  group: rulesets-ota-v4
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+env:
+  RELEASE_TAG: rulesets-v4
+  SOURCE_REF: v2
+  XRAY_VERSION: v26.12.22
+  XRAY_LINUX64_SHA256: 70d9c5eaee8950b117c1a00ee118ae1e65d3bfd4217c7447a4b37b0cb9d7d34e
+
+jobs:
+  build-and-publish:
+    name: Build, verify and publish rulesets-v4
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout v2 rules & OTA builder
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ env.SOURCE_REF }}
+          persist-credentials: false
+
+      - name: Run OTA builder unit tests
+        run: python3 -m unittest discover -s scripts/rulesets -p 'test_*.py' -v
+
+      - name: Download & verify pinned Xray-core Linux binary
+        run: |
+          mkdir -p /tmp/xray
+          curl -fsSL -o /tmp/xray/Xray-linux-64.zip \
+            "https://github.com/XTLS/Xray-core/releases/download/${XRAY_VERSION}/Xray-linux-64.zip"
+          echo "${XRAY_LINUX64_SHA256}  /tmp/xray/Xray-linux-64.zip" | sha256sum -c -
+          unzip -q -o /tmp/xray/Xray-linux-64.zip xray -d /tmp/xray
+          chmod +x /tmp/xray/xray
+
+      - name: Fetch previous rulesets-v4 release for delta guardrails & serial
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p /tmp/prev-rulesets
+          if gh release view "${RELEASE_TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            gh release download "${RELEASE_TAG}" --repo "${GITHUB_REPOSITORY}" \
+              --dir /tmp/prev-rulesets \
+              --pattern "rulesets.manifest.json" \
+              --pattern "geoip.dat.gz" || true
+          else
+            echo "No existing ${RELEASE_TAG} release yet (initial bootstrap)."
+          fi
+
+      - name: Build, validate guardrails & test with Xray-core
+        id: build
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RULESETS_ED25519_PRIVATE_KEY: ${{ secrets.RULESETS_ED25519_PRIVATE_KEY }}
+        run: |
+          mkdir -p /tmp/out-rulesets
+          SIGN_ARGS=()
+          if [ -n "${RULESETS_ED25519_PRIVATE_KEY}" ]; then
+            umask 077
+            printf '%s\n' "${RULESETS_ED25519_PRIVATE_KEY}" > /tmp/ota-ed25519.pem
+            SIGN_ARGS=(--sign-key /tmp/ota-ed25519.pem)
+          else
+            echo "::notice::RULESETS_ED25519_PRIVATE_KEY secret is not configured; publishing unsigned preview."
+          fi
+
+          FORCE_ARGS=()
+          if [ "${{ inputs.force }}" = "true" ]; then
+            FORCE_ARGS=(--force)
+          fi
+
+          python3 scripts/rulesets/build_rulesets_ota.py /tmp/out-rulesets \
+            --fetch-upstream \
+            --previous-dir /tmp/prev-rulesets \
+            --xray-bin /tmp/xray/xray \
+            --report-json /tmp/out-rulesets/report.json \
+            "${SIGN_ARGS[@]}" \
+            "${FORCE_ARGS[@]}"
+
+          rm -f /tmp/ota-ed25519.pem
+
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import json
+          r = json.load(open("/tmp/out-rulesets/report.json", encoding="utf-8"))
+          print(f"changed={'true' if r['changed'] else 'false'}")
+          print(f"serial={r['serial']}")
+          print(f"signed={'true' if r['signed'] else 'false'}")
+          print(f"geosite_asset={r['gz_files']['geosite.dat']['asset']}")
+          print(f"geoip_asset={r['gz_files']['geoip.dat']['asset']}")
+          print(f"adblock_commit={r['adblock_commit'][:12]}")
+          print(f"geoip_commit={r['geoip_commit'][:12]}")
+          PY
+
+      - name: Publish rolling GitHub Release rulesets-v4 (assets first, manifest last)
+        if: steps.build.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          NOTES=$(cat <<EOF
+          Автоматический выпуск бинарных наборов правил Xray (manifest v4) для Umiray 2.0.
+
+          - **serial:** \`${{ steps.build.outputs.serial }}\`
+          - **Ed25519 signed:** \`${{ steps.build.outputs.signed }}\`
+          - **AdGuardSDNSFilter:** \`${{ steps.build.outputs.adblock_commit }}\`
+          - **ipverse/rir-ip (RU):** \`${{ steps.build.outputs.geoip_commit }}\`
+          - **Xray-core tested:** \`${XRAY_VERSION}\`
+          - **Source ref:** \`${SOURCE_REF}\` (\`${GITHUB_SHA}\`)
+
+          Файлы для загрузки клиентом и CI:
+          - \`rulesets.manifest.json\`
+          - \`${{ steps.build.outputs.geosite_asset }}\` (\`geosite.dat.gz\`)
+          - \`${{ steps.build.outputs.geoip_asset }}\` (\`geoip.dat.gz\`)
+          EOF
+          )
+
+          if ! gh release view "${RELEASE_TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            gh release create "${RELEASE_TAG}" \
+              --repo "${GITHUB_REPOSITORY}" \
+              --target "${SOURCE_REF}" \
+              --prerelease \
+              --latest=false \
+              --title "Umiray Rulesets v4 (OTA)" \
+              --notes "${NOTES}" \
+              "/tmp/out-rulesets/${{ steps.build.outputs.geosite_asset }}" \
+              "/tmp/out-rulesets/${{ steps.build.outputs.geoip_asset }}" \
+              "/tmp/out-rulesets/geosite.dat.gz" \
+              "/tmp/out-rulesets/geoip.dat.gz"
+            gh release upload "${RELEASE_TAG}" --repo "${GITHUB_REPOSITORY}" --clobber \
+              "/tmp/out-rulesets/rulesets.manifest.json"
+          else
+            # Сначала загружаем новые хешированные файлы, затем алиасы, и ПОСЛЕДНИМ — манифест.
+            gh release upload "${RELEASE_TAG}" --repo "${GITHUB_REPOSITORY}" --clobber \
+              "/tmp/out-rulesets/${{ steps.build.outputs.geosite_asset }}" \
+              "/tmp/out-rulesets/${{ steps.build.outputs.geoip_asset }}" \
+              "/tmp/out-rulesets/geosite.dat.gz" \
+              "/tmp/out-rulesets/geoip.dat.gz"
+            gh release upload "${RELEASE_TAG}" --repo "${GITHUB_REPOSITORY}" --clobber \
+              "/tmp/out-rulesets/rulesets.manifest.json"
+            gh release edit "${RELEASE_TAG}" --repo "${GITHUB_REPOSITORY}" \
+              --prerelease --latest=false --notes "${NOTES}"
+          fi
+
+          # Оставляем только текущее и 1 предыдущее поколение хешированных *.dat.gz (чистка старых).
+          KEEP_GEO="${{ steps.build.outputs.geosite_asset }}"
+          KEEP_IP="${{ steps.build.outputs.geoip_asset }}"
+          OLD_ASSETS=$(gh release view "${RELEASE_TAG}" --repo "${GITHUB_REPOSITORY}" --json assets \
+            --jq '.assets | sort_by(.updatedAt) | reverse | .[].name' | grep -E '^(geosite|geoip)-[0-9a-f]{12}\.dat\.gz$' || true)
+          COUNT_GEO=0
+          COUNT_IP=0
+          for asset in ${OLD_ASSETS}; do
+            if [[ "$asset" == geosite-* ]]; then
+              COUNT_GEO=$((COUNT_GEO + 1))
+              if [[ "$asset" != "$KEEP_GEO" && $COUNT_GEO -gt 2 ]]; then
+                gh release delete-asset "${RELEASE_TAG}" "$asset" --repo "${GITHUB_REPOSITORY}" --yes || true
+              fi
+            elif [[ "$asset" == geoip-* ]]; then
+              COUNT_IP=$((COUNT_IP + 1))
+              if [[ "$asset" != "$KEEP_IP" && $COUNT_IP -gt 2 ]]; then
+                gh release delete-asset "${RELEASE_TAG}" "$asset" --repo "${GITHUB_REPOSITORY}" --yes || true
+              fi
+            fi
+          done
