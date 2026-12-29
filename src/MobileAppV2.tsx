@@ -43,6 +43,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useToast } from "rootik";
 import AndroidSystemSettings from "./AndroidSystemSettings";
 import { t } from "./i18n";
+import { serviceIconOf } from "./serviceIcons";
 import {
   type AppCategoryId,
   groupAppsForPicker,
@@ -337,19 +338,189 @@ const ROUTE_CATEGORIES: ReadonlyArray<{
   id: RouteCatIcon;
   title: string;
   desc: string;
+  services: ReadonlyArray<{ id: string; name: string }>;
+  more: number;
 }> = [
-  { id: "ai", title: t("AI", undefined, "ru"), desc: t("OpenAI, Claude, Gemini, Copilot and 22 more", undefined, "ru") },
-  { id: "streaming", title: t("Streaming", undefined, "ru"), desc: t("YouTube, Twitch, Netflix, Spotify, Kick and 18 more", undefined, "ru") },
-  { id: "messengers", title: t("Messengers", undefined, "ru"), desc: t("Telegram, Discord, WhatsApp, Signal, Viber and 2 more", undefined, "ru") },
-  { id: "social", title: t("Social", undefined, "ru"), desc: t("Instagram, Facebook, X, TikTok, Reddit, LinkedIn and 11 more", undefined, "ru") },
-  { id: "games", title: t("Games", undefined, "ru"), desc: t("Steam, Epic Games, Battle.net, EA, Riot and 22 more", undefined, "ru") },
-  { id: "geoblock", title: t("Blocked in Russia", undefined, "ru"), desc: "Notion, Canva, JetBrains, Adobe, Netflix, Spotify" },
-  { id: "dev", title: t("Development", undefined, "ru"), desc: t("npm, GitHub, GitLab, Cursor, Windsurf and 27 more", undefined, "ru") },
-  { id: "work", title: t("Work", undefined, "ru"), desc: t("Notion, Slack, Zoom, Google Meet, Figma and 23 more", undefined, "ru") },
-  { id: "finance", title: t("Finance", undefined, "ru"), desc: "PayPal, Wise, Revolut, Stripe, Payoneer" },
-  { id: "shopping", title: t("Shopping", undefined, "ru"), desc: t("Amazon, eBay, Etsy, IKEA, Nike and 6 more", undefined, "ru") },
-  { id: "travel", title: t("Travel", undefined, "ru"), desc: "Booking, Airbnb, Expedia, Tripadvisor, Skyscanner" },
+  {
+    id: "ai",
+    title: t("AI", undefined, "ru"),
+    desc: t("OpenAI, Claude, Gemini, Copilot and 22 more", undefined, "ru"),
+    services: [
+      { id: "openai", name: "OpenAI" },
+      { id: "anthropic", name: "Claude" },
+      { id: "gemini", name: "Gemini" },
+      { id: "copilot", name: "Copilot" },
+      { id: "grok", name: "Grok" },
+      { id: "deepseek", name: "DeepSeek" },
+    ],
+    more: 20,
+  },
+  {
+    id: "streaming",
+    title: t("Streaming", undefined, "ru"),
+    desc: t("YouTube, Twitch, Netflix, Spotify, Kick and 18 more", undefined, "ru"),
+    services: [
+      { id: "youtube", name: "YouTube" },
+      { id: "twitch", name: "Twitch" },
+      { id: "netflix", name: "Netflix" },
+      { id: "spotify", name: "Spotify" },
+      { id: "kick", name: "Kick" },
+      { id: "soundcloud", name: "SoundCloud" },
+    ],
+    more: 17,
+  },
+  {
+    id: "messengers",
+    title: t("Messengers", undefined, "ru"),
+    desc: t("Telegram, Discord, WhatsApp, Signal, Viber and 2 more", undefined, "ru"),
+    services: [
+      { id: "telegram", name: "Telegram" },
+      { id: "discord", name: "Discord" },
+      { id: "whatsapp", name: "WhatsApp" },
+      { id: "signal", name: "Signal" },
+      { id: "viber", name: "Viber" },
+      { id: "line", name: "LINE" },
+    ],
+    more: 1,
+  },
+  {
+    id: "social",
+    title: t("Social", undefined, "ru"),
+    desc: t("Instagram, Facebook, X, TikTok, Reddit, LinkedIn and 11 more", undefined, "ru"),
+    services: [
+      { id: "meta", name: "Instagram & Facebook" },
+      { id: "x", name: "X" },
+      { id: "tiktok", name: "TikTok" },
+      { id: "reddit", name: "Reddit" },
+      { id: "linkedin", name: "LinkedIn" },
+      { id: "pinterest", name: "Pinterest" },
+    ],
+    more: 10,
+  },
+  {
+    id: "games",
+    title: t("Games", undefined, "ru"),
+    desc: t("Steam, Epic Games, Battle.net, EA, Riot and 22 more", undefined, "ru"),
+    services: [
+      { id: "steam", name: "Steam" },
+      { id: "epicgames", name: "Epic Games" },
+      { id: "activision-blizzard", name: "Battle.net" },
+      { id: "ea", name: "EA" },
+      { id: "riot", name: "Riot Games" },
+      { id: "roblox", name: "Roblox" },
+    ],
+    more: 21,
+  },
+  {
+    id: "geoblock",
+    title: t("Blocked in Russia", undefined, "ru"),
+    desc: "Notion, Canva, JetBrains, Adobe, Netflix, Spotify",
+    services: [
+      { id: "notion", name: "Notion" },
+      { id: "canva", name: "Canva" },
+      { id: "jetbrains", name: "JetBrains" },
+      { id: "adobe", name: "Adobe" },
+      { id: "netflix", name: "Netflix" },
+      { id: "spotify", name: "Spotify" },
+    ],
+    more: 0,
+  },
+  {
+    id: "dev",
+    title: t("Development", undefined, "ru"),
+    desc: t("npm, GitHub, GitLab, Cursor, Windsurf and 27 more", undefined, "ru"),
+    services: [
+      { id: "npmjs", name: "npm" },
+      { id: "github", name: "GitHub" },
+      { id: "gitlab", name: "GitLab" },
+      { id: "cursor", name: "Cursor" },
+      { id: "windsurf", name: "Windsurf" },
+      { id: "jetbrains", name: "JetBrains" },
+    ],
+    more: 26,
+  },
+  {
+    id: "work",
+    title: t("Work", undefined, "ru"),
+    desc: t("Notion, Slack, Zoom, Google Meet, Figma and 23 more", undefined, "ru"),
+    services: [
+      { id: "notion", name: "Notion" },
+      { id: "slack", name: "Slack" },
+      { id: "zoom", name: "Zoom" },
+      { id: "google-meet", name: "Google Meet" },
+      { id: "figma", name: "Figma" },
+      { id: "canva", name: "Canva" },
+    ],
+    more: 22,
+  },
+  {
+    id: "finance",
+    title: t("Finance", undefined, "ru"),
+    desc: "PayPal, Wise, Revolut, Stripe, Payoneer",
+    services: [
+      { id: "paypal", name: "PayPal" },
+      { id: "wise", name: "Wise" },
+      { id: "revolut", name: "Revolut" },
+      { id: "stripe", name: "Stripe" },
+      { id: "payoneer", name: "Payoneer" },
+    ],
+    more: 0,
+  },
+  {
+    id: "shopping",
+    title: t("Shopping", undefined, "ru"),
+    desc: t("Amazon, eBay, Etsy, IKEA, Nike and 6 more", undefined, "ru"),
+    services: [
+      { id: "amazon", name: "Amazon" },
+      { id: "ebay", name: "eBay" },
+      { id: "etsy", name: "Etsy" },
+      { id: "ikea", name: "IKEA" },
+      { id: "nike", name: "Nike" },
+      { id: "adidas", name: "Adidas" },
+    ],
+    more: 5,
+  },
+  {
+    id: "travel",
+    title: t("Travel", undefined, "ru"),
+    desc: "Booking, Airbnb, Expedia, Tripadvisor, Skyscanner",
+    services: [
+      { id: "booking", name: "Booking" },
+      { id: "airbnb", name: "Airbnb" },
+      { id: "expedia", name: "Expedia" },
+      { id: "tripadvisor", name: "Tripadvisor" },
+      { id: "skyscanner", name: "Skyscanner" },
+      { id: "uber", name: "Uber" },
+    ],
+    more: 0,
+  },
 ];
+
+function renderCategoryServiceStack(
+  services: ReadonlyArray<{ id: string; name: string }>,
+  more: number,
+  desc: string,
+) {
+  return (
+    <span className="umm-service-stack" aria-label={desc} title={desc}>
+      {services.map((svc, idx) => {
+        const icon = serviceIconOf(svc.id);
+        const src = icon ? (icon.night ?? icon.src) : undefined;
+        return (
+          <span
+            key={svc.id}
+            className={`umm-service-stack-ico${icon?.mono ? " is-mono" : ""}`}
+            title={svc.name}
+            style={{ zIndex: services.length - idx }}
+          >
+            {src ? <img src={src} alt={svc.name} loading="lazy" decoding="async" /> : svc.name[0]}
+          </span>
+        );
+      })}
+      {more > 0 && <span className="umm-service-stack-more">+{more}</span>}
+    </span>
+  );
+}
 
 function renderCategoryIcon(id: RouteCatIcon) {
   switch (id) {
@@ -4106,7 +4277,7 @@ export default function MobileAppV2() {
                         </div>
                         <div className="umm-sr-copy">
                           <div className="umm-sr-name">{cat.title}</div>
-                          <div className="umm-sr-meta">{cat.desc}</div>
+                          {renderCategoryServiceStack(cat.services, cat.more, cat.desc)}
                         </div>
                       </div>
                       <div className="umm-cat-right">
@@ -4948,6 +5119,15 @@ export default function MobileAppV2() {
                 <X size={18} />
               </button>
             </div>
+            {(() => {
+              const activeCat = ROUTE_CATEGORIES.find((c) => c.id === activeCatSheet);
+              return activeCat ? (
+                <div className="umm-sheet-cat-preview">
+                  {renderCategoryServiceStack(activeCat.services, activeCat.more, activeCat.desc)}
+                  <div className="umm-sr-meta">{activeCat.desc}</div>
+                </div>
+              ) : null;
+            })()}
             <div className="umm-sheet-scroll">
               {(routing.default_direct
                 ? [

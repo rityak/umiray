@@ -2567,6 +2567,64 @@
   .umm-cat-ico.is-active { background: rgba(122, 184, 255, 0.18); color: var(--umm-blue); }
   .umm-cat-right { display: flex; align-items: center; gap: 6px; font-size: 13px; flex-shrink: 0; max-width: 44%; }
   .umm-cat-val-on { color: var(--umm-blue); font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .umm-service-stack {
+    display: inline-flex;
+    align-items: center;
+    margin-top: 5px;
+    padding-left: 5px;
+    max-width: 100%;
+    overflow: hidden;
+  }
+  .umm-service-stack-ico {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex: none;
+    width: 22px;
+    height: 22px;
+    margin-left: -5px;
+    border-radius: 6px;
+    background: #131a2a;
+    box-shadow: 0 0 0 1.5px #0c1220;
+    color: var(--umm-fg-2);
+    font-size: 11px;
+    font-weight: 600;
+    overflow: hidden;
+  }
+  .umm-service-stack-ico img {
+    width: 15px;
+    height: 15px;
+    object-fit: contain;
+    display: block;
+  }
+  .umm-service-stack-ico.is-mono img {
+    filter: invert(1);
+    opacity: 0.92;
+  }
+  .umm-service-stack-more {
+    position: relative;
+    z-index: 0;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    height: 20px;
+    margin-left: -4px;
+    padding: 0 6px 0 8px;
+    border-radius: 7px;
+    background: rgba(210, 226, 255, 0.12);
+    color: var(--umm-fg-2);
+    font-size: 10.5px;
+    font-weight: 600;
+    line-height: 1;
+    white-space: nowrap;
+  }
+  .umm-sheet-cat-preview {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding: 0 18px 12px;
+  }
   .umm-apps-section { margin-top: 0; padding-top: 0; }
 
   .umm-site-excl-card {

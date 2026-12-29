@@ -11,7 +11,7 @@ design/
 .codex/
 CLAUDE.md
 AGENTS.md
-assets/
+/assets/
 public/bg/
 scan.txt
 .release/
