@@ -17,7 +17,16 @@ class XrayDnsPolicyTest {
         rules: List<JSONObject> = listOf(rule("direct", "domain:ru"), rule("proxy", "full:proxy.invalid")),
         defaultDirect: Boolean = false,
         localRuleCount: Int = 0,
-    ) = XrayDnsPolicy(rules, setOf("direct"), setOf("block"), defaultDirect, adblock, localRuleCount)
+        geoSiteResolver: (String) -> List<String>? = { null },
+    ) = XrayDnsPolicy(
+        rules,
+        setOf("direct"),
+        setOf("block"),
+        defaultDirect,
+        adblock,
+        localRuleCount,
+        geoSiteResolver,
+    )
 
     @Test fun localAdblockBlocksAllSupportedDomainFormsBeforeDirect() {
         val dns = policy(adblock = listOf(rule(
@@ -180,5 +189,67 @@ class XrayDnsPolicyTest {
         // Untrusted provider IP-only rule still fails closed to PROXY.
         val providerIpRule = policy(rules = listOf(mixedCategoryIpRule), defaultDirect = true, localRuleCount = 0)
         assertEquals(XrayDnsPath.PROXY, providerIpRule.path("example.org"))
+    }
+
+    @Test fun trustedGeoSiteResolvesAdblockAndDirectWhileUntrustedOrMissingFailsClosed() {
+        val resolver: (String) -> List<String>? = { tag ->
+            when (tag) {
+                "category-ads-all" -> listOf("domain:ads.example", """regexp:^pixel[0-9]+\.ru$""")
+                "ru" -> listOf("domain:ru", "full:exact-direct.example")
+                "empty" -> emptyList()
+                else -> null
+            }
+        }
+        val trustedDns = policy(
+            adblock = listOf(rule("block", "geosite:category-ads-all")),
+            rules = listOf(rule("direct", "geosite:ru")),
+            localRuleCount = 1,
+            defaultDirect = false,
+            geoSiteResolver = resolver,
+        )
+        assertEquals(XrayDnsPath.BLOCK, trustedDns.path("sub.ads.example"))
+        assertEquals(XrayDnsPath.BLOCK, trustedDns.path("pixel7.ru"))
+        assertEquals(XrayDnsPath.DIRECT, trustedDns.path("ya.ru"))
+        assertEquals(XrayDnsPath.DIRECT, trustedDns.path("exact-direct.example"))
+        assertEquals(XrayDnsPath.PROXY, trustedDns.path("other.example"))
+
+        // Untrusted provider geosite: rule must NOT grant DIRECT resolution.
+        val untrustedDirect = policy(
+            rules = listOf(rule("direct", "geosite:ru")),
+            localRuleCount = 0,
+            defaultDirect = false,
+            geoSiteResolver = resolver,
+        )
+        assertEquals(XrayDnsPath.PROXY, untrustedDirect.path("ya.ru"))
+
+        // Untrusted provider geosite: rule on proxy/block fails closed to PROXY.
+        val untrustedBlock = policy(
+            rules = listOf(rule("block", "geosite:category-ads-all"), rule("direct", "domain:ru")),
+            localRuleCount = 0,
+            defaultDirect = true,
+            geoSiteResolver = resolver,
+        )
+        assertEquals(XrayDnsPath.PROXY, untrustedBlock.path("ya.ru"))
+
+        // Missing or empty tag in trusted adblock fails closed to PROXY.
+        for (missingTag in listOf("geosite:missing", "geosite:empty")) {
+            val dnsMissing = policy(
+                adblock = listOf(rule("block", missingTag)),
+                rules = listOf(rule("direct", "geosite:ru")),
+                localRuleCount = 1,
+                defaultDirect = true,
+                geoSiteResolver = resolver,
+            )
+            assertEquals(missingTag, XrayDnsPath.PROXY, dnsMissing.path("ya.ru"))
+        }
+
+        // Missing tag in trusted DIRECT rule fails closed under defaultDirect=false.
+        val missingDirect = policy(
+            rules = listOf(rule("direct", "geosite:missing")),
+            localRuleCount = 1,
+            defaultDirect = false,
+            geoSiteResolver = resolver,
+        )
+        assertEquals(XrayDnsPath.PROXY, missingDirect.path("ya.ru"))
     }
 }

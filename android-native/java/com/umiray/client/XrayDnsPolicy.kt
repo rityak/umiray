@@ -16,13 +16,14 @@ internal class XrayDnsPolicy(
     defaultDirect: Boolean,
     adblockRules: List<JSONObject> = emptyList(),
     localRuleCount: Int = 0,
+    geoSiteResolver: (String) -> List<String>? = { null },
 ) {
     private val defaultPath = if (defaultDirect) XrayDnsPath.DIRECT else XrayDnsPath.PROXY
     private val routes = run {
         val ipv4Coverage = CidrFamilyCoverage(32)
         val ipv6Coverage = CidrFamilyCoverage(128)
         adblockRules.map { rule ->
-            Route(XrayDnsPath.BLOCK, Domains(rule.domainNames(), trusted = true), false)
+            Route(XrayDnsPath.BLOCK, Domains(rule.domainNames(), trusted = true, geoSiteResolver = geoSiteResolver), false)
         } + rules.mapIndexedNotNull { index, rule ->
             val inbounds = rule.names("inboundTag")
             if (inbounds.isNotEmpty() && UmirayConfigPatcher.TUN_IN !in inbounds) return@mapIndexedNotNull null
@@ -44,7 +45,7 @@ internal class XrayDnsPolicy(
                 }
             }
             val needsFlow = rule.keys().asSequence().any { it !in domainFields }
-            Route(path, Domains(domains, trusted = trusted), needsFlow)
+            Route(path, Domains(domains, trusted = trusted, geoSiteResolver = geoSiteResolver), needsFlow)
         }
     }
 
@@ -66,7 +67,11 @@ internal class XrayDnsPolicy(
     private data class Route(val path: XrayDnsPath, val domains: Domains, val needsFlow: Boolean)
     private enum class Match { YES, NO, UNKNOWN }
 
-    private class Domains(patterns: List<String>, trusted: Boolean) {
+    private class Domains(
+        patterns: List<String>,
+        trusted: Boolean,
+        geoSiteResolver: (String) -> List<String>?,
+    ) {
         private val all = patterns.isEmpty()
         private val exact = HashSet<String>()
         private val suffix = HashSet<String>()
@@ -76,21 +81,61 @@ internal class XrayDnsPolicy(
 
         init {
             for (pattern in patterns) {
-                val value = pattern.substringAfter(':').lowercase(Locale.ROOT)
-                when {
-                    value.isEmpty() -> unsupported = true
-                    pattern.startsWith("full:") -> exact.add(value)
-                    pattern.startsWith("domain:") -> suffix.add(value)
-                    pattern.startsWith("keyword:") || ':' !in pattern -> keywords.add(value)
-                    trusted && pattern.startsWith("regexp:") -> {
+                addPattern(pattern, trusted, geoSiteResolver, allowGeoSite = trusted)
+            }
+        }
+
+        private fun addPattern(
+            pattern: String,
+            trusted: Boolean,
+            geoSiteResolver: (String) -> List<String>?,
+            allowGeoSite: Boolean,
+        ) {
+            when {
+                pattern.startsWith("geosite:") -> {
+                    val tag = pattern.substring(8).lowercase(Locale.ROOT)
+                    if (!allowGeoSite || tag.isEmpty()) {
+                        unsupported = true
+                        return
+                    }
+                    val expanded = geoSiteResolver(tag)
+                    if (expanded.isNullOrEmpty()) {
+                        unsupported = true
+                        return
+                    }
+                    for (entry in expanded) {
+                        addPattern(entry, trusted = true, geoSiteResolver = geoSiteResolver, allowGeoSite = false)
+                    }
+                }
+                pattern.startsWith("full:") -> {
+                    val value = pattern.substring(5).lowercase(Locale.ROOT)
+                    if (value.isEmpty()) unsupported = true else exact.add(value)
+                }
+                pattern.startsWith("domain:") -> {
+                    val value = pattern.substring(7).lowercase(Locale.ROOT)
+                    if (value.isEmpty()) unsupported = true else suffix.add(value)
+                }
+                pattern.startsWith("keyword:") -> {
+                    val value = pattern.substring(8).lowercase(Locale.ROOT)
+                    if (value.isEmpty()) unsupported = true else keywords.add(value)
+                }
+                ':' !in pattern -> {
+                    val value = pattern.lowercase(Locale.ROOT)
+                    if (value.isEmpty()) unsupported = true else keywords.add(value)
+                }
+                trusted && pattern.startsWith("regexp:") -> {
+                    val raw = pattern.substring(7)
+                    if (raw.isEmpty()) {
+                        unsupported = true
+                    } else {
                         try {
-                            regexps.add(Regex(pattern.removePrefix("regexp:")))
+                            regexps.add(Regex(raw))
                         } catch (_: PatternSyntaxException) {
                             unsupported = true
                         }
                     }
-                    else -> unsupported = true
                 }
+                else -> unsupported = true
             }
         }
 

@@ -21,6 +21,7 @@ internal data class AndroidConfigPatchInput(
     val dnsInPort: Int = 17898,
     val verifyPort: Int = 17897,
     val mtu: Int = 1500,
+    val geoSiteResolver: (String) -> List<String>? = { null },
 )
 
 internal data class AndroidConfigPatchOutput(
@@ -240,6 +241,7 @@ internal object UmirayConfigPatcher {
                 defaultDirect = fallback.optString("outboundTag") == DIRECT,
                 adblockRules = adblockRules,
                 localRuleCount = localRules.size,
+                geoSiteResolver = input.geoSiteResolver,
             ),
         )
     }

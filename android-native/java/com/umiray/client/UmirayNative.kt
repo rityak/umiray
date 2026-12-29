@@ -93,18 +93,27 @@ object UmirayNative {
             val incoming = LinkedHashMap<String, ByteArray>()
             var manifestJson: String? = null
             for (asset in assetNames) {
-                val name = asset.replaceFirst("_", ":")
-                if (name != RulesetStore.MANIFEST_NAME && !RulesetStore.isRulesetFilename(name)) continue
+                if (asset != RulesetStore.MANIFEST_NAME && !RulesetStore.isRulesetFilename(asset)) continue
+                val maxBytes = if (asset == RulesetStore.MANIFEST_NAME) {
+                    RulesetStore.MAX_MANIFEST_BYTES
+                } else {
+                    RulesetStore.MAX_GEODATA_BYTES
+                }
                 val data = runCatching {
-                    context.assets.open("rulesets/$asset").use { it.readBytes() }
+                    context.assets.open("rulesets/$asset").use { RulesetStore.readBoundedStream(it, maxBytes) }
                 }.getOrNull() ?: continue
-                if (name == RulesetStore.MANIFEST_NAME) {
+                if (asset == RulesetStore.MANIFEST_NAME) {
                     manifestJson = data.toString(Charsets.UTF_8)
                 } else {
-                    incoming[name] = data
+                    incoming[asset] = data
                 }
             }
-            val report = RulesetStore.syncRulesets(incoming, manifestJson, outDir)
+            val report = RulesetStore.syncRulesets(
+                incoming = incoming,
+                manifestJson = manifestJson,
+                outDir = outDir,
+                trustedOtaSpkiByKeyId = RulesetStore.trustedOtaKeys(),
+            )
             rulesetsVerified = report.usable
             if (report.errors.isNotEmpty() || report.rolledBack.isNotEmpty()) {
                 Log.w(

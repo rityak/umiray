@@ -345,6 +345,7 @@ class UmirayVpnService : VpnService() {
         val plan: TunnelPlan,
         val configSha: String,
         val creds: SessionCredentials,
+        val pinnedRulesets: PinnedRulesetGeneration,
     )
 
     private data class PreparedTunnel(
@@ -355,6 +356,7 @@ class UmirayVpnService : VpnService() {
         val relay: XrayDnsRelay,
         val proxyDns: ProxyDnsFailoverRelay,
         val token: DnsCancelToken,
+        val pinnedRulesets: PinnedRulesetGeneration,
     ) {
         fun close() {
             token.cancel()
@@ -394,6 +396,7 @@ class UmirayVpnService : VpnService() {
     private val activeCancelToken = AtomicReference(DnsCancelToken())
 
     @Volatile private var proxyDnsRelay: ProxyDnsFailoverRelay? = null
+    @Volatile private var activePinnedManifestSha256: String? = null
     private var bgTask: ScheduledFuture<*>? = null
     private var progressWatchTask: ScheduledFuture<*>? = null
     private var netDebounceTask: ScheduledFuture<*>? = null
@@ -1136,6 +1139,7 @@ class UmirayVpnService : VpnService() {
     private fun prepareTunnel(
         plan: TunnelPlan,
         physical: UmirayNetworkHelper.PhysicalNetworkInfo,
+        pinnedOverride: PinnedRulesetGeneration? = null,
     ): PreparedTunnel {
         val generation = nextGeneration.incrementAndGet()
         val creds = UmiraySessionAuth.generate(generation, fullProfile = plan.fullProfile)
@@ -1183,6 +1187,27 @@ class UmirayVpnService : VpnService() {
                 }
             }
             pendingRelay = relay
+            val lastGoodPinnedSha = synchronized(statePublishLock) { lastGood?.pinnedRulesets?.manifestSha256 }
+            val keepPinned = setOfNotNull(activePinnedManifestSha256, lastGoodPinnedSha)
+            val pinned = if (pinnedOverride != null && RulesetStore.verifyPinnedGeneration(pinnedOverride)) {
+                pinnedOverride
+            } else {
+                try {
+                    RulesetStore.pinActiveGeneration(rulesetsDir(), rulesetSessionsRoot(), keepPinned)
+                } catch (_: Exception) {
+                    throw TunnelFailure("rulesets", "Не удалось закрепить проверенные правила")
+                }
+            }
+            val geoSiteIndex = runCatching {
+                val snapshot = GeoSiteCache.load(pinned.dir)
+                check(snapshot.manifestSha256 == pinned.manifestSha256) {
+                    "Pinned ruleset generation mismatch"
+                }
+                snapshot.index
+            }.onFailure {
+                Log.w(TAG, "Не удалось загрузить кэш geosite.dat: ${it.message}")
+            }.getOrNull()
+            val geoSiteResolver: (String) -> List<String>? = { tag -> geoSiteIndex?.get(tag) }
             val vpnUids = plan.vpnPackages.asSequence().filter { it != packageName }.mapNotNull(::appUid).toSortedSet()
             config = try {
                 UmirayConfigPatcher.patchConfig(AndroidConfigPatchInput(
@@ -1202,16 +1227,17 @@ class UmirayVpnService : VpnService() {
                     probePort = creds.probePort,
                     dnsInPort = creds.dnsInPort,
                     verifyPort = creds.verifyPort,
+                    geoSiteResolver = geoSiteResolver,
                 ))
             } catch (e: IllegalArgumentException) {
                 throw TunnelFailure("config_policy", e.message ?: "Не удалось применить правила Xray")
             }
             try {
-                XrayBridge.validate(config.configJson, xrayDir().absolutePath)
+                XrayBridge.validate(config.configJson, pinned.dir.absolutePath)
             } catch (_: Exception) {
                 throw TunnelFailure("config_validation", "Xray отклонил конфигурацию")
             }
-            return PreparedTunnel(plan, physical, creds, config, relay, proxyDns, token)
+            return PreparedTunnel(plan, physical, creds, config, relay, proxyDns, token, pinned)
         } catch (e: Exception) {
             pendingRelay?.close()
             proxyDns.close()
@@ -1220,7 +1246,9 @@ class UmirayVpnService : VpnService() {
         }
     }
 
-    private fun xrayDir() = File(filesDir, "xray").apply { mkdirs() }
+    private fun rulesetsDir() = File(applicationContext.filesDir, "rulesets").apply { mkdirs() }
+
+    private fun rulesetSessionsRoot() = File(applicationContext.filesDir, "rulesets.sessions")
 
     private fun establish(plan: TunnelPlan, physical: Network): ParcelFileDescriptor {
         if (prepare(this) != null) {
@@ -1292,6 +1320,7 @@ class UmirayVpnService : VpnService() {
         }
         tunnel = null
         proxyDnsRelay = null
+        activePinnedManifestSha256 = null
     }
 
     private fun closeTun() {
@@ -1328,6 +1357,7 @@ class UmirayVpnService : VpnService() {
         if (wasCancelled()) throw TunnelFailure("cancelled", "Подключение VPN отменено")
         stopCore()
         tunnel = prepared
+        activePinnedManifestSha256 = prepared.pinnedRulesets.manifestSha256
         proxyDnsRelay = prepared.proxyDns
         defaultNetwork = physical.network
         lastNetworkKey = physical.networkKey
@@ -1343,7 +1373,7 @@ class UmirayVpnService : VpnService() {
         val protectFailed = AtomicBoolean(false)
         engineOwner = this
         try {
-            XrayBridge.start(prepared.config.configJson, xrayDir().absolutePath, descriptor.fd, generation,
+            XrayBridge.start(prepared.config.configJson, prepared.pinnedRulesets.dir.absolutePath, descriptor.fd, generation,
                 { fd ->
                     val allowed = sessionGen.get() == generation && !token.isCancelled() &&
                         protectAndBind(fd, physical.network)
@@ -1480,7 +1510,12 @@ class UmirayVpnService : VpnService() {
             prepared.creds,
         )) { "state_publish" }
         synchronized(statePublishLock) {
-            lastGood = LastGoodSession(verifiedPlan, prepared.config.patchedConfigSha256, prepared.creds)
+            lastGood = LastGoodSession(
+                verifiedPlan,
+                prepared.config.patchedConfigSha256,
+                prepared.creds,
+                prepared.pinnedRulesets,
+            )
         }
         isRunning.set(true)
         publishedGeneration = generation
@@ -1505,6 +1540,12 @@ class UmirayVpnService : VpnService() {
         lifecycle.onConnected {
             // Сеть могла смениться между проверкой туннеля и завершением публикации.
             defaultNetworkCallback?.let { schedulePhysicalNetworkCheck(it) }
+        }
+        runCatching {
+            RulesetStore.prunePinnedGenerations(
+                rulesetSessionsRoot(),
+                setOf(prepared.pinnedRulesets.manifestSha256),
+            )
         }
         Log.i(TAG, "Xray generation $generation verified")
     }
@@ -1606,7 +1647,7 @@ class UmirayVpnService : VpnService() {
                         rollbackNoNetwork = true
                         throw TunnelFailure("no_physical_network", "Ожидание физической сети")
                     }
-                val rollback = prepareTunnel(previous.plan, physical)
+                val rollback = prepareTunnel(previous.plan, physical, pinnedOverride = previous.pinnedRulesets)
                 try {
                     UmiraySmartEngine.withSwitchLock {
                         if (!beginAttempt(rollback, attempt)) return

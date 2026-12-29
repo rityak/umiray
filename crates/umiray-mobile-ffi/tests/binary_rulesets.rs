@@ -1,9 +1,14 @@
 use serde_json::{json, Value};
 use std::{fs, path::PathBuf, time::UNIX_EPOCH};
 use umiray_core::compiler::ruleset::RuleSetCatalog;
+use umiray_core::verify::sha256_hex;
 use umiray_mobile_ffi::runtime::MobileRuntime;
 
 const MANIFEST: &str = "rulesets.manifest.json";
+const BINARY_ASSETS: [(&str, &[u8]); 2] = [
+    ("geosite.dat", b"test geosite asset"),
+    ("geoip.dat", b"test geoip asset"),
+];
 const ADBLOCK: &str = "geosite:category-ads-all";
 const MANAGED_NODE: &str =
     "vless://11111111-2222-3333-4444-555555555555@192.0.2.1:443?security=none#Managed";
@@ -24,9 +29,8 @@ impl TestDir {
     fn with_binary_rulesets() -> Self {
         let dir = Self::new();
         dir.write_manifest(&manifest());
-        // The compiler checks file metadata. RulesetStore verifies the assets before use.
-        for file in ["geosite.dat", "geoip.dat"] {
-            fs::write(dir.0.join(file), b"test asset").unwrap();
+        for (file, bytes) in BINARY_ASSETS {
+            fs::write(dir.0.join(file), bytes).unwrap();
         }
         dir
     }
@@ -58,6 +62,10 @@ impl Drop for TestDir {
 }
 
 fn manifest() -> Value {
+    let files: serde_json::Map<String, Value> = BINARY_ASSETS
+        .into_iter()
+        .map(|(file, bytes)| (file.to_owned(), json!(sha256_hex(bytes))))
+        .collect();
     let tags: serde_json::Map<String, Value> = RuleSetCatalog::default()
         .iter()
         .map(|spec| {
@@ -80,7 +88,7 @@ fn manifest() -> Value {
         "version": 4,
         "serial": 1,
         "inputs_sha256": "0".repeat(64),
-        "files": {"geosite.dat": "1".repeat(64), "geoip.dat": "2".repeat(64)},
+        "files": files,
         "tags": tags,
     })
 }
@@ -224,13 +232,48 @@ fn v4_requires_both_nonempty_binary_files_even_with_legacy_json() {
     let dir = TestDir::with_binary_rulesets();
     dir.write_legacy_rulesets();
 
-    for file in ["geosite.dat", "geoip.dat"] {
+    for (file, bytes) in BINARY_ASSETS {
         let path = dir.0.join(file);
         fs::remove_file(&path).unwrap();
         assert_unavailable(&dir);
         fs::write(&path, []).unwrap();
         assert_unavailable(&dir);
-        fs::write(&path, b"test asset").unwrap();
+        fs::write(&path, bytes).unwrap();
+    }
+}
+
+#[test]
+fn v4_rejects_a_one_byte_change_in_either_binary_file() {
+    let dir = TestDir::with_binary_rulesets();
+    dir.write_legacy_rulesets();
+
+    for (file, bytes) in BINARY_ASSETS {
+        let path = dir.0.join(file);
+        let mut tampered = bytes.to_vec();
+        tampered[0] ^= 1;
+        fs::write(&path, tampered).unwrap();
+        assert_unavailable(&dir);
+        fs::write(&path, bytes).unwrap();
+    }
+}
+
+#[test]
+fn v4_rejects_oversized_binary_files_with_matching_digests() {
+    let oversized_len = 32 * 1024 * 1024 + 1;
+    let digest = json!(sha256_hex(&vec![0; oversized_len]));
+    let dir = TestDir::with_binary_rulesets();
+
+    for (file, bytes) in BINARY_ASSETS {
+        let path = dir.0.join(file);
+        let mut manifest = manifest();
+        manifest["files"][file] = digest.clone();
+        dir.write_manifest(&manifest);
+        fs::File::create(&path)
+            .unwrap()
+            .set_len(oversized_len as u64)
+            .unwrap();
+        assert_unavailable(&dir);
+        fs::write(&path, bytes).unwrap();
     }
 }
 
@@ -296,4 +339,13 @@ fn legacy_json_works_with_a_v3_manifest() {
         config["routing"]["rules"][0]["domain"],
         json!(["domain:legacy.example"])
     );
+}
+
+#[test]
+fn oversized_manifest_is_rejected() {
+    let dir = TestDir::with_binary_rulesets();
+    let mut padded = manifest();
+    padded["padding"] = json!("a".repeat(256 * 1024 + 64));
+    dir.write_manifest(&padded);
+    assert_unavailable(&dir);
 }

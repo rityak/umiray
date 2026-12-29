@@ -4,7 +4,8 @@ use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::ErrorKind;
+use std::fs::File;
+use std::io::{ErrorKind, Read};
 use std::net::{IpAddr, Ipv6Addr};
 use std::path::Path;
 use std::sync::LazyLock;
@@ -14,6 +15,7 @@ use umiray_core::domain::{
     RuleMatcher,
 };
 use umiray_core::parser::parse_unique_json;
+use umiray_core::verify::verify_sha256_hex;
 
 pub(crate) const DIRECT: &str = "umiray.direct";
 pub(crate) const BLOCK: &str = "umiray.block";
@@ -776,6 +778,8 @@ struct RuleSet {
 }
 
 static RULESET_CATALOG: LazyLock<RuleSetCatalog> = LazyLock::new(RuleSetCatalog::default);
+const MAX_BINARY_MANIFEST_BYTES: u64 = 256 * 1024;
+const MAX_BINARY_RULESET_BYTES: u64 = 32 * 1024 * 1024;
 
 #[derive(Deserialize)]
 struct BinaryRuleSetManifest {
@@ -816,11 +820,24 @@ impl BinaryRuleSetTag {
 
 impl BinaryRuleSetManifest {
     fn load(dir: &Path) -> Result<Option<Self>, ()> {
-        let raw = match std::fs::read_to_string(dir.join("rulesets.manifest.json")) {
-            Ok(raw) => raw,
+        let manifest_path = dir.join("rulesets.manifest.json");
+        let file = match File::open(&manifest_path) {
+            Ok(file) => file,
             Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
             Err(_) => return Err(()),
         };
+        let metadata = file.metadata().map_err(|_| ())?;
+        if !metadata.is_file() || metadata.len() > MAX_BINARY_MANIFEST_BYTES {
+            return Err(());
+        }
+        let mut bytes = Vec::with_capacity((metadata.len() as usize).min(MAX_BINARY_MANIFEST_BYTES as usize));
+        file.take(MAX_BINARY_MANIFEST_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|_| ())?;
+        if bytes.len() as u64 > MAX_BINARY_MANIFEST_BYTES {
+            return Err(());
+        }
+        let raw = String::from_utf8(bytes).map_err(|_| ())?;
         let json = parse_unique_json(&raw).map_err(|_| ())?;
         match json["version"].as_u64() {
             Some(3) => return Ok(None),
@@ -828,21 +845,47 @@ impl BinaryRuleSetManifest {
             _ => return Err(()),
         }
         let manifest: Self = serde_json::from_value(json).map_err(|_| ())?;
-        // RulesetStore проверяет SHA-256 при синхронизации, здесь достаточно метаданных файлов.
         if manifest.serial == 0
             || manifest.files.len() != 2
-            || !["geosite.dat", "geoip.dat"].into_iter().all(|name| {
-                manifest.files.get(name).is_some_and(|digest| {
-                    digest.len() == 64 && digest.bytes().all(|ch| ch.is_ascii_hexdigit())
-                }) && dir.join(name).metadata().is_ok_and(|file| file.is_file() && file.len() > 0)
-            })
             || !manifest.tags.values().all(BinaryRuleSetTag::is_valid)
             || !RULESET_CATALOG.iter().all(|spec| manifest.tags.contains_key(&spec.id))
+            || !["geosite.dat", "geoip.dat"].into_iter().all(|name| {
+                manifest
+                    .files
+                    .get(name)
+                    .is_some_and(|digest| verify_binary_ruleset(&dir.join(name), digest).is_ok())
+            })
         {
             return Err(());
         }
         Ok(Some(manifest))
     }
+}
+
+fn verify_binary_ruleset(path: &Path, digest: &str) -> Result<(), ()> {
+    if digest.len() != 64 || !digest.bytes().all(|ch| ch.is_ascii_hexdigit()) {
+        return Err(());
+    }
+
+    let metadata = path.metadata().map_err(|_| ())?;
+    if !metadata.is_file() || !(1..=MAX_BINARY_RULESET_BYTES).contains(&metadata.len()) {
+        return Err(());
+    }
+
+    let mut bytes = Vec::with_capacity(metadata.len() as usize);
+    // Ограничиваем чтение, даже если файл вырос после проверки метаданных.
+    File::open(path)
+        .map_err(|_| ())?
+        .take(MAX_BINARY_RULESET_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| ())?;
+    if bytes.is_empty()
+        || bytes.len() as u64 > MAX_BINARY_RULESET_BYTES
+        || !verify_sha256_hex(&bytes, digest)
+    {
+        return Err(());
+    }
+    Ok(())
 }
 
 fn valid_ip(value: &str) -> bool {
