@@ -851,8 +851,8 @@ impl MobileRuntime {
             .nodes
             .iter()
             .map(|node| {
-                node.external_key
-                    .clone()
+                profiles::migrated_fingerprint(node)
+                    .or_else(|| node.external_key.clone())
                     .unwrap_or_else(|| compute_node_fingerprint(&node.protocol))
             })
             .collect();
@@ -1037,12 +1037,14 @@ impl MobileRuntime {
                 Some(RuleAction::Node { node_id }) => Some(node_id.clone()),
                 _ => None,
             });
-        let existing_source_nodes: Vec<_> = next_doc
+        let mut existing_source_nodes: Vec<_> = next_doc
             .nodes
             .iter()
             .filter(|n| n.source_id == source_id)
             .cloned()
             .collect();
+        profiles::align_legacy_keys(&mut existing_source_nodes, nodes)
+            .map_err(|reason| format!("Не удалось обновить профили Xray. {reason}"))?;
         let mut plan = reconcile_android_source_nodes(
             source_id,
             &existing_source_nodes,

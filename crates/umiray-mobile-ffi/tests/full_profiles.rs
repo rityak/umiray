@@ -11,7 +11,12 @@ fn sample() -> Value {
     "observatory":{"subjectSelector":["edge"],"probeURL":"https://example.invalid","probeInterval":"30s"}})
 }
 fn import(rt: &mut MobileRuntime, v: &Value) -> Value {
-    let args = json!({"source_id":"src","source_name":"Example","expected_revision":rt.snapshot().revision.0,"raw_payload":v.to_string()});
+    import_source(rt, "src", None, v)
+}
+
+fn import_source(rt: &mut MobileRuntime, source: &str, url: Option<&str>, v: &Value) -> Value {
+    let args = json!({"source_id":source,"source_name":"Example","source_url":url,
+        "expected_revision":rt.snapshot().revision.0,"raw_payload":v.to_string()});
     serde_json::from_str(&rt.dispatch_json("import_subscription", &args.to_string())).unwrap()
 }
 #[test]
@@ -260,7 +265,8 @@ fn full_profiles_reject_fallback_tag_without_observatory_even_for_random_or_roun
             balancer["strategy"] = json!({"type": kind});
         }
         profile["routing"]["balancers"] = json!([balancer]);
-        profile["routing"]["rules"] = json!([{"type":"field","network":"tcp,udp","balancerTag":"pool"}]);
+        profile["routing"]["rules"] =
+            json!([{"type":"field","network":"tcp,udp","balancerTag":"pool"}]);
         let mut rt = MobileRuntime::open_in_memory(Default::default()).unwrap();
         let result = import(&mut rt, &profile);
         assert_eq!(result["ok"], false, "strategy={strategy:?}: {result}");
@@ -387,4 +393,633 @@ fn full_profiles_compile_domain_alias_and_reject_ambiguous_or_external_domains()
         .remove("domain");
     profile["routing"]["rules"][0]["domains"] = json!("full:a.invalid,geosite:ru");
     assert_eq!(import(&mut rt, &profile)["ok"], false);
+}
+
+#[test]
+fn id_and_title_have_distinct_keys_and_numeric_id_survives_rename() {
+    let mut rt = MobileRuntime::open_in_memory(Default::default()).unwrap();
+    let mut with_id = sample();
+    with_id["id"] = json!(42);
+    with_id["remarks"] = json!("Original");
+    let mut with_title = sample();
+    with_title["remarks"] = json!("42");
+    let url = Some("https://example.invalid/sub");
+    let response = import_source(&mut rt, "src", url, &json!([with_id, with_title]));
+    assert_eq!(response["ok"], true, "{response}");
+    let routes = call(&mut rt, "xray_routes", json!({"action":"list"}));
+    let id = routes[0]["node_id"].clone();
+    let title_id = routes[1]["node_id"].clone();
+    assert_ne!(id, title_id);
+    call(
+        &mut rt,
+        "xray_routes",
+        json!({"action":"set_profile_rules","version":routes[0]["version"],
+            "node_id":id,"enabled":false}),
+    );
+
+    with_id["id"] = json!(" 42 ");
+    with_id["remarks"] = json!("Renamed");
+    let response = import_source(&mut rt, "src", url, &json!([with_title, with_id]));
+    assert_eq!(response["ok"], true, "{response}");
+    let routes = call(&mut rt, "xray_routes", json!({"action":"list"}));
+    assert_eq!(routes[0]["node_id"], title_id);
+    assert_eq!(routes[0]["enabled"], true);
+    assert_eq!(routes[1]["node_id"], id);
+    assert_eq!(routes[1]["name"], "Renamed");
+    assert_eq!(routes[1]["enabled"], false);
+    assert_eq!(
+        rt.compile_xray_config().unwrap().active_node_id,
+        id.as_str().map(str::to_owned)
+    );
+
+    let response = import_source(&mut rt, "other", None, &with_id);
+    assert_eq!(response["ok"], true, "{response}");
+    let routes = call(&mut rt, "xray_routes", json!({"action":"list"}));
+    assert_eq!(routes[2]["name"], "Renamed");
+    assert_eq!(routes[2]["enabled"], true);
+}
+
+#[test]
+fn clipboard_distinguishes_anonymous_topologies_and_ignores_credentials() {
+    let mut rt = MobileRuntime::open_in_memory(Default::default()).unwrap();
+    let mut first = sample();
+    first.as_object_mut().unwrap().remove("remarks");
+    let mut second = first.clone();
+    second["outbounds"][0]["settings"]["vnext"][0]["address"] = json!("second.invalid");
+    let mut rotated = first.clone();
+    rotated["outbounds"][0]["settings"]["vnext"][0]["address"] = json!("EXAMPLE.INVALID.");
+    rotated["outbounds"][0]["settings"]["vnext"][0]["users"][0]["id"] =
+        json!("22222222-3333-4444-5555-666666666666");
+    rotated["outbounds"][0]["streamSettings"]["xhttpSettings"]["path"] = json!("/rotated-token");
+    for (source, payload, expected_added) in [
+        ("first", first.to_string(), 1),
+        ("second", second.to_string(), 1),
+        ("repeated", serde_json::to_string_pretty(&first).unwrap(), 0),
+        ("rotated", rotated.to_string(), 0),
+    ] {
+        let revision = rt.snapshot().revision.0;
+        let response = call(
+            &mut rt,
+            "import_clipboard_nodes",
+            json!({"source_id":source,"source_name":source,
+                "expected_revision":revision,"raw_payload":payload}),
+        );
+        assert_eq!(response["added"], expected_added);
+        assert_eq!(response["existing"], 1 - expected_added);
+    }
+    assert_eq!(rt.snapshot().nodes_count, 2);
+    let response = import(&mut rt, &json!([first]));
+    assert_eq!(response["ok"], false, "{response}");
+    assert!(
+        response["error"].to_string().contains("стабильные ID"),
+        "{response}"
+    );
+}
+
+#[test]
+fn rejects_broad_direct_and_blackhole_rules_on_tun_even_with_first_proxy() {
+    let mut rt = MobileRuntime::open_in_memory(Default::default()).unwrap();
+    let mut profile = sample();
+    profile["outbounds"].as_array_mut().unwrap().push(json!({
+        "protocol":"blackhole","tag":"deny"
+    }));
+    for matcher in [
+        json!({"network":"tcp,udp"}),
+        json!({"network":"udp,tcp"}),
+        json!({"network":["UDP","TCP"]}),
+        json!({"port":"0-65535"}),
+        json!({"port":"1-65535"}),
+        json!({"port":"1-1023, 1024-65535"}),
+        json!({"ip":["0.0.0.0/0","::/0"]}),
+        json!({"ip":"0.0.0.0/0,::/0"}),
+        json!({"inboundTag":["tun-in"]}),
+        json!({"network":"udp","inboundTag":["mixed-in","tun-in"],"port":"0-65535"}),
+    ] {
+        for (tag, reason) in [("direct", "Direct"), ("deny", "Blackhole")] {
+            let mut rule = matcher.clone();
+            rule["outboundTag"] = json!(tag);
+            profile["routing"]["rules"] = json!([rule, {"network":"tcp,udp","outboundTag":"edge"}]);
+            let response = import(&mut rt, &profile);
+            assert_eq!(response["ok"], false, "{rule}: {response}");
+            assert!(
+                response["error"].to_string().contains(reason),
+                "{rule}: {response}"
+            );
+        }
+    }
+    for rules in [
+        json!([{"network":"tcp","outboundTag":"direct"},{"network":"udp","outboundTag":"direct"}]),
+        json!([{"network":"tcp","outboundTag":"edge"},{"network":"udp","outboundTag":"deny"}]),
+        json!([{"ip":["0.0.0.0/0","::/0"],"outboundTag":"edge"},{"network":"tcp,udp","outboundTag":"direct"}]),
+    ] {
+        profile["routing"]["rules"] = rules;
+        let response = import(&mut rt, &profile);
+        assert_eq!(response["ok"], false, "{response}");
+        assert!(
+            response["error"].to_string().contains("Общий маршрут"),
+            "{response}"
+        );
+    }
+    assert_eq!(rt.snapshot().nodes_count, 0);
+}
+
+#[test]
+fn first_matching_proxy_for_each_transport_is_also_used_for_disabled_rules() {
+    let mut rt = MobileRuntime::open_in_memory(Default::default()).unwrap();
+    let mut profile = sample();
+    let mut proxy = profile["outbounds"][0].clone();
+    proxy["tag"] = json!("proxy-2");
+    profile["outbounds"].as_array_mut().unwrap().push(proxy);
+    for rules in [
+        json!([{"network":"tcp,udp","outboundTag":"proxy-2"}]),
+        json!([{"inboundTag":["tun-in"],"outboundTag":"proxy-2"}]),
+        json!([{"ip":["0.0.0.0/0","::/0"],"outboundTag":"proxy-2"}]),
+        json!([
+            {"inboundTag":["mixed-in"],"outboundTag":"direct"},
+            {"network":"tcp,udp","domain":["domain:ru"],"outboundTag":"direct"},
+            {"ip":["192.168.0.0/16"],"outboundTag":"direct"},
+            {"network":"tcp","outboundTag":"proxy-2"},
+            {"network":"udp","outboundTag":"proxy-2"},
+            {"network":"tcp,udp","outboundTag":"direct"},
+        ]),
+    ] {
+        profile["routing"]["rules"] = rules;
+        let response = import(&mut rt, &profile);
+        assert_eq!(response["ok"], true, "{response}");
+        without_local_rules(&mut rt);
+        let payload = rt.compile_xray_config().unwrap();
+        assert_eq!(
+            payload.profile_target,
+            Some(json!({"outboundTag":"proxy-2"}))
+        );
+        let config: Value = serde_json::from_str(&payload.config_json).unwrap();
+        assert!(config["routing"]["rules"]
+            .as_array()
+            .unwrap()
+            .starts_with(profile["routing"]["rules"].as_array().unwrap()));
+    }
+    let list = call(&mut rt, "xray_routes", json!({"action":"list"}));
+    call(
+        &mut rt,
+        "xray_routes",
+        json!({"action":"set_profile_rules","version":list[0]["version"],
+            "node_id":list[0]["node_id"],"enabled":false}),
+    );
+    let payload = rt.compile_xray_config().unwrap();
+    assert_eq!(
+        payload.profile_target,
+        Some(json!({"outboundTag":"proxy-2"}))
+    );
+    assert_eq!(
+        compiled_json(&rt)["routing"]["rules"],
+        json!([{"network":"tcp,udp","outboundTag":"proxy-2"}])
+    );
+    let revision = rt.snapshot().revision.0;
+    call(
+        &mut rt,
+        "set_mobile_routing",
+        json!({"expected_revision":revision,
+            "routing":{"adblock":false,"lan_direct":false,"ru_direct":false,"default_direct":true,"categories":{}}}),
+    );
+    assert_eq!(
+        compiled_json(&rt)["routing"]["rules"],
+        json!([{"network":"tcp,udp","outboundTag":"umiray.direct"}])
+    );
+    profile["routing"]["rules"] =
+        json!([{"network":"tcp","outboundTag":"proxy-2"},{"network":"udp","outboundTag":"edge"}]);
+    let response = import(&mut rt, &profile);
+    assert_eq!(response["ok"], false, "{response}");
+    assert!(
+        response["error"].to_string().contains("к разным целям"),
+        "{response}"
+    );
+}
+
+#[test]
+fn broad_balancer_rules_require_proxy_members_and_safe_fallback() {
+    let mut rt = MobileRuntime::open_in_memory(Default::default()).unwrap();
+    let mut profile = sample();
+    profile["routing"]["rules"] = json!([{"inboundTag":["tun-in"],"balancerTag":"pool"}]);
+    profile["routing"]["balancers"][0]["selector"] = json!(["edge", "direct"]);
+    let response = import(&mut rt, &profile);
+    assert_eq!(response["ok"], false, "{response}");
+    assert!(
+        response["error"]
+            .to_string()
+            .contains("балансировщик с Direct"),
+        "{response}"
+    );
+
+    profile["routing"]["balancers"][0]["selector"] = json!(["edge"]);
+    profile["routing"]["balancers"][0]["fallbackTag"] = json!("direct");
+    let response = import(&mut rt, &profile);
+    assert_eq!(response["ok"], false, "{response}");
+    assert!(
+        response["error"]
+            .to_string()
+            .contains("балансировщик с Direct"),
+        "{response}"
+    );
+
+    profile["routing"]["balancers"][0]["fallbackTag"] = json!("edge");
+    let response = import(&mut rt, &profile);
+    assert_eq!(response["ok"], true, "{response}");
+    without_local_rules(&mut rt);
+    let list = call(&mut rt, "xray_routes", json!({"action":"list"}));
+    call(
+        &mut rt,
+        "xray_routes",
+        json!({"action":"set_profile_rules","version":list[0]["version"],
+            "node_id":list[0]["node_id"],"enabled":false}),
+    );
+    assert_eq!(
+        rt.compile_xray_config().unwrap().profile_target,
+        Some(json!({"balancerTag":"pool"}))
+    );
+    assert_eq!(
+        compiled_json(&rt)["routing"]["rules"],
+        json!([{"network":"tcp,udp","balancerTag":"pool"}])
+    );
+}
+
+#[test]
+fn rejects_family_wide_and_split_port_routes_in_first_match_order() {
+    let mut profile = sample();
+    profile["outbounds"].as_array_mut().unwrap().push(json!({
+        "protocol":"blackhole","tag":"deny"
+    }));
+    profile["routing"]["balancers"][0]["selector"] = json!(["edge", "direct"]);
+    let proxy = json!({"network":"tcp,udp","outboundTag":"edge"});
+    let mut rt = MobileRuntime::open_in_memory(Default::default()).unwrap();
+    for (before_proxy, reason) in [
+        (
+            json!([{"ip":["0.0.0.0/0"],"outboundTag":"direct"}]),
+            "Direct",
+        ),
+        (json!([{"ip":["::/0"],"outboundTag":"deny"}]), "Blackhole"),
+        (
+            json!([
+                {"ip":["0.0.0.0/0"],"outboundTag":"direct"},
+                {"ip":["::/0"],"outboundTag":"direct"}
+            ]),
+            "Direct",
+        ),
+        (
+            json!([
+                {"port":"0-32767","outboundTag":"direct"},
+                {"port":"9-8,32768-65535","outboundTag":"deny"}
+            ]),
+            "Blackhole",
+        ),
+        (
+            json!([
+                {"network":"udp","ip":["::/0"],"port":"32768-65535","balancerTag":"pool"},
+                {"network":"udp","ip":["::/0"],"port":"1-32767","balancerTag":"pool"}
+            ]),
+            "балансировщик с Direct",
+        ),
+    ] {
+        let mut rules = before_proxy.as_array().unwrap().clone();
+        rules.push(proxy.clone());
+        profile["routing"]["rules"] = json!(rules);
+        let response = import(&mut rt, &profile);
+        assert_eq!(response["ok"], false, "{rules:?}: {response}");
+        assert!(response["error"].to_string().contains(reason), "{response}");
+    }
+
+    for rules in [
+        json!([
+            {"ip":["0.0.0.0/0"],"outboundTag":"edge"},
+            {"ip":["0.0.0.0/0"],"outboundTag":"direct"},
+            proxy,
+            {"ip":["::/0"],"outboundTag":"deny"}
+        ]),
+        json!([
+            {"port":"32768-65535","outboundTag":"edge"},
+            {"port":"1-32767","outboundTag":"direct"},
+            {"port":"32768-65535","outboundTag":"deny"},
+            proxy
+        ]),
+        json!([
+            {"port":"1-32767","outboundTag":"direct"},
+            {"port":"32769-65535","outboundTag":"direct"},
+            {"ip":["192.168.0.0/16"],"outboundTag":"direct"},
+            {"domain":["domain:ru"],"outboundTag":"direct"},
+            proxy
+        ]),
+        json!([
+            {"network":"tcp","port":"1-32767","outboundTag":"direct"},
+            {"network":"udp","port":"32768-65535","outboundTag":"direct"},
+            proxy
+        ]),
+    ] {
+        profile["routing"]["rules"] = rules;
+        let response = import(&mut rt, &profile);
+        assert_eq!(response["ok"], true, "{response}");
+    }
+}
+
+#[test]
+fn rejects_tun_coverage_through_source_and_local_matchers() {
+    let mut profile = sample();
+    let mut rt = MobileRuntime::open_in_memory(Default::default()).unwrap();
+    let proxy = json!({"network":"tcp,udp","outboundTag":"edge"});
+    for key in ["sourcePort", "localPort"] {
+        for range in ["0-65535", "1-65535"] {
+            profile["routing"]["rules"] = json!([
+                {"inboundTag":["tun-in"],(key):range,"outboundTag":"direct"},
+                proxy
+            ]);
+            let response = import(&mut rt, &profile);
+            assert_eq!(response["ok"], false, "{key}: {response}");
+            assert!(
+                response["error"].to_string().contains("Direct"),
+                "{response}"
+            );
+        }
+        profile["routing"]["rules"] = json!([
+            {(key):"8192-65535","outboundTag":"direct"},
+            {(key):"1-8191","outboundTag":"direct"},
+            proxy
+        ]);
+        assert_eq!(import(&mut rt, &profile)["ok"], false, "{key}");
+    }
+    for key in ["sourceIP", "source", "localIP"] {
+        for rules in [
+            json!([{(key):["0.0.0.0/0","::/0"],"outboundTag":"direct"}, proxy]),
+            json!([
+                {(key):["0.0.0.0/0"],"outboundTag":"direct"},
+                {(key):["::/0"],"outboundTag":"direct"},
+                proxy
+            ]),
+        ] {
+            profile["routing"]["rules"] = rules;
+            let response = import(&mut rt, &profile);
+            assert_eq!(response["ok"], false, "{key}: {response}");
+            assert!(
+                response["error"].to_string().contains("Direct"),
+                "{response}"
+            );
+        }
+    }
+
+    profile["routing"]["rules"] = json!([
+        {"sourceIP":["192.168.0.0/16"],"source":["0.0.0.0/0"],"outboundTag":"direct"},
+        {"source":["::/0"],"port":"1-32767","outboundTag":"direct"},
+        {"localIP":["0.0.0.0/0"],"domain":["domain:ru"],"outboundTag":"direct"},
+        {"sourcePort":"32768-65535","outboundTag":"direct"},
+        proxy
+    ]);
+    let response = import(&mut rt, &profile);
+    assert_eq!(response["ok"], true, "{response}");
+}
+
+#[test]
+fn rejects_split_cidrs_covering_a_family_before_proxy() {
+    let mut profile = sample();
+    let mut rt = MobileRuntime::open_in_memory(Default::default()).unwrap();
+    let proxy = json!({"network":"tcp,udp","outboundTag":"edge"});
+
+    for key in ["ip", "sourceIP", "source", "localIP"] {
+        for (transport, halves) in [
+            ("tcp", ["0.0.0.0/1", "128.0.0.0/1"]),
+            ("udp", ["::/1", "8000::/1"]),
+        ] {
+            let rule = |value| json!({"network":transport,(key):value,"outboundTag":"direct"});
+            let first = rule(json!([halves[0]]));
+            let second = rule(json!([halves[1]]));
+            for rules in [
+                json!([rule(json!(halves)), proxy]),
+                json!([first, second, proxy]),
+            ] {
+                profile["routing"]["rules"] = rules;
+                let response = import(&mut rt, &profile);
+                assert_eq!(response["ok"], false, "{key}: {response}");
+                assert!(
+                    response["error"].to_string().contains("Direct"),
+                    "{response}"
+                );
+            }
+
+            let mut first_proxy = first.clone();
+            first_proxy["outboundTag"] = json!("edge");
+            for rules in [
+                json!([first, proxy, second]),
+                json!([first_proxy, first, second, proxy]),
+            ] {
+                profile["routing"]["rules"] = rules;
+                let response = import(&mut rt, &profile);
+                assert_eq!(response["ok"], true, "{key}: {response}");
+            }
+        }
+    }
+
+    profile["routing"]["rules"] = json!([
+        {"ip":["0.0.0.0/1","128.0.0.0/1","::/1","8000::/1"],"outboundTag":"direct"},
+        proxy
+    ]);
+    assert_eq!(import(&mut rt, &profile)["ok"], false);
+}
+
+#[test]
+fn rejects_multi_axis_port_coverage_before_proxy() {
+    let mut profile = sample();
+    let mut rt = MobileRuntime::open_in_memory(Default::default()).unwrap();
+    let proxy = json!({"network":"tcp,udp","outboundTag":"edge"});
+    let first = json!({"port":"1-32767","outboundTag":"direct"});
+    let second = json!({"port":"32768-65535","sourcePort":"1-32767","outboundTag":"direct"});
+    let third = json!({"port":"32768-65535","sourcePort":"32768-65535","outboundTag":"direct"});
+    let mut lower_local = third.clone();
+    lower_local["localPort"] = json!("1-32767");
+    let mut upper_local = third.clone();
+    upper_local["localPort"] = json!("32768-65535");
+
+    for rules in [
+        json!([first, second, third, proxy]),
+        json!([first, second, lower_local, upper_local, proxy]),
+    ] {
+        profile["routing"]["rules"] = rules;
+        let response = import(&mut rt, &profile);
+        assert_eq!(response["ok"], false, "{response}");
+        assert!(
+            response["error"].to_string().contains("Direct"),
+            "{response}"
+        );
+    }
+
+    let mut gap = upper_local.clone();
+    gap["localPort"] = json!("32769-65535");
+    let early_proxy =
+        json!({"port":65535,"sourcePort":65535,"localPort":65535,"outboundTag":"edge"});
+    for rules in [
+        json!([first, second, lower_local, gap, proxy]),
+        json!([first, second, early_proxy, lower_local, upper_local, proxy]),
+        json!([first, second, proxy, third]),
+        json!([
+            {"ip":["192.168.0.0/16","10.0.0.0/8"],"outboundTag":"direct"},
+            {"port":53,"outboundTag":"direct"},
+            {"port":"80,443","outboundTag":"direct"},
+            proxy
+        ]),
+    ] {
+        profile["routing"]["rules"] = rules;
+        let response = import(&mut rt, &profile);
+        assert_eq!(response["ok"], true, "{response}");
+    }
+}
+
+fn reopen_with_stored_profile(
+    label: &str,
+    initial: &Value,
+    rewrite: impl FnOnce(&mut umiray_core::domain::Node),
+) -> (std::path::PathBuf, MobileRuntime) {
+    use umiray_core::{crypto::StorageCipher, storage::ProfileStore};
+
+    let dir = std::env::temp_dir().join(format!("t028-{label}-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let mut rt = MobileRuntime::open(&dir, &dir).unwrap();
+    let response = import_source(&mut rt, "src", Some("https://example.invalid/sub"), initial);
+    assert_eq!(response["ok"], true, "{response}");
+    drop(rt);
+
+    let mut store =
+        ProfileStore::open_file(&dir.join("umiray.db"), StorageCipher::Plaintext).unwrap();
+    let mut doc = store.load_profile().unwrap();
+    rewrite(&mut doc.nodes[0]);
+    store
+        .save_profile(doc.revision, doc, "test", "legacy fixture")
+        .unwrap();
+    drop(store);
+    let rt = MobileRuntime::open(&dir, &dir).unwrap();
+    (dir, rt)
+}
+
+#[test]
+fn ip_if_non_match_rejects_provider_catch_all_on_import_and_enabled_compile() {
+    let mut profile = sample();
+    profile["outbounds"][0]["settings"]["vnext"][0]["address"] = json!("192.0.2.1");
+    let mut proxy = profile["outbounds"][0].clone();
+    proxy["tag"] = json!("proxy-2");
+    proxy["settings"]["vnext"][0]["address"] = json!("192.0.2.2");
+    profile["outbounds"].as_array_mut().unwrap().push(proxy);
+
+    let mut rt = MobileRuntime::open_in_memory(Default::default()).unwrap();
+    for rules in [
+        json!([{"network":"tcp,udp","outboundTag":"edge"}]),
+        json!([{"network":"tcp,udp","outboundTag":"proxy-2"}]),
+        json!([{"inboundTag":["tun-in"],"balancerTag":"pool"}]),
+        json!([
+            {"port":"1-32767","outboundTag":"proxy-2"},
+            {"port":"32768-65535","outboundTag":"proxy-2"}
+        ]),
+    ] {
+        profile["routing"]["rules"] = rules;
+        profile["routing"]["domainStrategy"] = json!("IPIfNonMatch");
+        let response = import(&mut rt, &profile);
+        assert_eq!(response["ok"], false, "{response}");
+        assert!(
+            response["error"]
+                .to_string()
+                .contains("второй проход IPIfNonMatch"),
+            "{response}"
+        );
+    }
+
+    profile["routing"]["rules"] = json!([{"network":"tcp,udp","outboundTag":"proxy-2"}]);
+    let mut initial = profile.clone();
+    initial["routing"]["domainStrategy"] = json!("AsIs");
+    let (dir, mut rt) = reopen_with_stored_profile("ip-if-non-match", &initial, |node| {
+        node.protocol
+            .secrets
+            .insert("xray_json".into(), profile.to_string());
+    });
+    without_local_rules(&mut rt);
+    let error = rt.compile_xray_config().err().unwrap();
+    assert!(error.contains("второй проход IPIfNonMatch"), "{error}");
+    let list = call(&mut rt, "xray_routes", json!({"action":"list"}));
+    call(
+        &mut rt,
+        "xray_routes",
+        json!({"action":"set_profile_rules","version":list[0]["version"],
+            "node_id":list[0]["node_id"],"enabled":false}),
+    );
+    let config = compiled_json(&rt);
+    assert_eq!(config["routing"]["domainStrategy"], "AsIs");
+    assert_eq!(config["routing"]["rules"], initial["routing"]["rules"]);
+    drop(rt);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn legacy_anonymous_profile_keeps_identity_after_provider_fixes_rules() {
+    let mut fixed = sample();
+    fixed.as_object_mut().unwrap().remove("remarks");
+    let mut old = fixed.clone();
+    old["outbounds"][0]["settings"]["vnext"][0]["address"] = json!("EXAMPLE.INVALID.");
+    old["routing"]["rules"] = json!([
+        {"network":"tcp,udp","outboundTag":"direct"},
+        {"network":"tcp,udp","balancerTag":"pool"}
+    ]);
+    let (dir, mut rt) = reopen_with_stored_profile("legacy-anonymous", &fixed, |node| {
+        node.external_key = Some(umiray_core::verify::sha256_hex(b"xray-profile:None"));
+        node.protocol.extra.remove("profile_identity");
+        node.protocol
+            .extra
+            .insert("xray_rules_enabled".into(), "false".into());
+        node.protocol
+            .secrets
+            .insert("xray_json".into(), old.to_string());
+    });
+    let old_id = rt.list_nodes()[0].id.clone();
+    let response = import_source(&mut rt, "src", Some("https://example.invalid/sub"), &fixed);
+    assert_eq!(response["ok"], true, "{response}");
+    assert_eq!(rt.snapshot().nodes_count, 1);
+    let list = call(&mut rt, "xray_routes", json!({"action":"list"}));
+    assert_eq!(list[0]["node_id"], old_id);
+    assert_eq!(list[0]["enabled"], false);
+    assert_eq!(
+        rt.compile_xray_config().unwrap().active_node_id,
+        Some(old_id)
+    );
+    drop(rt);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn trims_network_tokens_before_validation_and_compilation() {
+    let mut profile = sample();
+    let mut rt = MobileRuntime::open_in_memory(Default::default()).unwrap();
+    for network in [
+        json!("TCP, UDP"),
+        json!(" TCP , UDP "),
+        json!([" TCP ", " UDP "]),
+    ] {
+        profile["routing"]["rules"] = json!([{"network":network,"outboundTag":"direct"}]);
+        let response = import(&mut rt, &profile);
+        assert_eq!(response["ok"], false, "{response}");
+        assert!(
+            response["error"].to_string().contains("Direct"),
+            "{response}"
+        );
+
+        profile["routing"]["rules"][0]["outboundTag"] = json!("edge");
+        let response = import(&mut rt, &profile);
+        assert_eq!(response["ok"], true, "{response}");
+        without_local_rules(&mut rt);
+        assert_eq!(
+            compiled_json(&rt)["routing"]["rules"][0]["network"],
+            "tcp,udp"
+        );
+    }
+
+    for network in [
+        json!("tcp, "),
+        json!("tcp,other"),
+        json!(["udp", " "]),
+        json!(["tcp,udp"]),
+    ] {
+        profile["routing"]["rules"][0]["network"] = network;
+        let response = import(&mut rt, &profile);
+        assert_eq!(response["ok"], false, "{response}");
+    }
 }

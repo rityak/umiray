@@ -22,7 +22,451 @@ pub(crate) fn resolves_route_domains(routing: &Value) -> bool {
     )
 }
 
-fn normalize_domains(rule: &mut Value) -> Result<(), &'static str> {
+type Interval = (u128, u128);
+
+const PORT_MATCHERS: [&str; 3] = ["port", "sourcePort", "localPort"];
+const PORT_MAX: u128 = u16::MAX as u128;
+
+fn merge_intervals(ranges: &mut Vec<Interval>) {
+    ranges.sort_unstable();
+    let mut merged = 0;
+    for index in 0..ranges.len() {
+        let (start, end) = ranges[index];
+        if merged > 0 && start <= ranges[merged - 1].1.saturating_add(1) {
+            ranges[merged - 1].1 = ranges[merged - 1].1.max(end);
+        } else {
+            ranges[merged] = (start, end);
+            merged += 1;
+        }
+    }
+    ranges.truncate(merged);
+}
+
+fn port_ranges(value: &Value) -> Option<Vec<Interval>> {
+    if let Some(port) = value.as_u64() {
+        let port = u128::from(u16::try_from(port).ok()?);
+        return (port != 0).then(|| vec![(port, port)]);
+    }
+    let mut ranges: Vec<_> = value
+        .as_str()?
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|item| {
+            let (start, end) = item.split_once('-').unwrap_or((item, item));
+            Some((
+                start.parse::<u16>().ok()?.into(),
+                end.parse::<u16>().ok()?.into(),
+            ))
+        })
+        .collect::<Option<_>>()?;
+    ranges.retain(|&(start, end)| start <= end);
+    merge_intervals(&mut ranges);
+    Some(ranges)
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum IpFamily {
+    V4,
+    V6,
+}
+
+impl IpFamily {
+    fn max(self) -> u128 {
+        match self {
+            Self::V4 => u32::MAX.into(),
+            Self::V6 => u128::MAX,
+        }
+    }
+}
+
+fn cidr_interval(cidr: &str) -> Option<(IpFamily, Interval)> {
+    use std::net::IpAddr;
+
+    let cidr = cidr.trim();
+    let (address, prefix) = match cidr.split_once('/') {
+        Some((address, prefix)) => (address, Some(prefix.parse::<u32>().ok()?)),
+        None => (cidr, None),
+    };
+    let address = address.trim();
+    let address = address
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(address)
+        .parse::<IpAddr>()
+        .ok()?;
+    match address {
+        IpAddr::V6(ip) if ip.to_ipv4_mapped().is_none() => {
+            let host_bits = 128u32.checked_sub(prefix.unwrap_or(128))?;
+            let host = u128::MAX.checked_shr(128 - host_bits).unwrap_or(0);
+            let ip = u128::from(ip);
+            Some((IpFamily::V6, (ip & !host, ip | host)))
+        }
+        address => {
+            let ip = match address {
+                IpAddr::V4(ip) => ip,
+                IpAddr::V6(ip) => ip.to_ipv4_mapped()?,
+            };
+            let host_bits = 32u32.checked_sub(prefix.unwrap_or(32))?;
+            let host = u32::MAX.checked_shr(32 - host_bits).unwrap_or(0);
+            let ip = u32::from(ip);
+            Some((IpFamily::V4, ((ip & !host).into(), (ip | host).into())))
+        }
+    }
+}
+
+struct IpRanges([Vec<Interval>; 2]);
+
+impl IpRanges {
+    fn parse(value: &Value) -> Self {
+        let mut ranges = Self(Default::default());
+        let entries = value
+            .as_str()
+            .into_iter()
+            .flat_map(|list| list.split(','))
+            .chain(
+                value
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str),
+            );
+        for (family, interval) in entries.filter_map(cidr_interval) {
+            ranges.0[family as usize].push(interval);
+        }
+        for axis in &mut ranges.0 {
+            merge_intervals(axis);
+        }
+        ranges
+    }
+
+    fn for_family(&self, family: IpFamily) -> &[Interval] {
+        &self.0[family as usize]
+    }
+}
+
+fn covers_axis(ranges: &[Interval], (min, max): Interval) -> bool {
+    matches!(ranges, [(start, end)] if *start <= min && *end >= max)
+}
+
+pub(crate) enum TunPorts<'a> {
+    All,
+    Ranges(usize, &'a [Interval]),
+}
+
+/// Условия одного правила соединяются через AND. Проверка семейства
+/// относится к пакету TUN, а после сниффинга IP назначения может отсутствовать.
+pub(crate) struct TunMatch<'a> {
+    network: Option<&'a str>,
+    ips: [Option<IpRanges>; 3],
+    ports: [Option<Vec<Interval>>; 3],
+}
+
+impl<'a> TunMatch<'a> {
+    pub(crate) fn new(rule: &'a Value) -> Option<Self> {
+        if rule.as_object()?.keys().any(|key| {
+            !matches!(
+                key.as_str(),
+                "type"
+                    | "ruleTag"
+                    | "outboundTag"
+                    | "balancerTag"
+                    | "network"
+                    | "inboundTag"
+                    | "ip"
+                    | "sourceIP"
+                    | "source"
+                    | "localIP"
+                    | "port"
+                    | "sourcePort"
+                    | "localPort"
+            )
+        }) || rule.get("inboundTag").is_some_and(|tags| {
+            tags.as_array()
+                .is_none_or(|tags| !tags.iter().any(|tag| tag == "tun-in"))
+        }) {
+            return None;
+        }
+
+        let mut ports = [None, None, None];
+        for (index, key) in PORT_MATCHERS.into_iter().enumerate() {
+            if let Some(value) = rule.get(key) {
+                ports[index] = Some(port_ranges(value)?);
+            }
+        }
+        Some(Self {
+            network: rule["network"].as_str(),
+            ips: [
+                rule.get("ip"),
+                rule.get("sourceIP").or_else(|| rule.get("source")),
+                rule.get("localIP"),
+            ]
+            .map(|value| value.map(IpRanges::parse)),
+            ports,
+        })
+    }
+
+    fn matches_transport(&self, transport: &str) -> bool {
+        self.network
+            .is_none_or(|networks| networks.split(',').any(|n| n == transport))
+    }
+
+    pub(crate) fn ports_for(
+        &self,
+        transport: &str,
+        family: IpFamily,
+        has_destination_ip: bool,
+        has_local: bool,
+    ) -> Option<TunPorts<'_>> {
+        let axes = self.axes(transport, family, has_destination_ip, has_local)?;
+        if axes[..3].iter().any(Option::is_some) {
+            return None;
+        }
+        let mut restricted = TunPorts::All;
+        for (index, ranges) in axes[3..].iter().enumerate() {
+            if let Some(ranges) = ranges {
+                if !matches!(restricted, TunPorts::All) {
+                    return None;
+                }
+                restricted = TunPorts::Ranges(index, ranges);
+            }
+        }
+        Some(restricted)
+    }
+}
+
+const TUN_AXES: usize = 6;
+type Axes<'a> = [Option<&'a [Interval]>; TUN_AXES];
+
+impl TunMatch<'_> {
+    fn axes(
+        &self,
+        transport: &str,
+        family: IpFamily,
+        has_destination_ip: bool,
+        has_local: bool,
+    ) -> Option<Axes<'_>> {
+        if !self.matches_transport(transport) {
+            return None;
+        }
+        let mut axes = [None; TUN_AXES];
+        for (index, (ip, available)) in self
+            .ips
+            .iter()
+            .zip([has_destination_ip, true, has_local])
+            .enumerate()
+        {
+            if let Some(ip) = ip {
+                let ranges = ip.for_family(family);
+                if !available || ranges.is_empty() {
+                    return None;
+                }
+                if !covers_axis(ranges, (0, family.max())) {
+                    axes[index] = Some(ranges);
+                }
+            }
+        }
+        for (index, port) in self.ports.iter().enumerate() {
+            if let Some(ranges) = port {
+                if index == 2 && !has_local {
+                    if !ranges.iter().any(|&(start, _)| start == 0) {
+                        return None;
+                    }
+                } else if !covers_axis(ranges, (1, PORT_MAX)) {
+                    axes[index + 3] = Some(ranges);
+                }
+            }
+        }
+        Some(axes)
+    }
+}
+
+struct CoverageRule<'a> {
+    axes: Axes<'a>,
+    blocked: Option<&'static str>,
+    order: usize,
+}
+
+/// Делим ось только там, где меняется набор совпадающих правил. В каждой
+/// ячейке сохраняем порядок и проверяем первое совпадение. Возвращаем последнее
+/// из сработавших правил, если вся область ведёт в Direct или Blackhole.
+fn blocked_scope(
+    rules: &[&CoverageRule<'_>],
+    bounds: &[Interval; TUN_AXES],
+    axis: usize,
+) -> Option<(usize, &'static str)> {
+    let first = rules.first()?;
+    if first.axes[axis..].iter().all(Option::is_none) {
+        return first.blocked.map(|reason| (first.order, reason));
+    }
+    if rules.iter().all(|rule| rule.blocked.is_none()) {
+        return None;
+    }
+
+    let (min, max) = bounds[axis];
+    let mut boundaries = vec![min];
+    for ranges in rules.iter().filter_map(|rule| rule.axes[axis]) {
+        for &(start, end) in ranges {
+            if min < start && start <= max {
+                boundaries.push(start);
+            }
+            if min <= end && end < max {
+                boundaries.push(end + 1);
+            }
+        }
+    }
+    boundaries.sort_unstable();
+    boundaries.dedup();
+
+    let mut matched = Vec::with_capacity(rules.len());
+    let mut last = None;
+    for start in boundaries {
+        matched.clear();
+        matched.extend(rules.iter().copied().filter(|rule| {
+            rule.axes[axis].is_none_or(|ranges| {
+                let index = ranges.partition_point(|&(_, end)| end < start);
+                ranges.get(index).is_some_and(|&(from, _)| from <= start)
+            })
+        }));
+        let hit = blocked_scope(&matched, bounds, axis + 1)?;
+        last = last.max(Some(hit));
+    }
+    last
+}
+
+fn verify_tun_coverage(routing: &Value, outbounds: &[Value]) -> Result<(), &'static str> {
+    const DIRECT: &str = "Общий маршрут Xray на tun-in ведёт в Direct (freedom)";
+    const BLOCK: &str = "Общий маршрут Xray на tun-in ведёт в Blackhole";
+    const BALANCER: &str =
+        "Общий маршрут Xray на tun-in использует балансировщик с Direct или Blackhole";
+
+    let blocked_outbounds: BTreeMap<_, _> = outbounds
+        .iter()
+        .filter_map(|out| {
+            let reason = match out["protocol"].as_str()? {
+                "freedom" => DIRECT,
+                "blackhole" => BLOCK,
+                _ => return None,
+            };
+            Some((out["tag"].as_str()?, reason))
+        })
+        .collect();
+    if blocked_outbounds.is_empty() {
+        return Ok(());
+    }
+
+    let blocked_pools: BTreeSet<_> = routing["balancers"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|pool| {
+            let selects_blocked = pool["selector"]
+                .as_array()?
+                .iter()
+                .filter_map(Value::as_str)
+                .any(|prefix| blocked_outbounds.keys().any(|tag| tag.starts_with(prefix)));
+            let fallback_is_direct = pool["fallbackTag"]
+                .as_str()
+                .and_then(|tag| blocked_outbounds.get(tag))
+                == Some(&DIRECT);
+            (selects_blocked || fallback_is_direct).then_some(pool["tag"].as_str()?)
+        })
+        .collect();
+    let matches: Vec<_> = routing["rules"]
+        .as_array()
+        .ok_or(INVALID)?
+        .iter()
+        .filter_map(|rule| {
+            let blocked = if let Some(tag) = rule["outboundTag"].as_str() {
+                blocked_outbounds.get(tag).copied()
+            } else {
+                rule["balancerTag"]
+                    .as_str()
+                    .filter(|tag| blocked_pools.contains(tag))
+                    .map(|_| BALANCER)
+            };
+            Some((TunMatch::new(rule)?, blocked))
+        })
+        .collect();
+    if matches.iter().all(|(_, blocked)| blocked.is_none()) {
+        return Ok(());
+    }
+
+    for transport in ["tcp", "udp"] {
+        for family in [IpFamily::V4, IpFamily::V6] {
+            let bounds = [
+                (0, family.max()),
+                (0, family.max()),
+                (0, family.max()),
+                (1, PORT_MAX),
+                (1, PORT_MAX),
+                (1, PORT_MAX),
+            ];
+            for (has_destination_ip, has_local) in
+                [(true, true), (true, false), (false, true), (false, false)]
+            {
+                let rules: Vec<_> = matches
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(order, (matcher, blocked))| {
+                        Some(CoverageRule {
+                            axes: matcher.axes(transport, family, has_destination_ip, has_local)?,
+                            blocked: *blocked,
+                            order,
+                        })
+                    })
+                    .collect();
+                let rules: Vec<_> = rules.iter().collect();
+                if let Some((_, reason)) = blocked_scope(&rules, &bounds, 0) {
+                    return Err(reason);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Непокрытые порты одной оси. Уже занятые ранними правилами порты
+/// не учитываются при проверке более поздних назначений.
+pub(crate) struct UnmatchedPorts(BTreeMap<u128, u128>);
+
+impl Default for UnmatchedPorts {
+    fn default() -> Self {
+        Self(BTreeMap::from([(1, PORT_MAX)]))
+    }
+}
+
+impl UnmatchedPorts {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub(crate) fn take(&mut self, ranges: &[Interval]) -> bool {
+        let mut matched = false;
+        for &(start, end) in ranges {
+            let mut first = self
+                .0
+                .range(..=start)
+                .next_back()
+                .filter(|&(_, &to)| to >= start)
+                .map_or(start, |(&from, _)| from);
+            while let Some((&from, &to)) = self.0.range(first..=end).next() {
+                matched = true;
+                self.0.remove(&from);
+                if from < start {
+                    self.0.insert(from, start - 1);
+                }
+                if end < to {
+                    self.0.insert(end + 1, to);
+                }
+                first = start;
+            }
+        }
+        matched
+    }
+}
+
+fn normalize_rule(rule: &mut Value) -> Result<(), &'static str> {
     let rule = rule.as_object_mut().ok_or(INVALID)?;
     if rule.contains_key("domain") && rule.contains_key("domains") {
         return Err("В правиле Xray одновременно указаны domain и domains");
@@ -34,6 +478,27 @@ fn normalize_domains(rule: &mut Value) -> Result<(), &'static str> {
             _ => return Err(INVALID),
         };
         rule.insert("domain".into(), domains);
+    }
+    if let Some(network) = rule.get_mut("network") {
+        let mut tokens = Vec::new();
+        let mut push = |token: &str| {
+            let token = token.trim().to_ascii_lowercase();
+            if !matches!(token.as_str(), "tcp" | "udp" | "unix") {
+                return Err(INVALID);
+            }
+            tokens.push(token);
+            Ok(())
+        };
+        match network {
+            Value::String(list) => list.split(',').try_for_each(&mut push)?,
+            Value::Array(list) if !list.is_empty() => {
+                for token in list {
+                    push(token.as_str().ok_or(INVALID)?)?;
+                }
+            }
+            _ => return Err(INVALID),
+        }
+        *network = Value::String(tokens.join(","));
     }
     Ok(())
 }
@@ -80,7 +545,8 @@ impl ProviderRouting {
             return Err("Профиль больше 512 КиБ");
         }
         let mut doc = parse_unique_json(raw).map_err(|_| INVALID)?;
-        let outs = doc["outbounds"]
+        let outbounds = doc.get_mut("outbounds").ok_or(INVALID)?.take();
+        let outs = outbounds
             .as_array()
             .filter(|a| !a.is_empty())
             .ok_or(INVALID)?;
@@ -142,16 +608,16 @@ impl ProviderRouting {
             .filter(|r| (allow_empty || !r.is_empty()) && r.len() <= 4096)
             .ok_or(INVALID)?;
         for rule in rules {
-            normalize_domains(rule)?;
+            normalize_rule(rule)?;
             let keys = rule.as_object().ok_or(INVALID)?;
             let mut matcher = false;
             for k in keys.keys() {
                 match k.as_str() {
                     "type" if rule["type"] == "field" => (),
                     "ruleTag" | "outboundTag" | "balancerTag" => (),
-                    "domain" | "ip" | "port" | "network" | "sourceIP" | "source"
-                    | "sourcePort" | "user" | "vlessRoute" | "inboundTag" | "protocol"
-                    | "attrs" | "localIP" | "localPort" | "process" | "localOS" => {
+                    "domain" | "ip" | "port" | "network" | "sourceIP" | "source" | "sourcePort"
+                    | "user" | "vlessRoute" | "inboundTag" | "protocol" | "attrs" | "localIP"
+                    | "localPort" | "process" | "localOS" => {
                         let valid = match &rule[k] {
                             Value::String(s) => !s.trim().is_empty(),
                             Value::Array(a) => {
@@ -189,6 +655,9 @@ impl ProviderRouting {
                 return Err(INVALID);
             }
         }
+        if allow_empty {
+            verify_tun_coverage(&routing, outs)?;
+        }
         Ok(Self {
             routing,
             pools,
@@ -207,16 +676,13 @@ impl ProviderRouting {
     ) -> Result<Value, &'static str> {
         let mut routing = self.routing.clone();
         let mut rules: Vec<_> = local.iter().map(|r| r.field.clone()).collect();
-        if enabled
-            && local.iter().any(|r| r.no_resolve)
-            && resolves_route_domains(&routing)
-        {
+        if enabled && local.iter().any(|r| r.no_resolve) && resolves_route_domains(&routing) {
             return Err("Политика DNS профиля несовместима с локальным no-resolve");
         }
         if enabled {
             let provider = routing["rules"].as_array_mut().ok_or(INVALID)?;
             for rule in &mut *provider {
-                normalize_domains(rule)?;
+                normalize_rule(rule)?;
             }
             rules.append(provider);
         } else {

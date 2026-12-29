@@ -2,7 +2,10 @@
 //! В UI передаются только имя, версия и счётчики. Перед каждым запуском
 //! повторяем проверку, в том числе после восстановления резервной копии.
 use super::*;
-use crate::xray_routing::{resolves_route_domains, DefaultRoute, Edit, ProviderRouting};
+use crate::xray_routing::{
+    resolves_route_domains, DefaultRoute, Edit, IpFamily, ProviderRouting, TunMatch, TunPorts,
+    UnmatchedPorts,
+};
 use base64::engine::general_purpose::{STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
 use umiray_core::{
     domain::{Node, ProtocolConfig},
@@ -14,6 +17,7 @@ use umiray_core::{
 const KIND: &str = "xray-profile";
 const RAW: &str = "xray_json";
 const FLAG: &str = "xray_rules_enabled";
+const IDENTITY: &str = "profile_identity";
 const INVALID: &str = "Некорректный полный профиль Xray";
 const UNSAFE: &str = "Профиль Xray содержит системные параметры или внешние ресурсы";
 const AMBIGUOUS: &str = "Профили Xray должны иметь разные стабильные ID или названия";
@@ -195,7 +199,7 @@ fn dialer_links(out: &Value) -> impl Iterator<Item = &Value> {
     .flatten()
 }
 
-fn validate_graph(config: &Value) -> Result<Value, String> {
+fn validate_graph(config: &Value) -> Result<(Value, bool), String> {
     fn visit<'a>(
         tag: &'a str,
         links: &BTreeMap<&'a str, Vec<&'a str>>,
@@ -333,35 +337,133 @@ fn validate_graph(config: &Value) -> Result<Value, String> {
             }
         }
     }
-    // Лишь безусловная цель на оба транспорта явно задаёт выход для всего профиля.
-    // При выключении слоя её сохраняем, включая ссылку на балансировщик.
-    let all = rules.iter().find(|r| {
-        matches!(r["network"].as_str(), Some("tcp,udp" | "udp,tcp"))
-            && r.as_object().is_some_and(|m| {
-                m.keys().all(|k| {
-                    matches!(
-                        k.as_str(),
-                        "network" | "type" | "ruleTag" | "outboundTag" | "balancerTag"
-                    )
-                })
-            })
-    });
-    if let Some(pool) = all.and_then(|r| r["balancerTag"].as_str()) {
-        if !proxy_pools.contains(pool) {
-            return Err("Балансировщик проверки допускает Direct".into());
+    let rule_target = |rule: &Value, transport: &str| {
+        if let Some(pool) = rule["balancerTag"].as_str() {
+            if proxy_pools.contains(pool) {
+                return Ok(json!({"balancerTag":pool}));
+            }
+            return Err(format!("Общий маршрут Xray для {transport} на tun-in использует балансировщик с Direct или Blackhole"));
         }
-        return Ok(json!({"balancerTag":pool}));
+        let tag = rule["outboundTag"].as_str().ok_or(INVALID)?;
+        match kinds.get(tag).copied() {
+            Some("freedom") => Err(format!(
+                "Общий маршрут Xray для {transport} на tun-in ведёт в Direct (freedom)"
+            )),
+            Some("blackhole") => Err(format!(
+                "Общий маршрут Xray для {transport} на tun-in ведёт в Blackhole"
+            )),
+            Some(proto) if is_proxy(proto) => Ok(json!({"outboundTag":tag})),
+            _ => Err(INVALID.into()),
+        }
+    };
+    let broad_rules: Vec<_> = rules
+        .iter()
+        .filter_map(|rule| Some((rule, TunMatch::new(rule)?)))
+        .collect();
+    let effective_scope = |transport: &'static str, family, has_destination_ip, has_local| {
+        let mut ports: [PortTargets; 3] = Default::default();
+        for (rule, matcher) in &broad_rules {
+            match matcher.ports_for(transport, family, has_destination_ip, has_local) {
+                Some(TunPorts::All) => return Ok((Some(rule_target(rule, transport)?), true)),
+                Some(TunPorts::Ranges(field, ranges)) => {
+                    let state = &mut ports[field];
+                    if state.remaining.take(ranges) {
+                        let target = rule_target(rule, transport);
+                        state.record(&target);
+                        if state.remaining.is_empty() {
+                            if state.proxy.is_none() {
+                                target?;
+                            }
+                            return Ok((state.proxy.take().filter(|_| !state.mixed), true));
+                        }
+                    }
+                }
+                None => (),
+            }
+        }
+        Ok::<_, String>((None, false))
+    };
+    let effective = |transport: &'static str| {
+        let common = |has_destination_ip| {
+            let (ipv4, v4_covered) =
+                effective_scope(transport, IpFamily::V4, has_destination_ip, true)?;
+            let (ipv6, v6_covered) =
+                effective_scope(transport, IpFamily::V6, has_destination_ip, true)?;
+            // У tun-in локальный адрес может отсутствовать. Правило с localIP
+            // или localPort тогда не обязательно закрывает трафик следующему правилу.
+            let (_, v4_without_local) =
+                effective_scope(transport, IpFamily::V4, has_destination_ip, false)?;
+            let (_, v6_without_local) =
+                effective_scope(transport, IpFamily::V6, has_destination_ip, false)?;
+            Ok::<_, String>((
+                ipv4.filter(|value| ipv6.as_ref() == Some(value)),
+                v4_covered || v6_covered || v4_without_local || v6_without_local,
+            ))
+        };
+        let (ip_target, _) = common(true)?;
+        let (domain_target, domain_covered) = common(false)?;
+        if let (Some(ip), Some(domain)) = (&ip_target, &domain_target) {
+            if ip != domain {
+                return Err(
+                    "Общие правила Xray для IP и доменов на tun-in ведут к разным целям".into(),
+                );
+            }
+        }
+        if let Some(target) = ip_target.or(domain_target) {
+            return Ok((target, domain_covered));
+        }
+        if first_is_proxy {
+            return Ok((json!({"outboundTag":first["tag"]}), domain_covered));
+        }
+        Err(format!("Для {transport} на tun-in первый выход Xray не является прокси. Укажите общий маршрут через прокси или балансировщик"))
+    };
+    let (tcp, tcp_domain_covered) = effective("tcp")?;
+    let (udp, udp_domain_covered) = effective("udp")?;
+    if tcp != udp {
+        return Err("Общие маршруты Xray для TCP и UDP на tun-in ведут к разным целям".into());
     }
-    if first_is_proxy {
-        return Ok(json!({"outboundTag":first["tag"]}));
+    Ok((tcp, tcp_domain_covered || udp_domain_covered))
+}
+
+#[derive(Default)]
+struct PortTargets {
+    remaining: UnmatchedPorts,
+    proxy: Option<Value>,
+    has_non_proxy: bool,
+    mixed: bool,
+}
+
+impl PortTargets {
+    fn record(&mut self, target: &Result<Value, String>) {
+        match target {
+            Ok(proxy) => {
+                self.mixed |= self.has_non_proxy || self.proxy.as_ref().is_some_and(|p| p != proxy);
+                self.proxy.get_or_insert_with(|| proxy.clone());
+            }
+            Err(_) => {
+                self.has_non_proxy = true;
+                self.mixed |= self.proxy.is_some();
+            }
+        }
     }
-    Err("Первый выход Xray не является прокси. Укажите однозначный балансировщик".into())
+}
+
+fn normalize_outbounds(config: &mut Value) -> Result<(), String> {
+    let outs = config["outbounds"]
+        .as_array_mut()
+        .filter(|a| !a.is_empty() && a.len() <= 256)
+        .ok_or(INVALID)?;
+    for out in outs {
+        validate_outbound(out)?;
+    }
+    Ok(())
 }
 
 struct Profile {
     config: Value,
     routes: ProviderRouting,
     target: Value,
+    domain_covered: bool,
 }
 
 impl Profile {
@@ -425,22 +527,37 @@ impl Profile {
             return Err(INVALID.into());
         }
         check_tree(&config, 0)?;
-        let outs = config["outbounds"]
-            .as_array_mut()
-            .filter(|a| !a.is_empty() && a.len() <= 256)
-            .ok_or(INVALID)?;
-        for out in outs {
-            validate_outbound(out)?;
-        }
+        normalize_outbounds(&mut config)?;
         let routes = ProviderRouting::from_profile(&config.to_string())?;
         check_tree(routes.routing(), 0)?;
         config["routing"] = routes.routing().clone();
-        let target = validate_graph(&config)?;
+        let (target, domain_covered) = validate_graph(&config)?;
         Ok(Self {
             config,
             routes,
             target,
+            domain_covered,
         })
+    }
+
+    fn verify_second_pass(&self) -> Result<(), String> {
+        if self.config["routing"]["domainStrategy"] == "IPIfNonMatch" {
+            // Xray запускает DNS-проход только после прохода без совпадений.
+            if self.domain_covered {
+                return Err(
+                    "Общий маршрут Xray на tun-in перекрывает второй проход IPIfNonMatch".into(),
+                );
+            }
+            if self.target["outboundTag"] != self.config["outbounds"][0]["tag"] {
+                return Err("IPIfNonMatch требует проверенного первого выхода".into());
+            }
+        }
+        Ok(())
+    }
+
+    fn verify_enabled_routes(&self) -> Result<(), String> {
+        self.verify_second_pass()?;
+        verify_router_dns(&self.config, &self.config["routing"], &self.target)
     }
 
     fn from_node(node: &Node) -> Result<Self, String> {
@@ -452,6 +569,82 @@ impl Profile {
         }
         Self::new(parse_unique_json(raw).map_err(|_| INVALID)?)
     }
+}
+
+fn profile_title(entry: &Value) -> Option<&str> {
+    ["remarks", "name"]
+        .into_iter()
+        .filter_map(|field| entry[field].as_str().map(str::trim))
+        .find(|s| !s.is_empty())
+}
+
+fn named_identity(entry: &Value) -> Option<String> {
+    let id = match &entry["id"] {
+        Value::String(s) if !s.trim().is_empty() => Some(s.trim().to_owned()),
+        Value::Number(n) if n.is_i64() || n.is_u64() => Some(n.to_string()),
+        _ => None,
+    };
+    id.map(|id| format!("{KIND}:id:{id}"))
+        .or_else(|| profile_title(entry).map(|title| format!("{KIND}:title:{title}")))
+}
+
+fn anonymous_identity(config: &Value) -> String {
+    // Включаем только поля топологии, не копируем settings или streamSettings целиком.
+    let outbounds: Vec<_> = config["outbounds"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|out| {
+            let settings = &out["settings"];
+            let stream = &out["streamSettings"];
+            let download = xray_config::xhttp_download(stream);
+            let peers: BTreeSet<_> = settings["peers"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|p| p["endpoint"].as_str())
+                .collect();
+            json!({
+                "tag": out["tag"],
+                "protocol": out["protocol"],
+                "address": settings["address"],
+                "port": settings["port"],
+                "peers": peers,
+                "network": stream["network"],
+                "security": stream["security"],
+                "dialerProxy": stream["sockopt"]["dialerProxy"],
+                "download": download.map(|d| json!({
+                    "address": d["address"],
+                    "port": d["port"],
+                    "network": d["network"],
+                    "security": d["security"],
+                    "dialerProxy": d["sockopt"]["dialerProxy"],
+                })),
+            })
+        })
+        .collect();
+    let balancers: BTreeMap<_, _> = config["routing"]["balancers"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|pool| {
+            let selectors: BTreeSet<_> = pool["selector"]
+                .as_array()?
+                .iter()
+                .filter_map(Value::as_str)
+                .collect();
+            Some((
+                pool["tag"].as_str()?,
+                json!({
+                    "selector": selectors,
+                    "strategy": pool["strategy"]["type"].as_str().unwrap_or("random"),
+                    "fallbackTag": pool["fallbackTag"],
+                }),
+            ))
+        })
+        .collect();
+    let graph = json!({"outbounds":outbounds,"balancers":balancers});
+    format!("{KIND}:anon:{}", sha256_hex(graph.to_string().as_bytes()))
 }
 
 pub(super) fn parse(raw: &str) -> Result<Vec<ParsedNode>, String> {
@@ -509,21 +702,13 @@ pub(super) fn parse(raw: &str) -> Result<Vec<ParsedNode>, String> {
             return Err(INVALID.into());
         }
         let profile = Profile::new(entry.clone())?;
-        verify_router_dns(&profile.config, &profile.config["routing"], &profile.target)?;
-        let title = entry["remarks"]
-            .as_str()
-            .or(entry["name"].as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-        let identity = entry["id"]
-            .as_str()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .or(title);
-        if many && identity.is_none() {
-            return Err(AMBIGUOUS.into());
-        }
-        let fingerprint = sha256_hex(format!("xray-profile:{:?}", identity).as_bytes());
+        profile.verify_enabled_routes()?;
+        let identity = match named_identity(entry) {
+            Some(identity) => identity,
+            None if many => return Err(AMBIGUOUS.into()),
+            None => anonymous_identity(&profile.config),
+        };
+        let fingerprint = sha256_hex(identity.as_bytes());
         if !ids.insert(fingerprint.clone()) {
             return Err(AMBIGUOUS.into());
         }
@@ -547,11 +732,11 @@ pub(super) fn parse(raw: &str) -> Result<Vec<ParsedNode>, String> {
             flow: None,
             mux_enabled: false,
             mtu: None,
-            extra: BTreeMap::from([("schema".into(), "1".into())]),
+            extra: BTreeMap::from([("schema".into(), "1".into()), (IDENTITY.into(), identity)]),
             secrets: BTreeMap::from([(RAW.into(), original)]),
         };
         result.push(ParsedNode {
-            display_name: title
+            display_name: profile_title(entry)
                 .unwrap_or("Xray JSON")
                 .chars()
                 .filter(|c| !c.is_control())
@@ -667,18 +852,83 @@ fn verify_router_dns(config: &Value, routing: &Value, target: &Value) -> Result<
     Ok(())
 }
 
-pub(super) fn preserve_flags(old: &[Node], new: &mut [Node]) -> Result<(), String> {
-    for n in new.iter_mut().filter(|n| n.protocol.protocol == KIND) {
-        let mut matched = old
-            .iter()
-            .filter(|p| p.protocol.protocol == KIND && p.external_key == n.external_key);
-        if let Some(prev) = matched.next() {
-            if matched.next().is_some() {
+pub(super) fn migrated_fingerprint(node: &Node) -> Option<String> {
+    if node.protocol.protocol != KIND || node.protocol.extra.contains_key(IDENTITY) {
+        return None;
+    }
+    let raw = node.protocol.secrets.get(RAW)?;
+    if raw.len() > MAX_CLIPBOARD_BYTES {
+        return None;
+    }
+    let mut entry = parse_unique_json(raw).ok()?;
+    // Старый ключ не различал ID и название. Восстанавливаем их из исходного JSON.
+    let old_name = entry["remarks"]
+        .as_str()
+        .or(entry["name"].as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let old_identity = entry["id"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or(old_name);
+    let old_key = sha256_hex(format!("{KIND}:{old_identity:?}").as_bytes());
+    if node.external_key.as_deref() != Some(old_key.as_str()) {
+        return None;
+    }
+    let identity = match named_identity(&entry) {
+        Some(identity) => identity,
+        None => {
+            normalize_outbounds(&mut entry).ok()?;
+            anonymous_identity(&entry)
+        }
+    };
+    Some(sha256_hex(identity.as_bytes()))
+}
+
+pub(super) fn align_legacy_keys(old: &mut [Node], new: &[ParsedNode]) -> Result<(), String> {
+    let incoming: BTreeSet<_> = new
+        .iter()
+        .filter(|node| node.protocol.protocol == KIND)
+        .map(|node| node.fingerprint.as_str())
+        .collect();
+    let mut matched = BTreeSet::new();
+    for node in old.iter_mut().filter(|n| n.protocol.protocol == KIND) {
+        if let Some(key) = migrated_fingerprint(node).filter(|key| incoming.contains(key.as_str()))
+        {
+            node.external_key = Some(key);
+        }
+        if let Some(key) = node
+            .external_key
+            .as_deref()
+            .filter(|key| incoming.contains(key))
+        {
+            if !matched.insert((node.source_id.as_str(), key)) {
                 return Err(AMBIGUOUS.into());
             }
-            n.protocol
-                .extra
-                .insert(FLAG.into(), enabled(prev).to_string());
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn preserve_flags(old: &[Node], new: &mut [Node]) -> Result<(), String> {
+    let mut previous = BTreeMap::new();
+    for node in old.iter().filter(|n| n.protocol.protocol == KIND) {
+        if let Some(key) = node.external_key.as_deref() {
+            previous
+                .entry((node.source_id.as_str(), key))
+                .and_modify(|flag| *flag = None)
+                .or_insert(Some(enabled(node)));
+        }
+    }
+    let mut seen = BTreeSet::new();
+    for node in new.iter_mut().filter(|n| n.protocol.protocol == KIND) {
+        if let Some(key) = node.external_key.as_deref() {
+            let key = (node.source_id.as_str(), key);
+            if let Some(flag) = previous.get(&key) {
+                let flag = flag.filter(|_| seen.insert(key)).ok_or(AMBIGUOUS)?;
+                node.protocol.extra.insert(FLAG.into(), flag.to_string());
+            }
         }
     }
     Ok(())
@@ -696,11 +946,17 @@ pub(super) fn compile(rt: &MobileRuntime) -> Result<Option<CompiledXrayPayload>,
     else {
         return Ok(None);
     };
+    let profile = Profile::from_node(n)?;
+    let rules_enabled = enabled(n);
+    if rules_enabled {
+        profile.verify_second_pass()?;
+    }
     let Profile {
         mut config,
         routes,
         target,
-    } = Profile::from_node(n)?;
+        ..
+    } = profile;
     let conn = rt.doc.active_connection().ok_or(INVALID)?;
     let default_direct = rt.get_mobile_routing().default_direct;
     let mut local = rt.compile_local_xray_rules(|r| match &r.action {
@@ -711,7 +967,7 @@ pub(super) fn compile(rt: &MobileRuntime) -> Result<Option<CompiledXrayPayload>,
         }
         _ => Err("Локальное правило ссылается на выход вне профиля Xray".into()),
     })?;
-    if enabled(n)
+    if rules_enabled
         && resolves_route_domains(&config["routing"])
         && rt.doc.active_route_profile().is_some_and(|p| {
             p.rules.iter().any(|r| {
@@ -731,10 +987,12 @@ pub(super) fn compile(rt: &MobileRuntime) -> Result<Option<CompiledXrayPayload>,
         DefaultRoute::Outbound("umiray.direct")
     } else if let Some(pool) = target["balancerTag"].as_str() {
         DefaultRoute::Balancer(pool)
-    } else {
+    } else if target["outboundTag"] == config["outbounds"][0]["tag"] {
         DefaultRoute::VerifiedFirst
+    } else {
+        DefaultRoute::Outbound(target["outboundTag"].as_str().ok_or(INVALID)?)
     };
-    let mut routing = routes.compose(enabled(n), &[], default)?;
+    let mut routing = routes.compose(rules_enabled, &[], default)?;
     config["umiray_local_rule_count"] = json!(local.len());
     local.append(routing["rules"].as_array_mut().ok_or(INVALID)?);
     routing["rules"] = Value::Array(local);
@@ -785,7 +1043,7 @@ pub(super) fn edit(rt: &mut MobileRuntime, args: Value) -> Result<Value, String>
             .ok_or(INVALID)?;
         let profile = Profile::from_node(node)?;
         if change.enabled {
-            verify_router_dns(&profile.config, &profile.config["routing"], &profile.target)?;
+            profile.verify_enabled_routes()?;
         }
         node.protocol
             .extra
@@ -814,4 +1072,120 @@ pub(super) fn edit(rt: &mut MobileRuntime, args: Value) -> Result<Value, String>
         summaries.push(json!({"id":-1-index as i64,"node_id":n.id,"name":n.effective_display_name(),"version":rt.doc.revision.0,"enabled":enabled(n),"total":total,"included":if enabled(n){total}else{0},"balancers":r["balancers"].as_array().map_or(0,Vec::len)}));
     }
     Ok(drafts)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn profile() -> Value {
+        json!({
+            "remarks":"Old",
+            "outbounds":[{"protocol":"vless","tag":"edge","settings":{
+                "address":"192.0.2.1","port":443,"id":"11111111-2222-3333-4444-555555555555"
+            }}],
+            "routing":{"rules":[]}
+        })
+    }
+
+    fn import(rt: &mut MobileRuntime, value: &Value) -> Result<(usize, usize, usize), String> {
+        rt.apply_parsed_subscription(
+            rt.doc.revision,
+            "source",
+            "Example".into(),
+            Some("https://example.invalid/sub".into()),
+            &value.to_string(),
+            None,
+            None,
+        )
+    }
+
+    fn make_legacy(node: &mut Node, old_identity: Option<&str>) {
+        node.external_key = Some(sha256_hex(format!("{KIND}:{old_identity:?}").as_bytes()));
+        node.protocol.extra.remove(IDENTITY);
+        node.protocol.extra.insert(FLAG.into(), "false".into());
+    }
+
+    #[test]
+    fn legacy_numeric_profile_keeps_selection_flags_and_clipboard_deduplication() {
+        let mut rt = MobileRuntime::open_in_memory(Default::default()).unwrap();
+        let mut v = profile();
+        v["id"] = json!(42);
+        import(&mut rt, &v).unwrap();
+        let node = &mut rt.doc.nodes[0];
+        let active = node.id.clone();
+        make_legacy(node, Some("Old"));
+        rt.doc.revision = rt
+            .store
+            .save_profile(rt.doc.revision, rt.doc.clone(), "test", "legacy fixture")
+            .unwrap();
+        v["id"] = json!("42");
+        v["remarks"] = json!("New");
+        assert_eq!(
+            rt.preview_clipboard_import(&v.to_string()),
+            json!({"kind":"nodes","added":0,"existing":1})
+        );
+        assert_eq!(import(&mut rt, &v).unwrap(), (0, 1, 0));
+        assert_eq!(rt.active_node_id(), Some(active));
+        let node = &rt.doc.nodes[0];
+        assert!(!enabled(node));
+        assert_eq!(node.protocol.extra[IDENTITY], "xray-profile:id:42");
+        assert_eq!(
+            node.external_key.as_deref(),
+            Some(sha256_hex(b"xray-profile:id:42").as_str())
+        );
+    }
+
+    #[test]
+    fn legacy_title_only_migrates_to_matching_title_and_rejects_duplicate_legacy_nodes() {
+        let mut rt = MobileRuntime::open_in_memory(Default::default()).unwrap();
+        let titled = profile();
+        import(&mut rt, &titled).unwrap();
+        let node = &mut rt.doc.nodes[0];
+        let old_id = node.id.clone();
+        make_legacy(node, Some("Old"));
+        let mut ambiguous = node.clone();
+        ambiguous.id = "duplicate".into();
+        rt.doc.nodes.push(ambiguous);
+        let mut identified = titled.clone();
+        identified["id"] = json!("Old");
+        let update = json!([identified, titled]);
+        let err = import(&mut rt, &update).unwrap_err();
+        assert!(err.contains(AMBIGUOUS), "{err}");
+        assert_eq!(rt.doc.nodes.len(), 2);
+        rt.doc.nodes.pop();
+
+        assert_eq!(import(&mut rt, &update).unwrap(), (1, 1, 0));
+        assert_ne!(rt.doc.nodes[0].id, old_id);
+        assert!(enabled(&rt.doc.nodes[0]));
+        assert_eq!(rt.doc.nodes[1].id, old_id);
+        assert!(!enabled(&rt.doc.nodes[1]));
+    }
+
+    #[test]
+    fn flag_transfer_requires_a_unique_key_in_the_same_source() {
+        let mut rt = MobileRuntime::open_in_memory(Default::default()).unwrap();
+        import(&mut rt, &profile()).unwrap();
+        let mut current = rt.doc.nodes[0].clone();
+        let mut old = current.clone();
+        old.protocol.extra.insert(FLAG.into(), "false".into());
+        current.source_id = "other".into();
+        preserve_flags(
+            std::slice::from_ref(&old),
+            std::slice::from_mut(&mut current),
+        )
+        .unwrap();
+        assert!(enabled(&current));
+
+        current.source_id.clone_from(&old.source_id);
+        assert!(preserve_flags(
+            &[old.clone(), old.clone()],
+            std::slice::from_mut(&mut current)
+        )
+        .is_err());
+        current.external_key = None;
+        old.external_key = None;
+        preserve_flags(&[old], std::slice::from_mut(&mut current)).unwrap();
+        assert!(enabled(&current));
+    }
 }
