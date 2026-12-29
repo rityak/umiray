@@ -2570,8 +2570,9 @@
   .umm-service-stack {
     display: inline-flex;
     align-items: center;
-    margin-top: 5px;
-    padding-left: 5px;
+    gap: 7px;
+    margin-top: 6px;
+    padding-left: 0;
     max-width: 100%;
     overflow: hidden;
   }
@@ -2581,20 +2582,18 @@
     align-items: center;
     justify-content: center;
     flex: none;
-    width: 22px;
-    height: 22px;
-    margin-left: -5px;
-    border-radius: 6px;
-    background: #131a2a;
-    box-shadow: 0 0 0 1.5px #0c1220;
+    width: 19px;
+    height: 19px;
+    border-radius: 4px;
+    background: transparent;
     color: var(--umm-fg-2);
     font-size: 11px;
     font-weight: 600;
     overflow: hidden;
   }
   .umm-service-stack-ico img {
-    width: 15px;
-    height: 15px;
+    width: 18px;
+    height: 18px;
     object-fit: contain;
     display: block;
   }
@@ -2604,15 +2603,14 @@
   }
   .umm-service-stack-more {
     position: relative;
-    z-index: 0;
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    height: 20px;
-    margin-left: -4px;
-    padding: 0 6px 0 8px;
-    border-radius: 7px;
-    background: rgba(210, 226, 255, 0.12);
+    height: 19px;
+    margin-left: 1px;
+    padding: 0 6px;
+    border-radius: 6px;
+    background: rgba(210, 226, 255, 0.1);
     color: var(--umm-fg-2);
     font-size: 10.5px;
     font-weight: 600;
