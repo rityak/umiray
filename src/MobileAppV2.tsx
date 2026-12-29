@@ -3,11 +3,9 @@ import {
   ArrowLeft,
   ArrowLeftRight,
   BarChart3,
-  Briefcase,
   Check,
   ChevronRight,
   Clipboard,
-  Code2,
   Compass,
   Copy,
   Cpu,
@@ -18,16 +16,13 @@ import {
   KeyRound,
   Layers,
   Link2,
-  Lock,
   MessageCircle,
-  Plane,
   Plus,
   RefreshCw,
   Route,
   RouteOff,
   ScanQrCode,
   Search,
-  Share2,
   ShieldCheck,
   ShieldOff,
   ShoppingBag,
@@ -520,33 +515,6 @@ function renderCategoryServiceStack(
       {more > 0 && <span className="umm-service-stack-more">+{more}</span>}
     </span>
   );
-}
-
-function renderCategoryIcon(id: RouteCatIcon) {
-  switch (id) {
-    case "ai":
-      return <Sparkles size={18} />;
-    case "streaming":
-      return <Tv size={18} />;
-    case "messengers":
-      return <MessageCircle size={18} />;
-    case "social":
-      return <Share2 size={18} />;
-    case "games":
-      return <Gamepad2 size={18} />;
-    case "geoblock":
-      return <Lock size={18} />;
-    case "dev":
-      return <Code2 size={18} />;
-    case "work":
-      return <Briefcase size={18} />;
-    case "finance":
-      return <CreditCard size={18} />;
-    case "shopping":
-      return <ShoppingBag size={18} />;
-    case "travel":
-      return <Plane size={18} />;
-  }
 }
 
 function extractFlagCode(name: string): string | null {
@@ -4272,9 +4240,6 @@ export default function MobileAppV2() {
                       onClick={() => setActiveCatSheet(cat.id)}
                     >
                       <div className="umm-sr-left">
-                        <div className={`umm-cat-ico ${active ? "is-active" : ""}`}>
-                          {renderCategoryIcon(cat.id)}
-                        </div>
                         <div className="umm-sr-copy">
                           <div className="umm-sr-name">{cat.title}</div>
                           {renderCategoryServiceStack(cat.services, cat.more, cat.desc)}
