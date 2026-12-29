@@ -4,8 +4,10 @@ use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::ErrorKind;
 use std::net::{IpAddr, Ipv6Addr};
 use std::path::Path;
+use std::sync::LazyLock;
 use umiray_core::compiler::ruleset::RuleSetCatalog;
 use umiray_core::domain::{
     EngineKind, GroupStrategy, Node, ProfileDocument, ProtocolConfig, ResolvedTls, Rule, RuleAction,
@@ -773,6 +775,76 @@ struct RuleSet {
     ip: Vec<String>,
 }
 
+static RULESET_CATALOG: LazyLock<RuleSetCatalog> = LazyLock::new(RuleSetCatalog::default);
+
+#[derive(Deserialize)]
+struct BinaryRuleSetManifest {
+    serial: u64,
+    files: BTreeMap<String, String>,
+    tags: BTreeMap<String, BinaryRuleSetTag>,
+}
+
+#[derive(Deserialize)]
+struct BinaryRuleSetTag {
+    domains: u64,
+    ips: u64,
+    geosite: Option<String>,
+    geoip: Option<String>,
+}
+
+fn valid_binary_tag(tag: &str) -> bool {
+    let mut bytes = tag.bytes();
+    let alphanumeric = |ch: u8| ch.is_ascii_lowercase() || ch.is_ascii_digit();
+    bytes.next().is_some_and(alphanumeric) && bytes.all(|ch| alphanumeric(ch) || ch == b'-')
+}
+
+impl BinaryRuleSetTag {
+    fn is_valid(&self) -> bool {
+        (self.domains > 0 || self.ips > 0)
+            && (self.domains > 0) == self.geosite.is_some()
+            && (self.ips > 0) == self.geoip.is_some()
+            && self.geosite.iter().chain(&self.geoip).all(|tag| valid_binary_tag(tag))
+    }
+
+    fn references(&self) -> RuleSet {
+        RuleSet {
+            domain: self.geosite.iter().map(|tag| format!("geosite:{tag}")).collect(),
+            ip: self.geoip.iter().map(|tag| format!("geoip:{tag}")).collect(),
+        }
+    }
+}
+
+impl BinaryRuleSetManifest {
+    fn load(dir: &Path) -> Result<Option<Self>, ()> {
+        let raw = match std::fs::read_to_string(dir.join("rulesets.manifest.json")) {
+            Ok(raw) => raw,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(_) => return Err(()),
+        };
+        let json = parse_unique_json(&raw).map_err(|_| ())?;
+        match json["version"].as_u64() {
+            Some(3) => return Ok(None),
+            Some(4) => {}
+            _ => return Err(()),
+        }
+        let manifest: Self = serde_json::from_value(json).map_err(|_| ())?;
+        // RulesetStore проверяет SHA-256 при синхронизации, здесь достаточно метаданных файлов.
+        if manifest.serial == 0
+            || manifest.files.len() != 2
+            || !["geosite.dat", "geoip.dat"].into_iter().all(|name| {
+                manifest.files.get(name).is_some_and(|digest| {
+                    digest.len() == 64 && digest.bytes().all(|ch| ch.is_ascii_hexdigit())
+                }) && dir.join(name).metadata().is_ok_and(|file| file.is_file() && file.len() > 0)
+            })
+            || !manifest.tags.values().all(BinaryRuleSetTag::is_valid)
+            || !RULESET_CATALOG.iter().all(|spec| manifest.tags.contains_key(&spec.id))
+        {
+            return Err(());
+        }
+        Ok(Some(manifest))
+    }
+}
+
 fn valid_ip(value: &str) -> bool {
     if let Some((ip, bits)) = value.split_once('/') {
         ip.parse::<IpAddr>().is_ok_and(|ip| {
@@ -790,16 +862,19 @@ fn valid_domain(value: &str) -> bool {
 }
 
 pub(crate) fn rulesets_materialized(dir: &Path) -> bool {
-    RuleSetCatalog::default().iter().all(|spec| dir.join(format!("{}.json", spec.id)).is_file())
+    match BinaryRuleSetManifest::load(dir) {
+        Ok(Some(_)) => true,
+        Ok(None) => RULESET_CATALOG.iter().all(|spec| dir.join(format!("{}.json", spec.id)).is_file()),
+        Err(()) => false,
+    }
 }
 
-fn load_ruleset(dir: &Path, id: &str) -> Result<RuleSet, String> {
-    let error = || format!("Недоступен или повреждён локальный набор правил Xray «{id}»");
-    if !id.bytes().all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, b':' | b'-' | b'_'))
-        || RuleSetCatalog::default().get(id).is_none()
-    {
-        return Err("Неизвестный локальный набор правил Xray".into());
-    }
+fn ruleset_error(id: &str) -> String {
+    format!("Недоступен или повреждён локальный набор правил Xray «{id}»")
+}
+
+fn load_json_ruleset(dir: &Path, id: &str) -> Result<RuleSet, String> {
+    let error = || ruleset_error(id);
     let raw = std::fs::read_to_string(dir.join(format!("{id}.json"))).map_err(|_| error())?;
     let set: RuleSet = serde_json::from_value(parse_unique_json(&raw).map_err(|_| error())?)
         .map_err(|_| error())?;
@@ -832,6 +907,7 @@ pub(crate) fn local_rules(
         only_engines: None,
     };
     let mut rules = Vec::new();
+    let mut binary_manifest = None;
     for rule in conn.vpn_settings.adblock_enabled.then_some(&adblock).into_iter()
         .chain(profile.rules.iter().filter(|rule| rule.id != adblock.id))
     {
@@ -854,7 +930,19 @@ pub(crate) fn local_rules(
             }
             RuleMatcher::Process { .. } => return Err("Не определён UID приложения для правила Xray".into()),
             RuleMatcher::RuleSet { id } => {
-                let set = load_ruleset(dir, id)?;
+                if RULESET_CATALOG.get(id).is_none() {
+                    return Err("Неизвестный локальный набор правил Xray".into());
+                }
+                let manifest = binary_manifest
+                    .get_or_insert_with(|| BinaryRuleSetManifest::load(dir))
+                    .as_ref()
+                    .map_err(|_| ruleset_error(id))?;
+                let set = match manifest {
+                    Some(manifest) => manifest.tags.get(id)
+                        .ok_or_else(|| ruleset_error(id))?
+                        .references(),
+                    None => load_json_ruleset(dir, id)?,
+                };
                 if !set.domain.is_empty() {
                     let mut domain_rule = field(target.clone(), "domain", set.domain);
                     if rule.id == adblock.id {
