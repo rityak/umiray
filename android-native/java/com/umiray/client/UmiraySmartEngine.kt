@@ -603,7 +603,7 @@ object UmiraySmartEngine {
         }
 
         // Всегда актуализируем состояние физической сети перед циклом подбора
-        val phys = UmirayNetworkHelper.findValidatedPhysicalNetwork(context)
+        val phys = UmirayVpnService.currentPhysicalNetwork(context)
 
         val startEv = JSONObject()
             .put("type", "start_selection")
@@ -1509,7 +1509,7 @@ object UmiraySmartEngine {
             !route.current() || activeSmartRun.get()
         return comparison.run(service, active, reserve, state = {
             check(!cancelled())
-            val network = checkNotNull(UmirayNetworkHelper.findValidatedPhysicalNetwork(context))
+            val network = checkNotNull(UmirayVpnService.currentPhysicalNetwork(context))
             check(network.isValidated && network.networkKey == networkIdentity.key &&
                 network.network.networkHandle == networkIdentity.handle)
             check(route.confirmed())
@@ -1557,7 +1557,7 @@ object UmiraySmartEngine {
         if (targetKind == "winner-speed") {
             val networkKey = networkIdentity.key
             fun eligible(): Boolean {
-                val physical = UmirayNetworkHelper.findValidatedPhysicalNetwork(context) ?: return false
+                val physical = UmirayVpnService.currentPhysicalNetwork(context) ?: return false
                 return physical.networkKind == "wifi" && physical.isValidated && !physical.isMetered &&
                     physical.networkKey == networkKey && networkGenCounter.get() == cmd.optLong("network_gen")
             }
@@ -1572,7 +1572,7 @@ object UmiraySmartEngine {
         fun canRepeat(): Boolean =
             allowRepeat && !isCancelled() && System.nanoTime() < deadlineNs &&
                 networkGenCounter.get() == cmd.optLong("network_gen") &&
-                UmirayNetworkHelper.findValidatedPhysicalNetwork(context)?.let {
+                UmirayVpnService.currentPhysicalNetwork(context)?.let {
                     it.isValidated && !it.isMetered && it.networkKey == networkKey &&
                         (it.networkKind == "wifi" || it.networkKind == "ethernet")
                 } == true

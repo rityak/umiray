@@ -143,8 +143,9 @@ internal class VpnSessionLifecycle {
         statsCheckpointed = false
     }
 
-    fun onConnected() {
+    fun onConnected(recheckPhysicalNetwork: () -> Unit = {}) {
         recoveringConfirmedSession = false
+        recheckPhysicalNetwork()
     }
 
     fun beginRecovery() {
@@ -175,6 +176,23 @@ internal class VpnSessionLifecycle {
         }
         if (!keepForeground) unregisterObservers()
         return claimed
+    }
+}
+
+internal inline fun <T : Any> recheckPublishedPhysicalNetwork(
+    isCurrent: () -> Boolean,
+    findPhysicalNetwork: () -> T?,
+    isTunnelNetwork: (T) -> Boolean,
+    onNetworkLost: () -> Unit,
+    onNetworkChanged: (T) -> Unit,
+) {
+    if (!isCurrent()) return
+    val physical = findPhysicalNetwork()
+    if (!isCurrent()) return
+    if (physical == null) {
+        onNetworkLost()
+    } else if (!isTunnelNetwork(physical)) {
+        onNetworkChanged(physical)
     }
 }
 
@@ -232,6 +250,12 @@ class UmirayVpnService : VpnService() {
 
         @Volatile
         private var activeServiceInstance: UmirayVpnService? = null
+
+        internal fun currentPhysicalNetwork(context: Context): UmirayNetworkHelper.PhysicalNetworkInfo? {
+            val service = activeServiceInstance?.takeUnless { it.destroyed.get() }
+            return if (service != null) service.findPhysicalNetwork()
+            else UmirayNetworkHelper.findValidatedPhysicalNetwork(context)
+        }
 
         // Android exposes Always-on for the live service, without access to secure settings.
         fun systemAlwaysOn(): Boolean? =
@@ -373,6 +397,9 @@ class UmirayVpnService : VpnService() {
     private var bgTask: ScheduledFuture<*>? = null
     private var progressWatchTask: ScheduledFuture<*>? = null
     private var netDebounceTask: ScheduledFuture<*>? = null
+    private var netDebounceGeneration: Long = 0L
+    private var networkLossRecheckTask: ScheduledFuture<*>? = null
+    private val physicalNetworkLosses = PhysicalNetworkLosses()
     private var dnsMaintenanceTask: ScheduledFuture<*>? = null
     private var alwaysOnRetryTask: ScheduledFuture<*>? = null
     private val alwaysOnRetryAttempt = AtomicInteger(0)
@@ -433,7 +460,7 @@ class UmirayVpnService : VpnService() {
             executeLifecycle {
                 if (isSmartSessionAlive(generation)) {
                     val trigger = lastStartTrigger
-                    if (UmirayNetworkHelper.findValidatedPhysicalNetwork(applicationContext) == null) {
+                    if (findPhysicalNetwork() == null) {
                         lifecycle.beginRecovery()
                     }
                     if (lifecycle.shouldRetryConfirmedSession(reason) ||
@@ -1011,7 +1038,7 @@ class UmirayVpnService : VpnService() {
         try {
             executeLifecycle {
                 if (!isPublishedSession(gen) || lastNetworkKey != netKey) return@executeLifecycle
-                val physical = UmirayNetworkHelper.findValidatedPhysicalNetwork(applicationContext) ?: return@executeLifecycle
+                val physical = findPhysicalNetwork() ?: return@executeLifecycle
                 if (physical.networkKey != netKey || !physical.isValidated) return@executeLifecycle
                 val state = UmirayDnsEngine.loadState(applicationContext)
                 val current = UmirayDnsEngine.validDirectWinner(state, netKey, physical.networkKind)
@@ -1031,7 +1058,7 @@ class UmirayVpnService : VpnService() {
             {
                 if (sessionGen.get() != gen || !isRunning.get() || destroyed.get()) return@scheduleWithFixedDelay
                 if (UmiraySmartEngine.isSmartRunActive()) return@scheduleWithFixedDelay
-                val phys = UmirayNetworkHelper.findValidatedPhysicalNetwork(applicationContext) ?: return@scheduleWithFixedDelay
+                val phys = findPhysicalNetwork() ?: return@scheduleWithFixedDelay
                 val curNetKey = phys.networkKey
                 val curNetKind = phys.networkKind
                 if (curNetKey.isBlank() || !phys.isValidated) return@scheduleWithFixedDelay
@@ -1058,12 +1085,13 @@ class UmirayVpnService : VpnService() {
         dnsMaintenanceTask = null
     }
 
-    private fun cancelNetDebounce() {
+    private fun cancelNetDebounce() = synchronized(observersLock) {
         try {
             netDebounceTask?.cancel(false)
         } catch (_: Exception) {
         }
         netDebounceTask = null
+        netDebounceGeneration = 0L
     }
 
     private fun compileTunnelPlan(): TunnelPlan {
@@ -1272,7 +1300,7 @@ class UmirayVpnService : VpnService() {
     }
 
     private fun networkChanged(physical: UmirayNetworkHelper.PhysicalNetworkInfo): Boolean =
-        UmirayNetworkHelper.findValidatedPhysicalNetwork(applicationContext)?.networkKey != physical.networkKey
+        findPhysicalNetwork()?.networkKey != physical.networkKey
 
     private fun verifyFullProfile(creds: SessionCredentials, cancelled: () -> Boolean): Boolean {
         val probe = UmiraySessionAuth.httpsDetailedProbeViaProxy(
@@ -1474,7 +1502,10 @@ class UmirayVpnService : VpnService() {
         }
         scheduleProxyDnsRefresh(generation, physical.networkKey, verifiedPlan.nodeId, "connect")
         scheduleDnsMaintenance(generation)
-        lifecycle.onConnected()
+        lifecycle.onConnected {
+            // Сеть могла смениться между проверкой туннеля и завершением публикации.
+            defaultNetworkCallback?.let { schedulePhysicalNetworkCheck(it) }
+        }
         Log.i(TAG, "Xray generation $generation verified")
     }
 
@@ -1516,7 +1547,7 @@ class UmirayVpnService : VpnService() {
             while (sessionGen.get() == observed && !destroyed.get() && !explicitStopRequested.get()) {
                 // Каждая подтверждённая смена выхода заменяет снимок lastGood.
                 val planVersion = synchronized(statePublishLock) { lastGood }
-                val physical = UmirayNetworkHelper.findValidatedPhysicalNetwork(applicationContext)
+                val physical = findPhysicalNetwork()
                     ?: throw TunnelFailure("no_physical_network", "Ожидание физической сети")
                 val snapBeforeCompile = runCatching {
                     JSONObject(UmirayNative.invoke("initial_snapshot", "{}")).optJSONObject("data")
@@ -1570,7 +1601,7 @@ class UmirayVpnService : VpnService() {
         var rollbackNoNetwork = false
         if (previous != null) {
             val restored = runCatching {
-                val physical = UmirayNetworkHelper.findValidatedPhysicalNetwork(applicationContext)
+                val physical = findPhysicalNetwork()
                     ?: run {
                         rollbackNoNetwork = true
                         throw TunnelFailure("no_physical_network", "Ожидание физической сети")
@@ -1597,7 +1628,7 @@ class UmirayVpnService : VpnService() {
 
         if (destroyed.get() || explicitStopRequested.get() || sessionGen.get() != attempt) return
         if (reloadReason == "network_change" || failure.code == "no_physical_network" || rollbackNoNetwork ||
-            (previous != null && UmirayNetworkHelper.findValidatedPhysicalNetwork(applicationContext) == null)
+            (previous != null && findPhysicalNetwork() == null)
         ) lifecycle.beginRecovery()
         val retry = failure.code !in setOf("config_policy", "config_validation") &&
             (lifecycle.shouldRetryConfirmedSession(failure.display) ||
@@ -1658,22 +1689,21 @@ class UmirayVpnService : VpnService() {
         if (defaultNetworkCallback != null) return
         val cm = getSystemService(ConnectivityManager::class.java)
         val callback = object : ConnectivityManager.NetworkCallback() {
-            private fun refresh() {
-                if (defaultNetworkCallback !== this || destroyed.get()) return
+            private fun refresh(lostNetwork: Network? = null, availableNetwork: Network? = null) {
                 val callback = this
-                try {
-                    networkScheduler.execute {
-                        if (defaultNetworkCallback === callback && !destroyed.get()) onPhysicalNetworkSignal()
-                    }
-                } catch (_: RejectedExecutionException) {
-                    // Служба уничтожена между проверкой и постановкой задачи.
+                synchronized(observersLock) {
+                    if (!isNetworkObserverCurrent(callback)) return
+                    // Снимки ConnectivityManager могут всё ещё содержать сеть после onLost.
+                    lostNetwork?.let { physicalNetworkLosses.onLost(it.networkHandle) }
+                    availableNetwork?.let { physicalNetworkLosses.onAvailable(it.networkHandle) }
+                    schedulePhysicalNetworkCheck(callback, lostNetwork)
                 }
             }
 
-            override fun onAvailable(network: Network) = refresh()
+            override fun onAvailable(network: Network) = refresh(availableNetwork = network)
             override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) = refresh()
             override fun onLinkPropertiesChanged(network: Network, lp: LinkProperties) = refresh()
-            override fun onLost(network: Network) = refresh()
+            override fun onLost(network: Network) = refresh(lostNetwork = network)
         }
         defaultNetworkCallback = callback
         val request = NetworkRequest.Builder().addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
@@ -1681,10 +1711,43 @@ class UmirayVpnService : VpnService() {
         cm.registerNetworkCallback(request, callback)
     }
 
-    private fun onPhysicalNetworkSignal() {
-        if (activeServiceInstance !== this || destroyed.get()) return
-        val physical = UmirayNetworkHelper.findValidatedPhysicalNetwork(applicationContext)
-        if (activeServiceInstance !== this || destroyed.get()) return
+    private fun isNetworkObserverCurrent(callback: ConnectivityManager.NetworkCallback): Boolean =
+        defaultNetworkCallback === callback && activeServiceInstance === this &&
+            !destroyed.get() && !explicitStopRequested.get()
+
+    private fun findPhysicalNetwork(): UmirayNetworkHelper.PhysicalNetworkInfo? =
+        UmirayNetworkHelper.findValidatedPhysicalNetwork(applicationContext, physicalNetworkLosses)
+
+    private fun schedulePhysicalNetworkCheck(
+        callback: ConnectivityManager.NetworkCallback,
+        lostNetwork: Network? = null,
+    ) {
+        if (!isNetworkObserverCurrent(callback)) return
+        try {
+            networkScheduler.execute { onPhysicalNetworkSignal(callback, lostNetwork) }
+        } catch (_: RejectedExecutionException) {
+            // Служба уничтожена между проверкой и постановкой задачи.
+        }
+    }
+
+    private fun onPhysicalNetworkSignal(
+        callback: ConnectivityManager.NetworkCallback,
+        lostNetwork: Network? = null,
+    ) {
+        if (!isNetworkObserverCurrent(callback)) return
+        if (lostNetwork != null) {
+            synchronized(observersLock) {
+                if (!isNetworkObserverCurrent(callback)) return
+                networkLossRecheckTask?.cancel(false)
+                // Второй транспорт тоже может исчезать, пока первый уже прислал onLost.
+                networkLossRecheckTask = networkScheduler.schedule({
+                    synchronized(observersLock) { networkLossRecheckTask = null }
+                    onPhysicalNetworkSignal(callback)
+                }, 275, TimeUnit.MILLISECONDS)
+            }
+        }
+        val physical = findPhysicalNetwork()
+        if (!isNetworkObserverCurrent(callback)) return
         val netKey = physical?.networkKey.orEmpty()
         val kind = physical?.networkKind ?: "none"
         val validated = physical?.isValidated ?: false
@@ -1706,7 +1769,7 @@ class UmirayVpnService : VpnService() {
             if (routeChanged && physical != null) {
                 val observed = sessionGen.get()
                 executeLifecycle {
-                    if (UmirayNetworkHelper.findValidatedPhysicalNetwork(applicationContext) != null) {
+                    if (isNetworkObserverCurrent(callback) && findPhysicalNetwork() != null) {
                         retryTunnelIfCurrent(observed, lastStartTrigger)
                     }
                 }
@@ -1714,31 +1777,58 @@ class UmirayVpnService : VpnService() {
             return
         }
         if (netKey == lastNetworkKey) return
-        cancelNetDebounce()
         val current = synchronized(statePublishLock) { lastGood } ?: return
-        netDebounceTask = networkScheduler.schedule({
-            executeLifecycle {
-                if (!isPublishedSession(current.creds.generation) || destroyed.get()) return@executeLifecycle
-                val latest = UmirayNetworkHelper.findValidatedPhysicalNetwork(applicationContext)
-                if (latest?.networkKey == lastNetworkKey) return@executeLifecycle
-                if (latest == null) {
-                    UmiraySmartEngine.withSwitchLock {
-                        if (!isPublishedSession(current.creds.generation)) return@executeLifecycle
-                        lifecycle.beginRecovery()
-                        cancelActiveSessionOperations()
-                    }
-                    stopTunnelInternal(explicitStop = false, keepForeground = true)
-                    publishErrorState("Ожидание физической сети")
-                    scheduleAlwaysOnRetry(lastStartTrigger, "no_physical_network")
-                } else {
-                    startOrReloadTunnelInternal(isReload = true, reloadReason = "network_change", reuseConfirmedPlan = true)
+        synchronized(observersLock) {
+            if (!isNetworkObserverCurrent(callback)) return
+            // Повторная проверка той же сети не отодвигает уже запланированную реакцию
+            // того же поколения, но смена поколения обязательно заменяет устаревший debounce.
+            if (shouldKeepPendingNetDebounce(
+                    routeChanged = routeChanged,
+                    pendingTaskActive = netDebounceTask?.isDone == false,
+                    pendingGeneration = netDebounceGeneration,
+                    currentGeneration = current.creds.generation,
+                )
+            ) return
+            cancelNetDebounce()
+            netDebounceGeneration = current.creds.generation
+            netDebounceTask = networkScheduler.schedule({
+                executeLifecycle {
+                    recheckPublishedPhysicalNetwork(
+                        isCurrent = {
+                            isNetworkObserverCurrent(callback) && isPublishedSession(current.creds.generation)
+                        },
+                        findPhysicalNetwork = ::findPhysicalNetwork,
+                        isTunnelNetwork = { it.networkKey == lastNetworkKey },
+                        onNetworkLost = {
+                            val generation = UmiraySmartEngine.withSwitchLock {
+                                synchronized(commandLock) {
+                                    if (!isNetworkObserverCurrent(callback) ||
+                                        !isPublishedSession(current.creds.generation)
+                                    ) return@executeLifecycle
+                                    lifecycle.beginRecovery()
+                                    cancelActiveSessionOperations()
+                                }
+                            }
+                            stopTunnelInternal(generation, explicitStop = false, keepForeground = true)
+                            publishErrorState("Ожидание физической сети")
+                            scheduleAlwaysOnRetry(lastStartTrigger, "no_physical_network")
+                        },
+                        onNetworkChanged = {
+                            startOrReloadTunnelInternal(
+                                isReload = true, reloadReason = "network_change", reuseConfirmedPlan = true,
+                            )
+                        },
+                    )
                 }
-            }
-        }, 600, TimeUnit.MILLISECONDS)
+            }, 600, TimeUnit.MILLISECONDS)
+        }
     }
 
     private fun unregisterNetworkObservers() = synchronized(observersLock) {
         cancelNetDebounce()
+        networkLossRecheckTask?.cancel(false)
+        networkLossRecheckTask = null
+        physicalNetworkLosses.clear()
         val callback = defaultNetworkCallback
         defaultNetworkCallback = null
         if (callback != null) runCatching {

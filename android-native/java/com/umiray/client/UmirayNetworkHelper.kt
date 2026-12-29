@@ -7,6 +7,86 @@ import android.net.Network
 import android.net.NetworkCapabilities
 import java.security.MessageDigest
 
+/** Исключает потерянные сети, пока Android ещё возвращает их в системном снимке. */
+internal class PhysicalNetworkLosses {
+    private val lostHandles = mutableMapOf<Long, Long>()
+    private var sequence = 0L
+    private var activeReads = 0
+
+    @Synchronized
+    fun onLost(handle: Long) {
+        lostHandles[handle] = ++sequence
+    }
+
+    @Synchronized
+    fun onAvailable(handle: Long) {
+        lostHandles.remove(handle)
+    }
+
+    @Synchronized
+    fun snapshot(): Set<Long> = lostHandles.keys.toSet()
+
+    @Synchronized
+    fun clear() {
+        lostHandles.clear()
+    }
+
+    fun <T : Any> candidates(
+        readSystemNetworks: () -> Pair<T?, Iterable<T>>,
+        networkHandle: (T) -> Long,
+    ): List<T> {
+        val (snapshotSequence, excludedAtStart) = synchronized(this) {
+            activeReads++
+            sequence to snapshot()
+        }
+        var succeeded = false
+        var active: T? = null
+        var all: Iterable<T> = emptyList()
+        try {
+            // Если чтение прервётся исключением, снимок нельзя использовать для очистки.
+            val result = readSystemNetworks()
+            active = result.first
+            all = result.second
+            succeeded = true
+        } finally {
+            if (!succeeded) {
+                synchronized(this) { activeReads-- }
+            }
+        }
+        val presentHandles = all.mapTo(mutableSetOf(), networkHandle)
+        active?.let { presentHandles.add(networkHandle(it)) }
+        return synchronized(this) {
+            // Очищаем отсутствующие handle только если нет других параллельных чтений,
+            // которые могли начать чтение до onLost и ещё не отфильтровали устаревший снимок.
+            if (activeReads == 1) {
+                lostHandles.entries.removeAll { (handle, lostSequence) ->
+                    lostSequence <= snapshotSequence && handle !in presentHandles
+                }
+            }
+            activeReads--
+            // Параллельное чтение не очищало исключение, но учитываем и текущие, и стартовые потери.
+            physicalNetworkCandidates(active, all, excludedAtStart + lostHandles.keys, networkHandle)
+        }
+    }
+}
+
+internal fun shouldKeepPendingNetDebounce(
+    routeChanged: Boolean,
+    pendingTaskActive: Boolean,
+    pendingGeneration: Long,
+    currentGeneration: Long,
+): Boolean = !routeChanged && pendingTaskActive && pendingGeneration == currentGeneration
+
+internal fun <T : Any> physicalNetworkCandidates(
+    activeNetwork: T?,
+    allNetworks: Iterable<T>,
+    excludedNetworkHandles: Set<Long>,
+    networkHandle: (T) -> Long,
+): List<T> = buildList {
+    if (activeNetwork != null) add(activeNetwork)
+    addAll(allNetworks)
+}.distinct().filterNot { networkHandle(it) in excludedNetworkHandles }
+
 /**
  * Единый канонический выбор подтверждённой физической (не-VPN) сети и построение её отпечатка
  * для [UmirayVpnService] и [UmirayAndroidPlugin].
@@ -76,11 +156,19 @@ object UmirayNetworkHelper {
      *    затем Wi-Fi / Ethernet / Cellular).
      * 2) Запасной вариант — не-VPN сеть с `NET_CAPABILITY_INTERNET`, если валидация ОС ещё не завершена.
      */
-    fun findValidatedPhysicalNetwork(context: Context): PhysicalNetworkInfo? {
+    fun findValidatedPhysicalNetwork(context: Context): PhysicalNetworkInfo? =
+        findValidatedPhysicalNetwork(context, losses = null)
+
+    internal fun findValidatedPhysicalNetwork(
+        context: Context,
+        losses: PhysicalNetworkLosses?,
+    ): PhysicalNetworkInfo? {
         val cm = context.getSystemService(ConnectivityManager::class.java) ?: return null
-        val candidates = LinkedHashSet<Network>()
-        cm.activeNetwork?.let { candidates.add(it) }
-        for (net in cm.allNetworks) candidates.add(net)
+        val candidates = losses?.candidates(
+            { cm.activeNetwork to cm.allNetworks.asIterable() }, Network::getNetworkHandle,
+        ) ?: physicalNetworkCandidates(
+            cm.activeNetwork, cm.allNetworks.asIterable(), emptySet(), Network::getNetworkHandle,
+        )
 
         var bestValidated: PhysicalNetworkInfo? = null
         var bestFallback: PhysicalNetworkInfo? = null
