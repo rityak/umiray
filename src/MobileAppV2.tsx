@@ -513,7 +513,7 @@ function renderCategoryServiceStack(
             title={svc.name}
             style={{ zIndex: services.length - idx }}
           >
-            {src ? <img src={src} alt={svc.name} loading="lazy" decoding="async" /> : svc.name[0]}
+            {src ? <img src={src} alt={svc.name} decoding="async" /> : svc.name[0]}
           </span>
         );
       })}
