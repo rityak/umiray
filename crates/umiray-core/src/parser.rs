@@ -108,7 +108,14 @@ pub fn compute_node_fingerprint(cfg: &ProtocolConfig) -> String {
     );
     hasher.update(b"|");
     for (k, v) in &cfg.secrets {
-        hasher.update(k.to_ascii_lowercase().as_bytes());
+        let key_lc = k.to_ascii_lowercase();
+        if matches!(
+            key_lc.as_str(),
+            "vless_encryption" | "vmess_security" | "ss_plugin"
+        ) {
+            continue;
+        }
+        hasher.update(key_lc.as_bytes());
         hasher.update(b"=");
         let secret_digest = Sha256::digest(v.as_bytes());
         hasher.update(secret_digest);
@@ -346,6 +353,12 @@ fn parse_single_uri(uri: &str, android: bool) -> Result<ParsedNode, String> {
     let mut query: BTreeMap<String, String> = BTreeMap::new();
     let mut security_values: Vec<String> = Vec::new();
     let mut conflicting_tls_param: Option<String> = None;
+    let is_xhttp_android = android
+        && parsed
+            .query_pairs()
+            .any(|(key, value)| key.eq_ignore_ascii_case("type") && is_xhttp(&value));
+    let mut allow_insecure_flag: Option<bool> = None;
+    let mut pinned_cert: Option<String> = None;
     for (raw_k, raw_v) in parsed.query_pairs() {
         let mut k = raw_k.to_ascii_lowercase();
         if k == "peer" {
@@ -354,6 +367,23 @@ fn parse_single_uri(uri: &str, android: bool) -> Result<ParsedNode, String> {
         let v = raw_v.into_owned();
         if k == "security" {
             security_values.push(v.trim().to_ascii_lowercase());
+        } else if !is_xhttp_android && matches!(k.as_str(), "allowinsecure" | "insecure") {
+            if !v.trim().is_empty() {
+                let enabled = parse_uri_bool_flag(&v)
+                    .ok_or_else(|| "некорректный параметр allowInsecure в URI".to_string())?;
+                if allow_insecure_flag.is_some_and(|prev| prev != enabled) {
+                    return Err("противоречивые параметры allowInsecure в URI".to_string());
+                }
+                allow_insecure_flag = Some(enabled);
+            }
+        } else if !is_xhttp_android && matches!(k.as_str(), "pcs" | "pinsha256") {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                if pinned_cert.as_deref().is_some_and(|prev| prev != trimmed) {
+                    return Err("противоречивые параметры pinSHA256/pcs в URI".to_string());
+                }
+                pinned_cert = Some(trimmed.to_string());
+            }
         } else if matches!(
             k.as_str(),
             "sni" | "alpn" | "fp" | "pbk" | "sid" | "flow" | "type"
@@ -504,12 +534,103 @@ fn parse_single_uri(uri: &str, android: bool) -> Result<ParsedNode, String> {
     if let Some(svc) = query.get("servicename").filter(|s| !s.is_empty()) {
         extra.insert("grpc_service_name".to_string(), svc.clone());
     }
-    if let Some(cc) = query
-        .get("congestion_control")
-        .or_else(|| query.get("congestion-controller"))
-        .filter(|s| !s.is_empty())
-    {
-        extra.insert("congestion_control".to_string(), cc.clone());
+    let non_empty_query = |keys: &[&str]| {
+        keys.iter()
+            .find_map(|k| query.get(*k).map(|s| s.trim()).filter(|s| !s.is_empty()))
+    };
+    if let Some(cc) = non_empty_query(&["congestion_control", "congestion-controller"]) {
+        extra.insert("congestion_control".to_string(), cc.to_string());
+    }
+    if !is_xhttp_android {
+        let resolved_sec = extra.get(PROTOCOL_EXTRA_SECURITY_KEY).cloned();
+        if allow_insecure_flag == Some(true) {
+            if android && resolved_sec.as_deref() != Some("tls") {
+                return Err("параметры TLS требуют security=tls".to_string());
+            }
+            extra.insert("allow_insecure".to_string(), "true".to_string());
+        }
+        if let Some(pin) = pinned_cert {
+            if android && resolved_sec.as_deref() != Some("tls") {
+                return Err("параметры TLS требуют security=tls".to_string());
+            }
+            extra.insert("pinned_peer_cert_sha256".to_string(), pin);
+        }
+        for (uri_key, extra_key) in [
+            ("ech", "ech_config_list"),
+            ("peerverifyname", "verify_peer_cert_by_name"),
+        ] {
+            if let Some(val) = query.get(uri_key).filter(|s| !s.is_empty()) {
+                if android && resolved_sec.as_deref() != Some("tls") {
+                    return Err("параметры TLS требуют security=tls".to_string());
+                }
+                extra.insert(extra_key.to_string(), val.clone());
+            }
+        }
+        for (uri_key, extra_key) in [
+            ("spx", "spider_x"),
+            ("pqv", "mldsa65_verify"),
+        ] {
+            if let Some(val) = query.get(uri_key).filter(|s| !s.is_empty()) {
+                if android && resolved_sec.as_deref() != Some("reality") {
+                    if protocol == "vless"
+                        && uri_key == "spx"
+                        && val == "/"
+                        && resolved_sec.as_deref() == Some("tls")
+                    {
+                        continue;
+                    }
+                    return Err("параметры REALITY требуют security=reality".to_string());
+                }
+                extra.insert(extra_key.to_string(), val.clone());
+            }
+        }
+        if let Some(encryption) = query
+            .get("encryption")
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+        {
+            if protocol == "vless" && encryption != "none" {
+                secrets.insert("vless_encryption".to_string(), encryption.to_string());
+            }
+        }
+        let transport_lc = transport.as_deref().unwrap_or("").to_ascii_lowercase();
+        if transport_lc == "grpc" {
+            if let Some(authority) = query.get("authority").filter(|s| !s.is_empty()) {
+                extra.insert("grpc_authority".to_string(), authority.clone());
+            }
+            if let Some(mode) = query.get("mode").filter(|s| !s.is_empty()) {
+                extra.insert("grpc_mode".to_string(), mode.clone());
+            }
+        }
+        if matches!(transport_lc.as_str(), "tcp" | "raw") {
+            if let Some(header_type) = query.get("headertype").filter(|s| !s.is_empty()) {
+                extra.insert("header_type".to_string(), header_type.clone());
+            }
+        }
+        if protocol == "hysteria2" {
+            if let Some(obfs) = query
+                .get("obfs")
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("none"))
+            {
+                extra.insert("obfs".to_string(), obfs.to_string());
+            }
+            if let Some(mport) = query.get("mport").filter(|s| !s.trim().is_empty()) {
+                extra.insert("port_hop".to_string(), mport.trim().to_string());
+            }
+            if let Some(hop_interval) = non_empty_query(&["hop-interval", "hop_interval"]) {
+                extra.insert("hop_interval".to_string(), hop_interval.to_string());
+            }
+            if let Some(up) = non_empty_query(&["upmbps", "up"]) {
+                extra.insert("up_mbps".to_string(), up.to_string());
+            }
+            if let Some(down) = non_empty_query(&["downmbps", "down"]) {
+                extra.insert("down_mbps".to_string(), down.to_string());
+            }
+            if let Some(realm) = query.get("realm").filter(|s| !s.trim().is_empty()) {
+                extra.insert("realm".to_string(), realm.trim().to_string());
+            }
+        }
     }
 
     let mut cfg = ProtocolConfig {
@@ -526,9 +647,7 @@ fn parse_single_uri(uri: &str, android: bool) -> Result<ParsedNode, String> {
         extra,
         secrets,
     };
-    if android && parsed.query_pairs().any(|(key, value)| {
-        key.eq_ignore_ascii_case("type") && is_xhttp(&value)
-    }) {
+    if is_xhttp_android {
         preserve_xhttp_uri(&parsed, &mut cfg)?;
     }
     let fingerprint = compute_node_fingerprint(&cfg);
@@ -594,17 +713,17 @@ fn parse_vmess_uri(encoded: &str) -> Result<ParsedNode, String> {
         _ => None,
     };
     let explicit_tls_enabled = raw_tls.as_deref() == Some("tls");
-    let sni = if explicit_tls_enabled {
-        val.get("sni")
-            .or_else(|| val.get("host"))
+    let non_empty_field = |k: &str| {
+        val.get(k)
             .and_then(|v| v.as_str())
             .filter(|s| !s.is_empty())
+    };
+    let sni = if explicit_tls_enabled {
+        non_empty_field("sni")
+            .or_else(|| non_empty_field("host"))
             .map(ToString::to_string)
     } else {
-        val.get("sni")
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty())
-            .map(ToString::to_string)
+        non_empty_field("sni").map(ToString::to_string)
     };
     let utls_fingerprint = val
         .get("fp")
@@ -651,6 +770,29 @@ fn parse_vmess_uri(encoded: &str) -> Result<ParsedNode, String> {
             }
         }
     }
+    if let Some(scy) = non_empty_field("scy") {
+        let norm = scy.trim().to_ascii_lowercase();
+        if norm != "auto" {
+            secrets.insert("vmess_security".to_string(), norm);
+        }
+    }
+    match val.get("aid") {
+        Some(serde_json::Value::Number(n)) if n.as_u64() != Some(0) => {
+            extra.insert("alter_id".to_string(), n.to_string());
+        }
+        Some(serde_json::Value::String(s)) => {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() && trimmed != "0" {
+                extra.insert("alter_id".to_string(), trimmed.to_string());
+            }
+        }
+        _ => {}
+    }
+    if let Some(allow) = parse_json_insecure_flag(&val)? {
+        if allow {
+            extra.insert("allow_insecure".to_string(), "true".to_string());
+        }
+    }
     if let Some(path) = val
         .get("path")
         .and_then(|v| v.as_str())
@@ -667,7 +809,16 @@ fn parse_vmess_uri(encoded: &str) -> Result<ParsedNode, String> {
         .and_then(|v| v.as_str())
         .filter(|s| !s.is_empty())
     {
-        extra.insert("ws_host".to_string(), host.to_string());
+        if transport.as_deref() == Some("grpc") {
+            extra.insert("grpc_authority".to_string(), host.to_string());
+        } else {
+            extra.insert("ws_host".to_string(), host.to_string());
+        }
+    }
+    if transport.as_deref() == Some("grpc") {
+        if let Some(mode) = non_empty_field("type").filter(|s| !s.eq_ignore_ascii_case("none")) {
+            extra.insert("grpc_mode".to_string(), mode.to_string());
+        }
     }
 
     let cfg = ProtocolConfig {
@@ -697,20 +848,25 @@ fn parse_ss_uri(rest: &str) -> Result<ParsedNode, String> {
         Some((m, f)) => (m, Some(percent_decode_lossy(f))),
         None => (rest, None),
     };
-    let (authority_part, _query) = match main_part.split_once('?') {
+    let (authority_part, query) = match main_part.split_once('?') {
         Some((a, q)) => (a, Some(q)),
         None => (main_part, None),
     };
 
     let (method, password, host_port) = if let Some((userinfo, hp)) = authority_part.split_once('@')
     {
-        let decoded_ui = try_decode_base64_utf8(userinfo).unwrap_or_else(|| userinfo.to_string());
+        let decoded_ui = try_decode_base64_utf8(userinfo)
+            .or_else(|| try_decode_base64_utf8(&percent_decode_lossy(userinfo)))
+            .unwrap_or_else(|| percent_decode_lossy(userinfo));
         let (m, p) = decoded_ui
             .split_once(':')
             .ok_or_else(|| "некорректные учётные данные ss".to_string())?;
+        let hp = hp.strip_suffix('/').unwrap_or(hp);
         (m.to_string(), p.to_string(), hp.to_string())
     } else {
+        let authority_no_slash = authority_part.strip_suffix('/');
         let decoded = try_decode_base64_utf8(authority_part)
+            .or_else(|| authority_no_slash.and_then(try_decode_base64_utf8))
             .ok_or_else(|| "некорректный base64 в ссылке ss".to_string())?;
         let (userinfo, hp) = decoded
             .rsplit_once('@')
@@ -718,6 +874,7 @@ fn parse_ss_uri(rest: &str) -> Result<ParsedNode, String> {
         let (m, p) = userinfo
             .split_once(':')
             .ok_or_else(|| "некорректный формат method:password в ss".to_string())?;
+        let hp = hp.strip_suffix('/').unwrap_or(hp);
         (m.to_string(), p.to_string(), hp.to_string())
     };
 
@@ -737,6 +894,16 @@ fn parse_ss_uri(rest: &str) -> Result<ParsedNode, String> {
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| format!("ss-{server}:{port}"));
 
+    let mut extra = BTreeMap::new();
+    if let Some(q) = query {
+        for (k, v) in url::form_urlencoded::parse(q.as_bytes()) {
+            if k.eq_ignore_ascii_case("plugin") && !v.trim().is_empty() {
+                secrets.insert("ss_plugin".to_string(), v.trim().to_string());
+                extra.insert("has_plugin".to_string(), "true".to_string());
+            }
+        }
+    }
+
     let cfg = ProtocolConfig {
         protocol: "shadowsocks".to_string(),
         transport: Some("tcp".to_string()),
@@ -748,7 +915,7 @@ fn parse_ss_uri(rest: &str) -> Result<ParsedNode, String> {
         flow: None,
         mux_enabled: false,
         mtu: None,
-        extra: BTreeMap::new(),
+        extra,
         secrets,
     };
     let fingerprint = compute_node_fingerprint(&cfg);
@@ -1282,17 +1449,27 @@ fn preserve_xhttp_uri(url: &Url, cfg: &mut ProtocolConfig) -> Result<(), String>
     preserve_xray_transport(cfg, "xhttp", transport)?;
 
     if let Some(encryption) = query.remove("encryption") {
-        if cfg.protocol != "vless" || encryption.is_empty() {
-            return Err("некорректный параметр encryption в XHTTP URI".into());
-        }
-        if encryption != "none" {
-            cfg.secrets.insert("vless_encryption".into(), encryption.into_owned());
+        let trimmed = encryption.trim();
+        if !trimmed.is_empty() {
+            if cfg.protocol != "vless" {
+                return Err("некорректный параметр encryption в XHTTP URI".into());
+            }
+            if trimmed != "none" {
+                cfg.secrets.insert("vless_encryption".into(), trimmed.to_string());
+            }
         }
     }
     let mut reality = Map::new();
     for (uri, json) in [("spx", "spiderX"), ("pqv", "mldsa65Verify")] {
         if let Some(value) = query.remove(uri) {
             if cfg.extra.get(PROTOCOL_EXTRA_SECURITY_KEY).map(String::as_str) != Some("reality") {
+                if cfg.protocol == "vless"
+                    && uri == "spx"
+                    && value == "/"
+                    && cfg.extra.get(PROTOCOL_EXTRA_SECURITY_KEY).map(String::as_str) == Some("tls")
+                {
+                    continue;
+                }
                 return Err("параметры REALITY требуют security=reality".into());
             }
             reality.insert(json.into(), Value::String(value.into_owned()));
@@ -1303,26 +1480,48 @@ fn preserve_xhttp_uri(url: &Url, cfg: &mut ProtocolConfig) -> Result<(), String>
     let mut tls = Map::new();
     for (uri, json) in [
         ("ech", "echConfigList"),
-        ("pcs", "pinnedPeerCertSha256"),
         ("peerverifyname", "verifyPeerCertByName"),
     ] {
         if let Some(value) = query.remove(uri) {
-            tls.insert(json.into(), Value::String(value.into_owned()));
+            if !value.trim().is_empty() {
+                tls.insert(json.into(), Value::String(value.into_owned()));
+            }
         }
+    }
+    let pcs = query.remove("pcs");
+    let pin_sha256 = query.remove("pinsha256");
+    let pinned_cert = match (
+        pcs.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+        pin_sha256.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+    ) {
+        (Some(a), Some(b)) if a != b => {
+            return Err("противоречивые параметры pinSHA256/pcs в XHTTP URI".into());
+        }
+        (Some(a), _) | (None, Some(a)) => Some(a.to_string()),
+        (None, None) => None,
+    };
+    if let Some(pin) = pinned_cert {
+        tls.insert("pinnedPeerCertSha256".into(), Value::String(pin));
     }
     let allow_insecure = query.remove("allowinsecure");
     let insecure = query.remove("insecure");
-    if let Some(value) = allow_insecure.as_deref().or(insecure.as_deref()) {
-        let parse = |value| match value {
-            "1" | "true" => Ok(true),
-            "0" | "false" => Ok(false),
-            _ => Err("некорректный параметр allowInsecure в XHTTP URI"),
-        };
-        let enabled = parse(value)?;
-        if insecure.as_deref().map(parse).transpose()?.is_some_and(|v| v != enabled) {
+    let mut allow_insecure_flag: Option<bool> = None;
+    for raw in [allow_insecure.as_deref(), insecure.as_deref()]
+        .into_iter()
+        .flatten()
+    {
+        if raw.trim().is_empty() {
+            continue;
+        }
+        let enabled = parse_uri_bool_flag(raw)
+            .ok_or("некорректный параметр allowInsecure в XHTTP URI")?;
+        if allow_insecure_flag.is_some_and(|prev| prev != enabled) {
             return Err("противоречивые параметры allowInsecure в XHTTP URI".into());
         }
-        tls.insert("allowInsecure".into(), Value::Bool(enabled));
+        allow_insecure_flag = Some(enabled);
+    }
+    if allow_insecure_flag == Some(true) {
+        tls.insert("allowInsecure".into(), Value::Bool(true));
     }
     if !tls.is_empty() && cfg.extra.get(PROTOCOL_EXTRA_SECURITY_KEY).map(String::as_str) != Some("tls") {
         return Err("параметры TLS требуют security=tls".into());
@@ -1339,6 +1538,42 @@ fn preserve_xhttp_uri(url: &Url, cfg: &mut ProtocolConfig) -> Result<(), String>
         );
     }
     Ok(())
+}
+
+fn parse_uri_bool_flag(value: &str) -> Option<bool> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" => Some(true),
+        "0" | "false" => Some(false),
+        _ => None,
+    }
+}
+
+fn parse_json_insecure_flag(val: &Value) -> Result<Option<bool>, String> {
+    let Some(obj) = val.as_object() else {
+        return Ok(None);
+    };
+    let mut flag: Option<bool> = None;
+    for (k, v) in obj {
+        if matches!(k.to_ascii_lowercase().as_str(), "allowinsecure" | "insecure") {
+            let parsed = match v {
+                Value::Bool(b) => *b,
+                Value::Number(n) => match n.as_u64() {
+                    Some(1) => true,
+                    Some(0) => false,
+                    _ => return Err("некорректный параметр allowInsecure в vmess".to_string()),
+                },
+                Value::String(s) if s.trim().is_empty() => continue,
+                Value::String(s) => parse_uri_bool_flag(s)
+                    .ok_or_else(|| "некорректный параметр allowInsecure в vmess".to_string())?,
+                _ => return Err("некорректный параметр allowInsecure в vmess".to_string()),
+            };
+            if flag.is_some_and(|prev| prev != parsed) {
+                return Err("противоречивые параметры allowInsecure в vmess".to_string());
+            }
+            flag = Some(parsed);
+        }
+    }
+    Ok(flag)
 }
 
 fn is_xhttp(transport: &str) -> bool {
@@ -2124,7 +2359,7 @@ impl LegacyXhttpIdentity {
             !matches!(
                 key.as_str(),
                 "xray_transport" | "xray_uri_query" | "xray_settings" | "xray_tls"
-                    | "xray_reality" | "vless_encryption" | "vmess_security"
+                    | "xray_reality" | "vless_encryption" | "vmess_security" | "ss_plugin"
             )
         });
         Self {
@@ -2139,8 +2374,24 @@ impl LegacyXhttpIdentity {
     }
 }
 
-/// Сверяет узлы Android, сохраняя ID старого XHTTP только при однозначном
-/// совпадении известных параметров. История проб должна сверять external_key.
+fn legacy_vmess_empty_sni_fingerprint(cfg: &ProtocolConfig) -> Option<String> {
+    if !cfg.protocol.eq_ignore_ascii_case("vmess") || cfg.sni.is_none() {
+        return None;
+    }
+    let fallback_host = cfg
+        .extra
+        .get("ws_host")
+        .or_else(|| cfg.extra.get("grpc_authority"));
+    if fallback_host != cfg.sni.as_ref() {
+        return None;
+    }
+    let mut legacy = cfg.clone();
+    legacy.sni = None;
+    Some(compute_node_fingerprint(&legacy))
+}
+
+/// Сверяет узлы Android, сохраняя ID старого XHTTP только при однозначном совпадении
+/// известных параметров. История проб должна сверять external_key.
 pub fn reconcile_android_source_nodes(
     source_id: &str,
     existing_source_nodes: &[Node],
@@ -2153,12 +2404,15 @@ pub fn reconcile_android_source_nodes(
         if node.protocol.transport.as_deref().is_some_and(is_xhttp)
             && !node.protocol.extra.contains_key("xhttp_mode")
         {
-            previous.entry(LegacyXhttpIdentity::new(&node.protocol))
+            previous
+                .entry(LegacyXhttpIdentity::new(&node.protocol))
                 .or_default()
                 .push(index);
         } else {
             current_keys.insert(
-                node.external_key.clone().unwrap_or_else(|| compute_node_fingerprint(&node.protocol)),
+                node.external_key
+                    .clone()
+                    .unwrap_or_else(|| compute_node_fingerprint(&node.protocol)),
             );
         }
     }
@@ -2166,13 +2420,17 @@ pub fn reconcile_android_source_nodes(
         return reconcile_source_nodes(source_id, existing_source_nodes, parsed, active_node_id);
     }
     let mut incoming: BTreeMap<_, Vec<_>> = BTreeMap::new();
-    for node in parsed.iter().filter(|n| n.protocol.extra.contains_key("xhttp_mode")) {
-        incoming.entry(LegacyXhttpIdentity::new(&node.protocol))
+    for node in parsed
+        .iter()
+        .filter(|node| node.protocol.extra.contains_key("xhttp_mode"))
+    {
+        incoming
+            .entry(LegacyXhttpIdentity::new(&node.protocol))
             .or_default()
             .push(&node.fingerprint);
     }
     let mut existing = existing_source_nodes.to_vec();
-    let mut ambiguous = false;
+    let mut ambiguous_xhttp = false;
     for (key, previous) in previous {
         let Some(incoming) = incoming.get(&key) else {
             continue;
@@ -2181,11 +2439,11 @@ pub fn reconcile_android_source_nodes(
             ([index], [fingerprint]) if !current_keys.contains(*fingerprint) => {
                 existing[*index].external_key = Some((*fingerprint).clone());
             }
-            _ => ambiguous = true,
+            _ => ambiguous_xhttp = true,
         }
     }
     let mut plan = reconcile_source_nodes(source_id, &existing, parsed, active_node_id);
-    if ambiguous {
+    if ambiguous_xhttp {
         plan.conflicts.push(ReconcileConflict {
             code: "ambiguous_legacy_xhttp".into(),
             message: "Несколько записей XHTTP совпадают с параметрами старого узла".into(),
@@ -2206,13 +2464,70 @@ pub fn reconcile_source_nodes(
     parsed: &[ParsedNode],
     active_node_id: Option<&str>,
 ) -> ReconcilePlan {
+    // 1:1 миграция старых VMess-узлов с пустым SNI (где раньше sni был None, а теперь
+    // наследуется из ws_host/grpc_authority при tls=tls) для ПК и Android.
+    let incoming_fps: BTreeSet<&str> = parsed.iter().map(|n| n.fingerprint.as_str()).collect();
+    let mut existing_keys: BTreeSet<String> = BTreeSet::new();
+    let mut legacy_vmess_prev: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    for (idx, node) in existing_source_nodes.iter().enumerate() {
+        let fp = node
+            .external_key
+            .clone()
+            .unwrap_or_else(|| compute_node_fingerprint(&node.protocol));
+        if node.protocol.protocol.eq_ignore_ascii_case("vmess")
+            && node.protocol.sni.is_none()
+            && !incoming_fps.contains(fp.as_str())
+        {
+            legacy_vmess_prev.entry(fp.clone()).or_default().push(idx);
+        }
+        existing_keys.insert(fp);
+    }
+    let mut migrated_existing: Option<Vec<Node>> = None;
+    if !legacy_vmess_prev.is_empty() {
+        let mut legacy_vmess_inc: BTreeMap<String, Vec<&String>> = BTreeMap::new();
+        for node in parsed {
+            if !existing_keys.contains(&node.fingerprint) {
+                if let Some(old_fp) = legacy_vmess_empty_sni_fingerprint(&node.protocol) {
+                    legacy_vmess_inc
+                        .entry(old_fp)
+                        .or_default()
+                        .push(&node.fingerprint);
+                }
+            }
+        }
+        for (old_fp, prev_indices) in legacy_vmess_prev {
+            if let Some(inc_fps) = legacy_vmess_inc.get(&old_fp) {
+                if let ([index], [new_fp]) = (prev_indices.as_slice(), inc_fps.as_slice()) {
+                    let list = migrated_existing
+                        .get_or_insert_with(|| existing_source_nodes.to_vec());
+                    list[*index].external_key = Some((*new_fp).clone());
+                }
+            }
+        }
+    }
+    let existing_slice: &[Node] = migrated_existing.as_deref().unwrap_or(existing_source_nodes);
+
     let mut existing_by_fp: BTreeMap<String, Vec<&Node>> = BTreeMap::new();
-    for node in existing_source_nodes {
+    for node in existing_slice {
         let fp = node
             .external_key
             .clone()
             .unwrap_or_else(|| compute_node_fingerprint(&node.protocol));
         existing_by_fp.entry(fp).or_default().push(node);
+    }
+
+    // Резервируем все ID существующих узлов, которые будут сохранены в этом обновлении,
+    // чтобы новые узлы (в т.ч. после миграций XHTTP/VMess) никогда не получили дубликат ID.
+    let mut used_ids: BTreeSet<String> = BTreeSet::new();
+    let mut pre_seen_fp: BTreeSet<&str> = BTreeSet::new();
+    for incoming in parsed {
+        if pre_seen_fp.insert(incoming.fingerprint.as_str()) {
+            if let Some(candidates) = existing_by_fp.get(&incoming.fingerprint) {
+                if candidates.len() == 1 {
+                    used_ids.insert(candidates[0].id.clone());
+                }
+            }
+        }
     }
 
     let mut seen_incoming_fp: BTreeSet<String> = BTreeSet::new();
@@ -2267,7 +2582,24 @@ pub fn reconcile_source_nodes(
             }
             _ => {
                 added_count += 1;
-                let stable_id = format!("node-{}-{}", source_id, &incoming.fingerprint[..12]);
+                let base_id = format!("node-{}-{}", source_id, &incoming.fingerprint[..12]);
+                let stable_id = if used_ids.insert(base_id.clone()) {
+                    base_id
+                } else {
+                    let full_id = format!("node-{}-{}", source_id, incoming.fingerprint);
+                    if used_ids.insert(full_id.clone()) {
+                        full_id
+                    } else {
+                        let mut suffix = 2usize;
+                        loop {
+                            let candidate = format!("{full_id}-{suffix}");
+                            if used_ids.insert(candidate.clone()) {
+                                break candidate;
+                            }
+                            suffix += 1;
+                        }
+                    }
+                };
                 resulting_nodes.push(Node {
                     id: stable_id,
                     source_id: source_id.to_string(),
@@ -2283,7 +2615,7 @@ pub fn reconcile_source_nodes(
     }
 
     let mut removed_ids = Vec::new();
-    for prev in existing_source_nodes {
+    for prev in existing_slice {
         if !matched_existing_ids.contains(&prev.id) {
             removed_ids.push(prev.id.clone());
         }

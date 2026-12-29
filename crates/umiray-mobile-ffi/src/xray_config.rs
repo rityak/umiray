@@ -423,6 +423,9 @@ pub(crate) fn validate_vision(
 }
 
 fn stream_security(cfg: &ProtocolConfig, network: &str) -> Result<Value, String> {
+    if extra(cfg, "allow_insecure").is_some_and(|value| !matches!(value, "" | "0" | "false")) {
+        return Err("Xray требует проверку сертификата TLS".into());
+    }
     let security = cfg.resolve_tls_security().map_err(|_| {
         "Не удалось определить TLS/REALITY. Проверьте защиту или импортируйте узел повторно".to_owned()
     })?;
@@ -430,9 +433,6 @@ fn stream_security(cfg: &ProtocolConfig, network: &str) -> Result<Value, String>
     match security {
         ResolvedTls::None => stream["security"] = json!("none"),
         ResolvedTls::Tls => {
-            if extra(cfg, "allow_insecure").is_some_and(|value| !matches!(value, "" | "0" | "false")) {
-                return Err("Xray требует проверку сертификата TLS".into());
-            }
             let mut tls = extension(cfg, "xray_tls", TLS_FIELDS)?;
             enforce_tls_verification(&tls)?;
             copy_string(&mut tls, "serverName", cfg.sni.as_deref());
@@ -672,7 +672,10 @@ fn managed_node(node: &Node) -> Result<Value, String> {
         }
         "trojan" => settings["password"] = json!(secret(&cfg, "password")?),
         "shadowsocks" => {
-            if extra(&cfg, "plugin").is_some_and(|plugin| !plugin.is_empty()) {
+            if cfg.secrets.contains_key("ss_plugin")
+                || extra(&cfg, "has_plugin").is_some_and(|v| !matches!(v, "" | "0" | "false"))
+                || extra(&cfg, "plugin").is_some_and(|plugin| !plugin.is_empty())
+            {
                 return Err("Этот плагин Shadowsocks не поддерживается Xray".into());
             }
             let method = secret(&cfg, "method")?;
