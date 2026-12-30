@@ -1708,6 +1708,39 @@ export async function getSmartState(): Promise<SmartStateView | null> {
   return invoke<SmartStateView>("get_smart_state");
 }
 
+export interface MobileRulesetsOtaStatus {
+  serial: number | null;
+  last_check_at_ms: number | null;
+  last_status: string | null;
+  has_trusted_keys: boolean;
+  in_progress: boolean;
+}
+
+export interface MobileRulesetsOtaCheckResult extends MobileRulesetsOtaStatus {
+  status: string;
+  error: string | null;
+}
+
+export async function getMobileRulesetsOtaStatus(): Promise<MobileRulesetsOtaStatus | null> {
+  if (!isTauriRuntime() || !/Android/i.test(navigator.userAgent)) return null;
+  return invoke("mobile_get_rulesets_ota_status");
+}
+
+export async function checkMobileRulesetsOta(force?: boolean): Promise<MobileRulesetsOtaCheckResult> {
+  if (!isTauriRuntime() || !/Android/i.test(navigator.userAgent)) {
+    return {
+      serial: null,
+      last_check_at_ms: null,
+      last_status: null,
+      has_trusted_keys: false,
+      in_progress: false,
+      status: "unavailable",
+      error: null,
+    };
+  }
+  return invoke("mobile_check_rulesets_ota", { force });
+}
+
 export async function setSmartManualMode(manualMode: boolean): Promise<SmartStateView | null> {
   if (!isTauriRuntime()) return null;
   return invoke<SmartStateView>("set_smart_manual_mode", { manualMode });

@@ -1,6 +1,6 @@
 import tailwindcss from "@tailwindcss/vite";
 import react from "@vitejs/plugin-react";
-import { defineConfig } from "vite";
+import { configDefaults, defineConfig } from "vitest/config";
 
 import { version } from "./package.json";
 
@@ -13,6 +13,7 @@ export default defineConfig({
   // и держать второе такое число в коде значило бы однажды соврать в отчёте.
   define: { __APP_VERSION__: JSON.stringify(version) },
   clearScreen: false,
+  test: { exclude: [...configDefaults.exclude, "**/target/**"] },
   server: {
     host: "127.0.0.1",
     port: 1420,

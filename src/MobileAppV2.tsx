@@ -65,6 +65,7 @@ import {
   type AdvancedEngineSettings,
   appMeta,
   cancelConnectVpn,
+  checkMobileRulesetsOta,
   clearAppLogs,
   connectVpn,
   copyToClipboard,
@@ -83,6 +84,7 @@ import {
   getDnsState,
   getExcludedApps,
   getMobileRouting,
+  getMobileRulesetsOtaStatus,
   getSettings,
   getSmartPoolCache,
   getSmartSettings,
@@ -106,6 +108,7 @@ import {
   type MobileLteNodeOverride,
   type MobileLteNodePolicy,
   type MobileRoutingState,
+  type MobileRulesetsOtaStatus,
   type MobileSmartSettings,
   mobileSetNodeLteOverride,
   normalizeMobileLteFilter,
@@ -1024,6 +1027,38 @@ function siteMatchLabel(matchType: SiteExclusionMatchType): string {
   }
 }
 
+function rulesetsOtaNotice(status: string) {
+  switch (status) {
+    case "updated":
+      return {
+        tone: "success",
+        title: t("Rulesets updated. New rules will apply on the next VPN connection or reload.", undefined, "ru"),
+      };
+    case "up_to_date":
+      return { tone: "success", title: t("Rulesets are up to date", undefined, "ru") };
+    case "vpn_required":
+      return { tone: "warning", title: t("Connect to VPN to check for rule updates. Downloads use the VPN tunnel.", undefined, "ru") };
+    case "wifi_required":
+      return { tone: "warning", title: t("Connect to an unmetered Wi-Fi network to check for rule updates.", undefined, "ru") };
+    case "in_progress":
+    case "checking":
+      return { tone: "warning", title: t("Checking for rule updates…", undefined, "ru") };
+    case "throttled":
+      return { tone: "warning", title: t("Rulesets were checked recently", undefined, "ru") };
+    case "signature_untrusted":
+    case "signature_missing":
+    case "signature_invalid":
+      return { tone: "danger", title: t("Could not verify the rule update signature", undefined, "ru") };
+    case "download_failed":
+    case "deadline_exceeded":
+    case "http_error":
+    case "proxy_error":
+      return { tone: "danger", title: t("Could not download rule updates", undefined, "ru") };
+    default:
+      return { tone: "danger", title: t("Could not check for rule updates", undefined, "ru") };
+  }
+}
+
 export default function MobileAppV2() {
   const { toast } = useToast();
   const notifyOk = useCallback((title: string) => { toast({ title, tone: "success" }); }, [toast]);
@@ -1053,6 +1088,116 @@ export default function MobileAppV2() {
       polls.clear();
     };
   }, [bumpActionEpoch]);
+  const [rulesetsOtaStatus, setRulesetsOtaStatus] = useState<MobileRulesetsOtaStatus | null>(null);
+  const [rulesetsOtaChecking, setRulesetsOtaChecking] = useState(false);
+  const [rulesetsOtaPollFailed, setRulesetsOtaPollFailed] = useState(false);
+  const rulesetsOtaCheckRef = useRef({ pending: false, sequence: 0 });
+  const rulesetsOtaNativeBusy = rulesetsOtaStatus?.in_progress === true && !rulesetsOtaPollFailed;
+
+  const refreshRulesetsOtaStatus = useCallback(async () => {
+    const check = rulesetsOtaCheckRef.current;
+    if (check.pending) return null;
+    const sequence = ++check.sequence;
+    try {
+      const status = await getMobileRulesetsOtaStatus();
+      if (!mountedRef.current || sequence !== check.sequence || check.pending) return null;
+      if (status) {
+        setRulesetsOtaStatus(status);
+        setRulesetsOtaPollFailed(false);
+      } else {
+        setRulesetsOtaStatus(null);
+      }
+      return status ?? null;
+    } catch {
+      return null;
+    }
+  }, []);
+
+  useEffect(() => {
+    if (tab !== "routes") return;
+    void refreshRulesetsOtaStatus();
+  }, [tab, refreshRulesetsOtaStatus]);
+
+  useEffect(() => {
+    if (tab !== "routes") return;
+    let followupTimer: number | null = null;
+    const onResume = () => {
+      void refreshRulesetsOtaStatus().then((status) => {
+        if (!mountedRef.current || status?.in_progress) return;
+        if (followupTimer !== null) window.clearTimeout(followupTimer);
+        followupTimer = window.setTimeout(() => {
+          followupTimer = null;
+          if (mountedRef.current) void refreshRulesetsOtaStatus();
+        }, 1500);
+      });
+    };
+    window.addEventListener("umiray:android-resume", onResume);
+    return () => {
+      window.removeEventListener("umiray:android-resume", onResume);
+      if (followupTimer !== null) window.clearTimeout(followupTimer);
+    };
+  }, [tab, refreshRulesetsOtaStatus]);
+
+  useEffect(() => {
+    if (tab !== "routes" || !rulesetsOtaNativeBusy || rulesetsOtaChecking) return;
+    let active = true;
+    let timer: number;
+    let failures = 0;
+    const MAX_POLL_FAILURES = 3;
+    const poll = async () => {
+      const check = rulesetsOtaCheckRef.current;
+      const sequence = ++check.sequence;
+      try {
+        const status = await getMobileRulesetsOtaStatus();
+        if (!active || !mountedRef.current || sequence !== check.sequence || check.pending) return;
+        if (status) {
+          failures = 0;
+          setRulesetsOtaStatus(status);
+          setRulesetsOtaPollFailed(false);
+          if (!status.in_progress) return;
+        } else {
+          failures += 1;
+        }
+      } catch {
+        if (!active || !mountedRef.current || sequence !== check.sequence || check.pending) return;
+        failures += 1;
+      }
+      if (failures >= MAX_POLL_FAILURES) {
+        if (active && mountedRef.current) setRulesetsOtaPollFailed(true);
+        return;
+      }
+      if (active) timer = window.setTimeout(poll, 2000);
+    };
+    timer = window.setTimeout(poll, 2000);
+    return () => {
+      active = false;
+      window.clearTimeout(timer);
+    };
+  }, [tab, rulesetsOtaNativeBusy, rulesetsOtaChecking]);
+
+  const checkRulesetsOta = async () => {
+    const check = rulesetsOtaCheckRef.current;
+    if (check.pending || rulesetsOtaNativeBusy) return;
+    check.pending = true;
+    ++check.sequence;
+    setRulesetsOtaPollFailed(false);
+    setRulesetsOtaChecking(true);
+    try {
+      const result = await checkMobileRulesetsOta(true);
+      if (!mountedRef.current) return;
+      setRulesetsOtaStatus(result);
+      const notice = rulesetsOtaNotice(result.status);
+      if (notice.tone === "success") notifyOk(notice.title);
+      else if (notice.tone === "warning") notifyWarn(notice.title);
+      else notifyErr(notice.title);
+    } catch {
+      if (mountedRef.current) notifyErr(t("Could not check for rule updates", undefined, "ru"));
+    } finally {
+      check.pending = false;
+      if (mountedRef.current) setRulesetsOtaChecking(false);
+    }
+  };
+
   const [version, setVersion] = useState("2.0");
 
   const [snapshot, setSnapshot] = useState<ServiceSnapshot | null>(null);
@@ -4483,6 +4628,49 @@ export default function MobileAppV2() {
                 )}
               </div>
             </div>
+
+            {rulesetsOtaStatus && (
+              <section aria-labelledby="rulesets-ota-title">
+                <h2 className="umm-group-label" id="rulesets-ota-title">
+                  {t("Routing rules updates", undefined, "ru")}
+                </h2>
+                <div className="umm-site-excl-card">
+                  {rulesetsOtaStatus.serial != null && (
+                    <div className="umm-sr-name">
+                      {t("Ruleset version: {serial}", { serial: rulesetsOtaStatus.serial }, "ru")}
+                    </div>
+                  )}
+                  <div className="umm-site-excl-hint">
+                    {rulesetsOtaStatus.last_check_at_ms != null && (
+                      <div>{t("Last checked: {time}", { time: formatRelativeAge(rulesetsOtaStatus.last_check_at_ms) }, "ru")}</div>
+                    )}
+                    {rulesetsOtaChecking || rulesetsOtaNativeBusy ? (
+                      <div>{rulesetsOtaNotice("in_progress").title}</div>
+                    ) : rulesetsOtaPollFailed ? (
+                      <div>{t("Could not refresh rule update status", undefined, "ru")}</div>
+                    ) : rulesetsOtaStatus.last_status === "checking" || rulesetsOtaStatus.last_status === "in_progress" ? (
+                      <div>{t("Previous rule update check was interrupted", undefined, "ru")}</div>
+                    ) : rulesetsOtaStatus.last_status ? (
+                      <div>{rulesetsOtaNotice(rulesetsOtaStatus.last_status).title}</div>
+                    ) : null}
+                    {!rulesetsOtaStatus.has_trusted_keys && (
+                      <div>{t("Using built-in rules. No trusted update signing key is configured.", undefined, "ru")}</div>
+                    )}
+                    {!connected && <div>{rulesetsOtaNotice("vpn_required").title}</div>}
+                  </div>
+                  <button
+                    type="button"
+                    className="umm-site-add-btn"
+                    disabled={rulesetsOtaChecking || rulesetsOtaNativeBusy}
+                    onClick={() => void checkRulesetsOta()}
+                  >
+                    {rulesetsOtaChecking || rulesetsOtaNativeBusy
+                      ? rulesetsOtaNotice("in_progress").title
+                      : t("Check for rule updates", undefined, "ru")}
+                  </button>
+                </div>
+              </section>
+            )}
 
             <div className="umm-apps-section" data-route-section="apps">
               <div className="umm-group-label">
