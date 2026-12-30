@@ -39,7 +39,7 @@ use umiray_core::domain::{
     EngineKind, NodeOverride, ProfileDocument, ProtectionPolicy, Revision, RuleAction, Source,
     SourceKind,
 };
-use umiray_core::parser::{parse_untrusted_payload, reconcile_source_nodes};
+use umiray_core::parser::{compute_node_fingerprint, parse_untrusted_payload, reconcile_source_nodes, ParseError, ParsedNode};
 use umiray_core::redaction::RedactedProtocolConfig;
 use umiray_core::settings::{
     compute_effective_overrides, validate_advanced_settings, validate_qd_settings,
@@ -52,10 +52,29 @@ use umiray_helper::{
     check_protocol_compatibility, HelperCompatibility, HelperRequest, HelperResponse,
     HELPER_PROTOCOL_VERSION,
 };
+use url::Url;
 
 pub const SERVICE_IPC_VERSION: u32 = 1;
+pub const MAX_CLIPBOARD_BYTES: usize = 512 * 1024;
 const MAX_EVENT_HISTORY: usize = 64;
 const MAX_IDEMPOTENCY_ENTRIES: usize = 256;
+
+fn normalized_subscription_url(raw: &str) -> Option<Url> {
+    let raw = raw.trim();
+    if raw.chars().any(|ch| ch.is_whitespace() || ch.is_control()) || raw.contains('\\') {
+        return None;
+    }
+    let mut url = Url::parse(raw).ok()?;
+    if !matches!(url.scheme(), "https" | "http")
+        || url.host_str().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        return None;
+    }
+    url.set_fragment(None);
+    Some(url)
+}
 
 /// Кто инициировал операцию через локальный API службы.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -371,7 +390,25 @@ impl ServiceRuntime {
                 source_name,
                 source_url,
                 raw_payload,
+                false,
             ),
+            ServiceOp::ImportClipboardNodes {
+                expected_revision,
+                source_id,
+                source_name,
+                raw_payload,
+            } => self.handle_import_subscription(
+                req.actor,
+                expected_revision,
+                source_id,
+                source_name,
+                None,
+                raw_payload,
+                true,
+            ),
+            ServiceOp::PreviewClipboardImport { raw_payload } => {
+                self.handle_preview_clipboard_import(&raw_payload)
+            }
             ServiceOp::ListNodes => ServiceResponseEnvelope::NodesList {
                 nodes: self
                     .doc
@@ -966,6 +1003,7 @@ impl ServiceRuntime {
         source_name: String,
         source_url: Option<String>,
         raw_payload: String,
+        deduplicate_existing_nodes: bool,
     ) -> ServiceResponseEnvelope {
         if self.doc.revision != expected_revision {
             return ServiceResponseEnvelope::Error {
@@ -978,16 +1016,59 @@ impl ServiceRuntime {
             };
         }
 
-        let parsed = match parse_untrusted_payload(&raw_payload) {
-            Ok(p) => p,
-            Err(e) => {
+        let source_exists = self.doc.sources.iter().any(|source| source.id == source_id);
+        if deduplicate_existing_nodes && (raw_payload.len() > MAX_CLIPBOARD_BYTES || source_exists) {
+            return ServiceResponseEnvelope::Error {
+                code: "invalid_clipboard_import".to_string(),
+                message: "Недопустимый импорт из буфера".to_string(),
+                current_revision: Some(self.doc.revision),
+            };
+        }
+        if !source_exists
+            && source_url
+                .as_deref()
+                .and_then(normalized_subscription_url)
+                .is_some_and(|url| self.has_subscription_url(&url))
+        {
+            return ServiceResponseEnvelope::Error {
+                code: "duplicate_subscription_url".to_string(),
+                message: "Подписка уже добавлена".to_string(),
+                current_revision: Some(self.doc.revision),
+            };
+        }
+        let mut parsed = match parse_untrusted_payload(&raw_payload) {
+            Ok(parsed) => parsed,
+            Err(error) => {
+                let message = if matches!(error, ParseError::ProviderNoticeOnly { .. }) {
+                    "Поставщик не вернул конфигурации узлов".to_string()
+                } else {
+                    error.to_string()
+                };
                 return ServiceResponseEnvelope::Error {
                     code: "parse_error".to_string(),
-                    message: e.to_string(),
+                    message,
                     current_revision: Some(self.doc.revision),
                 };
             }
         };
+
+        let skipped_existing = if deduplicate_existing_nodes {
+            self.filter_clipboard_nodes(&mut parsed.nodes)
+        } else {
+            0
+        };
+        if deduplicate_existing_nodes && parsed.nodes.is_empty() {
+            return ServiceResponseEnvelope::SubscriptionImported {
+                revision: self.doc.revision,
+                added: 0,
+                skipped_existing,
+                updated: 0,
+                removed: 0,
+                ignored_untrusted_sections: parsed.ignored_untrusted_sections,
+                conflicts: Vec::new(),
+                idempotent_replay: false,
+            };
+        }
 
         let existing_source_nodes: Vec<_> = self
             .doc
@@ -1016,6 +1097,7 @@ impl ServiceRuntime {
             return ServiceResponseEnvelope::SubscriptionImported {
                 revision: self.doc.revision,
                 added: 0,
+                skipped_existing,
                 updated: 0,
                 removed: 0,
                 ignored_untrusted_sections: parsed.ignored_untrusted_sections,
@@ -1055,10 +1137,12 @@ impl ServiceRuntime {
             }
         }
 
-        match self
-            .store
-            .save_profile(expected_revision, next.clone(), actor.as_str(), "import_subscription")
-        {
+        match self.store.save_profile(
+            expected_revision,
+            next.clone(),
+            actor.as_str(),
+            "import_subscription",
+        ) {
             Ok(rev) => {
                 next.revision = rev;
                 self.doc = next;
@@ -1066,6 +1150,7 @@ impl ServiceRuntime {
                 ServiceResponseEnvelope::SubscriptionImported {
                     revision: rev,
                     added: plan.added_count,
+                    skipped_existing,
                     updated: plan.updated_count,
                     removed: plan.removed_ids.len(),
                     ignored_untrusted_sections: parsed.ignored_untrusted_sections,
@@ -1079,6 +1164,84 @@ impl ServiceRuntime {
                 current_revision: Some(self.doc.revision),
             },
         }
+    }
+
+    fn handle_preview_clipboard_import(&self, raw: &str) -> ServiceResponseEnvelope {
+        let invalid = || ServiceResponseEnvelope::ClipboardImportPreview {
+            kind: "invalid".to_string(),
+            total_count: 0,
+            new_count: 0,
+            existing_count: 0,
+            duplicate_url: false,
+        };
+        if raw.len() > MAX_CLIPBOARD_BYTES {
+            return invalid();
+        }
+        if let Some(url) = normalized_subscription_url(raw) {
+            let duplicate_url = self.has_subscription_url(&url);
+            return ServiceResponseEnvelope::ClipboardImportPreview {
+                kind: "url".to_string(),
+                total_count: 1,
+                new_count: usize::from(!duplicate_url),
+                existing_count: usize::from(duplicate_url),
+                duplicate_url,
+            };
+        }
+
+        let Ok(mut parsed) = parse_untrusted_payload(raw) else {
+            return invalid();
+        };
+        let existing_count = self.filter_clipboard_nodes(&mut parsed.nodes);
+        let new_count = parsed.nodes.len();
+        if new_count + existing_count == 0 {
+            return invalid();
+        }
+        ServiceResponseEnvelope::ClipboardImportPreview {
+            kind: "nodes".to_string(),
+            total_count: new_count + existing_count,
+            new_count,
+            existing_count,
+            duplicate_url: false,
+        }
+    }
+
+    fn filter_clipboard_nodes(&self, nodes: &mut Vec<ParsedNode>) -> usize {
+        use std::collections::BTreeSet;
+
+        let known: BTreeSet<_> = self
+            .doc
+            .nodes
+            .iter()
+            .map(|node| {
+                node.external_key
+                    .clone()
+                    .unwrap_or_else(|| compute_node_fingerprint(&node.protocol))
+            })
+            .collect();
+        let mut seen = BTreeSet::new();
+        let mut skipped_existing = 0;
+        nodes.retain(|node| {
+            if !seen.insert(node.fingerprint.clone()) {
+                return false;
+            }
+            if known.contains(&node.fingerprint) {
+                skipped_existing += 1;
+                return false;
+            }
+            true
+        });
+        skipped_existing
+    }
+
+    fn has_subscription_url(&self, url: &Url) -> bool {
+        self.doc.sources.iter().any(|source| {
+            source
+                .url
+                .as_deref()
+                .and_then(normalized_subscription_url)
+                .as_ref()
+                == Some(url)
+        })
     }
 
     fn handle_check_helper(&self) -> ServiceResponseEnvelope {
@@ -1791,25 +1954,36 @@ impl ServiceRuntime {
                 current_revision: Some(self.doc.revision),
             };
         }
-        let existing_etag = self
+        let existing_source = self
             .doc
             .sources
             .iter()
-            .find(|s| s.id == source_id)
-            .and_then(|s| s.etag.as_deref());
-
-        let outcome =
-            match subscription::fetch_subscription_auto(&url, existing_etag, self.active_proxy_port())
-            {
-                Ok(o) => o,
-                Err(err) => {
-                    return ServiceResponseEnvelope::Error {
-                        code: "subscription_fetch_failed".to_string(),
-                        message: err.to_string(),
-                        current_revision: Some(self.doc.revision),
-                    };
-                }
+            .find(|source| source.id == source_id);
+        if existing_source.is_none()
+            && normalized_subscription_url(&url).is_some_and(|url| self.has_subscription_url(&url))
+        {
+            return ServiceResponseEnvelope::Error {
+                code: "duplicate_subscription_url".to_string(),
+                message: "Подписка уже добавлена".to_string(),
+                current_revision: Some(self.doc.revision),
             };
+        }
+        let existing_etag = existing_source.and_then(|source| source.etag.as_deref());
+
+        let outcome = match subscription::fetch_subscription_auto(
+            &url,
+            existing_etag,
+            self.active_proxy_port(),
+        ) {
+            Ok(o) => o,
+            Err(err) => {
+                return ServiceResponseEnvelope::Error {
+                    code: "subscription_fetch_failed".to_string(),
+                    message: err.to_string(),
+                    current_revision: Some(self.doc.revision),
+                };
+            }
+        };
 
         match outcome {
             subscription::SubscriptionFetchOutcome::NotModified { transport, .. } => {
@@ -1837,14 +2011,23 @@ impl ServiceRuntime {
                     source_name,
                     Some(url),
                     body,
+                    false,
                 );
                 match imported {
                     ServiceResponseEnvelope::SubscriptionImported {
                         added,
                         updated,
                         removed,
+                        conflicts,
                         ..
                     } => {
+                        if !conflicts.is_empty() {
+                            return ServiceResponseEnvelope::Error {
+                                code: "subscription_import_conflict".to_string(),
+                                message: "Конфликт при импорте подписки".to_string(),
+                                current_revision: Some(self.doc.revision),
+                            };
+                        }
                         if let Some(etag_val) = etag {
                             let mut next = self.doc.clone();
                             if let Some(src) = next.sources.iter_mut().find(|s| s.id == source_id) {
@@ -2517,6 +2700,7 @@ fn mark_idempotent_replay(resp: ServiceResponseEnvelope) -> ServiceResponseEnvel
         ServiceResponseEnvelope::SubscriptionImported {
             revision,
             added,
+            skipped_existing,
             updated,
             removed,
             ignored_untrusted_sections,
@@ -2525,6 +2709,7 @@ fn mark_idempotent_replay(resp: ServiceResponseEnvelope) -> ServiceResponseEnvel
         } => ServiceResponseEnvelope::SubscriptionImported {
             revision,
             added,
+            skipped_existing,
             updated,
             removed,
             ignored_untrusted_sections,
@@ -2539,6 +2724,281 @@ fn mark_idempotent_replay(resp: ServiceResponseEnvelope) -> ServiceResponseEnvel
 mod tests {
     use super::*;
     use umiray_core::crypto::{SecretKey, StorageCipher};
+
+    fn clipboard_runtime() -> ServiceRuntime {
+        ServiceRuntime::new(
+            ProfileStore::open_in_memory(StorageCipher::Plaintext).expect("profile store"),
+            "clipboard-test",
+        )
+        .expect("service runtime")
+    }
+
+    fn preview(rt: &ServiceRuntime, raw: &str) -> ServiceResponseEnvelope {
+        rt.handle_preview_clipboard_import(raw)
+    }
+
+    #[test]
+    fn clipboard_preview_detects_duplicate_url_and_ignores_url_fragment() {
+        let mut rt = clipboard_runtime();
+        let expected = rt.doc.revision;
+        let result = rt.handle_import_subscription(
+            ClientActor::Gui,
+            expected,
+            "src-url".into(),
+            "Private source".into(),
+            Some("https://subs.invalid/token-value#first".into()),
+            "vless://11111111-2222-3333-4444-555555555555@a.invalid:443#A".into(),
+            false,
+        );
+        assert!(matches!(
+            result,
+            ServiceResponseEnvelope::SubscriptionImported { .. }
+        ));
+        let result = preview(&rt, " HTTPS://SUBS.INVALID/token-value#second ");
+        assert!(
+            matches!(result, ServiceResponseEnvelope::ClipboardImportPreview {
+            kind, total_count: 1, new_count: 0, existing_count: 1, duplicate_url: true
+        } if kind == "url")
+        );
+    }
+
+    #[test]
+    fn payload_import_rejects_duplicate_url_for_new_source_and_allows_update() {
+        let mut rt = clipboard_runtime();
+        let import = |rt: &mut ServiceRuntime, source_id: &str, name: &str, url: &str| {
+            rt.handle_import_subscription(
+                ClientActor::Gui,
+                rt.doc.revision,
+                source_id.into(),
+                name.into(),
+                Some(url.into()),
+                "vless://11111111-2222-3333-4444-555555555555@a.invalid:443#A".into(),
+                false,
+            )
+        };
+        assert!(matches!(
+            import(&mut rt, "first", "Original", "https://subs.invalid/feed#first"),
+            ServiceResponseEnvelope::SubscriptionImported { added: 1, .. }
+        ));
+        let revision = rt.doc.revision;
+        let equivalent_url = " HTTPS://SUBS.INVALID/feed#second ";
+        assert!(matches!(
+            import(&mut rt, "second", "Duplicate", equivalent_url),
+            ServiceResponseEnvelope::Error { code, current_revision: Some(current_revision), .. }
+                if code == "duplicate_subscription_url" && current_revision == revision
+        ));
+        assert_eq!(rt.doc.revision, revision);
+        assert_eq!(rt.store.load_profile().unwrap().sources.len(), 1);
+        assert!(matches!(
+            import(&mut rt, "first", "Updated", equivalent_url),
+            ServiceResponseEnvelope::SubscriptionImported { .. }
+        ));
+        let saved = rt.store.load_profile().unwrap();
+        assert_eq!(saved.sources.len(), 1);
+        assert_eq!(saved.sources[0].name, "Updated");
+    }
+
+    #[test]
+    fn clipboard_preview_deduplicates_node_renames_and_counts_partial_overlap() {
+        let mut rt = clipboard_runtime();
+        let existing = "vless://11111111-2222-3333-4444-555555555555@a.invalid:443#Old";
+        let expected = rt.doc.revision;
+        let result = rt.handle_import_subscription(
+            ClientActor::Gui,
+            expected,
+            "src-existing".into(),
+            "Private source".into(),
+            None,
+            existing.into(),
+            false,
+        );
+        assert!(matches!(
+            result,
+            ServiceResponseEnvelope::SubscriptionImported { added: 1, .. }
+        ));
+
+        let renamed = "vless://11111111-2222-3333-4444-555555555555@a.invalid:443#New label";
+        assert!(
+            matches!(preview(&rt, renamed), ServiceResponseEnvelope::ClipboardImportPreview {
+            kind, total_count: 1, new_count: 0, existing_count: 1, duplicate_url: false
+        } if kind == "nodes")
+        );
+
+        let partial = format!("{renamed}\nss://YWVzLTI1Ni1nY206cGFzc3dvcmQ@b.invalid:8388#Fresh");
+        assert!(matches!(
+            preview(&rt, &partial),
+            ServiceResponseEnvelope::ClipboardImportPreview {
+                total_count: 2,
+                new_count: 1,
+                existing_count: 1,
+                duplicate_url: false,
+                ..
+            }
+        ));
+        let response = serde_json::to_string(&preview(&rt, &partial)).expect("serialize preview");
+        assert!(!response.contains("55555555"));
+        assert!(!response.contains("password"));
+        assert!(!response.contains("Fresh"));
+    }
+
+    fn import_clipboard(
+        rt: &mut ServiceRuntime,
+        source_id: &str,
+        raw_payload: &str,
+    ) -> ServiceResponseEnvelope {
+        rt.handle_request(ServiceRequestEnvelope {
+            client_ipc_version: SERVICE_IPC_VERSION,
+            actor: ClientActor::Gui,
+            request_id: None,
+            op: ServiceOp::ImportClipboardNodes {
+                expected_revision: rt.doc.revision,
+                source_id: source_id.into(),
+                source_name: "Clipboard".into(),
+                raw_payload: raw_payload.into(),
+            },
+        })
+    }
+
+    #[test]
+    fn clipboard_import_records_one_node_per_fingerprint_and_reports_actual_counts() {
+        let mut rt = clipboard_runtime();
+        let existing = "vless://11111111-2222-3333-4444-555555555555@a.invalid:443#Old";
+        assert!(matches!(
+            import_clipboard(&mut rt, "first", existing),
+            ServiceResponseEnvelope::SubscriptionImported {
+                added: 1,
+                skipped_existing: 0,
+                ..
+            }
+        ));
+
+        let fresh = "ss://YWVzLTI1Ni1nY206cGFzc3dvcmQ@b.invalid:8388";
+        let raw = format!("{existing}\n{fresh}#Fresh\n{fresh}#Renamed");
+        assert!(matches!(
+            preview(&rt, &raw),
+            ServiceResponseEnvelope::ClipboardImportPreview {
+                total_count: 2,
+                new_count: 1,
+                existing_count: 1,
+                ..
+            }
+        ));
+        assert!(matches!(
+            import_clipboard(&mut rt, "second", &raw),
+            ServiceResponseEnvelope::SubscriptionImported {
+                added: 1, skipped_existing: 1, conflicts, ..
+            } if conflicts.is_empty()
+        ));
+        let saved = rt.store.load_profile().expect("saved profile");
+        assert_eq!(saved.nodes.len(), 2);
+        assert!(saved
+            .nodes
+            .iter()
+            .any(|node| node.source_id == "second" && node.display_name == "Fresh"));
+
+        let revision = rt.doc.revision;
+        assert!(matches!(
+            import_clipboard(&mut rt, "duplicate", &raw),
+            ServiceResponseEnvelope::SubscriptionImported {
+                added: 0, skipped_existing: 2, conflicts, ..
+            } if conflicts.is_empty()
+        ));
+        assert_eq!(rt.doc.revision, revision);
+        assert_eq!(rt.doc.sources.len(), 2);
+    }
+
+    #[test]
+    fn clipboard_import_does_not_expose_provider_notice() {
+        let mut rt = clipboard_runtime();
+        let result = import_clipboard(
+            &mut rt,
+            "notice",
+            "vless://00000000-0000-0000-0000-000000000000@0.0.0.0:1?security=none#PrivateNotice",
+        );
+        assert!(matches!(
+            result,
+            ServiceResponseEnvelope::Error { code, message, .. }
+                if code == "parse_error" && !message.contains("PrivateNotice")
+        ));
+        assert!(rt.doc.sources.is_empty());
+    }
+
+    #[test]
+    fn url_import_preserves_shared_nodes_rejects_duplicate_url_and_allows_refresh() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+
+        let mut rt = clipboard_runtime();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let first = format!("{origin}/feed?key=First");
+        let second = format!("{origin}/feed?key=Second");
+        let serve = std::thread::spawn(move || {
+            for path in ["/feed?key=First", "/feed?key=Second", "/feed?key=First"] {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(3)))
+                    .unwrap();
+                let mut reader = BufReader::new(&stream);
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                assert!(line.starts_with(&format!("GET {path} ")));
+                let mut has_etag = false;
+                loop {
+                    line.clear();
+                    if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
+                        break;
+                    }
+                    has_etag |= line.eq_ignore_ascii_case("if-none-match: \"v1\"\r\n");
+                }
+                if has_etag {
+                    write!(
+                        stream,
+                        "HTTP/1.1 304 Not Modified\r\nConnection: close\r\n\r\n"
+                    )
+                    .unwrap();
+                } else {
+                    let body = "vless://11111111-2222-3333-4444-555555555555@a.invalid:443#Shared";
+                    write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nETag: \"v1\"\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+                }
+            }
+        });
+
+        let mut fetch = |source_id: &str, url: &str| {
+            rt.handle_fetch_subscription_url(
+                ClientActor::Gui,
+                rt.doc.revision,
+                source_id.into(),
+                source_id.into(),
+                url.into(),
+            )
+        };
+        assert!(matches!(
+            fetch("first", &first),
+            ServiceResponseEnvelope::SubscriptionRefreshed { added: 1, .. }
+        ));
+        assert!(matches!(fetch("duplicate", &format!("{first}#other")),
+            ServiceResponseEnvelope::Error { code, .. } if code == "duplicate_subscription_url"));
+        assert!(matches!(
+            fetch("second", &second),
+            ServiceResponseEnvelope::SubscriptionRefreshed { added: 1, .. }
+        ));
+        assert!(matches!(
+            fetch("first", &first),
+            ServiceResponseEnvelope::SubscriptionRefreshed {
+                not_modified: true,
+                added: 0,
+                ..
+            }
+        ));
+        serve.join().unwrap();
+
+        let saved = rt.store.load_profile().expect("saved profile");
+        assert_eq!(saved.sources.len(), 2);
+        assert_eq!(saved.nodes.len(), 2);
+        assert_eq!(saved.nodes[0].external_key, saved.nodes[1].external_key);
+        assert_ne!(saved.nodes[0].source_id, saved.nodes[1].source_id);
+    }
 
     #[test]
     fn mcp_disabled_by_default_and_cannot_modify_protection() {

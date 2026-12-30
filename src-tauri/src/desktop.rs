@@ -8,6 +8,7 @@ use crate::gpu;
 
 use serde::Serialize;
 use std::process::{Command, Stdio};
+use std::sync::Mutex;
 use std::thread;
 use std::time::Duration;
 use umiray_core::compiler::EngineCompatibilityReport;
@@ -22,7 +23,70 @@ use umiray_service::ipc::{
     ServiceOp, ServiceResponseEnvelope,
 };
 use umiray_service::subscription::FetchTransportUsed;
-use umiray_service::{ClientActor, RedactedNodeView, ServiceSnapshot};
+use umiray_service::{ClientActor, RedactedNodeView, ServiceSnapshot, MAX_CLIPBOARD_BYTES};
+
+// На X11 экземпляр удерживает владение скопированным текстом после возврата команды.
+static CLIPBOARD: Mutex<Option<arboard::Clipboard>> = Mutex::new(None);
+
+fn with_clipboard<T>(
+    operation: impl FnOnce(&mut arboard::Clipboard) -> Result<T, arboard::Error>,
+) -> Option<T> {
+    let mut clipboard = CLIPBOARD.lock().ok()?;
+    if clipboard.is_none() {
+        *clipboard = arboard::Clipboard::new().ok();
+    }
+    operation(clipboard.as_mut()?).ok()
+}
+
+#[tauri::command]
+async fn read_clipboard() -> String {
+    tauri::async_runtime::spawn_blocking(|| {
+        with_clipboard(arboard::Clipboard::get_text)
+            .filter(|text| text.len() <= MAX_CLIPBOARD_BYTES)
+            .unwrap_or_default()
+    })
+    .await
+    .unwrap_or_default()
+}
+
+#[tauri::command]
+async fn copy_to_clipboard(text: String) -> bool {
+    tauri::async_runtime::spawn_blocking(move || {
+        with_clipboard(|clipboard| clipboard.set_text(text)).is_some()
+    })
+    .await
+    .unwrap_or(false)
+}
+
+#[tauri::command]
+async fn preview_clipboard_import(
+    raw_payload: String,
+) -> Result<umiray_service::ipc::ClipboardImportPreview, String> {
+    if raw_payload.len() > MAX_CLIPBOARD_BYTES {
+        return Err("invalid_clipboard_import".to_string());
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        let _ = ensure_service_running();
+        match gui_client().send(ServiceOp::PreviewClipboardImport { raw_payload }, None) {
+            Ok(ServiceResponseEnvelope::ClipboardImportPreview {
+                kind,
+                total_count,
+                new_count,
+                existing_count,
+                duplicate_url,
+            }) => Ok(umiray_service::ipc::ClipboardImportPreview {
+                kind,
+                total_count,
+                new_count,
+                existing_count,
+                duplicate_url,
+            }),
+            _ => Err("clipboard_preview_failed".to_string()),
+        }
+    })
+    .await
+    .map_err(|_| "clipboard_preview_failed".to_string())?
+}
 
 #[derive(Debug, Clone, Serialize)]
 struct LegacyImportGuiResult {
@@ -178,32 +242,72 @@ fn list_nodes() -> Result<Vec<RedactedNodeView>, String> {
     }
 }
 
+#[derive(Serialize)]
+struct SubscriptionImportGuiResult {
+    #[serde(flatten)]
+    snapshot: ServiceSnapshot,
+    added: usize,
+    skipped_existing: usize,
+    conflict: bool,
+}
+
 #[tauri::command]
-fn import_subscription(
+async fn import_subscription(
     expected_revision: u64,
     source_id: String,
     source_name: String,
     source_url: Option<String>,
     raw_payload: String,
-) -> Result<ServiceSnapshot, String> {
-    let _ = ensure_service_running();
-    match gui_client().send(
+    deduplicate_existing_nodes: Option<bool>,
+) -> Result<SubscriptionImportGuiResult, String> {
+    let expected_revision = Revision(expected_revision);
+    let op = if deduplicate_existing_nodes == Some(true) && source_url.is_none() {
+        if raw_payload.len() > MAX_CLIPBOARD_BYTES {
+            return Err("invalid_clipboard_import".to_string());
+        }
+        ServiceOp::ImportClipboardNodes {
+            expected_revision,
+            source_id,
+            source_name,
+            raw_payload,
+        }
+    } else {
         ServiceOp::ImportSubscription {
-            expected_revision: Revision(expected_revision),
+            expected_revision,
             source_id,
             source_name,
             source_url,
             raw_payload,
-        },
-        None,
-    ) {
-        Ok(ServiceResponseEnvelope::SubscriptionImported { .. }) => Ok(initial_snapshot()),
-        Ok(ServiceResponseEnvelope::Error { code, message, .. }) => {
-            Err(format!("{code}: {message}"))
         }
-        Ok(other) => Err(format!("неожиданный ответ службы: {other:?}")),
-        Err(e) => Err(e.to_string()),
-    }
+    };
+    tauri::async_runtime::spawn_blocking(move || {
+        let _ = ensure_service_running();
+        match gui_client().send(op, None) {
+            Ok(ServiceResponseEnvelope::SubscriptionImported {
+                added,
+                skipped_existing,
+                conflicts,
+                ..
+            }) => {
+                let snapshot = match gui_client().send(ServiceOp::GetSnapshot, None) {
+                    Ok(ServiceResponseEnvelope::Snapshot { snapshot, .. }) => snapshot,
+                    _ => return Err("import_failed".to_string()),
+                };
+                Ok(SubscriptionImportGuiResult {
+                    snapshot,
+                    added,
+                    skipped_existing,
+                    conflict: !conflicts.is_empty(),
+                })
+            }
+            Ok(ServiceResponseEnvelope::Error { code, .. }) if code == "revision_conflict" => {
+                Err(code)
+            }
+            _ => Err("import_failed".to_string()),
+        }
+    })
+    .await
+    .map_err(|_| "import_failed".to_string())?
 }
 
 #[tauri::command]
@@ -559,45 +663,56 @@ fn export_redacted() -> Result<RedactedProfileExport, String> {
 }
 
 #[tauri::command]
-fn fetch_subscription_url(
+async fn fetch_subscription_url(
     expected_revision: u64,
     source_id: String,
     source_name: String,
     url: String,
 ) -> Result<SubscriptionRefreshGuiResult, String> {
-    let _ = ensure_service_running();
-    match gui_client().send(
-        ServiceOp::FetchSubscriptionUrl {
-            expected_revision: Revision(expected_revision),
-            source_id,
-            source_name,
-            url,
-        },
-        None,
-    ) {
-        Ok(ServiceResponseEnvelope::SubscriptionRefreshed {
-            snapshot,
-            not_modified,
-            added,
-            updated,
-            removed,
-            transport,
-            userinfo,
-        }) => Ok(SubscriptionRefreshGuiResult {
-            snapshot,
-            not_modified,
-            added,
-            updated,
-            removed,
-            transport,
-            userinfo,
-        }),
-        Ok(ServiceResponseEnvelope::Error { code, message, .. }) => {
-            Err(format!("{code}: {message}"))
+    tauri::async_runtime::spawn_blocking(move || {
+        let _ = ensure_service_running();
+        match gui_client().send(
+            ServiceOp::FetchSubscriptionUrl {
+                expected_revision: Revision(expected_revision),
+                source_id,
+                source_name,
+                url,
+            },
+            None,
+        ) {
+            Ok(ServiceResponseEnvelope::SubscriptionRefreshed {
+                snapshot,
+                not_modified,
+                added,
+                updated,
+                removed,
+                transport,
+                userinfo,
+            }) => Ok(SubscriptionRefreshGuiResult {
+                snapshot,
+                not_modified,
+                added,
+                updated,
+                removed,
+                transport,
+                userinfo,
+            }),
+            Ok(ServiceResponseEnvelope::Error { code, .. })
+                if matches!(
+                    code.as_str(),
+                    "duplicate_subscription_url"
+                        | "subscription_import_conflict"
+                        | "revision_conflict"
+                        | "subscription_fetch_failed"
+                ) =>
+            {
+                Err(code)
+            }
+            _ => Err("import_failed".to_string()),
         }
-        Ok(other) => Err(format!("неожиданный ответ службы: {other:?}")),
-        Err(e) => Err(e.to_string()),
-    }
+    })
+    .await
+    .map_err(|_| "import_failed".to_string())?
 }
 
 #[tauri::command]
@@ -844,6 +959,9 @@ pub fn run() {
             poll_snapshot,
             list_nodes,
             import_subscription,
+            read_clipboard,
+            copy_to_clipboard,
+            preview_clipboard_import,
             connect_vpn,
             disconnect_vpn,
             switch_engine,

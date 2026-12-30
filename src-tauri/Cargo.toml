@@ -25,6 +25,10 @@ serde_json.workspace = true
 tauri.workspace = true
 
 [target.'cfg(not(target_os = "android"))'.dependencies]
+arboard = { version = "3", default-features = false }
 tauri = { workspace = true, features = ["tray-icon", "image-png"] }
 umiray-core.workspace = true
 umiray-service.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+arboard = { version = "3", default-features = false, features = ["wayland-data-control"] }

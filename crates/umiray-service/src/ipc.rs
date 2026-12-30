@@ -128,6 +128,15 @@ pub struct EngineInstallView {
 
 pub use umiray_core::view::{NodePingResult, RedactedSourceView};
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClipboardImportPreview {
+    pub kind: String,
+    pub total_count: usize,
+    pub new_count: usize,
+    pub existing_count: usize,
+    pub duplicate_url: bool,
+}
+
 /// Конверт локального IPC-запроса к `umiray-service`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ServiceRequestEnvelope {
@@ -168,6 +177,13 @@ pub enum ServiceOp {
         source_url: Option<String>,
         raw_payload: String,
     },
+    ImportClipboardNodes {
+        expected_revision: Revision,
+        source_id: String,
+        source_name: String,
+        raw_payload: String,
+    },
+    PreviewClipboardImport { raw_payload: String },
     ListNodes,
     UpdateNodeTechnical {
         expected_revision: Revision,
@@ -337,11 +353,20 @@ pub enum ServiceResponseEnvelope {
     SubscriptionImported {
         revision: Revision,
         added: usize,
+        #[serde(default)]
+        skipped_existing: usize,
         updated: usize,
         removed: usize,
         ignored_untrusted_sections: Vec<String>,
         conflicts: Vec<ReconcileConflict>,
         idempotent_replay: bool,
+    },
+    ClipboardImportPreview {
+        kind: String,
+        total_count: usize,
+        new_count: usize,
+        existing_count: usize,
+        duplicate_url: bool,
     },
     NodesList {
         nodes: Vec<RedactedNodeView>,
@@ -444,15 +469,7 @@ impl ServiceClient {
         &self,
         req: &ServiceRequestEnvelope,
     ) -> Result<ServiceResponseEnvelope, ServiceIpcError> {
-        // Старт ядра может занять 5 с, при смене возможен ещё и откат.
-        let timeout = self.timeout.unwrap_or_else(|| match req.op {
-            ServiceOp::Connect { .. } | ServiceOp::SwitchEngine { .. }
-            | ServiceOp::PatchManual { .. }
-            | ServiceOp::UpdateNodeTechnical { verify_tunnel: true, .. }
-            | ServiceOp::UpdateVpnSettings { verify_tunnel: true, .. }
-            | ServiceOp::UpdateAdvancedSettings { verify_tunnel: true, .. } => Duration::from_secs(30),
-            _ => Duration::from_secs(3),
-        });
+        let timeout = self.timeout_for(&req.op);
         match &self.endpoint {
             ServiceEndpoint::UnixSocket(path) => send_unix(path, req, timeout),
             ServiceEndpoint::LoopbackTokenFile(path) => send_loopback(path, req, timeout),
@@ -462,6 +479,27 @@ impl ServiceClient {
                 )))
             }
         }
+    }
+
+    fn timeout_for(&self, op: &ServiceOp) -> Duration {
+        self.timeout.unwrap_or_else(|| match op {
+            // HTTP-загрузчик ждёт до 10 с на соединение и до 20 с на чтение.
+            ServiceOp::FetchSubscriptionUrl { .. } => Duration::from_secs(35),
+            // Старт ядра может занять 5 с, при смене возможен ещё и откат.
+            ServiceOp::Connect { .. }
+            | ServiceOp::SwitchEngine { .. }
+            | ServiceOp::PatchManual { .. }
+            | ServiceOp::UpdateNodeTechnical {
+                verify_tunnel: true, ..
+            }
+            | ServiceOp::UpdateVpnSettings {
+                verify_tunnel: true, ..
+            }
+            | ServiceOp::UpdateAdvancedSettings {
+                verify_tunnel: true, ..
+            } => Duration::from_secs(30),
+            _ => Duration::from_secs(3),
+        })
     }
 }
 
@@ -855,6 +893,31 @@ mod tests {
     use super::*;
     use umiray_core::crypto::StorageCipher;
     use umiray_core::storage::ProfileStore;
+
+    #[test]
+    fn subscription_fetch_has_a_longer_ipc_timeout() {
+        let client = ServiceClient::new(
+            ServiceEndpoint::loopback_file("unused.json"),
+            ClientActor::Gui,
+        );
+        let fetch = ServiceOp::FetchSubscriptionUrl {
+            expected_revision: Revision(0),
+            source_id: "source".into(),
+            source_name: "Source".into(),
+            url: "https://example.invalid/feed".into(),
+        };
+
+        assert!(client.timeout_for(&fetch) >= Duration::from_secs(35));
+        assert_eq!(
+            client.timeout_for(&ServiceOp::Handshake),
+            Duration::from_secs(3)
+        );
+        let override_timeout = Duration::from_secs(42);
+        assert_eq!(
+            client.with_timeout(override_timeout).timeout_for(&fetch),
+            override_timeout
+        );
+    }
 
     #[test]
     fn loopback_token_ipc_roundtrip_and_rejects_wrong_token() {

@@ -12,3 +12,4 @@ thiserror.workspace = true
 ureq.workspace = true
 umiray-core.workspace = true
 umiray-helper.workspace = true
+url.workspace = true

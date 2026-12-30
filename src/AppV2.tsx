@@ -30,7 +30,7 @@ import {
   Square,
   X,
 } from "lucide-react";
-import { type CSSProperties, type KeyboardEvent, memo, type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { type CSSProperties, type KeyboardEvent, memo, type ReactNode, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Checkbox, Popover, PowerButton, SegmentedControl, Select, Switch, useToast } from "rootik";
 import { t } from "./i18n";
 import { useAppearance } from "./settings/AppearanceProvider";
@@ -82,10 +82,12 @@ import {
   type ProtectionPolicy,
   type QdSettings,
   queryDiagnostics,
+  previewDesktopClipboardImport,
   type RedactedNodeView,
   type RedactedSourceView,
   refreshAllSubscriptions,
   refreshSubscription,
+  readClipboard,
   type RuleAction,
   selectRoutePreset,
   selectTarget,
@@ -101,6 +103,7 @@ import {
   windowMinimize,
   windowToggleMaximize,
 } from "./v2Api";
+import { clipboardPayloadHash, detectClipboardPayload } from "./sources/clipboardDetect";
 
 type MainTab = "network" | "routes" | "monitor" | "settings";
 type SettingsSubTab = "appearance" | "client" | "general" | "protection" | "advanced";
@@ -509,6 +512,32 @@ function DesktopAppearance() {
   );
 }
 
+const clipboardNodePlurals = new Intl.PluralRules("ru");
+
+function clipboardConfigBadge(type: string, count: number): string {
+  const values = { type, count };
+  switch (clipboardNodePlurals.select(count)) {
+    case "one":
+      return t("Pasted from clipboard: {type} · {count} node", values, "ru");
+    case "few":
+      return t("Pasted from clipboard: {type} · {count} nodes (few)", values, "ru");
+    default:
+      return t("Pasted from clipboard: {type} · {count} nodes", values, "ru");
+  }
+}
+
+function importErrorMessage(error: unknown): string {
+  switch (error) {
+    case "revision_conflict":
+    case "subscription_import_conflict":
+      return t("Import conflict", undefined, "ru");
+    case "subscription_fetch_failed":
+      return t("Could not load subscription", undefined, "ru");
+    default:
+      return t("Could not import subscription", undefined, "ru");
+  }
+}
+
 export default function AppV2() {
   const [tab, setTab] = useState<MainTab>("network");
   const [settingsTab, setSettingsTab] = useState<SettingsSubTab>("appearance");
@@ -523,6 +552,10 @@ export default function AppV2() {
 
   const [search, setSearch] = useState("");
   const [privacyHidden, setPrivacyHidden] = useState(true);
+  const privacyHiddenRef = useRef(privacyHidden);
+  useLayoutEffect(() => {
+    privacyHiddenRef.current = privacyHidden;
+  }, [privacyHidden]);
 
   const [previewEngine, setPreviewEngine] = useState<EngineKind>("mihomo");
   const [configText, setConfigText] = useState("");
@@ -543,13 +576,41 @@ export default function AppV2() {
   const [advancedDraft, setAdvancedDraft] = useState<AdvancedEngineSettings>(DEFAULT_ADVANCED);
 
   const [pinging, setPinging] = useState<string | null>(null);
-  const [busyAction, setBusyAction] = useState<string | null>(null);
+  const [busyAction, setBusyActionState] = useState<string | null>(null);
+  const busyActionRef = useRef<string | null>(null);
+  const setBusyAction = useCallback((action: string | null) => {
+    busyActionRef.current = action;
+    setBusyActionState(action);
+  }, []);
   const { toast } = useToast();
   // Import modal
   const [importOpen, setImportOpen] = useState(false);
   const [importName, setImportName] = useState("");
   const [importUrl, setImportUrl] = useState("");
   const [importPayload, setImportPayload] = useState("");
+  const [importPrefillBadge, setImportPrefillBadge] = useState("");
+  const lastAutoConsumedClipboardHash = useRef<string | null>(null);
+  const clipboardImportInFlightRef = useRef(false);
+  const importOpenRequest = useRef(0);
+  const importOpenRef = useRef(false);
+  const importFieldsEmptyRef = useRef(true);
+  const importSubmitRef = useRef<HTMLButtonElement>(null);
+  const setImportModalOpen = useCallback((open: boolean) => {
+    importOpenRef.current = open;
+    setImportOpen(open);
+  }, []);
+
+  useLayoutEffect(() => {
+    importFieldsEmptyRef.current = !(importName || importUrl || importPayload);
+  }, [importName, importUrl, importPayload]);
+
+  useLayoutEffect(() => {
+    if (importOpen && importPrefillBadge) importSubmitRef.current?.focus();
+  }, [importOpen, importPrefillBadge]);
+
+  useEffect(() => () => {
+    ++importOpenRequest.current;
+  }, []);
 
   // Engine switch analysis modal
   const [switchModal, setSwitchModal] = useState<{
@@ -801,6 +862,10 @@ export default function AppV2() {
   }, [tab, previewEngine, logLimit, refreshRoutes, refreshLogs]);
 
   const revision = extractRevision(snapshot?.revision);
+  const revisionRef = useRef(revision);
+  useLayoutEffect(() => {
+    revisionRef.current = revision;
+  }, [revision]);
   const outdated = externalRevision !== undefined && externalRevision > revision;
   const manual = useManualConfigs(tab === "settings" && settingsTab === "advanced", revision);
   const editorEngine = settingsTab === "advanced" ? manualEngines.find(id => id === advancedPage) : undefined;
@@ -1112,50 +1177,243 @@ export default function AppV2() {
     }
   };
 
+  const openImportModal = () => {
+    const request = ++importOpenRequest.current;
+    setImportModalOpen(true);
+    setImportPrefillBadge("");
+    const canPrefill = () => request === importOpenRequest.current
+      && importOpenRef.current && importFieldsEmptyRef.current;
+    if (!canPrefill()) return;
+    void (async () => {
+      try {
+        const text = await readClipboard({ automatic: true });
+        if (!canPrefill()) return;
+        const detected = detectClipboardPayload(text);
+        if (!detected) {
+          lastAutoConsumedClipboardHash.current = null;
+          return;
+        }
+        const hash = await clipboardPayloadHash(text);
+        if (!canPrefill() || hash === lastAutoConsumedClipboardHash.current) return;
+        lastAutoConsumedClipboardHash.current = hash;
+        const preview = await previewDesktopClipboardImport(text.trim());
+        if (!canPrefill()) return;
+        if (preview.kind === "invalid" || preview.new_count <= 0) return;
+        setImportName(detected.suggestedName);
+        if (detected.kind === "url") setImportUrl(text.trim());
+        else setImportPayload(text.trim());
+        setImportPrefillBadge(detected.kind === "url"
+          ? t("Pasted from clipboard", undefined, "ru")
+          : clipboardConfigBadge(detected.configType ?? "VPN", preview.new_count));
+      } catch {
+        // Clipboard read errors can include platform details; keep the empty form quiet.
+      }
+    })();
+  };
+
+  const clearImportDraft = () => {
+    setImportName("");
+    setImportUrl("");
+    setImportPayload("");
+    setImportPrefillBadge("");
+  };
+
+  const closeImportModal = () => {
+    ++importOpenRequest.current;
+    if (importPrefillBadge) clearImportDraft();
+    setImportModalOpen(false);
+  };
+
+  const editImportField = (setValue: (value: string) => void, value: string) => {
+    ++importOpenRequest.current;
+    setImportPrefillBadge("");
+    setValue(value);
+  };
+
+  const showImportResult = useCallback((result: {
+    added: number;
+    skippedExisting?: number;
+    conflict?: boolean;
+    subscription?: { name: string; transport: string };
+  }) => {
+    const { added, skippedExisting, conflict, subscription } = result;
+    if (conflict) {
+      showNotice("danger", t("Import conflict", undefined, "ru"));
+    } else if (added === 0) {
+      showNotice("info", skippedExisting
+        ? t("Already added earlier", undefined, "ru")
+        : t("Added nodes: +{count}", { count: added }, "ru"));
+    } else if (privacyHiddenRef.current) {
+      showNotice("success", t("Added nodes: +{count}", { count: added }, "ru"));
+    } else if (subscription) {
+      showNotice("success", t("Subscription \"{name}\" loaded ({transport}): +{added} nodes", {
+        ...subscription, added,
+      }, "ru"));
+    } else {
+      showNotice("success", t("Added nodes: +{count} ({existing} already existed)", {
+        count: added, existing: skippedExisting ?? 0,
+      }, "ru"));
+    }
+  }, [showNotice]);
+
+  const writeSubscriptionImport = useCallback(async (url: string, payload: string, name: string) => {
+    const sourceId = `src-${Date.now().toString(36)}`;
+    if (!payload) {
+      const result = await fetchSubscriptionUrl(revisionRef.current, sourceId, name, url);
+      applySnapshot(result.snapshot);
+      await refreshNodes().catch(() => undefined);
+      showImportResult({ added: result.added, subscription: { name, transport: result.transport } });
+    } else {
+      const result = await importSubscription({
+        expectedRevision: revisionRef.current,
+        sourceId,
+        sourceName: name,
+        sourceUrl: url || null,
+        rawPayload: payload,
+        deduplicateExistingNodes: !url && detectClipboardPayload(payload) !== null,
+      });
+      applySnapshot(result);
+      await refreshNodes().catch(() => undefined);
+      showImportResult({
+        added: result.added ?? 0,
+        skippedExisting: result.skipped_existing,
+        conflict: result.conflict,
+      });
+      return !result.conflict;
+    }
+    return true;
+  }, [applySnapshot, refreshNodes, showImportResult]);
+
+  useEffect(() => {
+    let timer: number | undefined;
+    let disposed = false;
+    const cancelFallback = () => {
+      window.clearTimeout(timer);
+      timer = undefined;
+    };
+    const isEditable = (target: EventTarget | null) =>
+      target instanceof Element && (
+        (target instanceof HTMLElement && target.isContentEditable)
+        || !!target.closest('input, textarea, select, [contenteditable=""], [contenteditable="true"], [contenteditable="plaintext-only"], [data-manual-editor]')
+      );
+    const canImport = (target: EventTarget | null) =>
+      !disposed && document.hasFocus() && !importOpenRef.current && !busyActionRef.current
+      && !isEditable(target) && !isEditable(document.activeElement);
+
+    const processGlobalClipboard = async (target: EventTarget | null, eventText?: string) => {
+      if (!canImport(target) || clipboardImportInFlightRef.current) return;
+      clipboardImportInFlightRef.current = true;
+      let ownsBusyAction = false;
+      let retryUrl = "";
+      let sourceName = "";
+      try {
+        const text = eventText ?? await readClipboard({ automatic: true });
+        if (!canImport(target)) return;
+        const detected = detectClipboardPayload(text);
+        if (!detected) {
+          lastAutoConsumedClipboardHash.current = null;
+          return;
+        }
+        const hash = await clipboardPayloadHash(text);
+        if (!canImport(target)) return;
+        lastAutoConsumedClipboardHash.current = hash;
+        const raw = text.trim();
+        const preview = await previewDesktopClipboardImport(raw);
+        if (!canImport(target)) return;
+        if (preview.kind === "invalid") return;
+        if (preview.new_count <= 0) {
+          showNotice("info", t("Already added earlier", undefined, "ru"));
+          return;
+        }
+        retryUrl = detected.kind === "url" ? raw : "";
+        sourceName = detected.suggestedName || t("Subscription", undefined, "ru");
+        ownsBusyAction = true;
+        setBusyAction("import");
+        await writeSubscriptionImport(retryUrl, retryUrl ? "" : raw, sourceName);
+      } catch (error) {
+        if (disposed || !ownsBusyAction) return;
+        if (error === "duplicate_subscription_url") {
+          showNotice("info", t("Already added earlier", undefined, "ru"));
+        } else if (retryUrl && (error === "subscription_fetch_failed" || error === "import_failed")) {
+          toast({
+            id: "clipboard-url-import-error",
+            tone: "danger",
+            duration: 8500,
+            title: <span className="um-toast">
+              <span className="um-toast-icon"><AlertTriangle size={18} aria-hidden="true" /></span>
+              <span className="um-toast-text">{importErrorMessage(error)}</span>
+              <button type="button" className="um-toast-action" onClick={() => {
+                if (importOpenRef.current || busyActionRef.current) return;
+                ++importOpenRequest.current;
+                if (importFieldsEmptyRef.current) {
+                  setImportName(sourceName);
+                  setImportUrl(retryUrl);
+                  setImportPrefillBadge(t("Pasted from clipboard", undefined, "ru"));
+                }
+                setImportModalOpen(true);
+              }}>{t("Open form", undefined, "ru")}</button>
+            </span>,
+          });
+        } else {
+          showNotice("danger", importErrorMessage(error));
+        }
+      } finally {
+        if (ownsBusyAction && busyActionRef.current === "import") setBusyAction(null);
+        clipboardImportInFlightRef.current = false;
+      }
+    };
+
+    const onPaste = (event: ClipboardEvent) => {
+      cancelFallback();
+      if (event.defaultPrevented) return;
+      void processGlobalClipboard(event.target, event.clipboardData?.getData("text/plain"));
+    };
+    const onKeyDown = (event: globalThis.KeyboardEvent) => {
+      if (event.defaultPrevented || event.repeat || !(event.ctrlKey || event.metaKey)
+        || event.key.toLowerCase() !== "v" || !canImport(event.target)
+        || clipboardImportInFlightRef.current) return;
+      cancelFallback();
+      timer = window.setTimeout(() => {
+        timer = undefined;
+        void processGlobalClipboard(event.target);
+      }, 60);
+    };
+    window.addEventListener("paste", onPaste);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      disposed = true;
+      cancelFallback();
+      window.removeEventListener("paste", onPaste);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [setBusyAction, setImportModalOpen, showNotice, toast, writeSubscriptionImport]);
+
   const handleImportSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (busyActionRef.current) return;
     const trimmedUrl = importUrl.trim();
     const trimmedPayload = importPayload.trim();
     if (!trimmedPayload && !trimmedUrl) {
       showNotice("danger", t("Enter an HTTPS subscription URL or paste links manually", undefined, "ru"));
       return;
     }
+    const request = ++importOpenRequest.current;
     const name = importName.trim() || t("Subscription", undefined, "ru");
-    const sourceId = `src-${Date.now().toString(36)}`;
     setBusyAction("import");
     try {
-      if (!trimmedPayload && trimmedUrl) {
-        const res = await fetchSubscriptionUrl(revision, sourceId, name, trimmedUrl);
-        applySnapshot(res.snapshot);
-        await refreshNodes();
-        setImportOpen(false);
-        setImportName("");
-        setImportUrl("");
-        setImportPayload("");
-        showNotice(
-          "success",
-          t("Subscription \"{name}\" loaded ({transport}): +{added} nodes", { name, transport: res.transport, added: res.added }, "ru"),
-        );
-      } else {
-        const next = await importSubscription({
-          expectedRevision: revision,
-          sourceId,
-          sourceName: name,
-          sourceUrl: trimmedUrl || null,
-          rawPayload: trimmedPayload,
-        });
-        applySnapshot(next);
-        await refreshNodes();
-        setImportOpen(false);
-        setImportName("");
-        setImportUrl("");
-        setImportPayload("");
-        showNotice("success", t("Subscription \"{name}\" imported", { name }, "ru"));
+      const imported = await writeSubscriptionImport(trimmedUrl, trimmedPayload, name);
+      if (imported && request === importOpenRequest.current) {
+        setImportModalOpen(false);
+        clearImportDraft();
       }
-    } catch (err) {
-      showNotice("danger", t("Import error: {error}", { error: formatError(err) }, "ru"));
+    } catch (error) {
+      if (error === "duplicate_subscription_url") {
+        showNotice("info", t("Already added earlier", undefined, "ru"));
+      } else {
+        showNotice("danger", importErrorMessage(error));
+      }
     } finally {
-      setBusyAction(null);
+      if (busyActionRef.current === "import") setBusyAction(null);
     }
   };
 
@@ -1254,7 +1512,7 @@ export default function AppV2() {
             {killSwitchOn ? <ShieldCheck size={16} /> : <Shield size={16} />}
             <span aria-hidden="true">Kill Switch</span>
           </button>
-          <button type="button" onClick={() => setImportOpen(true)} title={t("Import subscription", undefined, "ru")} aria-label={t("Import subscription", undefined, "ru")}><Plus size={16} /></button>
+          <button type="button" onClick={openImportModal} title={t("Import subscription", undefined, "ru")} aria-label={t("Import subscription", undefined, "ru")}><Plus size={16} /></button>
           <span className="um-divider" />
           <button type="button" onClick={() => void windowMinimize()} title={t("Minimize", undefined, "ru")} aria-label={t("Minimize", undefined, "ru")}><Minus size={13} /></button>
           <button type="button" onClick={() => void windowToggleMaximize()} title={t("Maximize", undefined, "ru")} aria-label={t("Maximize", undefined, "ru")}><Square size={11} /></button>
@@ -1312,7 +1570,10 @@ export default function AppV2() {
                   {pinging === "*" ? <Loader2 size={16} className="animate-spin" /> : <Gauge size={16} />}
                 </button>
               </>}
-              <button type="button" onClick={() => setPrivacyHidden(!privacyHidden)}
+              <button type="button" onClick={() => {
+                  privacyHiddenRef.current = !privacyHiddenRef.current;
+                  setPrivacyHidden(privacyHiddenRef.current);
+                }}
                 title={privacyHidden ? t("Show addresses", undefined, "ru") : t("Hide addresses", undefined, "ru")}
                 aria-label={privacyHidden ? t("Show addresses", undefined, "ru") : t("Hide addresses", undefined, "ru")}>
                 {privacyHidden ? <EyeOff size={16} /> : <Eye size={16} />}
@@ -1412,7 +1673,7 @@ export default function AppV2() {
                   </div>
                   {nodes.length === 0 ? (
                     <div style={{ display: "flex", gap: 8, flexWrap: "wrap", justifyContent: "center" }}>
-                      <button type="button" onClick={() => setImportOpen(true)} style={btnPrimary}>
+                      <button type="button" onClick={openImportModal} style={btnPrimary}>
                         <Plus size={14} />
                         {t("Import a subscription", undefined, "ru")}
                       </button>
@@ -1628,10 +1889,12 @@ export default function AppV2() {
               </div>
             )}
             {editorEngine ? (
-              <ManualEditor engine={editorEngine} loaded={manual} revision={outdated ? externalRevision : revision}
-                draft={manualDrafts[editorEngine]} live={connected ? activeEngine : null}
-                change={draft => setManualDrafts(prev => ({ ...prev, [editorEngine]: draft }))}
-                apply={saveManual} busy={!!busyAction} />
+              <div data-manual-editor style={{ display: "contents" }}>
+                <ManualEditor engine={editorEngine} loaded={manual} revision={outdated ? externalRevision : revision}
+                  draft={manualDrafts[editorEngine]} live={connected ? activeEngine : null}
+                  change={draft => setManualDrafts(prev => ({ ...prev, [editorEngine]: draft }))}
+                  apply={saveManual} busy={!!busyAction} />
+              </div>
             ) : (
             <div key={settingsTab + advancedPage} className="um-preferences um-scroll">
               {settingsTab !== "client" && <div className="um-fields">
@@ -2050,15 +2313,16 @@ export default function AppV2() {
         <Modal
           title={t("Import subscription", undefined, "ru")}
           icon={<Plus size={15} color="var(--rk-primary)" />}
-          onClose={() => setImportOpen(false)}
+          onClose={closeImportModal}
         >
           <form onSubmit={(e) => void handleImportSubmit(e)} style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+            {importPrefillBadge && <small className="um-hint" role="status">{importPrefillBadge}</small>}
             <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 11, color: "var(--rk-fg-secondary)" }}>
               {t("Source name", undefined, "ru")}
               <input
                 type="text"
                 value={importName}
-                onChange={(e) => setImportName(e.target.value)}
+                onChange={(e) => editImportField(setImportName, e.target.value)}
                 placeholder={t("For example, Main subscription", undefined, "ru")}
                 style={inputStyle}
               />
@@ -2068,7 +2332,7 @@ export default function AppV2() {
               <input
                 type="url"
                 value={importUrl}
-                onChange={(e) => setImportUrl(e.target.value)}
+                onChange={(e) => editImportField(setImportUrl, e.target.value)}
                 placeholder="https://example.com/sub"
                 style={inputStyle}
               />
@@ -2077,7 +2341,7 @@ export default function AppV2() {
               {t("Content (YAML / JSON / links)", undefined, "ru")}
               <textarea
                 value={importPayload}
-                onChange={(e) => setImportPayload(e.target.value)}
+                onChange={(e) => editImportField(setImportPayload, e.target.value)}
                 placeholder={t("vless://... or config", undefined, "ru")}
                 rows={5}
                 style={{
@@ -2090,10 +2354,10 @@ export default function AppV2() {
               />
             </label>
             <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
-              <button type="button" onClick={() => setImportOpen(false)} style={btnBase}>
+              <button type="button" onClick={closeImportModal} style={btnBase}>
                 {t("Cancel", undefined, "ru")}
               </button>
-              <button type="submit" disabled={busyAction === "import"} style={btnPrimary}>
+              <button ref={importSubmitRef} type="submit" disabled={!!busyAction} style={btnPrimary}>
                 {busyAction === "import" ? <Loader2 size={13} className="animate-spin" /> : <Plus size={13} />}
                 <span>{t("Import now", undefined, "ru")}</span>
               </button>

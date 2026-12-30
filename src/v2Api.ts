@@ -383,12 +383,21 @@ export interface ImportSubscriptionParams {
   sourceName: string;
   sourceUrl: string | null;
   rawPayload: string;
+  deduplicateExistingNodes?: boolean;
 }
 
 export interface ClipboardImportPreview {
   kind: "url" | "nodes" | "invalid";
   added: number;
   existing: number;
+}
+
+export interface DesktopClipboardImportPreview {
+  kind: "url" | "nodes" | "invalid";
+  total_count: number;
+  new_count: number;
+  existing_count: number;
+  duplicate_url: boolean;
 }
 
 export interface ClipboardNodesImportParams {
@@ -588,9 +597,15 @@ export async function listNodes(): Promise<RedactedNodeView[]> {
   });
 }
 
+export interface DesktopImportCounts {
+  added: number;
+  skipped_existing: number;
+  conflict: boolean;
+}
+
 export async function importSubscription(
   params: ImportSubscriptionParams,
-): Promise<ServiceSnapshot & ImportCompatibility> {
+): Promise<ServiceSnapshot & ImportCompatibility & Partial<DesktopImportCounts>> {
   if (!isTauriRuntime()) {
     bumpRev();
     previewState.nodes.push({
@@ -601,19 +616,32 @@ export async function importSubscription(
       compatible: true,
       source_name: params.sourceName,
     });
-    return { ...structuredClone(previewState.snapshot), compatible_count: 1, incompatible_count: 0 };
+    return {
+      ...structuredClone(previewState.snapshot),
+      compatible_count: 1,
+      incompatible_count: 0,
+      added: 1,
+      skipped_existing: 0,
+      conflict: false,
+    };
   }
-  return invoke<ServiceSnapshot & ImportCompatibility>("import_subscription", {
+  return invoke<ServiceSnapshot & ImportCompatibility & Partial<DesktopImportCounts>>("import_subscription", {
     expectedRevision: params.expectedRevision,
     sourceId: params.sourceId,
     sourceName: params.sourceName,
     sourceUrl: params.sourceUrl,
     rawPayload: params.rawPayload,
+    deduplicateExistingNodes: params.deduplicateExistingNodes,
   });
 }
 
 export async function previewClipboardImport(rawPayload: string): Promise<ClipboardImportPreview> {
   return invoke<ClipboardImportPreview>("preview_clipboard_import", { rawPayload });
+}
+
+export async function previewDesktopClipboardImport(rawPayload: string): Promise<DesktopClipboardImportPreview> {
+  if (!isTauriRuntime()) return { kind: "invalid", total_count: 0, new_count: 0, existing_count: 0, duplicate_url: false };
+  return invoke<DesktopClipboardImportPreview>("preview_clipboard_import", { rawPayload });
 }
 
 export async function importClipboardNodes(
