@@ -1,14 +1,16 @@
 //! Самостоятельный модуль умного подбора серверов Umiray (`umiray-core::smart`, D-019, T-027).
 //!
-//! Разделён на четыре независимые подсистемы:
+//! Подсистемы:
 //! - [`policy`] — глубина проверки (`Auto`/`Always`/`Off`), классификация проб, права и бюджеты;
 //! - [`history`] — скользящее окно из 3 свежих попыток на цель и учёт трафика;
 //! - [`selection`] — очерёдность, допуск по полной передаче, сервисы и ранжирование;
 //! - [`session`] — конечный автомат `SmartEngine`, подтверждение, откат и наблюдатель зависаний;
+//! - `passive_observer` — теневое обнаружение зависаний по событиям TUN-потоков;
 //! - [`shadow`] — теневое сравнение со старым выбором без переключения.
 
 pub mod history;
 pub mod lte_filter;
+mod passive_observer;
 pub mod policy;
 mod progress;
 pub mod selection;
@@ -26,9 +28,10 @@ pub use policy::{
 pub use session::SmartEngine;
 pub use shadow::{compare_shadow, LegacyCandidateSnapshot, ShadowComparisonReport};
 pub use types::{
-    CheckDepthSetting, EffectiveCheckDepth, NetworkKind, NetworkState, NodeDescriptor,
-    ProbeObservation, ProbeOutcome, ProbeTarget, SelectionTrigger, ServiceCheckConfig, ServiceKind,
-    SmartCommand, SmartDecisionSummary, SmartEvent, SmartNodeView, SmartSettings, SmartStateView,
+    CheckDepthSetting, EffectiveCheckDepth, FlowTelemetrySample, NetworkKind, NetworkState,
+    NodeDescriptor, PassiveObserverPhase, PassiveObserverView, ProbeObservation, ProbeOutcome,
+    ProbeTarget, SelectionTrigger, ServiceCheckConfig, ServiceKind, SmartCommand,
+    SmartDecisionSummary, SmartEvent, SmartNodeView, SmartSettings, SmartStateView,
     TrafficCounters, TrafficProgressSample,
 };
 

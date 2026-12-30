@@ -4,13 +4,15 @@ use std::collections::{BTreeMap, VecDeque};
 use std::io::ErrorKind;
 use std::path::PathBuf;
 use umiray_core::smart::history::ObservationHistory;
+use umiray_core::smart::policy::{classify_observation, STALL_IDLE_MS};
 use umiray_core::smart::selection::{
     evaluate_node, pick_failover_candidate, rank_evaluations, FailoverPick,
 };
 use umiray_core::smart::{
-    compare_shadow, CheckDepthSetting, EffectiveCheckDepth, LegacyCandidateSnapshot, NetworkKind,
-    NetworkState, NodeDescriptor, ProbeObservation, ProbeTarget, SelectionTrigger, SmartCommand,
-    SmartDecisionSummary, SmartEngine, SmartEvent, SmartSettings,
+    compare_shadow, CheckDepthSetting, EffectiveCheckDepth, FlowTelemetrySample,
+    LegacyCandidateSnapshot, NetworkKind, NetworkState, NodeDescriptor, PassiveObserverPhase,
+    PassiveObserverView, ProbeObservation, ProbeOutcome, ProbeTarget, SelectionTrigger,
+    SmartCommand, SmartDecisionSummary, SmartEngine, SmartEvent, SmartSettings, SmartStateView,
 };
 
 fn s010_lte_csv() -> Option<String> {
@@ -4534,4 +4536,261 @@ fn t029_recovery_verifies_and_persists_first_route_before_refill() {
         engine.state_view(34_600).last_decision,
         SmartDecisionSummary::Switched { .. }
     ));
+}
+
+fn stalled_flow_event() -> SmartEvent {
+    SmartEvent::FlowTelemetry(FlowTelemetrySample {
+        active_user_flows: 1,
+        failed_dials: 0,
+        flows_without_progress: 1,
+        ms_since_last_progress: None,
+        payload_progress_seq: 0,
+    })
+}
+
+fn stalled_probe_reply(command: &SmartCommand) -> ProbeObservation {
+    let mut observation = reply(command, true);
+    observation.bytes_read = 0;
+    observation.elapsed_ms = STALL_IDLE_MS;
+    observation.max_idle_ms = STALL_IDLE_MS;
+    assert_eq!(classify_observation(&observation), ProbeOutcome::Stalled);
+    observation
+}
+
+#[test]
+fn t029_passive_shadow_detection_has_no_commands_and_correlates_active_health() {
+    for passed in [true, false] {
+        let mut engine =
+            connected_engine(SmartSettings::default(), vec![node("a")], NetworkKind::Wifi);
+        let event_json = serde_json::json!({
+            "type": "flow_telemetry",
+            "active_user_flows": 1,
+            "failed_dials": 0,
+            "flows_without_progress": 1,
+            "ms_since_last_progress": null,
+            "payload_progress_seq": 0
+        });
+        let event: SmartEvent = serde_json::from_value(event_json.clone()).unwrap();
+        assert_eq!(event, stalled_flow_event());
+        assert_eq!(serde_json::to_value(&event).unwrap(), event_json);
+        let mut legacy_event = event_json;
+        legacy_event
+            .as_object_mut()
+            .unwrap()
+            .remove("payload_progress_seq");
+        assert_eq!(
+            serde_json::from_value::<SmartEvent>(legacy_event).unwrap(),
+            event
+        );
+        assert!(engine.handle_event(event.clone(), 1_000).is_empty());
+        assert_eq!(
+            engine.state_view(1_000).passive_observer.phase,
+            PassiveObserverPhase::Suspect
+        );
+        assert!(engine.handle_event(event, 5_000).is_empty());
+        let view = engine.state_view(5_000);
+        assert_eq!(
+            view.passive_observer.phase,
+            PassiveObserverPhase::Confirming
+        );
+        assert!(view.passive_observer.shadow_mode);
+        assert_eq!(view.passive_observer.shadow_detections, 1);
+        assert_eq!(view.active_node_id.as_deref(), Some("a"));
+
+        let mut old_json = serde_json::to_value(&view).unwrap();
+        assert_eq!(
+            serde_json::from_value::<SmartStateView>(old_json.clone()).unwrap(),
+            view
+        );
+        old_json.as_object_mut().unwrap().remove("passive_observer");
+        let legacy: SmartStateView = serde_json::from_value(old_json).unwrap();
+        assert_eq!(legacy.passive_observer, PassiveObserverView::default());
+
+        let commands = engine.handle_event(
+            SmartEvent::StartSelection {
+                trigger: SelectionTrigger::BackgroundTick,
+            },
+            5_100,
+        );
+        assert!(matches!(
+            commands.as_slice(),
+            [SmartCommand::RunProbe {
+                verify_active_route: true,
+                ..
+            }]
+        ));
+        let result = if passed {
+            reply(&commands[0], true)
+        } else {
+            stalled_probe_reply(&commands[0])
+        };
+        let mut stale = result.clone();
+        stale.network_gen += 1;
+        assert!(probe_reply(&mut engine, stale, 5_200).is_empty());
+        assert_eq!(
+            engine.state_view(5_200).passive_observer,
+            view.passive_observer
+        );
+
+        probe_reply(&mut engine, result, 5_100 + u64::from(STALL_IDLE_MS));
+        let resolved = engine.state_view(10_100).passive_observer;
+        assert_eq!(resolved.phase, PassiveObserverPhase::Cooldown);
+        assert_eq!(resolved.shadow_detections, 1);
+        assert_eq!(resolved.shadow_false_alarms, u32::from(passed));
+        assert_eq!(resolved.shadow_confirmed_stalls, u32::from(!passed));
+        assert_eq!(
+            engine.state_view(65_000).passive_observer.phase,
+            PassiveObserverPhase::Healthy
+        );
+    }
+}
+
+#[test]
+fn t029_passive_shadow_suppresses_suspicion_during_background_probes() {
+    let mut engine = connected_engine(SmartSettings::default(), vec![node("a")], NetworkKind::Wifi);
+    let commands = engine.handle_event(
+        SmartEvent::StartSelection {
+            trigger: SelectionTrigger::BackgroundTick,
+        },
+        500,
+    );
+    assert!(matches!(
+        commands.as_slice(),
+        [SmartCommand::RunProbe { .. }]
+    ));
+    for now_ms in [1_000, 5_000] {
+        assert!(engine.handle_event(stalled_flow_event(), now_ms).is_empty());
+        assert_eq!(
+            engine.state_view(now_ms).passive_observer,
+            PassiveObserverView::default()
+        );
+    }
+    probe_reply(&mut engine, reply(&commands[0], true), 5_100);
+    assert!(engine.handle_event(stalled_flow_event(), 5_200).is_empty());
+    assert_eq!(
+        engine.state_view(5_200).passive_observer.phase,
+        PassiveObserverPhase::Suspect
+    );
+}
+
+#[test]
+fn t029_passive_shadow_waits_for_bulk_verification() {
+    let mut engine = connected_engine(
+        SmartSettings {
+            check_depth: CheckDepthSetting::Always,
+            ..SmartSettings::default()
+        },
+        vec![node("a")],
+        NetworkKind::Wifi,
+    );
+    engine.handle_event(stalled_flow_event(), 1_000);
+    engine.handle_event(stalled_flow_event(), 5_000);
+    let transfer = engine.handle_event(
+        SmartEvent::StartSelection {
+            trigger: SelectionTrigger::StallSuspected,
+        },
+        5_100,
+    );
+    assert!(matches!(
+        transfer.as_slice(),
+        [SmartCommand::RunProbe {
+            target: ProbeTarget::Transfer64K,
+            verify_active_route: true,
+            ..
+        }]
+    ));
+    let bulk = probe_reply(&mut engine, reply(&transfer[0], true), 5_600);
+    assert!(matches!(
+        bulk.as_slice(),
+        [SmartCommand::RunProbe {
+            target: ProbeTarget::Transfer256K,
+            verify_active_route: true,
+            ..
+        }]
+    ));
+    let pending = engine.state_view(5_600).passive_observer;
+    assert_eq!(pending.phase, PassiveObserverPhase::Confirming);
+    assert_eq!(pending.shadow_false_alarms, 0);
+    probe_reply(&mut engine, stalled_probe_reply(&bulk[0]), 10_600);
+    let resolved = engine.state_view(10_600).passive_observer;
+    assert_eq!(resolved.phase, PassiveObserverPhase::Cooldown);
+    assert_eq!(resolved.shadow_detections, 1);
+    assert_eq!(resolved.shadow_confirmed_stalls, 1);
+    assert_eq!(resolved.shadow_false_alarms, 0);
+}
+
+#[test]
+fn t029_passive_shadow_does_not_classify_zero_elapsed_probe() {
+    let mut engine = connected_engine(SmartSettings::default(), vec![node("a")], NetworkKind::Wifi);
+    engine.handle_event(stalled_flow_event(), 1_000);
+    engine.handle_event(stalled_flow_event(), 5_000);
+    let commands = engine.handle_event(
+        SmartEvent::StartSelection {
+            trigger: SelectionTrigger::BackgroundTick,
+        },
+        5_100,
+    );
+    let mut invalid = reply(&commands[0], true);
+    invalid.elapsed_ms = 0;
+    assert_eq!(classify_observation(&invalid), ProbeOutcome::Invalid);
+    let pending = engine.state_view(5_100).passive_observer;
+    assert_eq!(pending.phase, PassiveObserverPhase::Confirming);
+    probe_reply(&mut engine, invalid, 5_200);
+    assert_eq!(engine.state_view(5_200).passive_observer, pending);
+    assert_eq!(
+        engine.state_view(35_001).passive_observer.phase,
+        PassiveObserverPhase::Cooldown
+    );
+}
+
+#[test]
+fn t029_passive_observer_resets_on_route_or_mode_change() {
+    for (boundary, suppressed) in [
+        (SmartEvent::VpnDisconnected, true),
+        (SmartEvent::ManualModeChanged { manual_mode: true }, true),
+        (
+            SmartEvent::NetworkChanged {
+                network: net(NetworkKind::Cellular, 2),
+            },
+            false,
+        ),
+        (
+            SmartEvent::ManualNodeSelected {
+                node_id: "b".into(),
+                profile_revision: 11,
+            },
+            false,
+        ),
+    ] {
+        let mut engine = connected_engine(
+            SmartSettings::default(),
+            vec![node("a"), node("b")],
+            NetworkKind::Wifi,
+        );
+        assert!(engine.handle_event(stalled_flow_event(), 1_000).is_empty());
+        assert!(engine.handle_event(stalled_flow_event(), 5_000).is_empty());
+        assert_eq!(
+            engine.state_view(5_000).passive_observer.phase,
+            PassiveObserverPhase::Confirming
+        );
+
+        engine.handle_event(boundary, 5_100);
+        let reset = engine.state_view(5_100).passive_observer;
+        assert_eq!(reset.phase, PassiveObserverPhase::Healthy);
+        assert_eq!(reset.shadow_detections, 1);
+
+        assert!(engine.handle_event(stalled_flow_event(), 5_200).is_empty());
+        assert_eq!(
+            engine.state_view(5_200).passive_observer.phase,
+            if suppressed {
+                PassiveObserverPhase::Healthy
+            } else {
+                PassiveObserverPhase::Suspect
+            },
+        );
+        if suppressed {
+            assert!(engine.handle_event(stalled_flow_event(), 9_200).is_empty());
+            assert_eq!(engine.state_view(9_200).passive_observer, reset);
+        }
+    }
 }

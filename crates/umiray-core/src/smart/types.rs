@@ -393,6 +393,65 @@ pub struct TrafficProgressSample {
     pub network_gen: u64,
 }
 
+/// Обезличенные агрегаты пользовательских TUN-потоков на текущем выходе.
+/// Источник исключает Smart-пробы, DNS, `verify-in` и Direct из всех полей.
+///
+/// Передаётся в порядке наблюдения, после событий смены сети/выхода только
+/// для нового маршрута. Пока есть спрос, источник сообщает изменения спроса
+/// и прогресса и может повторно сообщить о продолжающемся зависании.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FlowTelemetrySample {
+    pub active_user_flows: u32,
+    /// Новые неудачные попытки соединения с момента предыдущего сообщения.
+    /// Первый интервал начинается при подключении или смене маршрута.
+    pub failed_dials: u32,
+    /// Число потоков, ожидающих полезные данные и не продвигающихся.
+    pub flows_without_progress: u32,
+    /// Возраст последнего прогресса полезных данных на момент события,
+    /// измеренный монотонными часами источника. `None`, если прогресса ещё не было.
+    pub ms_since_last_progress: Option<u64>,
+    /// Монотонный счётчик прогресса на текущем маршруте. Растёт только
+    /// при передаче полезных данных и сохраняется при закрытии потока.
+    #[serde(default)]
+    pub payload_progress_seq: u64,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PassiveObserverPhase {
+    #[default]
+    Healthy,
+    Suspect,
+    Confirming,
+    Recovering,
+    Cooldown,
+}
+
+/// Диагностика теневого наблюдателя за время жизни экземпляра Smart.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PassiveObserverView {
+    pub phase: PassiveObserverPhase,
+    pub shadow_mode: bool,
+    pub shadow_detections: u32,
+    pub shadow_confirmed_stalls: u32,
+    pub shadow_false_alarms: u32,
+    pub last_detection_reason: Option<String>,
+}
+
+impl Default for PassiveObserverView {
+    fn default() -> Self {
+        Self {
+            phase: PassiveObserverPhase::Healthy,
+            shadow_mode: true,
+            shadow_detections: 0,
+            shadow_confirmed_stalls: 0,
+            shadow_false_alarms: 0,
+            last_detection_reason: None,
+        }
+    }
+}
+
 /// Причина запуска цикла подбора.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -462,6 +521,7 @@ pub enum SmartEvent {
     TrafficSample {
         counters: TrafficCounters,
     },
+    FlowTelemetry(FlowTelemetrySample),
     ProbeResult {
         observation: ProbeObservation,
     },
@@ -676,6 +736,8 @@ pub struct SmartStateView {
     pub connected: bool,
     pub manual_mode: bool,
     pub progress_watch_enabled: bool,
+    #[serde(default)]
+    pub passive_observer: PassiveObserverView,
     pub active_node_id: Option<String>,
     pub consecutive_active_failures: u8,
     pub cooling_down: bool,

@@ -6,6 +6,7 @@
 //! - гарантирует одинаковые решения при запуске из окна и из фоновой службы без WebView.
 
 use crate::smart::history::ObservationHistory;
+use crate::smart::passive_observer::PassiveObserver;
 use crate::smart::policy::{
     allows_auto_switch, allows_background_checks, allows_progress_watcher, allows_winner_speed,
     classify_observation, compute_backoff_ms, compute_policy, effective_depth, is_network_ready,
@@ -41,6 +42,7 @@ struct PendingProbe {
     target: ProbeTarget,
     issued_at_ms: u64,
     experiment_pair: bool,
+    checks_active_route: bool,
 }
 
 impl PendingProbe {
@@ -219,6 +221,7 @@ pub struct SmartEngine {
     next_retry_id: u64,
     retry: Option<(u64, u64, SelectionTrigger)>,
     progress_watch_enabled: bool,
+    passive_observer: PassiveObserver,
     partial_progress: PartialProgress,
     healthy_route: HealthyRoute,
     next_partial_check_ms: u64,
@@ -284,6 +287,7 @@ impl SmartEngine {
             next_retry_id: 1,
             retry: None,
             progress_watch_enabled: false,
+            passive_observer: PassiveObserver::default(),
             partial_progress: PartialProgress::default(),
             healthy_route: HealthyRoute::default(),
             next_partial_check_ms: 0,
@@ -307,6 +311,7 @@ impl SmartEngine {
 
     /// Единая точка входа событий. Всегда возвращает список команд для исполнителя.
     pub fn handle_event(&mut self, event: SmartEvent, now_ms: u64) -> Vec<SmartCommand> {
+        self.passive_observer.advance_clock(now_ms);
         let mut cmds = Vec::new();
         match event {
             SmartEvent::RetryDue { retry_id } => {
@@ -351,6 +356,18 @@ impl SmartEngine {
                 let changed = self.nodes != nodes
                     || self.profile_revision != profile_revision
                     || self.active_node_id != active_node_id;
+                let active_revision = |catalog: &[NodeDescriptor]| {
+                    catalog
+                        .iter()
+                        .find(|node| Some(&node.id) == active_node_id.as_ref())
+                        .map(|node| node.revision)
+                };
+                if self.active_node_id != active_node_id
+                    || self.profile_revision != profile_revision
+                    || active_revision(&self.nodes) != active_revision(&nodes)
+                {
+                    self.passive_observer.reset();
+                }
                 self.last_failed_attempts.retain(|id, _| {
                     let old = self.nodes.iter().find(|node| &node.id == id);
                     old.is_some() && old == nodes.iter().find(|node| &node.id == id)
@@ -390,6 +407,7 @@ impl SmartEngine {
                 let key_changed = self.network.key != network.key;
                 let prev_wifi = self.unmetered_wifi();
                 if self.network != network {
+                    self.passive_observer.reset();
                     self.healthy_route = HealthyRoute::default();
                     self.partial_progress = PartialProgress::default();
                 }
@@ -454,6 +472,9 @@ impl SmartEngine {
                 let new_session = !self.connected || self.session_gen != session_gen;
                 let profile_changed = self.profile_revision != profile_revision
                     || self.active_node_id != active_node_id;
+                if new_session || profile_changed {
+                    self.passive_observer.reset();
+                }
                 if new_session {
                     self.end_session_run("новая сессия VPN", &mut cmds);
                     self.recovered_initial_route = false;
@@ -493,6 +514,7 @@ impl SmartEngine {
                 }
             }
             SmartEvent::VpnDisconnected => {
+                self.passive_observer.reset();
                 self.startup_transfer = None;
                 self.recovered_initial_route = false;
                 self.connected = false;
@@ -505,6 +527,7 @@ impl SmartEngine {
                 self.startup_transfer = None;
                 self.manual_mode = manual_mode;
                 if manual_mode {
+                    self.passive_observer.reset();
                     self.cancel_inflight_if_needed("переход в ручной режим", now_ms, &mut cmds);
                 }
                 self.sync_progress_watcher(&mut cmds);
@@ -514,6 +537,7 @@ impl SmartEngine {
                 profile_revision,
             } => {
                 self.startup_transfer = None;
+                self.passive_observer.reset();
                 self.active_node_id = Some(node_id.clone());
                 self.profile_revision = profile_revision;
                 self.consecutive_active_failures = 0;
@@ -528,6 +552,11 @@ impl SmartEngine {
                 node_id,
                 profile_revision,
             } => {
+                if self.active_node_id.as_ref() == Some(&node_id)
+                    && self.profile_revision == profile_revision
+                {
+                    self.passive_observer.reset();
+                }
                 if self.settings.auto_winner_speed_test {
                     self.measure_selected_node(
                         &node_id,
@@ -546,6 +575,27 @@ impl SmartEngine {
             }
             SmartEvent::TrafficSample { counters } => {
                 self.handle_traffic_sample(counters, now_ms, &mut cmds);
+            }
+            SmartEvent::FlowTelemetry(sample) => {
+                if self.connected
+                    && !self.manual_mode
+                    && self.active_node_id.is_some()
+                    && is_network_ready(&self.network)
+                    && !matches!(
+                        self.phase,
+                        Phase::ApplyingSwitch { .. }
+                            | Phase::VerifyingSwitch { .. }
+                            | Phase::PersistingSwitch { .. }
+                            | Phase::RollingBack { .. }
+                    )
+                {
+                    self.passive_observer.observe(
+                        sample,
+                        now_ms,
+                        matches!(self.phase, Phase::Idle),
+                    );
+                }
+                return cmds;
             }
             SmartEvent::ProbeResult { observation } => {
                 self.handle_probe_result(observation, false, now_ms, &mut cmds);
@@ -809,6 +859,7 @@ impl SmartEngine {
             connected: self.connected,
             manual_mode: self.manual_mode,
             progress_watch_enabled: self.progress_watch_enabled,
+            passive_observer: self.passive_observer.view(now_ms),
             active_node_id: self.active_node_id.clone(),
             consecutive_active_failures: self.consecutive_active_failures,
             cooling_down: now_ms < self.cooldown_until_ms,
@@ -1919,6 +1970,10 @@ impl SmartEngine {
             // При пополнении очереди отсчитываем срок от последней выданной пробы.
             self.phase_deadline_ms = now_ms.saturating_add(EXECUTOR_TIMEOUT_MS);
         }
+        let verify_active_route = !self.discovery_ready
+            && self.run_trigger.is_some_and(Self::is_background_trigger)
+            && self.active_node_id.as_ref() == Some(&node_id)
+            && target.is_heavy_transfer();
         self.pending_probes.insert(
             attempt,
             PendingProbe {
@@ -1929,6 +1984,8 @@ impl SmartEngine {
                 target,
                 issued_at_ms: now_ms,
                 experiment_pair: experiment_pair.is_some(),
+                checks_active_route: verify_active_route
+                    && matches!(target, ProbeTarget::Transfer64K | ProbeTarget::Transfer256K),
             },
         );
         if target == ProbeTarget::VerifyActiveRoute {
@@ -1943,10 +2000,6 @@ impl SmartEngine {
                 max_idle_ms,
             });
         } else {
-            let verify_active_route = !self.discovery_ready
-                && self.run_trigger.is_some_and(Self::is_background_trigger)
-                && self.active_node_id.as_ref() == Some(&node_id)
-                && target.is_heavy_transfer();
             cmds.push(SmartCommand::RunProbe {
                 session_gen,
                 network_gen,
@@ -1970,11 +2023,14 @@ impl SmartEngine {
         verify: bool,
         prepaid: bool,
         now_ms: u64,
-    ) -> Option<ProbeOutcome> {
+    ) -> Option<(ProbeOutcome, Option<u64>)> {
         let probe = self.pending_probes.get(&obs.attempt)?;
         if probe.experiment_pair != prepaid || !probe.matches(&obs, verify) {
             return None;
         }
+        let active_probe_issued_at_ms = (probe.checks_active_route
+            && self.active_node_id.as_ref() == Some(&obs.node_id))
+        .then_some(probe.issued_at_ms);
         self.pending_probes.remove(&obs.attempt);
         if self.phase.run_id() != Some(obs.run_id)
             || self.session_gen != obs.session_gen
@@ -1989,11 +2045,12 @@ impl SmartEngine {
             }
             return None;
         }
-        if prepaid {
-            Some(self.history.record_pair_admission(obs, now_ms))
+        let outcome = if prepaid {
+            self.history.record_pair_admission(obs, now_ms)
         } else {
-            Some(self.history.record(obs, now_ms))
-        }
+            self.history.record(obs, now_ms)
+        };
+        Some((outcome, active_probe_issued_at_ms))
     }
 
     fn handle_experiment_pair(
@@ -2086,7 +2143,9 @@ impl SmartEngine {
         let attempt = obs.attempt;
         let target = obs.target;
         let node_revision = obs.node_revision;
-        let Some(outcome) = self.accept_observation(obs, false, prepaid, now_ms) else {
+        let Some((outcome, active_probe_issued_at_ms)) =
+            self.accept_observation(obs, false, prepaid, now_ms)
+        else {
             if self.phase.run_id() == Some(run_id) {
                 self.expire_phase(now_ms, cmds);
             }
@@ -2158,7 +2217,6 @@ impl SmartEngine {
                 mode,
                 trigger,
                 depth,
-                queue,
                 ..
             } => {
                 let (mode, trigger, depth) = (*mode, *trigger, *depth);
@@ -2168,6 +2226,45 @@ impl SmartEngine {
                 };
                 let is_active = self.active_node_id.as_ref() == Some(&node_id);
                 if is_active && mode == RunMode::BackgroundFailover {
+                    let transfer_passed =
+                        matches!(outcome, ProbeOutcome::Ready | ProbeOutcome::Slow);
+                    let needs_bulk = transfer_passed
+                        && trigger == SelectionTrigger::StallSuspected
+                        && !self.healthy_route.bulk_is_fresh(now_ms);
+                    if transfer_passed {
+                        self.consecutive_active_failures = 0;
+                    }
+                    if needs_bulk
+                        && self.can_spend_run_probe(
+                            ProbeTarget::Transfer256K.expected_bytes() as u64,
+                            0,
+                            now_ms,
+                        )
+                    {
+                        let Phase::ProbingTransfer { queue, .. } = &mut self.phase else {
+                            unreachable!()
+                        };
+                        let mut remaining_queue = std::mem::take(queue);
+                        remaining_queue.retain(|node| node.id != node_id);
+                        self.phase = Phase::EnhancedChecks {
+                            run_id,
+                            mode,
+                            depth,
+                            pending_probes: VecDeque::new(),
+                            service_deadline_ms: None,
+                            remaining_queue,
+                        };
+                        // Итог проверки рабочего выхода определит проба 256 КиБ.
+                        if active_probe_issued_at_ms.is_some() {
+                            self.passive_observer.advance_clock(now_ms);
+                        }
+                        self.issue_probe(run_id, desc, ProbeTarget::Transfer256K, now_ms, cmds);
+                        return;
+                    }
+                    if let Some(issued_at_ms) = active_probe_issued_at_ms {
+                        self.passive_observer
+                            .correlate_health(outcome, issued_at_ms, now_ms);
+                    }
                     if outcome == ProbeOutcome::LocalFailure {
                         self.phase = Phase::Idle;
                         if self.consecutive_active_failures > 0 {
@@ -2181,44 +2278,20 @@ impl SmartEngine {
                         }
                         return;
                     }
-                    if matches!(outcome, ProbeOutcome::Ready | ProbeOutcome::Slow) {
-                        self.consecutive_active_failures = 0;
-                        if trigger == SelectionTrigger::StallSuspected {
-                            if self.healthy_route.bulk_is_fresh(now_ms) {
-                                self.healthy_route.confirmed(now_ms, false);
-                                self.keep(
-                                    node_id,
-                                    "передача подтверждена, большая проверка ещё актуальна",
-                                );
-                                return;
-                            }
-                            if !self.can_spend_run_probe(
-                                ProbeTarget::Transfer256K.expected_bytes() as u64,
-                                0,
+                    if transfer_passed {
+                        if needs_bulk {
+                            self.budget_limited = true;
+                            self.enter_backoff(
                                 now_ms,
-                            ) {
-                                self.budget_limited = true;
-                                self.enter_backoff(
-                                    now_ms,
-                                    "достигнут часовой бюджет трафика проб",
-                                    cmds,
-                                );
-                                return;
-                            }
-                            let Phase::ProbingTransfer { queue, .. } = &mut self.phase else {
-                                unreachable!()
-                            };
-                            let mut remaining_queue = std::mem::take(queue);
-                            remaining_queue.retain(|node| node.id != node_id);
-                            self.phase = Phase::EnhancedChecks {
-                                run_id,
-                                mode,
-                                depth,
-                                pending_probes: VecDeque::new(),
-                                service_deadline_ms: None,
-                                remaining_queue,
-                            };
-                            self.issue_probe(run_id, desc, ProbeTarget::Transfer256K, now_ms, cmds);
+                                "достигнут часовой бюджет трафика проб",
+                                cmds,
+                            );
+                        } else if trigger == SelectionTrigger::StallSuspected {
+                            self.healthy_route.confirmed(now_ms, false);
+                            self.keep(
+                                node_id,
+                                "передача подтверждена, большая проверка ещё актуальна",
+                            );
                         } else {
                             self.keep(node_id, "текущий сервер прошёл контрольную передачу");
                         }
@@ -2232,6 +2305,9 @@ impl SmartEngine {
                         depth == EffectiveCheckDepth::Enhanced && outcome == ProbeOutcome::Stalled;
                     if self.consecutive_active_failures < 2 {
                         if trigger == SelectionTrigger::StallSuspected {
+                            let Phase::ProbingTransfer { queue, .. } = &mut self.phase else {
+                                unreachable!()
+                            };
                             queue.push_front(desc);
                         } else {
                             let reason = "единичный сбой, ждём повторного подтверждения";
@@ -2340,6 +2416,10 @@ impl SmartEngine {
                 remaining_queue,
                 ..
             } if self.active_node_id.as_ref() == Some(&node_id) => {
+                if let Some(issued_at_ms) = active_probe_issued_at_ms {
+                    self.passive_observer
+                        .correlate_health(outcome, issued_at_ms, now_ms);
+                }
                 if outcome == ProbeOutcome::LocalFailure {
                     self.phase = Phase::Idle;
                     self.schedule_retry(
@@ -2927,6 +3007,7 @@ impl SmartEngine {
         now_ms: u64,
         cmds: &mut Vec<SmartCommand>,
     ) {
+        self.passive_observer.reset();
         let previous_id = self.active_node_id.clone();
         let node_id = candidate.id.clone();
         self.phase_deadline_ms = now_ms.saturating_add(EXECUTOR_TIMEOUT_MS);
@@ -3009,7 +3090,7 @@ impl SmartEngine {
         }
         let startup_sample =
             (self.run_trigger == Some(SelectionTrigger::InitialVerifyFailed)).then(|| obs.clone());
-        let Some(outcome) = self.accept_observation(obs, true, false, now_ms) else {
+        let Some((outcome, _)) = self.accept_observation(obs, true, false, now_ms) else {
             self.expire_phase(now_ms, cmds);
             return;
         };
