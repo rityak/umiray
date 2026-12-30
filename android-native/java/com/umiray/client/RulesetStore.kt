@@ -548,6 +548,29 @@ object RulesetStore {
         return snapshot.takeIf { isTrustedSnapshot(it, trustedBundledManifestSha256s, trustedOtaSpkiByKeyId) }
     }
 
+    internal data class OtaLocalGeneration(
+        val serial: Long,
+        val activeHashes: Map<String, String>,
+        val activeValid: Boolean,
+    )
+
+    @Synchronized
+    internal fun otaLocalGeneration(rulesetsDir: File, restoreBackup: Boolean = false): OtaLocalGeneration? {
+        val dir = rulesetsDir.absoluteFile
+        val bundled = trustedBundledShas(dir)
+        val keys = trustedOtaKeys()
+        val active = verifiedTrustedSnapshot(dir, bundled, keys)
+        if (active != null) return OtaLocalGeneration(active.serial, active.hashes, activeValid = true)
+        val backup = File(dir.parentFile, "${dir.name}.previous")
+        if (restoreBackup) {
+            val restored = restoreTrustedBackupIfValid(dir, backup, GEO_DATA_FILES, bundled, keys)
+            if (restored != null) return OtaLocalGeneration(restored.serial, restored.hashes, activeValid = true)
+        }
+        return verifiedTrustedSnapshot(backup, bundled, keys)?.let {
+            OtaLocalGeneration(it.serial, emptyMap(), activeValid = false)
+        }
+    }
+
     private fun isTrustedLocalNewerSnapshot(
         previous: Snapshot,
         incomingManifest: String,

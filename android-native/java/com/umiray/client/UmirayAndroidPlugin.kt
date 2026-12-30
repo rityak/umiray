@@ -42,6 +42,7 @@ import java.util.Collections
 import java.util.WeakHashMap
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 
 internal fun filterSmartPoolCache(data: JSONObject, allowedNodes: (List<String>) -> List<String>) {
     val rows = data.getJSONArray("nodes").objects()
@@ -139,6 +140,83 @@ class ProbeDnsArgs {
     var force: Boolean = true
     var include_proxy: Boolean = true
     var scope: String = "all" // "all" | "direct" | "proxy"
+}
+
+@InvokeArg
+class CheckRulesetsOtaArgs {
+    var force: Boolean = true
+}
+
+private class AndroidRulesetsOta(private val context: Context) {
+    private val preferences = context.getSharedPreferences("rulesets_ota", Context.MODE_PRIVATE)
+    private val updater = RulesetOtaUpdater(
+        File(context.filesDir, "rulesets"),
+        object : RulesetOtaHistory {
+            override fun read(): RulesetOtaAttempt? {
+                val lastStatus = preferences.getString("last_status", null) ?: return null
+                return RulesetOtaAttempt(preferences.getLong("last_check_at_ms", 0), lastStatus)
+            }
+
+            override fun write(attempt: RulesetOtaAttempt) {
+                if (!preferences.edit().putLong("last_check_at_ms", attempt.atMs)
+                        .putString("last_status", attempt.status).commit()
+                ) {
+                    throw IllegalStateException("Could not save ruleset OTA history")
+                }
+            }
+        },
+    )
+    private val scheduler = Executors.newSingleThreadScheduledExecutor { task ->
+        Thread(task, "umiray-rulesets-ota").apply { isDaemon = true }
+    }
+
+    init {
+        scheduler.scheduleWithFixedDelay(::checkAutomatically, 15, 15, TimeUnit.MINUTES)
+    }
+
+    fun queueAutomaticCheck() {
+        scheduler.execute(::checkAutomatically)
+    }
+
+    private fun checkAutomatically() {
+        runCatching { check(force = false) }
+    }
+
+    fun check(force: Boolean): RulesetOtaUpdater.Result {
+        val creds = UmiraySessionAuth.current() ?: return RulesetOtaUpdater.Result("vpn_required")
+        val physical = if (force) null else UmirayVpnService.currentPhysicalNetwork(context)
+        val isWifiUnmetered = physical?.networkKind == "wifi" && !physical.isMetered
+        val verifyIn = RulesetVerifyIn(creds.verifyPort, creds.proxyUser, creds.proxyPass, creds.revoked) {
+            UmiraySessionAuth.isCurrent(creds) && UmirayVpnService.isPublishedSession(creds.generation)
+        }
+        return updater.check(force, isWifiUnmetered, verifyIn) {
+            isStillUnmeteredWifi(creds.generation, physical?.networkKey)
+        }
+    }
+
+    private fun isStillUnmeteredWifi(generation: Long, networkKey: String?): Boolean {
+        val current = UmirayVpnService.currentPhysicalNetwork(context) ?: return false
+        return current.networkKey == networkKey && current.networkKind == "wifi" && !current.isMetered &&
+            UmirayVpnService.isTunnelProbeNetworkCurrent(generation, current)
+    }
+
+    fun statusJson(): JSONObject {
+        val status = updater.status()
+        return JSONObject()
+            .put("serial", status.serial ?: JSONObject.NULL)
+            .put("last_check_at_ms", status.lastCheckAtMs ?: JSONObject.NULL)
+            .put("last_status", status.lastStatus ?: JSONObject.NULL)
+            .put("has_trusted_keys", status.hasTrustedKeys)
+            .put("in_progress", status.inProgress)
+    }
+
+    companion object {
+        private var instance: AndroidRulesetsOta? = null
+
+        @Synchronized
+        fun get(context: Context): AndroidRulesetsOta = instance
+            ?: AndroidRulesetsOta(context.applicationContext).also { instance = it }
+    }
 }
 
 private fun createTileStateDispatcher(
@@ -253,13 +331,20 @@ class UmirayAndroidPlugin(private val activity: Activity) : Plugin(activity) {
     override fun load(webView: android.webkit.WebView) {
         val weakWebView = WeakReference(webView)
         webViewRef = weakWebView
-        UmirayVpnService.onTileStateChanged = createTileStateDispatcher(weakWebView)
+        val dispatchTileState = createTileStateDispatcher(weakWebView)
+        val ota = AndroidRulesetsOta.get(activity)
+        UmirayVpnService.onTileStateChanged = { state ->
+            dispatchTileState(state)
+            if (state == VpnTileState.CONNECTED) ota.queueAutomaticCheck()
+        }
+        ota.queueAutomaticCheck()
         if (BuildConfig.DEBUG) {
             webView.addJavascriptInterface(SmartBaselineTap(), "UmirayBaselineTap")
         }
     }
 
     override fun onResume(activity: AppCompatActivity) {
+        AndroidRulesetsOta.get(activity).queueAutomaticCheck()
         webViewRef?.get()?.evaluateJavascript(
             "window.dispatchEvent(new Event('umiray:android-resume'))",
             null,
@@ -1044,6 +1129,32 @@ class UmirayAndroidPlugin(private val activity: Activity) : Plugin(activity) {
                 val err = JSONObject().put("ok", false).put("error", e.message ?: e.javaClass.simpleName).toString()
                 invoke.resolve(JSObject().put("raw_json", err))
             }
+        }
+    }
+
+    @Command
+    fun getRulesetsOtaStatus(invoke: Invoke) {
+        resolveRulesetsOta(invoke) { it.statusJson() }
+    }
+
+    @Command
+    fun checkRulesetsOta(invoke: Invoke) {
+        val force = invoke.parseArgs(CheckRulesetsOtaArgs::class.java).force
+        resolveRulesetsOta(invoke) { ota ->
+            val result = ota.check(force)
+            ota.statusJson().put("status", result.status).put("error", result.error ?: JSONObject.NULL)
+        }
+    }
+
+    private fun resolveRulesetsOta(invoke: Invoke, action: (AndroidRulesetsOta) -> JSONObject) {
+        val ota = AndroidRulesetsOta.get(activity)
+        executor.execute {
+            val result = try {
+                JSONObject().put("ok", true).put("data", action(ota))
+            } catch (_: Exception) {
+                JSONObject().put("ok", false).put("error", "rulesets_ota_failed")
+            }
+            invoke.resolve(JSObject().put("raw_json", result.toString()))
         }
     }
 

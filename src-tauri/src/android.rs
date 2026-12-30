@@ -713,6 +713,26 @@ async fn clear_app_logs(bridge: State<'_, AndroidBridge<tauri::Wry>>) -> Result<
 }
 
 #[tauri::command]
+async fn mobile_get_rulesets_ota_status(
+    bridge: State<'_, AndroidBridge<tauri::Wry>>,
+) -> Result<Value, String> {
+    call_plugin_json(&bridge, "getRulesetsOtaStatus", json!({})).await
+}
+
+#[tauri::command]
+async fn mobile_check_rulesets_ota(
+    bridge: State<'_, AndroidBridge<tauri::Wry>>,
+    force: Option<bool>,
+) -> Result<Value, String> {
+    call_plugin_json(
+        &bridge,
+        "checkRulesetsOta",
+        json!({ "force": force.unwrap_or(true) }),
+    )
+    .await
+}
+
+#[tauri::command]
 async fn get_dns_state(bridge: State<'_, AndroidBridge<tauri::Wry>>) -> Result<Value, String> {
     call_plugin_json(&bridge, "getDnsState", json!({})).await
 }
@@ -824,6 +844,8 @@ pub fn run() {
             switch_active_proxy,
             get_app_logs,
             clear_app_logs,
+            mobile_get_rulesets_ota_status,
+            mobile_check_rulesets_ota,
             get_dns_state,
             probe_dns,
             get_device_identity,
