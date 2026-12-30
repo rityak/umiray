@@ -436,10 +436,14 @@ describe("MobileAppV2 cache restore & inline stats", () => {
       });
       const rows = el.querySelectorAll(".umm-anim-row");
       expect(rows).toHaveLength(2);
-      expect(rows[0].textContent).toContain("HTTPS 42 мс");
+      expect(rows[0].textContent).toContain("42 мс");
+      expect(rows[0].textContent).not.toContain("HTTPS");
+      expect(rows[0].querySelector(".umm-ping-pill")?.getAttribute("aria-label")).toBe("HTTPS 42 мс");
       expect(rows[0].textContent).toContain("≈ 34,2 Мбит/с · 4 МиБ");
       expect(rows[0].textContent).not.toMatch(/vless|trojan|64 КиБ/i);
-      expect(rows[1].textContent).toContain("HTTPS 58 мс");
+      expect(rows[1].textContent).toContain("58 мс");
+      expect(rows[1].textContent).not.toContain("HTTPS");
+      expect(rows[1].querySelector(".umm-ping-pill")?.getAttribute("aria-label")).toBe("HTTPS 58 мс");
       expect(rows[1].textContent).not.toMatch(/vless|trojan|64 КиБ/i);
       expect(rows[0].classList.contains("has-bottom")).toBe(true);
       expect(rows[0].querySelectorAll(".umm-svc-ic.is-ok")).toHaveLength(2);
@@ -803,6 +807,110 @@ describe("MobileAppV2 cache restore & inline stats", () => {
     } finally {
       await act(async () => root.unmount());
       vi.useRealTimers();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("показывает единый HTTPS-пинг без подмены на Повтор, группирует иконки сервисов и не прыгает по высоте и порядку", async () => {
+    vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+    const { cache, connectedSnap, smartState } = setupConnectedMocks();
+    const listNodes = [
+      { id: "n-a", name: "Finland #1", display_name: "Finland #1", protocol: "vless" },
+      { id: "n-b", name: "Germany #2", display_name: "Germany #2", protocol: "trojan" },
+      { id: "n-c", name: "Sweden #3", display_name: "Sweden #3", protocol: "vless" },
+    ];
+    vi.mocked(api.initialSnapshot).mockResolvedValue({
+      ...connectedSnap,
+      active_target: { kind: "node", node_id: "n-a" },
+      nodes_count: 3,
+    });
+    vi.mocked(api.listNodes).mockResolvedValue(listNodes);
+    vi.mocked(api.getSmartPoolCache).mockResolvedValue({ ...cache, nodes: [] });
+    vi.mocked(api.getSmartSettings).mockResolvedValue({
+      ...api.DEFAULT_MOBILE_SMART_SETTINGS,
+      sub_auto_update_enabled: false,
+      check_telegram: true,
+      check_youtube: true,
+      check_instagram: false,
+      check_openai: false,
+      check_cloudflare: false,
+    });
+
+    const nodeView = (
+      node_id: string,
+      ping_ms: number,
+      extra: Partial<api.SmartNodeView> = {},
+    ): api.SmartNodeView => ({
+      node_id,
+      ping_ms,
+      repeat_first_byte_ms: node_id === "n-a" ? 81 : null,
+      transfer_64k_ms: 420,
+      transfer_256k_ms: null,
+      speed_kbps: null,
+      winner_speed_kbps: null,
+      last_outcome: "ready",
+      ready_count: 2,
+      sample_count: 2,
+      services_passed: 0,
+      services_total: 2,
+      tg_ok: null,
+      yt_ok: null,
+      ig_ok: null,
+      openai_ok: null,
+      cf_ok: null,
+      admitted: true,
+      finalist: true,
+      ...extra,
+    });
+
+    // 1) Проверяем отсутствие подмены HTTPS на Повтор, скрытие частичных иконок в enhanced_checks
+    //    и постоянный шаг высоты строк (4.5em = 4.125em + 0.375em).
+    vi.mocked(api.getSmartState).mockResolvedValue({
+      ...smartState,
+      phase: "enhanced_checks",
+      phase_label: "проверка финалистов…",
+      run_id: 2,
+      active_node_id: "n-a",
+      ranked_nodes: [
+        nodeView("n-b", 120, { tg_ok: true, yt_ok: true }),
+        nodeView("n-a", 233, { tg_ok: true, yt_ok: null }),
+        nodeView("n-c", 180),
+      ],
+    });
+
+    const el = document.createElement("div");
+    const root = createRoot(el);
+    try {
+      await act(async () => {
+        root.render(<ToastProvider><MobileAppV2 /></ToastProvider>);
+      });
+      await act(async () => { await Promise.resolve(); });
+
+      const rows = Array.from(el.querySelectorAll<HTMLButtonElement>(".umm-anim-row"));
+      expect(rows).toHaveLength(3);
+      // Активный узел n-a закреплён на 1-й позиции даже во время подбора.
+      expect(rows.map((r) => r.textContent)).toEqual([
+        expect.stringContaining("Finland #1"),
+        expect.stringContaining("Germany #2"),
+        expect.stringContaining("Sweden #3"),
+      ]);
+      // Никакой подмены на «Повтор 81 мс» — показывается первичный HTTPS-пинг (без капса HTTPS в тексте, но с aria-label).
+      expect(rows[0].textContent).toContain("233 мс");
+      expect(rows[0].textContent).not.toContain("HTTPS");
+      expect(rows[0].querySelector(".umm-ping-pill")?.getAttribute("aria-label")).toBe("HTTPS 233 мс");
+      expect(rows[0].textContent).not.toContain("Повтор");
+      // У n-a во время enhanced_checks ответил только Telegram (yt_ok === null) — иконки не мигают по одной.
+      expect(rows[0].querySelectorAll(".umm-svc-ic.is-ok")).toHaveLength(0);
+      // У n-b все включённые проверки (tg + yt) завершены — группа иконок показана сразу.
+      expect(rows[1].querySelectorAll(".umm-svc-ic.is-ok")).toHaveLength(2);
+      // Постоянный шаг высоты между соседними строками (4.5em) + зазор под разделитель активного (0.625em).
+      expect(rows.map((r) => r.style.transform)).toEqual([
+        "translate3d(0, 0em, 0)",
+        "translate3d(0, 5.125em, 0)",
+        "translate3d(0, 9.625em, 0)",
+      ]);
+    } finally {
+      await act(async () => root.unmount());
       vi.unstubAllGlobals();
     }
   });

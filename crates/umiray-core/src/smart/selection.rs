@@ -136,11 +136,13 @@ pub fn build_candidate_queue(
     include_active: bool,
     keep_high_ping: bool,
     limit: usize,
+    lte_policy: super::LteNodePolicy,
+    network: super::NetworkKind,
 ) -> Vec<NodeDescriptor> {
     let mut seen = BTreeSet::new();
     let mut candidates: Vec<_> = nodes
         .iter()
-        .filter(|n| n.compatible && seen.insert(&n.id))
+        .filter(|n| super::smart_node_allowed(n, lte_policy, network) && seen.insert(&n.id))
         .filter(|n| include_active || active_node_id != Some(n.id.as_str()))
         .map(|n| {
             let recent_failure = history

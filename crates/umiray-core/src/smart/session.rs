@@ -9,7 +9,7 @@ use crate::smart::history::ObservationHistory;
 use crate::smart::policy::{
     allows_auto_switch, allows_background_checks, allows_progress_watcher, allows_winner_speed,
     classify_observation, compute_backoff_ms, compute_policy, effective_depth, is_network_ready,
-    ACTIVE_TX_PROGRESS_THRESHOLD_BYTES, FAILOVER_COOLDOWN_MS, MAX_SLOW_256K_MS,
+    smart_node_allowed, ACTIVE_TX_PROGRESS_THRESHOLD_BYTES, FAILOVER_COOLDOWN_MS, MAX_SLOW_256K_MS,
     MAX_SLOW_TRANSFER_MS, PING_TIMEOUT_MS, SERVICE_TIMEOUT_MS, STALL_IDLE_MS,
     STALL_WATCH_CONSECUTIVE_TICKS, TRANSFER_64K_BYTES,
 };
@@ -24,6 +24,7 @@ use crate::smart::types::{
 };
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
+const ACTIVE_CONFIRM_DELAY_MS: u64 = 3_000;
 const PARTIAL_RECHECK_MS: u64 = 300_000;
 const OPTIONAL_SERVICE_WINDOW_MS: u64 = 12_000;
 const PROBE_RESULT_GRACE_MS: u64 = 2_000;
@@ -193,6 +194,7 @@ pub struct SmartEngine {
     phase_deadline_ms: u64,
     startup_limit_ms: Option<u64>,
     startup_deadline_ms: Option<u64>,
+    optional_service_deadline_ms: Option<u64>,
     run_profile_revision: u64,
     run_trigger: Option<SelectionTrigger>,
     checked_nodes: BTreeSet<String>,
@@ -209,6 +211,8 @@ pub struct SmartEngine {
     mass_failure_streak: u8,
     cooldown_until_ms: u64,
     backoff_until_ms: u64,
+    next_retry_id: u64,
+    retry: Option<(u64, u64, SelectionTrigger)>,
     progress_watch_enabled: bool,
     partial_progress: PartialProgress,
     healthy_route: HealthyRoute,
@@ -252,6 +256,7 @@ impl SmartEngine {
                 _ => Some(30_000),
             },
             startup_deadline_ms: None,
+            optional_service_deadline_ms: None,
             run_profile_revision: 0,
             run_trigger: None,
             checked_nodes: BTreeSet::new(),
@@ -268,6 +273,8 @@ impl SmartEngine {
             mass_failure_streak: 0,
             cooldown_until_ms: 0,
             backoff_until_ms: 0,
+            next_retry_id: 1,
+            retry: None,
             progress_watch_enabled: false,
             partial_progress: PartialProgress::default(),
             healthy_route: HealthyRoute::default(),
@@ -294,6 +301,16 @@ impl SmartEngine {
     pub fn handle_event(&mut self, event: SmartEvent, now_ms: u64) -> Vec<SmartCommand> {
         let mut cmds = Vec::new();
         match event {
+            SmartEvent::RetryDue { retry_id } => {
+                if let Some((id, due, trigger)) = self.retry {
+                    if retry_id == id && now_ms >= due {
+                        self.retry = None;
+                        if self.settings.auto_check_enabled && matches!(self.phase, Phase::Idle) {
+                            self.handle_start_selection(trigger, now_ms, &mut cmds);
+                        }
+                    }
+                }
+            }
             SmartEvent::UpdateSettings { settings } => {
                 let previous = std::mem::replace(&mut self.settings, settings.normalized());
                 let previous_depth = effective_depth(previous.check_depth, self.network.kind);
@@ -311,6 +328,7 @@ impl SmartEngine {
                     || background_disabled
                     || rights_revoked
                     || previous.services() != self.settings.services()
+                    || previous.lte_filter != self.settings.lte_filter
                 {
                     self.cancel_inflight_if_needed("изменены настройки подбора", now_ms, &mut cmds);
                 }
@@ -331,10 +349,23 @@ impl SmartEngine {
                 self.nodes = nodes;
                 self.profile_revision = profile_revision;
                 self.active_node_id = active_node_id;
+                if self
+                    .startup_transfer
+                    .as_ref()
+                    .is_some_and(|(_, observation)| {
+                        !self.nodes.iter().any(|node| {
+                            node.id == observation.node_id
+                                && node.revision == observation.node_revision
+                                && self.node_allowed(node)
+                        })
+                    })
+                {
+                    self.startup_transfer = None;
+                }
                 if changed {
+                    self.consecutive_active_failures = 0;
                     self.healthy_route = HealthyRoute::default();
                     self.partial_progress = PartialProgress::default();
-                    self.startup_transfer = None;
                     self.history.retain_nodes(&self.nodes);
                     self.cancel_inflight_if_needed(
                         "изменился профиль или каталог узлов",
@@ -599,10 +630,40 @@ impl SmartEngine {
                 self.sync_progress_watcher(&mut cmds);
             }
         }
+        let lte_policy = self.settings.lte_filter.policy;
+        let network = self.network.kind;
+        self.finalists.retain(|id| {
+            self.nodes
+                .iter()
+                .any(|node| node.id == *id && smart_node_allowed(node, lte_policy, network))
+        });
         if !matches!(self.phase, Phase::Idle) {
             self.partial_progress = PartialProgress::default();
         }
         cmds
+    }
+
+    fn node_allowed(&self, node: &NodeDescriptor) -> bool {
+        smart_node_allowed(node, self.settings.lte_filter.policy, self.network.kind)
+    }
+
+    fn node_id_allowed(&self, id: &str) -> bool {
+        self.nodes
+            .iter()
+            .any(|node| node.id == id && self.node_allowed(node))
+    }
+
+    fn rollback_target_allowed(&self, id: &str) -> bool {
+        self.nodes.iter().find(|node| node.id == id).map_or(
+            // Ручной выбор может прийти до синхронизации каталога.
+            self.settings.lte_filter.policy == super::LteNodePolicy::Off,
+            |node| self.node_allowed(node),
+        )
+    }
+
+    fn no_eligible_nodes(&self) -> bool {
+        self.nodes.iter().any(|node| node.compatible)
+            && !self.nodes.iter().any(|node| self.node_allowed(node))
     }
 
     /// Возвращает актуальный обезличенный снимок состояния для UI и диагностики.
@@ -622,7 +683,7 @@ impl SmartEngine {
         let mut evals: Vec<NodeEvaluation> = self
             .nodes
             .iter()
-            .filter(|n| n.compatible)
+            .filter(|n| self.node_allowed(n))
             .map(|n| {
                 evaluate_node(
                     n,
@@ -712,6 +773,13 @@ impl SmartEngine {
         }
 
         SmartStateView {
+            no_eligible_nodes: self.no_eligible_nodes(),
+            excluded_lte_count: self
+                .nodes
+                .iter()
+                .filter(|node| node.compatible && !self.node_allowed(node))
+                .count(),
+            lte_policy: self.settings.lte_filter.policy,
             phase: self.phase.name().to_string(),
             startup_remaining_ms: self
                 .startup_deadline()
@@ -778,6 +846,7 @@ impl SmartEngine {
 
     fn matches_pending_apply(&self, run_id: u64, node_id: &str) -> bool {
         self.switch_authorized()
+            && self.node_id_allowed(node_id)
             && matches!(&self.phase, Phase::ApplyingSwitch { run_id: current, candidate, .. }
                 if *current == run_id && candidate.id == node_id)
     }
@@ -791,6 +860,7 @@ impl SmartEngine {
     ) -> bool {
         now_ms < self.phase_deadline_ms
             && self.switch_authorized()
+            && self.node_id_allowed(node_id)
             && self.run_profile_revision == expected_revision
             && matches!(&self.phase, Phase::PersistingSwitch { run_id: current, candidate_id, .. }
                 if *current == run_id && candidate_id == node_id)
@@ -800,7 +870,8 @@ impl SmartEngine {
         self.connected
             && self.session_gen == session_gen
             && self.run_profile_revision == self.profile_revision
-            && matches!(self.phase, Phase::RollingBack { run_id: current, .. } if current == run_id)
+            && matches!(&self.phase, Phase::RollingBack { run_id: current, to_node_id, .. }
+                if *current == run_id && self.rollback_target_allowed(to_node_id))
     }
 
     fn switch_authorized(&self) -> bool {
@@ -820,6 +891,7 @@ impl SmartEngine {
     }
 
     fn end_session_run(&mut self, reason: &str, cmds: &mut Vec<SmartCommand>) {
+        self.retry = None;
         if let Some(run_id) = self.phase.run_id() {
             cmds.push(SmartCommand::CancelInflightProbes {
                 run_id,
@@ -835,12 +907,14 @@ impl SmartEngine {
         now_ms: u64,
         cmds: &mut Vec<SmartCommand>,
     ) {
+        self.retry = None;
         let Some(run_id) = self.phase.run_id() else {
             return;
         };
         match &self.phase {
             Phase::RollingBack { to_node_id, .. } => {
-                if self.active_node_id.as_ref() != Some(to_node_id)
+                if !self.rollback_target_allowed(to_node_id)
+                    || self.active_node_id.as_ref() != Some(to_node_id)
                     || self.profile_revision != self.run_profile_revision
                 {
                     let replacement = self.alloc_run_id();
@@ -1069,6 +1143,9 @@ impl SmartEngine {
             return;
         }
 
+        if self.no_eligible_nodes() {
+            return;
+        }
         if trigger == SelectionTrigger::ManualWinnerSpeed {
             if let Some(node_id) = self.active_node_id.clone() {
                 self.measure_selected_node(&node_id, self.profile_revision, trigger, now_ms, cmds);
@@ -1140,9 +1217,12 @@ impl SmartEngine {
             },
             now_ms,
         );
-        if queue.is_empty()
-            || (is_bg && self.active_node_id.as_ref() != queue.first().map(|n| &n.id))
-        {
+        let missing_active = is_bg
+            && !self
+                .nodes
+                .iter()
+                .any(|node| node.compatible && Some(&node.id) == self.active_node_id.as_ref());
+        if queue.is_empty() || missing_active {
             if !is_bg {
                 self.report_failure(
                     "no_candidates",
@@ -1153,6 +1233,7 @@ impl SmartEngine {
             return;
         }
 
+        self.retry = None;
         let run_id = self.alloc_run_id();
         self.run_profile_revision = self.profile_revision;
         self.run_trigger = Some(trigger);
@@ -1160,6 +1241,7 @@ impl SmartEngine {
             self.healthy_route = HealthyRoute::default();
         }
         self.startup_deadline_ms = None;
+        self.optional_service_deadline_ms = None;
         self.checked_nodes.clear();
         self.extended_nodes.clear();
         self.budget_limited = false;
@@ -1244,6 +1326,8 @@ impl SmartEngine {
             trigger != SelectionTrigger::InitialVerifyFailed,
             self.settings.keep_high_ping,
             self.nodes.len(),
+            self.settings.lte_filter.policy,
+            self.network.kind,
         );
         // Помним отказы за пределами TTL наблюдений, чтобы повторный запуск расширил охват
         // даже после длинной паузы и изменения порядка подписки.
@@ -1268,6 +1352,28 @@ impl SmartEngine {
                     .is_some(),
             )
         });
+        if self.network.kind == NetworkKind::Cellular
+            && (Self::is_background_trigger(trigger)
+                || trigger == SelectionTrigger::InitialVerifyFailed)
+        {
+            if let Some(active) = self
+                .nodes
+                .iter()
+                .find(|node| Some(&node.id) == self.active_node_id.as_ref())
+            {
+                let first_reserve =
+                    usize::from(queue.first().is_some_and(|node| node.id == active.id));
+                if first_reserve < limit {
+                    if let Some(index) = queue.iter().position(|node| node.is_lte != active.is_lte)
+                    {
+                        if index >= limit {
+                            let alternate = queue.remove(index);
+                            queue.insert(limit - 1, alternate);
+                        }
+                    }
+                }
+            }
+        }
         queue.truncate(limit);
         queue
     }
@@ -1319,12 +1425,10 @@ impl SmartEngine {
             return false;
         }
         let cost = 2 * (ProbeTarget::Service { service }).expected_bytes() as u64;
-        if cost > 0 {
-            if !self.can_spend(cost + self.switch_check_cost(), now_ms) {
-                return false;
-            }
-            self.history.record_spent_bytes(cost, now_ms);
+        if !self.can_spend_probe(cost, self.switch_check_cost(), false, now_ms) {
+            return false;
         }
+        self.history.record_spent_bytes(cost, now_ms);
         true
     }
 
@@ -1339,6 +1443,21 @@ impl SmartEngine {
     }
 
     fn can_spend(&mut self, cost: u64, now_ms: u64) -> bool {
+        self.can_spend_probe(cost, 0, true, now_ms)
+    }
+
+    fn can_spend_run_probe(&mut self, cost: u64, follow_up: u64, now_ms: u64) -> bool {
+        let recovery = self.run_trigger.is_some_and(|trigger| {
+            trigger == SelectionTrigger::InitialVerifyFailed
+                || (Self::is_background_trigger(trigger) && self.consecutive_active_failures > 0)
+        });
+        // В Recovery проверяем доступность каждой пробы по фактическому остатку.
+        // Полную стоимость Verify и отката проверяем перед применением кандидата.
+        let follow_up = if recovery { 0 } else { follow_up };
+        self.can_spend_probe(cost, follow_up, recovery, now_ms)
+    }
+
+    fn can_spend_probe(&mut self, cost: u64, follow_up: u64, emergency: bool, now_ms: u64) -> bool {
         let policy = compute_policy(
             &self.settings,
             &self.network,
@@ -1361,8 +1480,16 @@ impl SmartEngine {
                     }
             })
             .sum();
+        let reserve = if emergency {
+            0
+        } else {
+            policy.emergency_reserve_bytes
+        };
+        // Даже без тела Discovery не запускает новые пробы по достижении границы.
+        let cost = if emergency { cost } else { cost.max(1) };
         self.history.can_spend_bytes(
-            cost.saturating_add(pending_bytes),
+            cost.saturating_add(pending_bytes)
+                .saturating_add(follow_up.max(reserve)),
             policy.hourly_byte_budget,
             now_ms,
         )
@@ -1386,7 +1513,8 @@ impl SmartEngine {
             self.manual_mode,
         );
         let busy = self.pending_ping_count(run_id);
-        if (busy > 0 && !policy.stream_pings) || !self.can_spend(TRANSFER_64K_BYTES as u64, now_ms)
+        if (busy > 0 && !policy.stream_pings)
+            || !self.can_spend_probe(TRANSFER_64K_BYTES as u64, 0, false, now_ms)
         {
             return;
         }
@@ -1451,6 +1579,8 @@ impl SmartEngine {
                 true,
                 self.settings.keep_high_ping,
                 ready.len(),
+                self.settings.lte_filter.policy,
+                self.network.kind,
             );
             if compute_policy(
                 &self.settings,
@@ -1573,30 +1703,36 @@ impl SmartEngine {
             };
 
             let is_active = self.active_node_id.as_ref() == Some(&desc.id);
-            let mut cost = TRANSFER_64K_BYTES as u64;
+            let mut follow_up = 0;
             if !is_active && self.switch_authorized() {
                 if self.evaluation(&desc, now_ms, &[]).transfer_64k_ready_count == 0 {
-                    cost += TRANSFER_64K_BYTES as u64;
+                    follow_up += TRANSFER_64K_BYTES as u64;
                 }
-                cost += self.switch_check_cost();
+                follow_up += self.switch_check_cost();
                 if self.require_extended {
-                    cost += ProbeTarget::Transfer256K.expected_bytes() as u64;
+                    follow_up += ProbeTarget::Transfer256K.expected_bytes() as u64;
                 }
             }
             let experiment_pair = experiment_pair_variant().filter(|_| {
                 depth == EffectiveCheckDepth::Enhanced
-                    && trigger != SelectionTrigger::StallSuspected
-                    && mode == RunMode::StartupOrRefresh
+                    && matches!(
+                        trigger,
+                        SelectionTrigger::Startup | SelectionTrigger::ManualRefresh
+                    )
                     && self.settings.check_telegram
                     && self.settings.check_cloudflare
             });
             let experiment_pair = experiment_pair.filter(|_| {
-                self.can_spend(
-                    cost + ProbeTarget::ExperimentCloudflare192K.expected_bytes() as u64,
+                self.can_spend_run_probe(
+                    TRANSFER_64K_BYTES as u64
+                        + ProbeTarget::ExperimentCloudflare192K.expected_bytes() as u64,
+                    follow_up,
                     now_ms,
                 )
             });
-            if experiment_pair.is_some() || self.can_spend(cost, now_ms) {
+            if experiment_pair.is_some()
+                || self.can_spend_run_probe(TRANSFER_64K_BYTES as u64, follow_up, now_ms)
+            {
                 self.issue_probe_with_pair(
                     run_id,
                     desc,
@@ -1631,6 +1767,7 @@ impl SmartEngine {
         cmds: &mut Vec<SmartCommand>,
         experiment_pair: Option<&str>,
     ) {
+        debug_assert!(self.node_allowed(&node));
         let attempt = self.alloc_attempt();
         let session_gen = self.session_gen;
         let network_gen = self.network.generation;
@@ -1699,6 +1836,9 @@ impl SmartEngine {
                 max_idle_ms,
             });
         } else {
+            let verify_active_route = self.run_trigger.is_some_and(Self::is_background_trigger)
+                && self.active_node_id.as_ref() == Some(&node_id)
+                && target.is_heavy_transfer();
             cmds.push(SmartCommand::RunProbe {
                 session_gen,
                 network_gen,
@@ -1710,6 +1850,7 @@ impl SmartEngine {
                 timeout_ms,
                 max_idle_ms,
                 allow_slow_extension: target.is_heavy_transfer(),
+                verify_active_route,
                 experiment_pair: experiment_pair.map(str::to_owned),
             });
         }
@@ -1847,13 +1988,13 @@ impl SmartEngine {
             self.phase = Phase::Idle;
             return;
         }
-        if target == ProbeTarget::Transfer64K {
+        if outcome != ProbeOutcome::LocalFailure && target == ProbeTarget::Transfer64K {
             if outcome == ProbeOutcome::Ready {
                 self.last_failed_attempts.remove(&node_id);
             } else {
                 self.last_failed_attempts.insert(node_id.clone(), attempt);
             }
-        } else if target == ProbeTarget::Transfer256K {
+        } else if outcome != ProbeOutcome::LocalFailure && target == ProbeTarget::Transfer256K {
             self.extended_nodes.insert(node_id.clone());
             if !matches!(outcome, ProbeOutcome::Ready | ProbeOutcome::Slow) {
                 self.last_failed_attempts.insert(node_id.clone(), attempt);
@@ -1909,7 +2050,20 @@ impl SmartEngine {
                 };
                 let is_active = self.active_node_id.as_ref() == Some(&node_id);
                 if is_active && mode == RunMode::BackgroundFailover {
-                    if outcome == ProbeOutcome::Ready {
+                    if outcome == ProbeOutcome::LocalFailure {
+                        self.phase = Phase::Idle;
+                        if self.consecutive_active_failures > 0 {
+                            self.schedule_retry(
+                                trigger,
+                                now_ms,
+                                ACTIVE_CONFIRM_DELAY_MS,
+                                "локальное ожидание пробы",
+                                cmds,
+                            );
+                        }
+                        return;
+                    }
+                    if matches!(outcome, ProbeOutcome::Ready | ProbeOutcome::Slow) {
                         self.consecutive_active_failures = 0;
                         if trigger == SelectionTrigger::StallSuspected {
                             if self.healthy_route.bulk_is_fresh(now_ms) {
@@ -1917,8 +2071,9 @@ impl SmartEngine {
                                 self.keep(node_id, "передача подтверждена, большая проверка ещё актуальна");
                                 return;
                             }
-                            if !self.can_spend(
+                            if !self.can_spend_run_probe(
                                 ProbeTarget::Transfer256K.expected_bytes() as u64,
+                                0,
                                 now_ms,
                             ) {
                                 self.budget_limited = true;
@@ -1958,7 +2113,15 @@ impl SmartEngine {
                         if trigger == SelectionTrigger::StallSuspected {
                             queue.push_front(desc);
                         } else {
-                            self.keep(node_id, "единичный сбой, ждём повторного подтверждения");
+                            let reason = "единичный сбой, ждём повторного подтверждения";
+                            self.keep(node_id, reason);
+                            self.schedule_retry(
+                                trigger,
+                                now_ms,
+                                ACTIVE_CONFIRM_DELAY_MS,
+                                reason,
+                                cmds,
+                            );
                             return;
                         }
                     } else if now_ms < self.cooldown_until_ms {
@@ -1967,15 +2130,15 @@ impl SmartEngine {
                     }
                 } else if !is_active && outcome == ProbeOutcome::Ready {
                     let eval = self.evaluation(&desc, now_ms, &[]);
-                    let mut cost = TRANSFER_64K_BYTES as u64;
+                    let mut follow_up = 0;
                     if self.switch_authorized() {
-                        cost += self.switch_check_cost();
+                        follow_up += self.switch_check_cost();
                         if self.require_extended {
-                            cost += ProbeTarget::Transfer256K.expected_bytes() as u64;
+                            follow_up += ProbeTarget::Transfer256K.expected_bytes() as u64;
                         }
                     }
                     if eval.needs_confirmation() {
-                        if self.can_spend(cost, now_ms) {
+                        if self.can_spend_run_probe(TRANSFER_64K_BYTES as u64, follow_up, now_ms) {
                             let Phase::ProbingTransfer { queue, .. } = &mut self.phase else {
                                 unreachable!()
                             };
@@ -2056,6 +2219,17 @@ impl SmartEngine {
                 remaining_queue,
                 ..
             } if self.active_node_id.as_ref() == Some(&node_id) => {
+                if outcome == ProbeOutcome::LocalFailure {
+                    self.phase = Phase::Idle;
+                    self.schedule_retry(
+                        SelectionTrigger::StallSuspected,
+                        now_ms,
+                        ACTIVE_CONFIRM_DELAY_MS,
+                        "локальное ожидание пробы",
+                        cmds,
+                    );
+                    return;
+                }
                 if outcome == ProbeOutcome::Ready {
                     self.consecutive_active_failures = 0;
                     self.healthy_route.confirmed(now_ms, true);
@@ -2074,7 +2248,7 @@ impl SmartEngine {
                     else {
                         return;
                     };
-                    if self.can_spend(target.expected_bytes() as u64, now_ms) {
+                    if self.can_spend_run_probe(target.expected_bytes() as u64, 0, now_ms) {
                         self.issue_probe(run_id, desc, target, now_ms, cmds);
                     } else {
                         self.enter_backoff(now_ms, "достигнут часовой бюджет трафика проб", cmds);
@@ -2244,11 +2418,11 @@ impl SmartEngine {
             {
                 continue;
             }
-            if matches!(target, ProbeTarget::Service { .. })
-                && (service_deadline_ms.is_some() || experiment_pair_variant().is_some())
-            {
-                let deadline = *service_deadline_ms
+            if matches!(target, ProbeTarget::Service { .. }) {
+                let deadline = *self
+                    .optional_service_deadline_ms
                     .get_or_insert_with(|| now_ms.saturating_add(OPTIONAL_SERVICE_WINDOW_MS));
+                *service_deadline_ms = Some(deadline);
                 let deadline = deadline.min(self.startup_deadline_ms.unwrap_or(u64::MAX));
                 if deadline.saturating_sub(now_ms) <= PROBE_RESULT_GRACE_MS {
                     pending_probes.clear();
@@ -2260,7 +2434,13 @@ impl SmartEngine {
             } else {
                 0
             };
-            if self.can_spend(target.expected_bytes() as u64 + reserve, now_ms) {
+            let cost = target.expected_bytes() as u64;
+            let affordable = if matches!(target, ProbeTarget::Service { .. }) {
+                self.can_spend_probe(cost, reserve, false, now_ms)
+            } else {
+                self.can_spend_run_probe(cost, reserve, now_ms)
+            };
+            if affordable {
                 self.issue_probe(run_id, desc, target, now_ms, cmds);
                 return;
             }
@@ -2277,7 +2457,7 @@ impl SmartEngine {
         let mut evals: Vec<_> = self
             .nodes
             .iter()
-            .filter(|node| node.compatible && self.checked_nodes.contains(&node.id))
+            .filter(|node| self.node_allowed(node) && self.checked_nodes.contains(&node.id))
             .map(|node| self.evaluation(node, now_ms, &services))
             .collect();
         rank_evaluations(&mut evals, depth);
@@ -2428,7 +2608,9 @@ impl SmartEngine {
             .nodes
             .iter()
             .find(|n| {
-                Some(&n.id) == self.active_node_id.as_ref() && self.checked_nodes.contains(&n.id)
+                self.node_allowed(n)
+                    && Some(&n.id) == self.active_node_id.as_ref()
+                    && self.checked_nodes.contains(&n.id)
             })
             .cloned()
         else {
@@ -2460,7 +2642,7 @@ impl SmartEngine {
         let Some(node) = self
             .nodes
             .iter()
-            .find(|n| n.id == node_id && n.compatible)
+            .find(|n| n.id == node_id && self.node_allowed(n))
             .cloned()
         else {
             return;
@@ -2742,7 +2924,11 @@ impl SmartEngine {
         now_ms: u64,
         cmds: &mut Vec<SmartCommand>,
     ) {
-        if let Some(current) = self.active_node_id.clone() {
+        if let Some(current) = self
+            .active_node_id
+            .clone()
+            .filter(|id| self.rollback_target_allowed(id))
+        {
             self.run_profile_revision = self.profile_revision;
             self.phase_deadline_ms = now_ms.saturating_add(ROLLBACK_TIMEOUT_MS);
             self.phase = Phase::RollingBack {
@@ -2758,6 +2944,7 @@ impl SmartEngine {
                 reason,
             });
         } else {
+            self.end_session_run(&reason, cmds);
             self.enter_backoff(now_ms, &reason, cmds);
             self.report_failure("switch_failed_no_previous", &reason, cmds);
         }
@@ -2782,9 +2969,7 @@ impl SmartEngine {
         };
 
         self.phase = Phase::Idle;
-        self.mass_failure_streak = self.mass_failure_streak.saturating_add(1);
-        let delay = compute_backoff_ms(self.mass_failure_streak);
-        self.backoff_until_ms = now_ms.saturating_add(delay);
+        self.start_backoff_timer(now_ms, &reason, cmds);
 
         if success && restored_node_id.as_ref() == Some(&to_node_id) {
             let restored = to_node_id;
@@ -2813,11 +2998,51 @@ impl SmartEngine {
         }
     }
 
-    fn enter_backoff(&mut self, now_ms: u64, reason: &str, cmds: &mut Vec<SmartCommand>) {
-        self.phase = Phase::Idle;
+    fn schedule_retry(
+        &mut self,
+        trigger: SelectionTrigger,
+        now_ms: u64,
+        delay_ms: u64,
+        reason: &str,
+        cmds: &mut Vec<SmartCommand>,
+    ) {
+        if !self.settings.auto_check_enabled {
+            return;
+        }
+        let retry_id = self.next_retry_id;
+        self.next_retry_id = self.next_retry_id.saturating_add(1);
+        self.retry = Some((retry_id, now_ms.saturating_add(delay_ms), trigger));
+        cmds.push(SmartCommand::ScheduleRetry {
+            retry_id,
+            delay_ms,
+            reason: reason.into(),
+        });
+    }
+
+    fn start_backoff_timer(
+        &mut self,
+        now_ms: u64,
+        reason: &str,
+        cmds: &mut Vec<SmartCommand>,
+    ) -> u64 {
         self.mass_failure_streak = self.mass_failure_streak.saturating_add(1);
         let delay = compute_backoff_ms(self.mass_failure_streak);
         self.backoff_until_ms = now_ms.saturating_add(delay);
+        if !self.no_eligible_nodes() {
+            self.schedule_retry(
+                self.run_trigger.unwrap_or(SelectionTrigger::BackgroundTick),
+                now_ms,
+                delay,
+                reason,
+                cmds,
+            );
+        }
+        delay
+    }
+
+    fn enter_backoff(&mut self, now_ms: u64, reason: &str, cmds: &mut Vec<SmartCommand>) {
+        self.phase = Phase::Idle;
+        let delay = self.start_backoff_timer(now_ms, reason, cmds);
         self.last_decision = SmartDecisionSummary::Backoff {
             retry_after_ms: delay,
             reason: reason.to_string(),
@@ -2862,6 +3087,7 @@ mod experiment_tests {
         let node = NodeDescriptor {
             id: "finalist".into(),
             revision: 1,
+            is_lte: false,
             compatible: true,
             is_ru: false,
         };
@@ -2897,6 +3123,7 @@ mod experiment_tests {
             body_window_us: None,
             elapsed_ms: 500,
             max_idle_ms: 0,
+            failure_stage: None,
             failure_reason: None,
         };
         engine.history.record(transfer.clone(), 500);
@@ -2969,6 +3196,7 @@ mod experiment_tests {
         let node = NodeDescriptor {
             id: "finalist".into(),
             revision: 1,
+            is_lte: false,
             compatible: true,
             is_ru: false,
         };
@@ -2977,12 +3205,13 @@ mod experiment_tests {
         };
         for time_left in [2_500, 2_000] {
             let mut engine = SmartEngine::default();
+            engine.optional_service_deadline_ms = Some(OPTIONAL_SERVICE_WINDOW_MS);
             engine.phase = Phase::EnhancedChecks {
                 run_id: 1,
                 mode: RunMode::StartupOrRefresh,
                 depth: EffectiveCheckDepth::Enhanced,
                 pending_probes: [(node.clone(), youtube)].into(),
-                service_deadline_ms: Some(12_000),
+                service_deadline_ms: None,
                 remaining_queue: VecDeque::new(),
             };
             let mut commands = Vec::new();
@@ -3041,6 +3270,7 @@ mod experiment_tests {
                 let node = NodeDescriptor {
                     id: "reserve".into(),
                     revision: 1,
+                    is_lte: false,
                     compatible: true,
                     is_ru: false,
                 };
@@ -3088,6 +3318,7 @@ mod experiment_tests {
                     body_window_us: None,
                     elapsed_ms: 500,
                     max_idle_ms: 0,
+                    failure_stage: None,
                     failure_reason: None,
                 };
                 let telegram_bytes = if telegram_ok { 65_536 } else { 32768 };

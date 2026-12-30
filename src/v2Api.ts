@@ -104,6 +104,54 @@ export interface ServiceSnapshot {
   [key: string]: unknown;
 }
 
+export type MobileLteNodePolicy = "off" | "cellular_only" | "always_exclude";
+export type MobileLteNodeOverride = "lte" | "regular";
+export type MobileLteClassificationSource =
+  | "manual_lte"
+  | "manual_regular"
+  | "keyword"
+  | "source_keyword"
+  | "dialer"
+  | "none";
+
+export interface MobileLteNodeFilter {
+  policy: MobileLteNodePolicy;
+  keywords: string[];
+  match_source_name: boolean;
+}
+
+// Default keywords matching Rust LteNodeFilter::default() (escaped to satisfy locales.test.ts).
+export const DEFAULT_MOBILE_LTE_KEYWORDS: string[] = [
+  "lte",
+  "\u0431\u0435\u043b\u044b\u0435 \u0441\u043f\u0438\u0441\u043a\u0438",
+  "\u0431\u0435\u043b\u044b\u0439 \u0441\u043f\u0438\u0441\u043e\u043a",
+  "white list",
+  "whitelist",
+];
+
+export const DEFAULT_MOBILE_LTE_NODE_FILTER: MobileLteNodeFilter = {
+  policy: "off",
+  keywords: [...DEFAULT_MOBILE_LTE_KEYWORDS],
+  match_source_name: false,
+};
+
+export function normalizeMobileLteFilter(
+  raw?: Partial<MobileLteNodeFilter> | null,
+): MobileLteNodeFilter {
+  const policy: MobileLteNodePolicy =
+    raw?.policy === "cellular_only" || raw?.policy === "always_exclude" || raw?.policy === "off"
+      ? raw.policy
+      : "off";
+  const keywords = Array.isArray(raw?.keywords)
+    ? raw.keywords.filter((k): k is string => typeof k === "string")
+    : [...DEFAULT_MOBILE_LTE_KEYWORDS];
+  return {
+    policy,
+    keywords,
+    match_source_name: Boolean(raw?.match_source_name),
+  };
+}
+
 export interface RedactedNodeView {
   incompatibility_reason?: string | null;
   id: string;
@@ -121,6 +169,11 @@ export interface RedactedNodeView {
   latency_ms?: number | null;
   compatible?: boolean;
   source_name?: string | null;
+  lte_override?: MobileLteNodeOverride | null;
+  is_lte?: boolean;
+  lte_source?: MobileLteClassificationSource;
+  lte_matched_keyword?: string | null;
+  lte_via_node_name?: string | null;
   [key: string]: unknown;
 }
 
@@ -1352,6 +1405,7 @@ export interface MobileSmartSettings {
   check_cloudflare: boolean;
   sub_auto_update_enabled: boolean;
   sub_auto_update_hours: number;
+  lte_filter?: MobileLteNodeFilter;
 }
 
 export interface SmartPingEntry {
@@ -1416,6 +1470,9 @@ export interface SmartStateView {
   winner_bytes_spent_hour?: number;
   bytes_budget_hour: number;
   budget_limited: boolean;
+  no_eligible_nodes?: boolean;
+  excluded_lte_count?: number;
+  lte_policy?: MobileLteNodePolicy;
   last_decision: SmartDecisionSummary;
   ranked_nodes: SmartNodeView[];
 }
@@ -1443,6 +1500,11 @@ export const DEFAULT_MOBILE_SMART_SETTINGS: MobileSmartSettings = {
   check_cloudflare: false,
   sub_auto_update_enabled: true,
   sub_auto_update_hours: 24,
+  lte_filter: {
+    policy: "off",
+    keywords: [...DEFAULT_MOBILE_LTE_KEYWORDS],
+    match_source_name: false,
+  },
 };
 
 export interface MobileDnsEntry {
@@ -1511,14 +1573,57 @@ export async function probeDns(
 }
 
 export async function getSmartSettings(): Promise<MobileSmartSettings> {
-  if (!isTauriRuntime()) return { ...DEFAULT_MOBILE_SMART_SETTINGS };
+  if (!isTauriRuntime()) {
+    return {
+      ...DEFAULT_MOBILE_SMART_SETTINGS,
+      lte_filter: normalizeMobileLteFilter(DEFAULT_MOBILE_SMART_SETTINGS.lte_filter),
+    };
+  }
   const raw = await invoke<Partial<MobileSmartSettings>>("get_smart_settings");
-  return { ...DEFAULT_MOBILE_SMART_SETTINGS, ...raw };
+  return {
+    ...DEFAULT_MOBILE_SMART_SETTINGS,
+    ...raw,
+    lte_filter: normalizeMobileLteFilter(raw?.lte_filter),
+  };
 }
 
 export async function setSmartSettings(settings: MobileSmartSettings): Promise<MobileSmartSettings> {
-  if (!isTauriRuntime()) return settings;
-  return invoke<MobileSmartSettings>("set_smart_settings", { settings });
+  const payload: MobileSmartSettings = {
+    ...DEFAULT_MOBILE_SMART_SETTINGS,
+    ...settings,
+    lte_filter: normalizeMobileLteFilter(settings.lte_filter),
+  };
+  if (!isTauriRuntime()) return payload;
+  const saved = await invoke<MobileSmartSettings>("set_smart_settings", { settings: payload });
+  return {
+    ...DEFAULT_MOBILE_SMART_SETTINGS,
+    ...saved,
+    lte_filter: normalizeMobileLteFilter(saved?.lte_filter ?? payload.lte_filter),
+  };
+}
+
+export async function mobileSetNodeLteOverride(
+  nodeId: string,
+  lteOverride: MobileLteNodeOverride | null,
+): Promise<ServiceSnapshot> {
+  if (!isTauriRuntime()) {
+    bumpRev();
+    const target = previewState.nodes.find((n) => n.id === nodeId);
+    if (target) {
+      target.lte_override = lteOverride;
+      target.is_lte = lteOverride === "lte";
+      target.lte_source =
+        lteOverride === "lte"
+          ? "manual_lte"
+          : lteOverride === "regular"
+            ? "manual_regular"
+            : "none";
+      target.lte_matched_keyword = null;
+      target.lte_via_node_name = null;
+    }
+    return structuredClone(previewState.snapshot);
+  }
+  return invoke<ServiceSnapshot>("mobile_set_node_lte_override", { nodeId, lteOverride });
 }
 
 export async function smartProbePing(nodeIds: string[]): Promise<SmartPingEntry[]> {

@@ -14,6 +14,26 @@ import java.util.concurrent.Future
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
+internal fun handleSubscriptionUpdateResult(
+    operation: String,
+    raw: String,
+    reloadSmartPolicy: () -> Unit,
+): JSONObject? {
+    when (operation) {
+        "fetch_subscription_url", "refresh_subscription", "replace_source_url", "refresh_all_subscriptions" -> Unit
+        else -> return null
+    }
+    val result = JSONObject(raw)
+    if (result.optBoolean("ok")) {
+        val batch = result.optJSONObject("data")
+        // Ответ 304 тоже может обновить имя подписки.
+        if (operation != "refresh_all_subscriptions" ||
+            (batch != null && (batch.optInt("refreshed") > 0 || batch.optInt("not_modified") > 0))
+        ) reloadSmartPolicy()
+    }
+    return result
+}
+
 /**
  * Системная фоновая задача `JobScheduler` для автообновления подписок БЕЗ WebView (T-025).
  * Учитывает наличие сети (`NETWORK_TYPE_ANY`) и заряд батареи (`setRequiresBatteryNotLow(true)`).
@@ -126,9 +146,10 @@ class UmiraySubUpdateJobService : JobService() {
         } finally {
             update.invokingRefresh = false
         }
+        val env = checkNotNull(handleSubscriptionUpdateResult(
+            "refresh_all_subscriptions", result, UmirayVpnService::reloadSmartPolicy,
+        ))
         if (cancelled.get()) return
-
-        val env = JSONObject(result)
         val message = if (env.optBoolean("ok", false)) {
             val data = env.optJSONObject("data")
             val refreshed = data?.optInt("refreshed", 0) ?: 0

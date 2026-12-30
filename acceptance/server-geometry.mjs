@@ -19,28 +19,33 @@ try {
         const hasSpeed = i === 0;
         const hasLeftSub = icons.length > 0;
         const hasBottom = hasLeftSub || hasSpeed;
-        const h = hasBottom ? 4.125 : 3.25;
+        const h = 4.125;
         const curY = y;
         y += h + 0.375;
         const name = i === 0 ? "Sweden 0" : i === 1 ? "A" : "Very long server name with details ".repeat(i * 4);
         return `
-          <button class="${smart ? "umm-anim-row" : "umm-srv-row"} ${hasBottom ? "has-bottom" : "is-single-line"}"
+          <button class="${smart ? "umm-anim-row" : "umm-srv-row"} ${hasBottom ? "has-bottom" : "is-single-line"} ${i === 0 ? (smart ? "is-winner" : "is-selected") : ""}"
             style="${smart ? `transform:translate3d(0, ${curY}em, 0)` : ""}">
-            <div class="umm-sr-left-col">
-              <div class="umm-sr-head">
-                ${i % 2 ? '<svg class="umm-flag-svg" width="15" height="15"></svg>' : '<span class="umm-flag"></span>'}
-                <span class="umm-sr-name" title="${name}">${name}</span>
+            <div class="umm-sr-media">
+              <span class="umm-sr-flag-wrap">
+                ${i % 2 ? '<svg class="umm-flag-svg" width="16" height="16"></svg>' : '<span class="umm-flag"></span>'}
+              </span>
+              <div class="umm-sr-left-col">
+                <div class="umm-sr-head">
+                  <span class="umm-sr-name" title="${name}">${name}</span>
+                </div>
+                ${hasLeftSub ? `<div class="umm-sr-sub"><span class="umm-svc-icons">
+                  ${icons.map((w) => `<span class="umm-svc-ic is-ok"><svg width="${w}" height="${w}"></svg></span>`).join("")}
+                </span></div>` : ""}
               </div>
-              ${hasLeftSub ? `<div class="umm-sr-sub"><span class="umm-svc-icons">
-                ${icons.map((w) => `<span class="umm-svc-ic is-ok"><svg width="${w}" height="${w}"></svg></span>`).join("")}
-              </span></div>` : ""}
             </div>
             <div class="umm-sr-right">
-              ${smart ? `<span class="umm-ping-warn" title="До первого байта повторного запроса на том же HTTPS-соединении">
-                ${i % 2 ? "HTTPS" : "Повтор"} 1234 мс
-              </span>` : `<span class="umm-sr-ping-row">
-                ${!i ? '<svg class="umm-check" width="15" height="15"></svg>' : ""}
-                <span>HTTPS 1234 мс</span>
+              ${smart ? `<span class="umm-ping-pill" title="HTTPS 1234 мс" aria-label="HTTPS 1234 мс">
+                <span class="umm-ping-dot is-mid"></span>
+                <span>1234 мс</span>
+              </span>` : `<span class="umm-sr-ping-row" title="HTTPS 1234 мс" aria-label="HTTPS 1234 мс">
+                <span class="umm-ping-dot is-mid"></span>
+                <span>1234 мс</span>
               </span>`}
               ${hasSpeed ? '<span class="umm-speed">≈ 123,4 Мбит/с · 4 МиБ</span>' : ""}
             </div>
@@ -58,18 +63,18 @@ try {
 
     const rows = await page.locator("button").evaluateAll((nodes) => nodes.map((row) => {
       const rect = (el) => el.getBoundingClientRect().toJSON();
-      const flag = row.querySelector(".umm-sr-head > :first-child");
+      const flag = row.querySelector(".umm-sr-flag-wrap");
       const name = row.querySelector(".umm-sr-name");
       const sub = row.querySelector(".umm-sr-sub");
       const icons = [...row.querySelectorAll(".umm-svc-ic")].map(rect);
-      const ping = row.querySelector(".umm-sr-ping-row, .umm-ping-warn");
+      const ping = row.querySelector(".umm-ping-pill, .umm-sr-ping-row");
       const speed = row.querySelector(".umm-speed");
       const full = name.scrollWidth > name.clientWidth + 1;
       const flagR = rect(flag);
       const nameR = rect(name);
       const box = rect(row);
-      const centerDelta = Math.abs((flagR.top + flagR.height / 2) - (nameR.top + nameR.height / 2));
-      const iconFlushOk = icons.length === 0 || Math.abs(icons[0].left - flagR.left) <= 1.5;
+      const centerDelta = Math.abs((flagR.top + flagR.height / 2) - (box.top + box.height / 2));
+      const iconFlushOk = icons.length === 0 || Math.abs(icons[0].left - nameR.left) <= 1.5;
       const subOk = !sub || (sub.scrollWidth <= sub.clientWidth + 1 && sub.firstElementChild.scrollWidth <= sub.firstElementChild.clientWidth + 1);
       const speedOk = !speed || (
         rect(speed).top >= rect(ping).bottom - 1 &&
@@ -78,7 +83,7 @@ try {
       );
       const hasAnyProto = /vless|trojan|vmess|socks|hysteria|64 КиБ/i.test(row.textContent || "");
       const noBottomOk = (icons.length > 0 || Boolean(speed)) === row.classList.contains("has-bottom");
-      const metrics = [...row.querySelectorAll(".umm-sr-ping-row, .umm-ping-warn, .umm-speed")].map(rect);
+      const metrics = [...row.querySelectorAll(".umm-ping-pill, .umm-sr-ping-row, .umm-speed")].map(rect);
       return {
         box, nameR, flagR, icons, metrics, full,
         ellipsisOk: !full || getComputedStyle(name).textOverflow === "ellipsis",

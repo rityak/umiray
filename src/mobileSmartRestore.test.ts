@@ -8,6 +8,8 @@ import {
   formatRelativeAge,
   formatSessionClock,
   restoreSmartPoolView,
+  stabilizeReserveOrder,
+  type SmartPoolItem,
 } from "./mobileSmartRestore";
 import type { RedactedNodeView, SmartPoolCache, SmartStateView } from "./v2Api";
 
@@ -324,6 +326,203 @@ describe("restoreSmartPoolView", () => {
 
     expect(res.meta.source).toBe("empty");
     expect(res.rows).toHaveLength(0);
+  });
+
+  it("не скрывает no_eligible_nodes=true старым poolCache (включая connected=true)", () => {
+    const now = 1_700_000_000_000;
+    const cache: SmartPoolCache = {
+      version: 1,
+      updated_at_ms: now,
+      network_key: "wifi:wlan0:home",
+      network_kind: "wifi",
+      active_node_id: "n-fi",
+      nodes: [
+        {
+          node_id: "n-fi",
+          ping_ms: 35,
+          speed_kbps: 20_000,
+          winner_speed_kbps: 20_000,
+          transfer_64k_ms: 300,
+          last_outcome: "ready",
+          tg_ok: true,
+          yt_ok: true,
+          ig_ok: null,
+          openai_ok: null,
+          cf_ok: null,
+          admitted: true,
+          finalist: true,
+          checked_at_ms: now,
+        },
+      ],
+      manual_pings: { "n-de": 64 },
+      manual_pings_updated_at_ms: now,
+    };
+
+    for (const connected of [false, true]) {
+      const res = restoreSmartPoolView({
+        smartState: makeSmartState({
+          connected,
+          no_eligible_nodes: true,
+          excluded_lte_count: 3,
+          lte_policy: "cellular_only",
+          ranked_nodes: [],
+        }),
+        cache,
+        compatNodes: nodes,
+        activeNodeId: "n-fi",
+        connected,
+        nowMs: now,
+        helpers,
+      });
+      expect(res.meta.source).toBe("live");
+      expect(res.rows).toEqual([]);
+      expect(res.speeds).toEqual({});
+      expect(res.serviceChecks).toEqual({});
+      expect(res.latencies).toEqual({ "n-de": 64 });
+    }
+  });
+
+  it("закрепляет активный узел на 1-й позиции во время подбора, measuring_winner и после завершения", () => {
+    const ranked_nodes = [
+      {
+        node_id: "n-de", ping_ms: 30, speed_kbps: null, transfer_64k_ms: 200,
+        transfer_256k_ms: null, ready_count: 2, sample_count: 2, services_passed: 0, services_total: 0,
+        last_outcome: "ready" as const, tg_ok: null, yt_ok: null, ig_ok: null, openai_ok: null,
+        cf_ok: null, admitted: true, finalist: true,
+      },
+      {
+        node_id: "n-nl", ping_ms: 45, speed_kbps: null, transfer_64k_ms: 250,
+        transfer_256k_ms: null, ready_count: 2, sample_count: 2, services_passed: 0, services_total: 0,
+        last_outcome: "ready" as const, tg_ok: null, yt_ok: null, ig_ok: null, openai_ok: null,
+        cf_ok: null, admitted: true, finalist: true,
+      },
+      {
+        node_id: "n-fi", ping_ms: 120, speed_kbps: null, transfer_64k_ms: 400,
+        transfer_256k_ms: null, ready_count: 2, sample_count: 2, services_passed: 0, services_total: 0,
+        last_outcome: "ready" as const, tg_ok: null, yt_ok: null, ig_ok: null, openai_ok: null,
+        cf_ok: null, admitted: true, finalist: true,
+      },
+    ];
+
+    for (const [phase, isRunningNow] of [
+      ["probing_transfer", true],
+      ["enhanced_checks", false],
+      ["measuring_winner", false],
+      ["idle", false],
+    ] as const) {
+      const pool = restoreSmartPoolView({
+        smartState: makeSmartState({ phase, active_node_id: "n-fi", ranked_nodes }),
+        cache: null,
+        compatNodes: nodes,
+        activeNodeId: "n-fi",
+        connected: true,
+        isRunningNow,
+        helpers,
+      });
+      expect(pool.rows.map((r) => r.id)).toEqual(["n-fi", "n-de", "n-nl"]);
+    }
+
+    // Если активный узел ещё не подтверждён в ranked_nodes, он всё равно остаётся 1-м.
+    const pendingActive = restoreSmartPoolView({
+      smartState: makeSmartState({
+        phase: "probing_transfer",
+        active_node_id: "n-fi",
+        ranked_nodes: ranked_nodes.slice(0, 2),
+      }),
+      cache: null,
+      compatNodes: nodes,
+      activeNodeId: "n-fi",
+      connected: true,
+      isRunningNow: true,
+      helpers,
+    });
+    expect(pendingActive.rows.map((r) => r.id)).toEqual(["n-fi", "n-de", "n-nl"]);
+    expect(pendingActive.rows[0].activeFallback).toBe(true);
+  });
+});
+
+describe("stabilizeReserveOrder", () => {
+  const row = (id: string): SmartPoolItem => ({
+    id,
+    name: id,
+    flag: null,
+    proto: "vless",
+    ping: 50,
+    tgOk: null,
+    ytOk: null,
+    igOk: null,
+    openaiOk: null,
+    cfOk: null,
+    kbps: null,
+    transferMs: null,
+    outcome: "ready",
+    stage: "done",
+    dead: false,
+  });
+
+  it("сохраняет порядок резервов во время подбора, добавляет новые снизу, удаляет выпавшие и применяет рейтинг один раз по завершении", () => {
+    const empty = { runKey: null, order: [] };
+    const t1 = stabilizeReserveOrder(
+      [row("active"), row("b"), row("c")],
+      empty,
+      { isRunningNow: true, runKey: "1:1:1", activeNodeId: "active", connected: true },
+    );
+    expect(t1.rows.map((r) => r.id)).toEqual(["active", "b", "c"]);
+
+    // Rust поменял местами c и b, и добавил d — b и c остаются на месте, d добавляется снизу.
+    const t2 = stabilizeReserveOrder(
+      [row("active"), row("c"), row("d"), row("b")],
+      t1.next,
+      { isRunningNow: true, runKey: "1:1:1", activeNodeId: "active", connected: true },
+    );
+    expect(t2.rows.map((r) => r.id)).toEqual(["active", "b", "c", "d"]);
+
+    // Идемпотентность при повторном вызове с теми же входами (StrictMode).
+    const t2Repeat = stabilizeReserveOrder(
+      [row("active"), row("c"), row("d"), row("b")],
+      t2.next,
+      { isRunningNow: true, runKey: "1:1:1", activeNodeId: "active", connected: true },
+    );
+    expect(t2Repeat.rows.map((r) => r.id)).toEqual(["active", "b", "c", "d"]);
+
+    // Узел c потерял допуск — удаляется немедленно, b и d сохраняют порядок.
+    const t3 = stabilizeReserveOrder(
+      [row("active"), row("d"), row("b")],
+      t2.next,
+      { isRunningNow: true, runKey: "1:1:1", activeNodeId: "active", connected: true },
+    );
+    expect(t3.rows.map((r) => r.id)).toEqual(["active", "b", "d"]);
+
+    // Подбор завершился — применяется итоговый рейтинг Rust один раз и state сбрасывается.
+    const done = stabilizeReserveOrder(
+      [row("active"), row("d"), row("b")],
+      t3.next,
+      { isRunningNow: false, runKey: "1:1:1", activeNodeId: "active", connected: true },
+    );
+    expect(done.rows.map((r) => r.id)).toEqual(["active", "d", "b"]);
+    expect(done.next).toEqual({ runKey: null, order: [] });
+
+    // Новый run_id сбрасывает прежнюю фиксацию порядка.
+    const nextRun = stabilizeReserveOrder(
+      [row("active"), row("d"), row("b")],
+      t3.next,
+      { isRunningNow: true, runKey: "1:1:2", activeNodeId: "active", connected: true },
+    );
+    expect(nextRun.rows.map((r) => r.id)).toEqual(["active", "d", "b"]);
+  });
+
+  it("корректно пересобирает список при смене активного узла во время подбора", () => {
+    const t1 = stabilizeReserveOrder(
+      [row("a"), row("b"), row("c")],
+      { runKey: null, order: [] },
+      { isRunningNow: true, runKey: "1:1:5", activeNodeId: "a", connected: true },
+    );
+    const t2 = stabilizeReserveOrder(
+      [row("b"), row("c"), row("a")],
+      t1.next,
+      { isRunningNow: true, runKey: "1:1:5", activeNodeId: "b", connected: true },
+    );
+    expect(t2.rows.map((r) => r.id)).toEqual(["b", "c", "a"]);
   });
 });
 

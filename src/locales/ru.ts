@@ -36,10 +36,6 @@ const ru: Record<string, Entry> = {
   "Rules included: {included} of {total} · Balancers: {balancers}": "Включено правил {included} из {total} · Балансировщиков {balancers}",
   "Delete saved rules": "Удалить сохранённые правила",
   "Update from clipboard": "Обновить из буфера",
-  "Time to first byte of a repeat request on the same HTTPS connection":
-    "До первого байта повторного запроса на том же HTTPS-соединении",
-  "Repeat HTTPS request, {ms} ms": "Повторный HTTPS-запрос, {ms} мс",
-  "Repeat {ms} ms": "Повтор {ms} мс",
   "Cloudflare · download": "Cloudflare · загрузка",
   "Disconnect {engine} before switching to {next}.":
     "Сначала отключите {engine}, затем выберите {next}.",
@@ -1851,13 +1847,6 @@ const ru: Record<string, Entry> = {
   "Repeat check": "Повторить проверку",
   "Ready to select": "Готов к подбору",
   "Tap to connect and pick a server": "Нажмите, чтобы подключиться и подобрать сервер",
-  "transfer stall": "зависание передачи",
-  "incomplete transfer": "неполная передача",
-  "no response": "нет ответа",
-  "checking transfer…": "проверка передачи…",
-  "dropped": "обрыв",
-  "failed": "сбой",
-  "testing…": "тест…",
   "· 4 MiB": "· 4 МиБ",
   "No servers": "Нет серверов",
   "Tap to add a subscription or key": "Нажмите, чтобы добавить подписку или ключ",
@@ -1963,6 +1952,47 @@ const ru: Record<string, Entry> = {
   "Copy": "Скопировать",
   "Refresh logs": "Обновить логи",
   "Clear logs": "Очистить логи",
+  "Whitelists / LTE": "Белые списки / LTE",
+  "LTE policy": "Режим фильтра LTE",
+  "Turned off": "Выключено",
+  "Cellular only": "Только мобильная сеть",
+  "Always exclude": "Всегда исключать",
+  "LTE nodes are excluded from Smart on all networks.":
+    "LTE-серверы исключаются из Smart во всех сетях.",
+  "LTE nodes are used in Smart only on mobile data.":
+    "LTE-серверы участвуют в Smart только в мобильной сети.",
+  "All servers participate in Smart selection regardless of network.":
+    "Все серверы участвуют в Smart независимо от сети.",
+  "Keywords": "Ключевые слова",
+  "Reset keywords": "Сбросить слова",
+  "Add keyword": "Добавить слово",
+  "Remove keyword {keyword}": "Удалить слово {keyword}",
+  "No keywords configured.": "Ключевые слова не заданы.",
+  "Match subscription name": "Учитывать название подписки",
+  "Also detect LTE by subscription title": "Также определять LTE по названию подписки",
+  "Select servers from subscriptions": "Выбрать серверы из подписок",
+  "LTE servers: {count}": "LTE-серверов: {count}",
+  "No servers for this network": "Нет серверов для этой сети",
+  "All available servers are marked as LTE": "Все доступные серверы отмечены как LTE",
+  "Select manually": "Выбрать вручную",
+  "Filter settings": "Настройки фильтра",
+  "Could not load Smart settings. Please try again.":
+    "Не удалось загрузить настройки Smart. Попробуйте ещё раз.",
+  "LTE server selected on a wired or Wi-Fi network":
+    "Выбран LTE-сервер в сети Wi-Fi или по проводу",
+  "LTE servers": "LTE-серверы",
+  "Override automatic detection for individual servers":
+    "Переопределите автоопределение для отдельных серверов",
+  "Search servers or subscriptions…": "Поиск по серверу или подписке…",
+  "No matching servers": "Серверы не найдены",
+  "Regular": "Обычный",
+  "Override for {name}": "Тип сервера {name}",
+  "by keyword \"{keyword}\"": "по слову «{keyword}»",
+  "by keyword": "по слову",
+  "by subscription \"{keyword}\"": "по подписке «{keyword}»",
+  "by subscription name": "по названию подписки",
+  "via \"{name}\"": "через «{name}»",
+  "via chain": "через цепочку",
 };
 
 export default ru;

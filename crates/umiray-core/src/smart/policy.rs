@@ -48,6 +48,22 @@ pub const ACTIVE_TX_PROGRESS_THRESHOLD_BYTES: u64 = 512;
 /// Число последовательных интервалов с активным TX и нулевым RX до проверки подозреваемого зависания.
 pub const STALL_WATCH_CONSECUTIVE_TICKS: u8 = 2;
 
+/// Узел допускается в автоматические проверки только на разрешённом транспорте.
+pub fn smart_node_allowed(
+    node: &super::NodeDescriptor,
+    policy: super::LteNodePolicy,
+    network: NetworkKind,
+) -> bool {
+    use super::LteNodePolicy::*;
+    node.compatible
+        && (!node.is_lte
+            || match policy {
+                Off => true,
+                CellularOnly => network == NetworkKind::Cellular,
+                AlwaysExclude => false,
+            })
+}
+
 /// Параметры текущей политики выполнения проб.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DepthPolicy {
@@ -68,6 +84,7 @@ pub struct DepthPolicy {
     pub allow_progress_watcher: bool,
     /// Часовой бюджет трафика служебных проб (байт).
     pub hourly_byte_budget: u64,
+    pub emergency_reserve_bytes: u64,
     /// Максимум одновременных объёмных загрузок (на мобильной сети строго 1).
     pub max_concurrent_transfers: usize,
 }
@@ -178,6 +195,7 @@ pub fn compute_policy(
             allow_256k_finalist: false,
             allow_progress_watcher: false,
             hourly_byte_budget,
+            emergency_reserve_bytes: 256 * 1024,
             max_concurrent_transfers: 1,
         },
         EffectiveCheckDepth::Enhanced => DepthPolicy {
@@ -190,6 +208,7 @@ pub fn compute_policy(
             allow_256k_finalist: true,
             allow_progress_watcher: progress_watch,
             hourly_byte_budget,
+            emergency_reserve_bytes: 512 * 1024,
             max_concurrent_transfers: 1,
         },
     }
@@ -204,6 +223,19 @@ pub fn compute_policy(
 /// - завершённая передача 64/256 КиБ дольше штатного порога, но в пределах продления -> `Slow`;
 /// - короткий `Ping` никогда не классифицируется как достаточный для допуска передачи.
 pub fn classify_observation(obs: &ProbeObservation) -> ProbeOutcome {
+    if !obs.verified
+        && obs.failure_reason.as_deref() == Some("budget_exceeded")
+        && obs.bytes_read == 0
+        && obs.http_status.is_none()
+        && match obs.failure_stage.as_deref() {
+            Some("select_outbound" | "local_proxy_connect") => true,
+            // Старый исполнитель указывал нулевой размер для ожидания селектора.
+            None | Some("unknown") => obs.target_bytes == 0,
+            _ => false,
+        }
+    {
+        return ProbeOutcome::LocalFailure;
+    }
     if obs.elapsed_ms == 0
         || obs.max_idle_ms > obs.elapsed_ms
         || obs.target_bytes != obs.target.expected_bytes()
@@ -418,6 +450,7 @@ mod tests {
             body_window_us: None,
             elapsed_ms: 1_000,
             max_idle_ms: 100,
+            failure_stage: None,
             failure_reason: None,
         };
         assert_eq!(classify_observation(&base), ProbeOutcome::Ready);
@@ -515,6 +548,7 @@ mod tests {
             body_window_us: None,
             elapsed_ms: 550,
             max_idle_ms: 0,
+            failure_stage: None,
             failure_reason: None,
         };
         assert_eq!(classify_observation(&base), ProbeOutcome::Ready);

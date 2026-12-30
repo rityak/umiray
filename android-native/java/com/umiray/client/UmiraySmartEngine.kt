@@ -26,6 +26,98 @@ import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
 
+data class SmartLteFilter(
+    val policy: String = "off",
+    val keywords: List<String> = listOf("lte", "белые списки", "белый список", "white list", "whitelist"),
+    val matchSourceName: Boolean = false,
+) {
+    fun toJson(): JSONObject = JSONObject()
+        .put("policy", policy)
+        .put("keywords", JSONArray(keywords))
+        .put("match_source_name", matchSourceName)
+
+    companion object {
+        fun fromJson(obj: JSONObject?): SmartLteFilter {
+            val defaults = SmartLteFilter()
+            return if (obj == null) defaults else SmartLteFilter(
+                policy = obj.optString("policy", defaults.policy),
+                keywords = obj.optJSONArray("keywords")?.let { words ->
+                    List(words.length()) { words.getString(it) }
+                } ?: defaults.keywords,
+                matchSourceName = obj.optBoolean("match_source_name"),
+            )
+        }
+    }
+}
+
+/** Одновременно существует только одно пробуждение Rust. */
+internal class SmartRetryTimer(
+    private val scheduleTask: (Long, () -> Unit) -> (() -> Unit),
+) {
+    private var ticket = 0L
+    private var cancelTask: (() -> Unit)? = null
+
+    @Synchronized
+    fun schedule(command: JSONObject, due: (JSONObject) -> Unit) {
+        val retryId = command.getLong("retry_id")
+        val delayMs = command.getLong("delay_ms")
+        cancel()
+        val scheduledTicket = ticket
+        cancelTask = scheduleTask(delayMs) {
+            val current = synchronized(this) {
+                if (ticket != scheduledTicket) false else {
+                    ticket++
+                    cancelTask = null
+                    true
+                }
+            }
+            if (current) due(JSONObject().put("type", "retry_due").put("retry_id", retryId))
+        }
+    }
+
+    @Synchronized
+    fun cancel() {
+        ticket++
+        cancelTask?.invoke()
+        cancelTask = null
+    }
+}
+
+internal fun smartNodeAllowed(
+    nodeId: String,
+    networkKind: String,
+    manualMode: Boolean? = null,
+    invoke: (String, String) -> String = UmirayNative::invoke,
+): Boolean = runCatching {
+    val request = JSONObject().put("target_node_id", nodeId).put("network_kind", networkKind)
+    manualMode?.let { request.put("manual_mode", it) }
+    val response = JSONObject(invoke("internal_smart_check_node_allowed", request.toString()))
+    response.optBoolean("ok") && response.optBoolean("data")
+}.getOrDefault(false)
+
+internal fun readSmartSettingsStrict(
+    readNative: () -> String,
+    readBackup: () -> String,
+): SmartSettings {
+    val nativeFailure = try {
+        val response = JSONObject(readNative())
+        check(response.getBoolean("ok")) { "Не удалось прочитать настройки Smart через FFI" }
+        return SmartSettings.fromJson(response.getJSONObject("data"))
+    } catch (e: Exception) {
+        e
+    } catch (e: LinkageError) {
+        e
+    }
+
+    try {
+        return SmartSettings.fromJson(JSONObject(readBackup()))
+    } catch (e: Exception) {
+        throw IllegalStateException("Не удалось прочитать настройки Smart", nativeFailure).apply {
+            addSuppressed(e)
+        }
+    }
+}
+
 /**
  * Настройки Умного режима Android (хранятся и валидируются в `umiray-core::smart` через FFI).
  * Поле `checkDepth` (`"auto"` | `"always"` | `"off"`, D-019) по умолчанию `"auto"`.
@@ -44,6 +136,7 @@ data class SmartSettings(
     val subAutoUpdateEnabled: Boolean = true,
     val subAutoUpdateHours: Int = 24,
     val autoWinnerSpeedTest: Boolean = false,
+    val lteFilter: SmartLteFilter = SmartLteFilter(),
 ) {
     fun toJson(): JSONObject = JSONObject()
         .put("check_depth", normalizeDepth(checkDepth))
@@ -59,6 +152,7 @@ data class SmartSettings(
         .put("sub_auto_update_enabled", subAutoUpdateEnabled)
         .put("sub_auto_update_hours", subAutoUpdateHours)
         .put("auto_winner_speed_test", autoWinnerSpeedTest)
+        .put("lte_filter", lteFilter.toJson())
 
     companion object {
         fun normalizeDepth(raw: String?): String = when (raw?.trim()?.lowercase()) {
@@ -85,6 +179,7 @@ data class SmartSettings(
                 subAutoUpdateEnabled = obj.optBoolean("sub_auto_update_enabled", true),
                 subAutoUpdateHours = subH,
                 autoWinnerSpeedTest = obj.optBoolean("auto_winner_speed_test"),
+                lteFilter = SmartLteFilter.fromJson(obj.optJSONObject("lte_filter")),
             )
         }
     }
@@ -133,6 +228,7 @@ internal fun <T> verifiedSelectorProbe(
     target: String,
     read: () -> String?,
     select: (expected: String, target: String) -> Boolean,
+    canRequest: () -> Boolean = { true },
     block: () -> T,
 ): SelectorProbeResult<T> {
     if (target.isBlank()) return SelectorProbeResult(null, false)
@@ -140,7 +236,7 @@ internal fun <T> verifiedSelectorProbe(
     var result: T? = null
     var verified = false
     try {
-        if ((target == previous || select(previous, target)) && read() == target) {
+        if ((target == previous || select(previous, target)) && read() == target && canRequest()) {
             result = block()
             verified = read() == target
         }
@@ -190,6 +286,16 @@ object UmiraySmartEngine {
     private val smartRunLock = Any()
     private val switchLock = Any()
     private val rollbackLock = Any()
+    private val smartScheduler = java.util.concurrent.ScheduledThreadPoolExecutor(1) { r ->
+        Thread(r, "umiray-smart-retry").apply { isDaemon = true }
+    }.apply { removeOnCancelPolicy = true }
+    private val retryTimer = SmartRetryTimer { delayMs, task ->
+        val future = smartScheduler.schedule({ task() }, delayMs, TimeUnit.MILLISECONDS)
+        val cancel: () -> Unit = { future.cancel(false) }
+        cancel
+    }
+    private var startupGeneration = 0L // Под switchLock.
+
     private val recoveryExecutor = Executors.newSingleThreadExecutor { r ->
         Thread(r, "umiray-smart-recovery").apply { isDaemon = true }
     }
@@ -282,6 +388,7 @@ object UmiraySmartEngine {
 
     /** Немедленно отменяет любые активные пробы Smart (вызывается при остановке/отзыве VPN). */
     fun cancelAllActiveProbes() {
+        retryTimer.cancel()
         cancelledRunId.set(Long.MAX_VALUE / 2)
         cancellationEpoch.incrementAndGet()
     }
@@ -333,23 +440,18 @@ object UmiraySmartEngine {
         SmartDevDiagnostics.clear(context)
     }
 
-    /** Загружает настройки Smart из единого Rust-слоя (`smart_get_settings`). */
-    fun loadSettings(context: Context): SmartSettings {
-        try {
+    fun loadSettingsStrict(context: Context): SmartSettings = readSmartSettingsStrict(
+        readNative = {
             UmirayNative.ensureInitialized(context)
-            val env = JSONObject(UmirayNative.invoke("smart_get_settings", "{}"))
-            if (env.optBoolean("ok", false)) {
-                return SmartSettings.fromJson(env.optJSONObject("data"))
-            }
-        } catch (_: Exception) {
-        }
-        return try {
-            val f = File(context.applicationContext.filesDir, SETTINGS_FILE)
-            if (!f.isFile) SmartSettings()
-            else SmartSettings.fromJson(JSONObject(f.readText()))
-        } catch (_: Exception) {
-            SmartSettings()
-        }
+            UmirayNative.invoke("smart_get_settings", "{}")
+        },
+        readBackup = { File(context.applicationContext.filesDir, SETTINGS_FILE).readText() },
+    )
+
+    fun loadSettings(context: Context): SmartSettings = try {
+        loadSettingsStrict(context)
+    } catch (_: Exception) {
+        SmartSettings()
     }
 
     /** Сохраняет настройки Smart через единый Rust-слой и сразу применяет синхронные команды (глубина/наблюдатель). */
@@ -386,6 +488,7 @@ object UmiraySmartEngine {
         val identity = NetworkIdentity(phys?.network?.networkHandle, phys?.networkKey.orEmpty(),
             phys?.networkKind ?: "none", phys?.isValidated == true, phys?.isMetered == true)
         val gen = if (identity != networkIdentity || networkGenCounter.get() == 0L) {
+            retryTimer.cancel()
             networkIdentity = identity
             trafficGate.reset()
             networkGenCounter.incrementAndGet()
@@ -417,6 +520,7 @@ object UmiraySmartEngine {
     }
 
     fun notifyVpnDisconnected(context: Context): JSONObject {
+        retryTimer.cancel()
         return dispatchEventSync(context, JSONObject().put("type", "vpn_disconnected"))
     }
 
@@ -602,15 +706,20 @@ object UmiraySmartEngine {
             return getSmartState(context)
         }
 
-        // Всегда актуализируем состояние физической сети перед циклом подбора
-        val phys = UmirayVpnService.currentPhysicalNetwork(context)
-
         val startEv = JSONObject()
             .put("type", "start_selection")
             .put("trigger", trigger)
         val data = withSwitchLock {
             if (!UmiraySessionAuth.isCurrent(creds) || !isSessionAlive()) return getSmartState(context)
-            syncNetworkState(context, phys)
+            val physical = UmirayVpnService.currentPhysicalNetwork(context)
+            if (!UmirayVpnService.isTunnelProbeNetworkCurrent(creds.generation, physical)) return getSmartState(context)
+            syncNetworkState(context, physical)
+            // Ручное обновление всегда проходит в Rust независимо от предыдущего автостарта.
+            if (trigger == "startup") {
+                val state = getSmartState(context)
+                if (startupGeneration == creds.generation || state.optBoolean("manual_mode")) return state
+                startupGeneration = creds.generation
+            }
             dispatchEventRaw(context, startEv)
         }
             ?: throw IllegalStateException("Smart не принял запуск подбора")
@@ -688,11 +797,35 @@ object UmiraySmartEngine {
         return data.optJSONObject("state") ?: JSONObject()
     }
 
-    private fun handleSyncCommands(context: Context, cmds: JSONArray?) {
+    private fun scheduleRetry(context: Context, command: JSONObject) = withSwitchLock {
+        val creds = UmiraySessionAuth.current() ?: return@withSwitchLock
+        val network = networkGenCounter.get()
+        val cancellation = cancellationEpoch.get()
+        val alive = {
+            UmiraySessionAuth.isCurrent(creds) && UmirayVpnService.isSmartSessionAlive(creds.generation) &&
+                networkGenCounter.get() == network && cancellationEpoch.get() == cancellation
+        }
+        retryTimer.schedule(command) { event ->
+            val data = withSwitchLock {
+                if (!alive()) null else dispatchEventRaw(context, event)
+            }
+            val commands = data?.optJSONArray("commands")
+            if (commands != null && commands.length() > 0) {
+                runCatching {
+                    executeCommandLoop(context, commands, alive, creds) { node, label ->
+                        onActiveNodeSwitched?.invoke(node, label)
+                    }
+                }.onFailure { appendLog(context, "error", "сбой повторной проверки Smart") }
+            }
+        }
+    }
+
+    internal fun handleSyncCommands(context: Context, cmds: JSONArray?) {
         if (cmds == null) return
         for (i in 0 until cmds.length()) {
             val c = cmds.optJSONObject(i) ?: continue
             when (c.optString("type", "")) {
+                "schedule_retry" -> scheduleRetry(context, c)
                 "cancel_inflight_probes" -> {
                     val rid = c.optLong("run_id", 0L)
                     if (rid > 0L) cancelledRunId.updateAndGet { maxOf(it, rid) }
@@ -839,14 +972,27 @@ object UmiraySmartEngine {
                             dispatchEventRaw(context, resultEvent(result).put("account_only", true))
                         }
                     }
+                    "schedule_retry" -> withSwitchLock {
+                        if (!cancelled()) scheduleRetry(context, cmd)
+                    }
                     "update_progress_watch", "partial_degradation_observed", "log_event",
                     "notify_recommendation", "report_failure" ->
                         handleSyncCommands(context, JSONArray().put(cmd))
                     "run_probe" -> {
                         if (BuildConfig.DEBUG) baselineProbeEvent(cmd, "submitted")
+                        val commandNetwork = cmd.optLong("network_gen")
+                        if (cancelled() || commandNetwork != networkGenCounter.get() ||
+                            !isAutomaticNodeAllowed(context, cmd.optString("node_id"))
+                        ) {
+                            accept(dispatchEventRaw(context, resultEvent(failedObservation(cmd, "cancelled"))))
+                            continue
+                        }
                         if (BuildConfig.DEBUG && cmd.has("experiment_pair")) {
                             probes.submitPair(cmd) {
                                 baselineProbeEvent(cmd, "started")
+                                if (!isAutomaticNodeAllowed(context, cmd.optString("node_id"))) {
+                                    return@submitPair CompletableFuture.completedFuture(failedObservation(cmd, "cancelled"))
+                                }
                                 executeExperimentPair(cmd, creds) {
                                     executorClosing.get() || cancelled() ||
                                         networkGenCounter.get() != cmd.optLong("network_gen")
@@ -861,7 +1007,10 @@ object UmiraySmartEngine {
                             if (BuildConfig.DEBUG) baselineProbeEvent(cmd, "started")
                             val result = withBaselineProbe(cmd) {
                                 when {
-                                    probeCancelled() -> failedObservation(cmd, "cancelled")
+                                    probeCancelled() || !isAutomaticNodeAllowed(context, cmd.optString("node_id")) ->
+                                        failedObservation(cmd, "cancelled")
+                                    cmd.optBoolean("verify_active_route") ->
+                                        executeSingleProbe(context, cmd, creds, token, probeCancelled, submittedNs, false)
                                     ping -> executePingProbe(cmd, creds, token, probeCancelled, submittedNs)
                                     else -> executeSingleProbe(context, cmd, creds, token, probeCancelled, submittedNs)
                                 }
@@ -885,6 +1034,7 @@ object UmiraySmartEngine {
                         val target = "node_$nodeId"
                         val permitted = sGen == creds.generation && nGen == networkGenCounter.get() && !cancelled() &&
                             previous != null && getSelectedXrayOutbound("live", creds) == previous &&
+                            isAutomaticNodeAllowed(context, nodeId) &&
                             nativePermission("internal_smart_can_apply", cmd)
                         val ok = if (permitted && previous != null) {
                             applied = cmd
@@ -908,7 +1058,8 @@ object UmiraySmartEngine {
                     "verify_active_route" -> {
                         val nodeId = cmd.getString("node_id")
                         val selected = withSwitchLock { appliedRoute(creds, runId, "node_$nodeId") }
-                        val obs = if (cancelled() || selected == null) failedObservation(cmd, "cancelled", "verify-active-route")
+                        val obs = if (cancelled() || selected == null || !isAutomaticNodeAllowed(context, nodeId))
+                            failedObservation(cmd, "cancelled", "verify-active-route")
                             else withBaselineProbe(cmd) { executeVerifyActiveRoute(cmd, creds, { cancelled() || !selected.current() }) }
                         recordObs(obs)
                         val vOk = obs.optBoolean("verified", false)
@@ -931,7 +1082,8 @@ object UmiraySmartEngine {
                         val fromNode = latestState.optString("active_node_id", "").takeIf { it.isNotBlank() && it != "null" }
                         val sGen = cmd.optLong("session_gen", 0L)
                         val nGen = cmd.optLong("network_gen", networkGenCounter.get())
-                        val res = if (!cancelled() && appliedRoute(creds, runId, "node_$nodeId") != null)
+                        val res = if (!cancelled() && isAutomaticNodeAllowed(context, nodeId) &&
+                            appliedRoute(creds, runId, "node_$nodeId") != null)
                             JSONObject(UmirayNative.invoke("internal_smart_persist", cmd.toString()))
                             else JSONObject().put("ok", false).put("error", "операция отменена")
                         if (res.optBoolean("ok")) {
@@ -1003,6 +1155,16 @@ object UmiraySmartEngine {
         return liveRoute(creds, target)
     }
 
+    private fun isAutomaticNodeAllowed(context: Context, nodeId: String): Boolean {
+        val physical = UmirayVpnService.currentPhysicalNetwork(context) ?: return false
+        val creds = UmiraySessionAuth.current() ?: return false
+        return physical.networkKey == networkIdentity.key &&
+            UmirayVpnService.isTunnelProbeNetworkCurrent(creds.generation, physical) &&
+            canUseTunnelPlan(false, nodeId, physical.networkKind, automatic = true) { id, kind, manual ->
+                smartNodeAllowed(id, kind, manual)
+            }
+    }
+
     private fun executeRollback(
         context: Context,
         cmd: JSONObject,
@@ -1036,6 +1198,7 @@ object UmiraySmartEngine {
                     context, gen, networkGenCounter.get(), runId,
                     "rollback_req", null, target.first,
                 )
+                if (!isAutomaticNodeAllowed(context, target.first)) return@withSwitchLock null
                 val tag = "node_${target.first}"
                 val old = getSelectedXrayOutbound("live", creds)
                 if (old != tag) {
@@ -1047,7 +1210,16 @@ object UmiraySmartEngine {
                     if (old != null) changeXraySelection("live", old, tag, creds)
                 }
                 Triple(target, liveRoute(creds, tag), liveOperation.get())
-            } ?: return null
+            } ?: return withSwitchLock {
+                if (!current() || !permitted() || isAutomaticNodeAllowed(context, authoritativeTarget().first)) {
+                    return@withSwitchLock null
+                }
+                onRecoveryFailed?.invoke(gen, "Предыдущий сервер недоступен на этой сети")
+                if (!requirePermission) return@withSwitchLock null
+                dispatchEventRaw(context, JSONObject().put("type", "rollback_result")
+                    .put("run_id", runId).put("success", false)
+                    .put("error", "Предыдущий сервер недоступен на этой сети"))
+            }
             // Сетевой I/O не блокирует новый ручной выбор или инвалидацию поколения.
             val route = plan.second
             val result = if (route != null) verifyActiveTransfer64KiB(context, route.target, creds) { !current() || !route.current() }
@@ -1055,7 +1227,8 @@ object UmiraySmartEngine {
             return withSwitchLock {
                 if (!current() || !permitted() || liveOperation.get() != plan.third || route?.current() == false)
                     return@withSwitchLock null
-                if (authoritativeTarget() != plan.first) return@withSwitchLock null
+                if (authoritativeTarget() != plan.first || !isAutomaticNodeAllowed(context, plan.first.first))
+                    return@withSwitchLock null
                 val nodeId = plan.first.first
                 val ok = result.ok && route?.confirmed() == true
                 appliedLiveSelection = null
@@ -1147,7 +1320,7 @@ object UmiraySmartEngine {
                             next.value.cancelToken?.cancel()
                             onCancelled?.invoke(next.value.cmd)
                             tasks.remove(next.key)
-                            return failedObservation(next.value.cmd, "ping_timeout")
+                            return failedObservation(next.value.cmd, "budget_exceeded")
                         }
                         // Задача уже завершена, дождаться публикации в очереди.
                         next.key
@@ -1184,7 +1357,9 @@ object UmiraySmartEngine {
                 "winner-speed" -> WINNER_BYTES
                 "transfer256-k" -> TRANSFER_256K_BYTES
                 else -> 0
-            }, null, null, null, null, cmd.optInt("timeout_ms", 1), 0, reason))
+            }, null, null, null, null, cmd.optInt("timeout_ms", 1), 0, reason,
+                failureStage = if (reason == "budget_exceeded") ProbeFailureStage.SELECT_OUTBOUND else ProbeFailureStage.UNKNOWN,
+            ))
 
     private fun recordProbeObservation(
         context: Context,
@@ -1305,7 +1480,8 @@ object UmiraySmartEngine {
         token: DnsCancelToken,
         deadlineNs: Long,
         isCancelled: () -> Boolean,
-    ): DetailedProbeMetrics = runWithVerifiedProbeSelector(cmd, tag, creds, deadlineNs, isCancelled) { budgetMs ->
+        canRequest: () -> Boolean = { true },
+    ): DetailedProbeMetrics = runWithVerifiedProbeSelector(cmd, tag, creds, deadlineNs, isCancelled, canRequest) { budgetMs ->
         val totalMs = minOf(budgetMs, cmd.optInt("timeout_ms", 4200))
         UmiraySessionAuth.httpsDetailedProbeViaProxy(
             urlStr = URL_PING,
@@ -1328,6 +1504,7 @@ object UmiraySmartEngine {
         creds: SessionCredentials?,
         deadlineNs: Long,
         isCancelled: () -> Boolean,
+        canRequest: () -> Boolean = { true },
         block: (Int) -> T,
     ): SelectorProbeResult<T> {
         val waitingNs = System.nanoTime()
@@ -1342,11 +1519,14 @@ object UmiraySmartEngine {
         if (!locked) return SelectorProbeResult(null, false)
         val acquiredNs = System.nanoTime()
         try {
-            if (isCancelled() || acquiredNs >= deadlineNs) return SelectorProbeResult(null, false)
+            if (isCancelled() || acquiredNs >= deadlineNs ||
+                !UmirayVpnService.isTunnelProbeNetworkCurrent(creds.generation)
+            ) return SelectorProbeResult(null, false)
             return verifiedSelectorProbe(
                 targetTag,
                 read = { getSelectedXrayOutbound("probe", creds) },
                 select = { expected, target -> changeXraySelection("probe", expected, target, creds) },
+                canRequest = { !isCancelled() && canRequest() && !isCancelled() && System.nanoTime() < deadlineNs },
             ) {
                 val budget = TimeUnit.NANOSECONDS.toMillis(deadlineNs - System.nanoTime()).toInt().coerceAtLeast(1)
                 block(budget)
@@ -1366,9 +1546,10 @@ object UmiraySmartEngine {
         creds: SessionCredentials?,
         deadlineNs: Long,
         isCancelled: () -> Boolean,
+        canRequest: () -> Boolean = { true },
         block: (Int) -> DetailedProbeMetrics,
     ): DetailedProbeMetrics {
-        val result = withProbeSelector(cmd, tag, creds, deadlineNs, isCancelled, block)
+        val result = withProbeSelector(cmd, tag, creds, deadlineNs, isCancelled, canRequest, block)
         val metrics = result.value ?: DetailedProbeMetrics(
             false, null, 0, 0, null, null, null, null, 1, 0, "probe_selection_unavailable",
             failureStage = ProbeFailureStage.SELECT_OUTBOUND,
@@ -1528,6 +1709,7 @@ object UmiraySmartEngine {
                 else -> false
             }
         }) { id ->
+            if (!isAutomaticNodeAllowed(context, id)) throw ComparisonDenied()
             if (id == active &&
                 !nativePermission("internal_smart_reserve_comparison", JSONObject().put("service", service))
             ) throw ComparisonDenied()
@@ -1577,8 +1759,17 @@ object UmiraySmartEngine {
                         (it.networkKind == "wifi" || it.networkKind == "ethernet")
                 } == true
 
-        fun measure(url: String, bytes: Int, status: Int) =
-            runWithVerifiedProbeSelector(cmd, tag, credsOverride, deadlineNs, isCancelled) { budgetMs ->
+        fun measure(url: String, bytes: Int, status: Int): DetailedProbeMetrics {
+            if (cmd.optBoolean("verify_active_route")) {
+                val route = liveRoute(credsOverride, tag)?.takeIf { it.network == cmd.optLong("network_gen") }
+                val remainingMs = TimeUnit.NANOSECONDS.toMillis(deadlineNs - System.nanoTime())
+                if (remainingMs <= 0) {
+                    return DetailedProbeMetrics(false, null, 0, bytes, null, null, null, null, 1, 0,
+                        "budget_exceeded", failureStage = ProbeFailureStage.SELECT_OUTBOUND)
+                }
+                return measureLiveRoute(route, bytes, remainingMs.toInt(), maxIdleMs, isCancelled, token, url, status)
+            }
+            return runWithVerifiedProbeSelector(cmd, tag, credsOverride, deadlineNs, isCancelled) { budgetMs ->
                 UmiraySessionAuth.httpsDetailedProbeViaProxy(
                     urlStr = url,
                     targetBytes = bytes,
@@ -1591,9 +1782,11 @@ object UmiraySmartEngine {
                     canRepeat204 = ::canRepeat,
                 )
             }
+        }
         fun unknown(reason: String) = DetailedProbeMetrics(false, null, 0, 0, null, null, null, null, 1, 0, reason)
 
         val metrics = when (targetKind) {
+            "ping" -> measure(URL_PING, 0, 204)
             "transfer64-k" -> measure(URL_VERIFY_64K, TRANSFER_64K_BYTES, 200)
             "transfer256-k" -> measure(URL_SPEED_256K, TRANSFER_256K_BYTES, 200)
             "service" -> when (targetObj.optString("service")) {
@@ -1646,8 +1839,12 @@ object UmiraySmartEngine {
         maxIdleMs: Int,
         isCancelled: () -> Boolean,
         token: DnsCancelToken? = null,
+        url: String = if (size == WINNER_BYTES) URL_WINNER else URL_VERIFY_64K,
+        status: Int = 200,
     ): DetailedProbeMetrics {
-        if (route == null || !route.current() || isCancelled()) {
+        if (route == null || !route.current() || isCancelled() ||
+            !UmirayVpnService.isTunnelProbeNetworkCurrent(route.credentials.generation)
+        ) {
             return DetailedProbeMetrics(
                 false, null, 0, size, null, null, null, null, 1, 0, "active_route_mismatch",
                 failureStage = ProbeFailureStage.SELECT_OUTBOUND,
@@ -1655,9 +1852,9 @@ object UmiraySmartEngine {
         }
         val creds = route.credentials
         val metrics = UmiraySessionAuth.httpsDetailedProbeViaProxy(
-            urlStr = if (size == WINNER_BYTES) URL_WINNER else URL_VERIFY_64K,
+            urlStr = url,
             targetBytes = size,
-            expectedStatuses = 200..200,
+            expectedStatuses = status..status,
             totalTimeoutMs = timeoutMs,
             maxIdleTimeoutMs = maxIdleMs,
             proxyPortOverride = creds.verifyPort,
@@ -1699,7 +1896,8 @@ object UmiraySmartEngine {
         .put("elapsed_ms", m.elapsedMs)
         .put("max_idle_ms", m.maxIdleMs)
         .put("failure_reason", m.failureReason ?: JSONObject.NULL)
-        .put("failure_stage", m.failureStage?.wireName ?: JSONObject.NULL)
+        .put("failure_stage", m.failureStage?.wireName
+            ?: if (m.verified) JSONObject.NULL else ProbeFailureStage.UNKNOWN.wireName)
 
     fun isXrayAlive(credsOverride: SessionCredentials? = null): Boolean {
         val creds = credsOverride ?: UmiraySessionAuth.current() ?: return false
@@ -1797,11 +1995,22 @@ object UmiraySmartEngine {
         val creds = UmiraySessionAuth.current()?.takeIf { it.generation == generation }
             ?: return ManualSwitchStatus.STALE_SESSION
         val target = "node_$nodeId"
+        fun targetAllowed(): Boolean {
+            val physical = UmirayVpnService.currentPhysicalNetwork(context) ?: return false
+            return physical.networkKey == networkIdentity.key && smartNodeAllowed(nodeId, physical.networkKind)
+        }
         val (previous, route, operation) = withSwitchLock {
             sessionFailure()?.let { return it }
             if (!selectionCurrent()) return ManualSwitchStatus.CANCELLED
             if (creds.fullProfile) return reloadStatus()
             val current = getSelectedXrayOutbound("live", creds) ?: return reloadStatus()
+            if (!targetAllowed()) {
+                val currentId = current.removePrefix("node_")
+                if (isNodeTag(current) && isAutomaticNodeAllowed(context, currentId)) {
+                    runCatching { onRolledBack(currentId) }
+                }
+                return ManualSwitchStatus.CANCELLED
+            }
             val selected = changeXraySelection("live", current, target, creds)
             if (!selected && getSelectedXrayOutbound("live", creds) == current) return reloadStatus()
             Triple(current, if (selected) liveRoute(creds, target) else null, liveOperation.get())
@@ -1812,7 +2021,7 @@ object UmiraySmartEngine {
         val (restored, restoreOperation, operationCancelled) = withSwitchLock {
             sessionFailure()?.let { return it }
             if (liveOperation.get() != operation) return ManualSwitchStatus.CANCELLED
-            val operationCancelled = route?.current() == false || !selectionCurrent()
+            val operationCancelled = route?.current() == false || !selectionCurrent() || !targetAllowed()
             if (!operationCancelled && verify?.ok == true && route.confirmed()) {
                 sessionFailure()?.let { return it }
                 onVerified()
@@ -1820,7 +2029,10 @@ object UmiraySmartEngine {
                 return sessionFailure() ?: ManualSwitchStatus.SWITCHED
             }
             val current = getSelectedXrayOutbound("live", creds)
-            val restored = if (current == previous || (current == target && changeXraySelection("live", target, previous, creds))) {
+            val previousAllowed = isNodeTag(previous) && isAutomaticNodeAllowed(context, previous.removePrefix("node_"))
+            val restored = if (previousAllowed &&
+                (current == previous || (current == target && changeXraySelection("live", target, previous, creds)))
+            ) {
                 liveRoute(creds, previous)
             } else null
             Triple(restored, liveOperation.get(), operationCancelled)
@@ -1834,17 +2046,17 @@ object UmiraySmartEngine {
             if (operationCancelled || liveOperation.get() != restoreOperation ||
                 restored?.current() == false || !selectionCurrent()
             ) {
-                if (restored != null && previousNodeId != null) {
+                if (restored != null && previousNodeId != null && isAutomaticNodeAllowed(context, previousNodeId)) {
                     runCatching { onRolledBack(previousNodeId) }
                 }
                 return ManualSwitchStatus.CANCELLED
             }
-            if (recovery?.ok != true) {
+            if (recovery?.ok != true || previousNodeId == null || !isAutomaticNodeAllowed(context, previousNodeId)) {
                 onRecoveryFailed?.invoke(generation, "передача после восстановления не подтверждена")
                 return ManualSwitchStatus.CANCELLED
             }
             val nextStatus = reloadStatus()
-            if (nextStatus != ManualSwitchStatus.RELOAD_REQUIRED && previousNodeId != null) {
+            if (nextStatus != ManualSwitchStatus.RELOAD_REQUIRED) {
                 runCatching { onRolledBack(previousNodeId) }
             }
             nextStatus
@@ -1904,6 +2116,19 @@ object UmiraySmartEngine {
         )
     }
 
+    internal fun filterLteNodes(
+        context: Context,
+        nodeIds: List<String>,
+        networkKind: String = UmirayVpnService.currentPhysicalNetwork(context)?.networkKind ?: "none",
+    ): List<String> {
+        UmirayNative.ensureInitialized(context)
+        val filter = JSONObject().put("network_kind", networkKind).put("node_ids", JSONArray(nodeIds))
+        val response = JSONObject(UmirayNative.invoke("internal_smart_filter_ping_nodes", filter.toString()))
+        check(response.optBoolean("ok")) { "Не удалось проверить доступность серверов" }
+        val allowed = response.getJSONArray("data")
+        return List(allowed.length()) { allowed.getString(it) }
+    }
+
     /** Доверенный TCP cold+warm пинг внутри Rust FFI (используется для ручного режима ↻). */
     private fun rustTcpColdWarmMap(context: Context, nodeIds: List<String>): Map<String, Pair<Int, Int>> {
         val map = mutableMapOf<String, Pair<Int, Int>>()
@@ -1935,8 +2160,22 @@ object UmiraySmartEngine {
      */
     fun probeNodesPing(context: Context, nodeIds: List<String>): JSONArray {
         val creds = UmiraySessionAuth.current()
-        val targets = nodeIds.take(24)
+        val network = networkGenCounter.get()
+        val cancellation = cancellationEpoch.get()
+        val physical = UmirayVpnService.currentPhysicalNetwork(context)
+        val networkKind = physical?.networkKind ?: "none"
+        val originalBinding = creds?.let { UmirayVpnService.currentTunnelProbeBinding(it.generation, physical) }
+        val targets = filterLteNodes(context, nodeIds, networkKind).take(24)
+        val currentPhysical = UmirayVpnService.currentPhysicalNetwork(context)
+        if (currentPhysical?.networkKey != physical?.networkKey ||
+            currentPhysical?.networkKind != physical?.networkKind || networkGenCounter.get() != network
+        ) return JSONArray()
+        if (targets.isEmpty()) return JSONArray()
         if (!isXrayAlive(creds) || creds == null || creds.fullProfile) {
+            if (UmirayVpnService.reportedState() != VpnTileState.DISCONNECTED &&
+                (creds == null || !UmirayVpnService.isPublishedSession(creds.generation) ||
+                    !UmirayVpnService.isTunnelProbeNetworkCurrent(creds.generation, currentPhysical))
+            ) return JSONArray()
             val tcpMap = if (creds?.fullProfile == true) emptyMap() else rustTcpColdWarmMap(context, targets)
             val out = JSONArray()
             for (nid in targets) {
@@ -1954,10 +2193,17 @@ object UmiraySmartEngine {
             return out
         }
 
-        val network = networkGenCounter.get()
-        val cancellation = cancellationEpoch.get()
-        fun current() = UmiraySessionAuth.isCurrent(creds) && networkGenCounter.get() == network &&
-            cancellationEpoch.get() == cancellation
+        if (originalBinding == null) return JSONArray()
+        fun currentBinding(): TunnelProbeBinding? {
+            if (!UmiraySessionAuth.isCurrent(creds) || networkGenCounter.get() != network ||
+                cancellationEpoch.get() != cancellation
+            ) return null
+            return UmirayVpnService.currentTunnelProbeBinding(
+                creds.generation, UmirayVpnService.currentPhysicalNetwork(context)
+            )?.takeIf { it == originalBinding }
+        }
+        fun current() = currentBinding() != null
+        if (!UmirayVpnService.isPublishedSession(creds.generation) || !current()) return JSONArray()
         val batchDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(16)
         val tasks = targets.map { nid ->
             Callable {
@@ -1965,7 +2211,10 @@ object UmiraySmartEngine {
                 val cancelled = { !current() || worker.isInterrupted }
                 fun ping(timeoutMs: Int): Int? {
                     val cmd = JSONObject().put("timeout_ms", timeoutMs)
-                    val metrics = pingThroughProbe(cmd, "node_$nid", creds, DnsCancelToken(), batchDeadline, cancelled)
+                    val metrics = pingThroughProbe(cmd, "node_$nid", creds, DnsCancelToken(), batchDeadline, cancelled) {
+                        val binding = currentBinding()
+                        binding != null && smartNodeAllowed(nid, binding.networkKind, manualMode = false)
+                    }
                     return metrics.elapsedMs.takeIf { metrics.verified }
                 }
                 val cold = ping(4200)
@@ -1987,7 +2236,7 @@ object UmiraySmartEngine {
             }
         }
         check(current()) { "VPN изменился во время проверки узлов" }
-        val tcpFallback = if (failedIds.isNotEmpty()) rustTcpColdWarmMap(context, failedIds) else emptyMap()
+        val tcpFallback = if (current()) rustTcpColdWarmMap(context, failedIds) else emptyMap()
         val out = JSONArray()
         for (nid in targets) {
             val pr = proxyResults[nid]

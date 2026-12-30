@@ -1028,6 +1028,7 @@ fn group_node<'a>(
 }
 
 pub(crate) struct ManagedConfig<'a> {
+    pub temporary_target: bool,
     pub config: Value,
     pub active: &'a Node,
 }
@@ -1036,6 +1037,9 @@ pub(crate) fn compile_managed<'a>(
     doc: &'a ProfileDocument,
     dir: &Path,
     default_direct: bool,
+    bootstrap: impl FnOnce(
+        &'a Node, &BTreeMap<&str, Result<Value, String>>,
+    ) -> Result<Option<&'a Node>, String>,
 ) -> Result<ManagedConfig<'a>, String> {
     let conn = doc.active_connection().ok_or("Нет активного профиля подключения")?;
     let profile = doc.active_route_profile().ok_or("Нет активного профиля маршрутов")?;
@@ -1061,6 +1065,8 @@ pub(crate) fn compile_managed<'a>(
         }
         "Нет совместимых управляемых узлов Xray".to_owned()
     })?;
+    let bootstrap_target = bootstrap(active, &by_id)?;
+    let active = bootstrap_target.unwrap_or(active);
     let mut rules = local_rules(doc, dir, |rule| {
         if rule.id.starts_with("mob-cat-smart-") || rule.id.starts_with(SITE_PROXY_RULE_PREFIX) {
             return Ok(json!({"balancerTag": LIVE}));
@@ -1095,8 +1101,7 @@ pub(crate) fn compile_managed<'a>(
         "tag": tag, "selector": [NODE_PREFIX], "fallbackTag": node_tag(&active.id),
         "strategy": {"type": "random"},
     }));
-    Ok(ManagedConfig {
-        active,
+    Ok(ManagedConfig { temporary_target: bootstrap_target.is_some(), active,
         config: json!({
             "outbounds": outbounds,
             "umiray_local_rule_count": local_rule_count,

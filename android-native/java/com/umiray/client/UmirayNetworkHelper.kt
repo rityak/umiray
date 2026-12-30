@@ -123,10 +123,10 @@ object UmirayNetworkHelper {
         lp: LinkProperties?,
     ): String {
         if (network == null || caps == null) return ""
-        val kind = when {
-            caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> "wifi"
-            caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> "cell"
-            caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> "eth"
+        val kind = when (classifyNetworkKind(caps)) {
+            "ethernet" -> "eth"
+            "wifi" -> "wifi"
+            "cellular" -> "cell"
             else -> "net"
         }
         val iface = lp?.interfaceName ?: "default"
@@ -153,7 +153,7 @@ object UmirayNetworkHelper {
     /**
      * Выбирает одну лучшую физическую сеть:
      * 1) Приоритет — подтверждённая (`NET_CAPABILITY_VALIDATED`) не-VPN сеть (сначала activeNetwork,
-     *    затем Wi-Fi / Ethernet / Cellular).
+     *    затем Ethernet / Wi-Fi / Cellular).
      * 2) Запасной вариант — не-VPN сеть с `NET_CAPABILITY_INTERNET`, если валидация ОС ещё не завершена.
      */
     fun findValidatedPhysicalNetwork(context: Context): PhysicalNetworkInfo? =

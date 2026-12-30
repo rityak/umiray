@@ -8,6 +8,7 @@
 //! - [`shadow`] — теневое сравнение со старым выбором без переключения.
 
 pub mod history;
+pub mod lte_filter;
 pub mod policy;
 mod progress;
 pub mod selection;
@@ -15,9 +16,12 @@ pub mod session;
 pub mod shadow;
 pub mod types;
 
+pub use lte_filter::{
+    classify_lte_nodes, LteClassification, LteClassificationSource, LteNodeFilter, LteNodePolicy,
+};
 pub use policy::{
     allows_auto_switch, allows_background_checks, allows_progress_watcher, classify_observation,
-    compute_policy, effective_depth, DepthPolicy,
+    compute_policy, effective_depth, smart_node_allowed, DepthPolicy,
 };
 pub use session::SmartEngine;
 pub use shadow::{compare_shadow, LegacyCandidateSnapshot, ShadowComparisonReport};
@@ -67,6 +71,7 @@ mod tests {
             id: id.to_string(),
             revision: 1,
             is_ru: false,
+            is_lte: false,
             compatible: true,
         }
     }
@@ -103,6 +108,7 @@ mod tests {
             body_window_us: None,
             elapsed_ms,
             max_idle_ms: idle_ms,
+            failure_stage: None,
             failure_reason: if verified && bytes == 65_536 {
                 None
             } else {
@@ -378,6 +384,7 @@ mod tests {
                             body_window_us: None,
                             elapsed_ms: ping_ms,
                             max_idle_ms: 0,
+                            failure_stage: None,
                             failure_reason: None,
                         },
                     },
@@ -1125,6 +1132,7 @@ mod tests {
                             body_window_us: None,
                             elapsed_ms: ms,
                             max_idle_ms: 0,
+                            failure_stage: None,
                             failure_reason: None,
                         },
                     },

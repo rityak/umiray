@@ -65,11 +65,10 @@ function ensureActiveFirst(
   rows: SmartPoolItem[],
   activeMeta: RedactedNodeView | null,
   connected: boolean,
-  isRunningNow: boolean,
   activePing: number | null,
   helpers: NodeMetaHelpers,
 ): SmartPoolItem[] {
-  if (!connected || !activeMeta || isRunningNow) return rows;
+  if (!connected || !activeMeta) return rows;
   const idx = rows.findIndex((r) => r.id === activeMeta.id);
   const next = rows.slice();
   if (idx >= 0) {
@@ -161,6 +160,24 @@ export function restoreSmartPoolView(params: {
     }
   };
 
+  // 0) Нет допустимых узлов для текущей сети — не скрываем это старым poolCache.
+  if (smartState?.no_eligible_nodes === true) {
+    applyManualOverride();
+    return {
+      rows: [],
+      latencies,
+      speeds,
+      serviceChecks,
+      summary: liveSummary,
+      meta: {
+        source: "live",
+        updatedAtMs: nowMs,
+        stale: false,
+        networkChanged: false,
+      },
+    };
+  }
+
   // 1) Свежий живой снимок Rust Smart (или прямо сейчас идёт подбор).
   if (smartState && (isRunningNow || hasLiveMeasurements)) {
     const rows: SmartPoolItem[] = [];
@@ -206,7 +223,6 @@ export function restoreSmartPoolView(params: {
       rows,
       activeMeta,
       connected,
-      isRunningNow,
       ranked.find((nv) => nv.node_id === activeNodeId)?.ping_ms ?? null,
       helpers,
     );
@@ -280,7 +296,6 @@ export function restoreSmartPoolView(params: {
       rows,
       activeMeta,
       connected,
-      false,
       activeNodeId ? persistedManualPings[activeNodeId] ?? null : null,
       helpers,
     );
@@ -308,7 +323,6 @@ export function restoreSmartPoolView(params: {
       [],
       activeMeta,
       true,
-      false,
       activeNodeId ? persistedManualPings[activeNodeId] ?? null : null,
       helpers,
     );
@@ -339,6 +353,63 @@ export function restoreSmartPoolView(params: {
       stale: false,
       networkChanged: false,
     },
+  };
+}
+
+export interface ReserveOrderState {
+  runKey: string | null;
+  order: string[];
+}
+
+/**
+ * Стабилизирует порядок резервных узлов на время активного подбора:
+ * - активный узел остаётся на 1-й позиции (если подключён и есть в списке);
+ * - уже показанные подтверждённые резервы сохраняют свои относительные позиции;
+ * - новые подтверждённые резервы добавляются снизу;
+ * - потерявшие допуск (отсутствующие в `rows`) удаляются немедленно;
+ * - при завершении подбора (`isRunningNow === false`) применяется итоговый рейтинг Rust.
+ */
+export function stabilizeReserveOrder(
+  rows: SmartPoolItem[],
+  prev: ReserveOrderState,
+  opts: {
+    isRunningNow: boolean;
+    runKey: string;
+    activeNodeId: string | null;
+    connected: boolean;
+  },
+): { rows: SmartPoolItem[]; next: ReserveOrderState } {
+  if (!opts.isRunningNow) {
+    return { rows, next: { runKey: null, order: [] } };
+  }
+  const activeRow =
+    opts.connected && opts.activeNodeId
+      ? rows.find((r) => r.id === opts.activeNodeId) ?? null
+      : null;
+  const reserves = activeRow ? rows.filter((r) => r.id !== activeRow.id) : rows;
+  const reserveById = new Map(reserves.map((r) => [r.id, r]));
+
+  const prevOrder = prev.runKey === opts.runKey ? prev.order : [];
+  const keptIds: string[] = [];
+  const seen = new Set<string>();
+  for (const id of prevOrder) {
+    if (reserveById.has(id) && !seen.has(id)) {
+      keptIds.push(id);
+      seen.add(id);
+    }
+  }
+  for (const r of reserves) {
+    if (!seen.has(r.id)) {
+      keptIds.push(r.id);
+      seen.add(r.id);
+    }
+  }
+
+  const orderedReserves = keptIds.map((id) => reserveById.get(id)!);
+  const finalRows = activeRow ? [activeRow, ...orderedReserves] : orderedReserves;
+  return {
+    rows: finalRows,
+    next: { runKey: opts.runKey, order: keptIds },
   };
 }
 

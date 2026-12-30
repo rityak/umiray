@@ -34,6 +34,7 @@ fn node(id: &str) -> NodeDescriptor {
         id: id.to_string(),
         revision: 1,
         is_ru: false,
+        is_lte: false,
         compatible: true,
     }
 }
@@ -78,6 +79,7 @@ fn obs_64k(
         body_window_us: None,
         elapsed_ms,
         max_idle_ms: idle_ms,
+        failure_stage: None,
         failure_reason: None,
     }
 }
@@ -423,6 +425,7 @@ fn rollback_failure_emits_explicit_failure_report() {
                         body_window_us: None,
                         elapsed_ms: 50,
                         max_idle_ms: 0,
+                        failure_stage: None,
                         failure_reason: None,
                     },
                 },
@@ -624,6 +627,7 @@ fn reply(command: &SmartCommand, passed: bool) -> ProbeObservation {
         body_window_us: None,
         elapsed_ms: 500,
         max_idle_ms: 0,
+        failure_stage: None,
         failure_reason: None,
     }
 }
@@ -976,7 +980,7 @@ fn connected_new_session_and_disconnect_invalidate_old_commands() {
 }
 
 #[test]
-fn early_budget_reservation_blocks_a_switch_after_startup_bytes() {
+fn recovery_needs_enough_budget_for_a_full_candidate_probe() {
     let mut engine = connected_engine(
         SmartSettings {
             check_depth: CheckDepthSetting::Off,
@@ -988,29 +992,22 @@ fn early_budget_reservation_blocks_a_switch_after_startup_bytes() {
     let budget = engine.state_view(300).bytes_budget_hour;
     engine.handle_event(
         SmartEvent::AccountTransfer {
-            bytes: budget - 65_536,
+            bytes: budget - 65_535,
         },
         350,
     );
-    let mut now_ms = 400;
-    for _ in 0..2 {
-        let commands = engine.handle_event(
-            SmartEvent::StartSelection {
-                trigger: SelectionTrigger::BackgroundTick,
-            },
-            now_ms,
-        );
-        let [active] = commands.as_slice() else {
-            panic!("expected current probe, got {commands:?}");
-        };
-        now_ms += 600;
-        let commands = probe_reply(&mut engine, reply(active, false), now_ms);
-        assert!(!commands
-            .iter()
-            .any(|c| matches!(c, SmartCommand::RunProbe { node_id, .. } if node_id == "b")));
-    }
-    let view = engine.state_view(now_ms);
-    assert_eq!(view.bytes_spent_hour, budget - 65_536);
+    let commands = engine.handle_event(
+        SmartEvent::StartSelection {
+            trigger: SelectionTrigger::InitialVerifyFailed,
+        },
+        400,
+    );
+    assert!(commands.iter().all(|command| !matches!(
+        command,
+        SmartCommand::RunProbe { .. } | SmartCommand::ApplyOutbound { .. }
+    )));
+    let view = engine.state_view(400);
+    assert_eq!(view.bytes_spent_hour, budget - 65_535);
     assert!(
         matches!(view.last_decision, SmartDecisionSummary::Backoff { reason, .. }
         if reason.contains("часовой бюджет"))
@@ -1243,9 +1240,20 @@ fn failed_service_on_first_reserve_does_not_skip_the_next_reserve() {
         trigger: SelectionTrigger::BackgroundTick,
     };
     let first = engine.handle_event(start.clone(), 400);
-    assert!(probe_reply(&mut engine, reply(&first[0], false), 1_000).is_empty());
-    let mut commands = VecDeque::from(engine.handle_event(start, 1_200));
-    let mut now_ms = 1_200;
+    let schedule = probe_reply(&mut engine, reply(&first[0], false), 1_000);
+    let [SmartCommand::ScheduleRetry {
+        retry_id, delay_ms, ..
+    }] = schedule.as_slice()
+    else {
+        panic!("expected confirmation timer: {schedule:?}");
+    };
+    let mut now_ms = 1_000 + delay_ms;
+    let mut commands = VecDeque::from(engine.handle_event(
+        SmartEvent::RetryDue {
+            retry_id: *retry_id,
+        },
+        now_ms,
+    ));
     let mut transferred = Vec::new();
     let mut chosen = None;
     while let Some(command) = commands.pop_front() {
@@ -1633,7 +1641,7 @@ fn metered_wifi_rotates_unseen_reserves_and_reports_budget_exhaustion() {
     network.metered = true;
     engine.handle_event(SmartEvent::NetworkChanged { network }, 500);
     let mut now = 1000;
-    for expected in [6, 11] {
+    for (expected, budget_limited) in [(6, false), (10, true)] {
         let mut cmds: VecDeque<_> = engine
             .handle_event(
                 SmartEvent::StartSelection {
@@ -1656,7 +1664,7 @@ fn metered_wifi_rotates_unseen_reserves_and_reports_budget_exhaustion() {
             view.ranked_nodes.iter().filter(|n| n.admitted).count(),
             expected
         );
-        assert!(!view.budget_limited);
+        assert_eq!(view.budget_limited, budget_limited);
     }
     let view = engine.state_view(now);
     engine.handle_event(
@@ -1676,7 +1684,7 @@ fn metered_wifi_rotates_unseen_reserves_and_reports_budget_exhaustion() {
         .any(|cmd| matches!(cmd, SmartCommand::RunProbe { .. })));
     let view = engine.state_view(now + 2);
     assert!(view.budget_limited);
-    assert_eq!(view.ranked_nodes.iter().filter(|n| n.admitted).count(), 11);
+    assert_eq!(view.ranked_nodes.iter().filter(|n| n.admitted).count(), 10);
 }
 
 #[test]
@@ -2438,7 +2446,12 @@ fn winner_obs(
         body_window_us: Some(250_000),
         elapsed_ms: 600,
         max_idle_ms: 50,
-        failure_reason: if verified { None } else { Some("eof_short".to_string()) },
+        failure_stage: None,
+        failure_reason: if verified {
+            None
+        } else {
+            Some("eof_short".to_string())
+        },
     }
 }
 
@@ -2519,6 +2532,7 @@ fn setup_wifi_three_finalists(now_start: u64, automatic: bool) -> (SmartEngine, 
                         body_window_us: None,
                         elapsed_ms: 40,
                         max_idle_ms: 0,
+                        failure_stage: None,
                         failure_reason: None,
                     },
                     ProbeTarget::Transfer64K => ProbeObservation {
@@ -2546,6 +2560,7 @@ fn setup_wifi_three_finalists(now_start: u64, automatic: bool) -> (SmartEngine, 
                             _ => 500,
                         },
                         max_idle_ms: 20,
+                        failure_stage: None,
                         failure_reason: None,
                     },
                     ProbeTarget::Transfer256K => ProbeObservation {
@@ -2569,6 +2584,7 @@ fn setup_wifi_three_finalists(now_start: u64, automatic: bool) -> (SmartEngine, 
                         body_window_us: None,
                         elapsed_ms: 600,
                         max_idle_ms: 20,
+                        failure_stage: None,
                         failure_reason: None,
                     },
                     ProbeTarget::Service { .. } => ProbeObservation {
@@ -2592,6 +2608,7 @@ fn setup_wifi_three_finalists(now_start: u64, automatic: bool) -> (SmartEngine, 
                         body_window_us: None,
                         elapsed_ms: 150,
                         max_idle_ms: 0,
+                        failure_stage: None,
                         failure_reason: None,
                     },
                     ProbeTarget::WinnerSpeed => {
@@ -2638,6 +2655,7 @@ fn setup_wifi_three_finalists(now_start: u64, automatic: bool) -> (SmartEngine, 
                     body_window_us: None,
                     elapsed_ms: 300,
                     max_idle_ms: 20,
+                    failure_stage: None,
                     failure_reason: None,
                 };
                 queue.extend(engine.handle_event(
@@ -3421,7 +3439,8 @@ fn slow_bulk_needs_a_repeat_and_a_faster_reserve() {
                     assert_eq!(node_id, "b");
                     applied = true;
                 }
-                SmartCommand::LogEvent { .. } if reserve_slow => {}
+                SmartCommand::LogEvent { .. } | SmartCommand::ScheduleRetry { .. }
+                    if reserve_slow => {}
                 other => panic!("unexpected command {other:?}"),
             }
         }
@@ -3542,5 +3561,452 @@ fn healthy_route_limit_does_not_follow_network_or_prevent_manual_refresh() {
             .handle_event(next, 6000)
             .iter()
             .any(|c| matches!(c, SmartCommand::RunProbe { .. })));
+    }
+}
+
+#[test]
+fn t029_discovery_preserves_reserve_and_background_retries_first_failure() {
+    for (depth, reserve) in [
+        (CheckDepthSetting::Off, 256 * 1024),
+        (CheckDepthSetting::Always, 512 * 1024),
+    ] {
+        let mut engine = connected_engine(
+            SmartSettings {
+                check_depth: depth,
+                ..Default::default()
+            },
+            vec![node("a")],
+            NetworkKind::Wifi,
+        );
+        let budget = engine.state_view(400).bytes_budget_hour;
+        engine.handle_event(SmartEvent::AccountTransfer { bytes: 65_536 }, 399);
+        engine.handle_event(
+            SmartEvent::AccountTransfer {
+                bytes: budget - reserve - 65_536,
+            },
+            400,
+        );
+        let discovery = engine.handle_event(
+            SmartEvent::StartSelection {
+                trigger: SelectionTrigger::ManualRefresh,
+            },
+            401,
+        );
+        assert!(discovery
+            .iter()
+            .all(|command| !matches!(command, SmartCommand::RunProbe { .. })));
+        let [SmartCommand::ScheduleRetry {
+            retry_id, delay_ms, ..
+        }, ..] = discovery.as_slice()
+        else {
+            panic!("expected backoff timer: {discovery:?}");
+        };
+        assert_eq!(*delay_ms, 30_000);
+        let due = 401 + delay_ms;
+        assert!(engine
+            .handle_event(
+                SmartEvent::RetryDue {
+                    retry_id: *retry_id
+                },
+                due - 1
+            )
+            .is_empty());
+        assert!(!engine
+            .handle_event(
+                SmartEvent::RetryDue {
+                    retry_id: *retry_id
+                },
+                due
+            )
+            .is_empty());
+
+        // После старта другой цикл ждёт только своего таймера восстановления.
+        let now = 3_600_400;
+        let check = engine.handle_event(
+            SmartEvent::StartSelection {
+                trigger: SelectionTrigger::BackgroundTick,
+            },
+            now,
+        );
+        assert!(matches!(
+            check.as_slice(),
+            [SmartCommand::RunProbe {
+                verify_active_route: true,
+                ..
+            }]
+        ));
+        let result = probe_reply(&mut engine, reply(&check[0], false), now + 500);
+        let [SmartCommand::ScheduleRetry {
+            retry_id, delay_ms, ..
+        }] = result.as_slice()
+        else {
+            panic!("expected failure confirmation: {result:?}");
+        };
+        assert_eq!(*delay_ms, 3_000);
+        assert_eq!(engine.state_view(now + 500).consecutive_active_failures, 1);
+        let check = engine.handle_event(
+            SmartEvent::RetryDue {
+                retry_id: *retry_id,
+            },
+            now + 3_500,
+        );
+        let mut local = reply(&check[0], false);
+        local.failure_reason = Some("budget_exceeded".into());
+        local.failure_stage = Some("select_outbound".into());
+        local.target_bytes = 0;
+        probe_reply(&mut engine, local, now + 4_000);
+        let view = engine.state_view(now + 4_000);
+        assert_eq!(view.consecutive_active_failures, 1);
+        assert_eq!(
+            view.ranked_nodes[0].last_outcome,
+            Some(umiray_core::smart::ProbeOutcome::Invalid)
+        );
+    }
+}
+
+#[test]
+fn t029_health_preserves_emergency_budget_for_failure_confirmation_and_recovery() {
+    let mut engine = connected_engine(
+        SmartSettings {
+            check_depth: CheckDepthSetting::Off,
+            ..Default::default()
+        },
+        vec![node("active"), node("reserve")],
+        NetworkKind::Cellular,
+    );
+    let budget = engine.state_view(400).bytes_budget_hour;
+    let spent = budget - 256 * 1024;
+    let transfer_bytes = ProbeTarget::Transfer64K.expected_bytes() as u64;
+    let start = SmartEvent::StartSelection {
+        trigger: SelectionTrigger::BackgroundTick,
+    };
+    engine.handle_event(
+        SmartEvent::AccountTransfer {
+            bytes: transfer_bytes,
+        },
+        400,
+    );
+    engine.handle_event(
+        SmartEvent::AccountTransfer {
+            bytes: spent - transfer_bytes,
+        },
+        10_000,
+    );
+    for now in [11_000, 60_000, 180_000, 420_000] {
+        let commands = engine.handle_event(start.clone(), now);
+        assert!(commands
+            .iter()
+            .all(|command| !matches!(command, SmartCommand::RunProbe { .. })));
+        assert_eq!(engine.state_view(now).bytes_spent_hour, spent);
+    }
+
+    // Первая запись выходит из часового окна. После запуска Health отдельная
+    // передача занимает освободившийся остаток, пока проверка ещё в полёте.
+    let now = 3_600_401;
+    let health = engine.handle_event(start, now);
+    engine.handle_event(
+        SmartEvent::AccountTransfer {
+            bytes: transfer_bytes,
+        },
+        now + 1,
+    );
+    let mut failed = reply(&health[0], false);
+    failed.bytes_read = 1;
+    let retry = probe_reply(&mut engine, failed, now + 2);
+    let [SmartCommand::ScheduleRetry {
+        retry_id, delay_ms, ..
+    }] = retry.as_slice()
+    else {
+        panic!("expected confirmation timer: {retry:?}");
+    };
+    let now = now + 2 + delay_ms;
+    let confirmation = engine.handle_event(
+        SmartEvent::RetryDue {
+            retry_id: *retry_id,
+        },
+        now,
+    );
+    assert_eq!(reply(&confirmation[0], false).node_id, "active");
+    let recovery = probe_reply(&mut engine, reply(&confirmation[0], false), now + 1);
+    let first = reply(&recovery[0], true);
+    assert_eq!(first.node_id, "reserve");
+    assert_eq!(first.target, ProbeTarget::Transfer64K);
+    let recovery = probe_reply(&mut engine, first, now + 2);
+    let confirmation = reply(&recovery[0], true);
+    assert_eq!(confirmation.node_id, "reserve");
+    assert_eq!(confirmation.target, ProbeTarget::Transfer64K);
+    assert!(probe_reply(&mut engine, confirmation, now + 3)
+        .iter()
+        .all(|command| !matches!(command, SmartCommand::ApplyOutbound { .. })));
+    assert_eq!(
+        engine.state_view(now + 3).bytes_spent_hour,
+        spent + 1 + 2 * transfer_bytes
+    );
+}
+
+#[test]
+fn t029_disabled_auto_check_does_not_retry_startup_or_refresh() {
+    for trigger in [SelectionTrigger::Startup, SelectionTrigger::ManualRefresh] {
+        for enabled_at_start in [false, true] {
+            let settings = SmartSettings {
+                auto_check_enabled: enabled_at_start,
+                check_depth: CheckDepthSetting::Off,
+                ..Default::default()
+            };
+            let mut engine = connected_engine(
+                settings.clone(),
+                vec![node("active")],
+                NetworkKind::Cellular,
+            );
+            let mut commands: VecDeque<_> = engine
+                .handle_event(SmartEvent::StartSelection { trigger }, 400)
+                .into();
+            let mut now = 400;
+            let mut timer = None;
+            while let Some(command) = commands.pop_front() {
+                match command {
+                    SmartCommand::RunProbe { .. } => {
+                        now += 500;
+                        commands.extend(probe_reply(&mut engine, reply(&command, false), now));
+                    }
+                    SmartCommand::ScheduleRetry {
+                        retry_id, delay_ms, ..
+                    } => {
+                        timer = Some((retry_id, delay_ms));
+                    }
+                    _ => {}
+                }
+            }
+            assert!(matches!(
+                engine.state_view(now).last_decision,
+                SmartDecisionSummary::Backoff { .. }
+            ));
+            assert_eq!(timer.is_some(), enabled_at_start);
+            engine.handle_event(
+                SmartEvent::UpdateSettings {
+                    settings: SmartSettings {
+                        auto_check_enabled: false,
+                        ..settings
+                    },
+                },
+                now + 1,
+            );
+            let (retry_id, delay_ms) = timer.unwrap_or((1, 30_000));
+            assert!(engine
+                .handle_event(SmartEvent::RetryDue { retry_id }, now + delay_ms)
+                .is_empty());
+        }
+    }
+}
+
+#[test]
+fn t029_lte_bootstrap_window_survives_profile_sync_for_unchanged_node() {
+    use umiray_core::smart::{LteNodeFilter, LteNodePolicy};
+
+    for change in [
+        "profile",
+        "other-node",
+        "revision",
+        "removed",
+        "incompatible",
+        "forbidden",
+    ] {
+        let settings = SmartSettings {
+            check_depth: CheckDepthSetting::Off,
+            lte_filter: LteNodeFilter {
+                policy: LteNodePolicy::CellularOnly,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let lte = NodeDescriptor {
+            is_lte: true,
+            ..node("lte")
+        };
+        let mut engine = connected_engine(
+            settings.clone(),
+            vec![node("regular"), lte.clone()],
+            NetworkKind::Cellular,
+        );
+        engine.handle_event(SmartEvent::VpnDisconnected, 350);
+        let mut observation = obs_64k(0, "lte", 1, 1200, 65_536, 0, true);
+        observation.session_gen = 2;
+        engine.handle_event(SmartEvent::StartupTransfer { observation }, 400);
+
+        let mut nodes = vec![node("regular"), lte];
+        match change {
+            "other-node" => nodes[0].revision += 1,
+            "revision" => nodes[1].revision += 1,
+            "removed" => {
+                nodes.pop();
+            }
+            "incompatible" => nodes[1].compatible = false,
+            "forbidden" => {
+                engine.handle_event(
+                    SmartEvent::UpdateSettings {
+                        settings: SmartSettings {
+                            lte_filter: LteNodeFilter {
+                                policy: LteNodePolicy::AlwaysExclude,
+                                ..settings.lte_filter
+                            },
+                            ..settings
+                        },
+                    },
+                    410,
+                );
+            }
+            _ => {}
+        }
+        let active_node_id = Some("lte".into());
+        engine.handle_event(
+            SmartEvent::SyncNodes {
+                nodes,
+                active_node_id: active_node_id.clone(),
+                profile_revision: 11,
+            },
+            420,
+        );
+        engine.handle_event(
+            SmartEvent::VpnConnected {
+                session_gen: 2,
+                active_node_id,
+                profile_revision: 11,
+            },
+            430,
+        );
+        engine.handle_event(
+            SmartEvent::StartSelection {
+                trigger: SelectionTrigger::Startup,
+            },
+            500,
+        );
+        let expected = if matches!(change, "profile" | "other-node") {
+            match option_env!("UMIRAY_SMART_STARTUP_WINDOW") {
+                Some("15") => Some(14_900),
+                Some("off") => None,
+                _ => Some(29_900),
+            }
+        } else {
+            None
+        };
+        assert_eq!(
+            engine.state_view(500).startup_remaining_ms,
+            expected,
+            "{change}"
+        );
+    }
+}
+
+#[test]
+fn t029_network_and_settings_cancel_excluded_probes_without_fallback() {
+    use umiray_core::smart::{LteNodeFilter, LteNodePolicy};
+
+    let settings = SmartSettings {
+        lte_filter: LteNodeFilter {
+            policy: LteNodePolicy::CellularOnly,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let lte = NodeDescriptor {
+        is_lte: true,
+        ..node("lte")
+    };
+    let mut engine = connected_engine(settings.clone(), vec![lte], NetworkKind::Cellular);
+    let start = || SmartEvent::StartSelection {
+        trigger: SelectionTrigger::BackgroundTick,
+    };
+    let probe = engine.handle_event(start(), 400);
+    let mut wifi = net(NetworkKind::Wifi, 2);
+    wifi.metered = true;
+    let cancelled = engine.handle_event(SmartEvent::NetworkChanged { network: wifi }, 450);
+    assert!(cancelled
+        .iter()
+        .any(|command| matches!(command, SmartCommand::CancelInflightProbes { .. })));
+    assert!(probe_reply(&mut engine, reply(&probe[0], false), 600).is_empty());
+    assert!(engine.handle_event(start(), 650).is_empty());
+    let view = engine.state_view(650);
+    assert!(view.no_eligible_nodes);
+    assert_eq!(view.excluded_lte_count, 1);
+    assert_eq!(view.bytes_spent_hour, 0);
+    assert!(view.ranked_nodes.is_empty());
+
+    engine.handle_event(
+        SmartEvent::NetworkChanged {
+            network: net(NetworkKind::Cellular, 3),
+        },
+        700,
+    );
+    assert!(!engine.state_view(700).no_eligible_nodes);
+    assert!(!engine.handle_event(start(), 750).is_empty());
+    let mut off_cellular = settings;
+    off_cellular.lte_filter.policy = LteNodePolicy::AlwaysExclude;
+    let cancelled = engine.handle_event(
+        SmartEvent::UpdateSettings {
+            settings: off_cellular,
+        },
+        800,
+    );
+    assert!(cancelled
+        .iter()
+        .any(|command| matches!(command, SmartCommand::CancelInflightProbes { .. })));
+    assert!(engine.state_view(800).no_eligible_nodes);
+    assert!(engine.handle_event(start(), 850).is_empty());
+}
+
+#[test]
+fn t029_cellular_recovery_reserves_a_slot_for_the_other_route_class() {
+    for active_is_lte in [false, true] {
+        let nodes = std::iter::once(NodeDescriptor {
+            is_lte: active_is_lte,
+            ..node("active")
+        })
+        .chain((0..10).map(|id| NodeDescriptor {
+            is_lte: active_is_lte,
+            ..node(&format!("reserve-{id}"))
+        }))
+        .chain(std::iter::once(NodeDescriptor {
+            is_lte: !active_is_lte,
+            ..node("alternate")
+        }))
+        .collect();
+        let mut engine = connected_engine(
+            SmartSettings {
+                check_depth: CheckDepthSetting::Off,
+                ..Default::default()
+            },
+            nodes,
+            NetworkKind::Cellular,
+        );
+        let check = engine.handle_event(
+            SmartEvent::StartSelection {
+                trigger: SelectionTrigger::BackgroundTick,
+            },
+            400,
+        );
+        let checked = probe_reply(&mut engine, reply(&check[0], false), 600);
+        let [SmartCommand::ScheduleRetry {
+            retry_id, delay_ms, ..
+        }] = checked.as_slice()
+        else {
+            panic!("expected confirmation timer: {checked:?}");
+        };
+        let mut now = 600 + delay_ms;
+        let mut commands = engine.handle_event(
+            SmartEvent::RetryDue {
+                retry_id: *retry_id,
+            },
+            now,
+        );
+        let mut tried = Vec::new();
+        while let [command @ SmartCommand::RunProbe { node_id, .. }] = commands.as_slice() {
+            tried.push(node_id.clone());
+            assert!(tried.len() <= 4);
+            now += 400;
+            commands = probe_reply(&mut engine, reply(command, false), now);
+        }
+        assert_eq!(tried.len(), 4);
+        assert_eq!(tried.first().map(String::as_str), Some("active"));
+        assert!(tried.iter().any(|id| id == "alternate"));
     }
 }

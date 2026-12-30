@@ -4,6 +4,7 @@
 //! Все временные метки передаются явно в монотонных миллисекундах (`now_ms: u64`).
 //! Идентификаторы узлов — локальные; адреса серверов, URL подписок и секреты сюда не попадают.
 
+use super::lte_filter::{LteNodeFilter, LteNodePolicy};
 use serde::{Deserialize, Serialize};
 
 mod node_revision_wire {
@@ -150,6 +151,8 @@ fn default_check_cloudflare() -> bool {
 /// Конфигурация модуля Smart с полной обратной совместимостью с `smart_settings.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SmartSettings {
+    #[serde(default)]
+    pub lte_filter: LteNodeFilter,
     /// Глобальная настройка глубины проверки (D-019): `auto` | `always` | `off`.
     #[serde(default)]
     pub check_depth: CheckDepthSetting,
@@ -194,6 +197,7 @@ fn default_sub_hours() -> u32 {
 impl Default for SmartSettings {
     fn default() -> Self {
         Self {
+            lte_filter: LteNodeFilter::default(),
             check_depth: CheckDepthSetting::Auto,
             auto_check_enabled: true,
             interval_min: default_interval_min(),
@@ -213,6 +217,7 @@ impl Default for SmartSettings {
 
 impl SmartSettings {
     pub fn normalized(mut self) -> Self {
+        self.lte_filter = self.lte_filter.normalized();
         self.interval_min = self.interval_min.clamp(1, 60);
         self.sub_auto_update_hours = self.sub_auto_update_hours.clamp(1, 168);
         self
@@ -232,6 +237,8 @@ impl SmartSettings {
 /// Обезличенное описание узла-кандидата (без адреса, порта и секретов).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NodeDescriptor {
+    #[serde(default)]
+    pub is_lte: bool,
     pub id: String,
     #[serde(default)]
     pub revision: u64,
@@ -305,6 +312,8 @@ impl ProbeTarget {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ProbeOutcome {
+    /// Локальное ожидание исполнителя исчерпало срок пробы.
+    LocalFailure,
     /// Контрольная передача или проверка сервиса полностью завершена в штатном бюджете.
     Ready,
     /// Передача завершилась с прогрессом, но с продлением бюджета (медленный резерв).
@@ -357,6 +366,8 @@ pub struct ProbeObservation {
     pub max_idle_ms: u32,
     #[serde(default)]
     pub failure_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_stage: Option<String>,
 }
 
 /// Готовые системные счётчики трафика для усиленного наблюдателя прогресса (без чтения доменов).
@@ -406,6 +417,9 @@ pub enum SelectionTrigger {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum SmartEvent {
+    RetryDue {
+        retry_id: u64,
+    },
     UpdateSettings {
         settings: SmartSettings,
     },
@@ -502,6 +516,11 @@ pub enum SmartEvent {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum SmartCommand {
+    ScheduleRetry {
+        retry_id: u64,
+        delay_ms: u64,
+        reason: String,
+    },
     PartialDegradationObserved,
     CancelInflightProbes {
         run_id: u64,
@@ -519,6 +538,8 @@ pub enum SmartCommand {
         timeout_ms: u32,
         max_idle_ms: u32,
         allow_slow_extension: bool,
+        #[serde(default)]
+        verify_active_route: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         experiment_pair: Option<String>,
     },
@@ -635,6 +656,12 @@ pub struct SmartNodeView {
 /// Публичный снимок состояния модуля Smart для FFI / Kotlin / React.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SmartStateView {
+    #[serde(default)]
+    pub no_eligible_nodes: bool,
+    #[serde(default)]
+    pub excluded_lte_count: usize,
+    #[serde(default)]
+    pub lte_policy: LteNodePolicy,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub startup_remaining_ms: Option<u64>,
     pub phase: String,

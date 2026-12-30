@@ -34,7 +34,7 @@ import {
   X,
   Zap,
 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useToast } from "rootik";
 import AndroidSystemSettings from "./AndroidSystemSettings";
 import { t } from "./i18n";
@@ -49,7 +49,9 @@ import {
   formatDurationStats,
   formatRelativeAge,
   formatSessionClock,
+  type ReserveOrderState,
   restoreSmartPoolView,
+  stabilizeReserveOrder,
 } from "./mobileSmartRestore";
 import { FlagSvg } from "./shell/Flag";
 import {
@@ -66,6 +68,7 @@ import {
   clearAppLogs,
   connectVpn,
   copyToClipboard,
+  DEFAULT_MOBILE_LTE_KEYWORDS,
   DEFAULT_MOBILE_SMART_SETTINGS,
   deleteSource,
   disconnectVpn,
@@ -99,8 +102,13 @@ import {
   type MobileAppLogs,
   type MobileDeviceIdentity,
   type MobileDnsState,
+  type MobileLteNodeFilter,
+  type MobileLteNodeOverride,
+  type MobileLteNodePolicy,
   type MobileRoutingState,
   type MobileSmartSettings,
+  mobileSetNodeLteOverride,
+  normalizeMobileLteFilter,
   type PendingImport,
   pickImportFile,
   pickQrImage,
@@ -244,6 +252,35 @@ const OK_SERVICE_LABELS: Record<Exclude<OkServiceId, "cloudflare-download">, str
   cloudflare: "Cloudflare",
 };
 
+function areServiceChecksPending(
+  settings: MobileSmartSettings,
+  checks: {
+    tgOk: boolean | null;
+    ytOk: boolean | null;
+    igOk: boolean | null;
+    openaiOk: boolean | null;
+    cfOk: boolean | null;
+    cfDownloadOk?: boolean;
+  },
+  phase: string | null | undefined,
+): boolean {
+  if (phase !== "enhanced_checks") return false;
+  const enabledCount =
+    Number(settings.check_telegram) +
+    Number(settings.check_youtube) +
+    Number(settings.check_instagram) +
+    Number(settings.check_openai) +
+    Number(settings.check_cloudflare);
+  if (enabledCount === 0) return false;
+  const resolvedCount =
+    Number(settings.check_telegram && checks.tgOk !== null) +
+    Number(settings.check_youtube && checks.ytOk !== null) +
+    Number(settings.check_instagram && checks.igOk !== null) +
+    Number(settings.check_openai && checks.openaiOk !== null) +
+    Number(settings.check_cloudflare && (checks.cfOk !== null || checks.cfDownloadOk === true));
+  return resolvedCount < enabledCount;
+}
+
 function getFreshOkServices(
   settings: MobileSmartSettings,
   checks: {
@@ -312,9 +349,37 @@ function ServiceMiniBadges({ services }: { services: OkServiceId[] }) {
   );
 }
 
-const ROW_H_ONE = 3.25; // em
+function lteClassificationReason(node: RedactedNodeView): string {
+  switch (node.lte_source) {
+    case "manual_lte":
+    case "manual_regular":
+      return t("Manually", undefined, "ru");
+    case "keyword":
+      return node.lte_matched_keyword
+        ? t("by keyword \"{keyword}\"", { keyword: node.lte_matched_keyword }, "ru")
+        : t("by keyword", undefined, "ru");
+    case "source_keyword":
+      return node.lte_matched_keyword
+        ? t("by subscription \"{keyword}\"", { keyword: node.lte_matched_keyword }, "ru")
+        : t("by subscription name", undefined, "ru");
+    case "dialer":
+      return node.lte_via_node_name
+        ? t("via \"{name}\"", { name: node.lte_via_node_name }, "ru")
+        : t("via chain", undefined, "ru");
+    default:
+      return "";
+  }
+}
+
 const ROW_H_TWO = 4.125; // em
 const ROW_GAP = 0.375; // em
+const WINNER_DIVIDER_GAP = 0.625; // em
+
+function pingToneClass(ms: number): "is-good" | "is-mid" | "is-slow" {
+  if (ms < 300) return "is-good";
+  if (ms < 550) return "is-mid";
+  return "is-slow";
+}
 
 type RouteCatIcon =
   | "ai"
@@ -962,6 +1027,7 @@ function siteMatchLabel(matchType: SiteExclusionMatchType): string {
 export default function MobileAppV2() {
   const { toast } = useToast();
   const notifyOk = useCallback((title: string) => { toast({ title, tone: "success" }); }, [toast]);
+  const notifyWarn = useCallback((title: string) => { toast({ title, tone: "warning" }); }, [toast]);
   const notifyErr = useCallback((title: string) => { toast({ title, tone: "danger" }); }, [toast]);
 
   const [tab, setTab] = useState<BottomTab>("network");
@@ -1023,6 +1089,15 @@ export default function MobileAppV2() {
   const [smartSettings, setSmartSettingsState] = useState<MobileSmartSettings>({
     ...DEFAULT_MOBILE_SMART_SETTINGS,
   });
+  const smartSettingsRef = useRef<MobileSmartSettings>({
+    ...DEFAULT_MOBILE_SMART_SETTINGS,
+  });
+  const smartSettingsLoadedRef = useRef(false);
+  const smartSettingsQueueRef = useRef<Promise<void>>(Promise.resolve());
+  const setSmartSettingsSync = useCallback((next: MobileSmartSettings) => {
+    smartSettingsRef.current = next;
+    setSmartSettingsState(next);
+  }, []);
   const [dnsState, setDnsState] = useState<MobileDnsState>({ ...EMPTY_MOBILE_DNS_STATE });
   const [busyProbeDirectDns, setBusyProbeDirectDns] = useState(false);
   const [busyProbeProxyDns, setBusyProbeProxyDns] = useState(false);
@@ -1032,7 +1107,17 @@ export default function MobileAppV2() {
   const [busySaveHwid, setBusySaveHwid] = useState(false);
   const [highlightDefaultTraffic, setHighlightDefaultTraffic] = useState(false);
   const defaultTrafficRef = useRef<HTMLDivElement | null>(null);
+  const [highlightLteFilter, setHighlightLteFilter] = useState(false);
+  const lteFilterRef = useRef<HTMLDivElement | null>(null);
+  const [lteKeywordDraft, setLteKeywordDraft] = useState("");
+  const [sheetLteNodesOpen, setSheetLteNodesOpen] = useState(false);
+  const [lteSearch, setLteSearch] = useState("");
+  const [busyLteNodeId, setBusyLteNodeId] = useState<string | null>(null);
   const autoUpdatedSubsOnceRef = useRef(false);
+  const pendingStaleSubRefreshRef = useRef(false);
+  const refreshSubsAndReloadNodesRef = useRef<
+    ((onlyIfStale: boolean, request?: number) => Promise<RedactedNodeView[]>) | null
+  >(null);
 
   const [manualPing, setManualPing] = useState<{ generation: number; values: Record<string, number | null> } | null>(null);
   const [smartState, setSmartState] = useState<SmartStateView | null>(null);
@@ -1188,7 +1273,7 @@ export default function MobileAppV2() {
       traffic: TrafficStatsSnapshot | null,
       seq: number,
       actEpoch: number,
-      options?: { preserveOnMissingSnap?: boolean },
+      options?: { preserveOnMissingSnap?: boolean; smartStateFetched?: boolean },
     ) => {
       if (!isBgFresh(seq, actEpoch)) return;
       const state = traffic?.service_state;
@@ -1249,10 +1334,21 @@ export default function MobileAppV2() {
           setSmartPhase(null);
           setConnectingSync(false);
         }
+        const refreshSmartAfterDisconnect = () => {
+          if (options?.smartStateFetched) return;
+          void getSmartState()
+            .then((st) => {
+              if (st && isBgFresh(seq, expectedEpoch) && !modePending.current) {
+                setSmartState(st);
+              }
+            })
+            .catch(() => {});
+        };
         if (snap && !isSnapshotConnected(snap)) {
           setSnapshot(snap);
           setTransition(null);
           setLastError(snap.connection?.state === "error" ? snap.connection.message : null);
+          refreshSmartAfterDisconnect();
           return;
         }
         const fresh = await initialSnapshot().catch(() => null);
@@ -1261,9 +1357,11 @@ export default function MobileAppV2() {
           setSnapshot(fresh);
           setTransition(null);
           setLastError(fresh.connection?.state === "error" ? fresh.connection.message : null);
+          refreshSmartAfterDisconnect();
           return;
         }
         // Не принимаем противоречащий connected-снимок как финальный и не держим "recovering"/"connecting".
+        refreshSmartAfterDisconnect();
         scheduleSyncRetry({
           forceSyncing: true,
           disconnectFallback: true,
@@ -1297,18 +1395,19 @@ export default function MobileAppV2() {
         setLastError(null);
       }
 
+      const fetchSmart = Boolean(options?.includeExtras || hint === "disconnected");
       const [snap, traffic, smartSt, cachedPool, stats] = await Promise.all([
         initialSnapshot().catch(() => null),
         getTrafficStats().catch(() => null),
-        options?.includeExtras ? getSmartState().catch(() => null) : Promise.resolve(null),
+        fetchSmart ? getSmartState().catch(() => null) : Promise.resolve(null),
         options?.includeExtras ? getSmartPoolCache().catch(() => null) : Promise.resolve(null),
         options?.includeExtras && showStatsPanelRef.current
           ? getVpnStats().catch(() => null)
           : Promise.resolve(null),
       ]);
       if (!isBgFresh(seq, actEpoch)) return;
+      if (fetchSmart && smartSt && !modePending.current) setSmartState(smartSt);
       if (options?.includeExtras) {
-        if (smartSt && !modePending.current) setSmartState(smartSt);
         if (cachedPool) setPoolCache(cachedPool);
         if (stats) setVpnStats(stats);
       }
@@ -1327,7 +1426,9 @@ export default function MobileAppV2() {
         scheduleSyncRetry();
         return;
       }
-      await reconcileServiceSnapshot(snap, effectiveTraffic, seq, actEpoch);
+      await reconcileServiceSnapshot(snap, effectiveTraffic, seq, actEpoch, {
+        smartStateFetched: fetchSmart,
+      });
     },
     [isBgFresh, reconcileServiceSnapshot, scheduleSyncRetry, setTransition],
   );
@@ -1373,7 +1474,7 @@ export default function MobileAppV2() {
         getSettings().catch(() => null),
         getExcludedApps("direct").catch(() => [] as string[]),
         getExcludedApps("vpn").catch(() => [] as string[]),
-        getSmartSettings().catch(() => ({ ...DEFAULT_MOBILE_SMART_SETTINGS })),
+        getSmartSettings().catch(() => null),
         getDnsState().catch(() => ({ ...EMPTY_MOBILE_DNS_STATE })),
         getDeviceIdentity().catch(() => null),
         getSmartState().catch(() => null),
@@ -1398,7 +1499,10 @@ export default function MobileAppV2() {
       }
       setExcludedAppsState(excl);
       setVpnAppsState(vpnOnly);
-      setSmartSettingsState(smartCfg);
+      if (smartCfg && mountedRef.current) {
+        setSmartSettingsSync(smartCfg);
+        smartSettingsLoadedRef.current = true;
+      }
       setDnsState(dnsCfg);
       setPoolCache(cachedPool);
       setVpnStats(statsSnap);
@@ -1443,8 +1547,11 @@ export default function MobileAppV2() {
       }
       // Если автообновление включено и подписки протухли (например, телефон был выключен > N часов) —
       // тихо обновляем в фоне один раз при старте.
-      if (snap && !autoUpdatedSubsOnceRef.current && smartCfg.sub_auto_update_enabled) {
+      if (snap && smartCfg && !autoUpdatedSubsOnceRef.current && smartCfg.sub_auto_update_enabled) {
         autoUpdatedSubsOnceRef.current = true;
+        if (smartSt && smartSt.phase !== "idle") {
+          pendingStaleSubRefreshRef.current = true;
+        } else {
         const maxAgeSec = Math.max(1, smartCfg.sub_auto_update_hours) * 3600;
         const nowSec = Math.floor(Date.now() / 1000);
         const hasStale = srcList.some(
@@ -1483,6 +1590,7 @@ export default function MobileAppV2() {
               }
             }
           })();
+        }
         }
       }
     } catch (e) {
@@ -1536,6 +1644,7 @@ export default function MobileAppV2() {
   const connected = snapshot ? isSnapshotConnected(snapshot) : false;
   useEffect(() => {
     connectedRef.current = connected;
+    if (!connected) pendingStaleSubRefreshRef.current = false;
   }, [connected]);
   const rev = snapshot ? extractRevision(snapshot.revision) : 1;
   const visualState: "disconnected" | "connecting" | "connected" = disconnecting
@@ -1763,33 +1872,65 @@ export default function MobileAppV2() {
     () => nodes.filter((n) => !unsupportedXrayReason(n)),
     [nodes],
   );
+  const nodeById = useMemo(
+    () => new Map(nodes.map((n) => [n.id, n])),
+    [nodes],
+  );
+  const lteFilter = useMemo(
+    () => normalizeMobileLteFilter(smartSettings.lte_filter),
+    [smartSettings.lte_filter],
+  );
+  const lteFilterActive = lteFilter.policy !== "off";
+  const lteNodesCount = useMemo(
+    () => nodes.filter((n) => n.is_lte === true).length,
+    [nodes],
+  );
 
   // Преобразование готового снимка модуля Smart (с fallback на персистентный кэш после
   // перезапуска WebView или истечения 10-минутного TTL). В React нет собственной логики допуска.
-  const { smartPool, latencies, speeds, serviceChecks, summary, poolMeta } = useMemo(() => {
+  const reserveOrderRef = useRef<ReserveOrderState>({ runKey: null, order: [] });
+  const { smartPool, latencies, speeds, serviceChecks, summary, poolMeta, nextReserveOrder } = useMemo(() => {
     const manualOverride =
       mode === "manual" && manualPing && manualPing.generation === smartState?.network_generation
         ? manualPing.values
         : null;
+    const activeNodeId = activeNode?.id ?? smartState?.active_node_id ?? null;
+    const isSelectingNow = Boolean(
+      smartPhase || (smartState && smartState.phase !== "idle" && smartState.phase !== "measuring_winner"),
+    );
     const restored = restoreSmartPoolView({
       smartState,
       cache: poolCache,
       compatNodes,
-      activeNodeId: activeNode?.id ?? smartState?.active_node_id ?? null,
+      activeNodeId,
       connected,
       isRunningNow: !!smartPhase,
       manualPingOverride: manualOverride,
       helpers: nodeMetaHelpers,
     });
+    const selectionRunKey = smartState
+      ? `${smartState.session_generation}:${smartState.network_generation}:${smartState.run_id}`
+      : "pending";
+    const stabilized = stabilizeReserveOrder(restored.rows, reserveOrderRef.current, {
+      isRunningNow: isSelectingNow,
+      runKey: selectionRunKey,
+      activeNodeId,
+      connected,
+    });
     return {
-      smartPool: restored.rows,
+      smartPool: stabilized.rows,
       latencies: restored.latencies,
       speeds: restored.speeds,
       serviceChecks: restored.serviceChecks,
       summary: restored.summary,
       poolMeta: restored.meta,
+      nextReserveOrder: stabilized.next,
     };
   }, [compatNodes, smartState, poolCache, activeNode?.id, connected, smartPhase, manualPing, mode, nodeMetaHelpers]);
+
+  useLayoutEffect(() => {
+    reserveOrderRef.current = nextReserveOrder;
+  }, [nextReserveOrder]);
 
   const comparisonActive = smartPool.find(item => item.id === smartState?.active_node_id);
   const comparisonReserve = smartPool.find(item => item.id !== smartState?.active_node_id &&
@@ -1799,9 +1940,18 @@ export default function MobileAppV2() {
     (smartSettings.check_telegram || smartSettings.check_youtube || smartSettings.check_instagram ||
       smartSettings.check_openai || smartSettings.check_cloudflare);
 
+  const activeSmartPhase = smartState?.phase ?? "idle";
+  const shouldPollActiveSmart =
+    connected &&
+    !smartPhase &&
+    !disconnecting &&
+    serviceTransition === null &&
+    activeSmartPhase !== "idle" &&
+    (activeSmartPhase !== "measuring_winner" || tab === "network");
+
   // Пока открыт экран, замечаем фоновые переключения Smart, смену сети и истечение срока наблюдений.
   useEffect(() => {
-    if (!connected || smartPhase || disconnecting || serviceTransition !== null) return;
+    if (!connected || smartPhase || disconnecting || serviceTransition !== null || shouldPollActiveSmart) return;
     let active = true;
     let inFlight = false;
     const sync = async () => {
@@ -1842,36 +1992,84 @@ export default function MobileAppV2() {
       active = false;
       window.clearInterval(timer);
     };
-  }, [connected, smartPhase, disconnecting, serviceTransition, activeNode?.id]);
+  }, [connected, smartPhase, disconnecting, serviceTransition, shouldPollActiveSmart, activeNode?.id]);
 
-  // Неблокирующий опрос 4 МиБ замера скорости выбранного финалиста Smart (только на экране сети).
+  // Неблокирующий опрос активного подбора Smart (включая автостарт в VpnService)
+  // и 4 МиБ замера скорости выбранного финалиста (замер скорости — только на экране сети).
   useEffect(() => {
-    if (!connected || tab !== "network" || smartPhase || smartState?.phase !== "measuring_winner") return;
+    if (!shouldPollActiveSmart) return;
     let active = true;
     let inFlight = false;
+    const prevActiveNodeId = activeNode?.id ?? null;
     const poll = () => {
-      if (!active || inFlight || document.visibilityState !== "visible") return;
+      if (
+        !active ||
+        inFlight ||
+        disconnectingRef.current ||
+        serviceTransitionRef.current !== null ||
+        document.visibilityState !== "visible"
+      ) {
+        return;
+      }
       inFlight = true;
       const request = smartRequest.current;
+      const actEpoch = actionEpochRef.current;
+      const startSeq = bgSyncSeqRef.current;
       void getSmartState()
-        .then((st) => {
-          if (!active || !st || request !== smartRequest.current || modePending.current) return;
+        .then(async (st) => {
+          if (
+            !active ||
+            !st ||
+            request !== smartRequest.current ||
+            actEpoch !== actionEpochRef.current ||
+            disconnectingRef.current ||
+            serviceTransitionRef.current !== null ||
+            modePending.current
+          ) {
+            return;
+          }
           setSmartState(st);
-          if (st.phase !== "measuring_winner") {
-            getSmartPoolCache().then((c) => {
-              if (active && c) setPoolCache(c);
-            }).catch(() => {});
+          if (st.phase === "idle" || (activeSmartPhase !== "measuring_winner" && st.phase === "measuring_winner")) {
+            // После setSmartState(st) смена phase на "idle" или "measuring_winner" запускает
+            // cleanup этого эффекта и сбрасывает `active`, поэтому завершение перехода
+            // отменяем только при unmount, disconnect, новом запросе или смене режима.
+            const stillValid = () =>
+              mountedRef.current &&
+              request === smartRequest.current &&
+              actEpoch === actionEpochRef.current &&
+              !disconnectingRef.current &&
+              serviceTransitionRef.current === null &&
+              !modePending.current &&
+              (st.phase !== "idle" || connectedRef.current);
+            const [cached, updated] = await Promise.all([
+              getSmartPoolCache().catch(() => null),
+              st.active_node_id && st.active_node_id !== prevActiveNodeId
+                ? initialSnapshot().catch(() => null)
+                : Promise.resolve(null),
+            ]);
+            if (!stillValid()) {
+              return;
+            }
+            if (cached) setPoolCache(cached);
+            if (updated && startSeq === bgSyncSeqRef.current) setSnapshot(updated);
+            if (st.phase === "idle") {
+              getDnsState().then((d) => { if (stillValid()) setDnsState(d); }).catch(() => {});
+              if (pendingStaleSubRefreshRef.current) {
+                pendingStaleSubRefreshRef.current = false;
+                void refreshSubsAndReloadNodesRef.current?.(true, request);
+              }
+            }
           }
         })
         .catch(() => {})
         .finally(() => { inFlight = false; });
     };
-    const timer = window.setInterval(poll, 500);
+    const timer = window.setInterval(poll, activeSmartPhase === "measuring_winner" ? 500 : 450);
     return () => {
       active = false;
       window.clearInterval(timer);
     };
-  }, [connected, tab, smartPhase, smartState?.phase]);
+  }, [shouldPollActiveSmart, activeSmartPhase, activeNode?.id]);
 
   const groupedBySource = useMemo(() => {
     const byId = new Map<string, { id: string; name: string; nodes: RedactedNodeView[] }>();
@@ -1948,10 +2146,18 @@ export default function MobileAppV2() {
     [sources, nodes, compatNodes, smartSettings, applySubSnapshot],
   );
 
+  useEffect(() => {
+    refreshSubsAndReloadNodesRef.current = refreshSubsAndReloadNodes;
+  }, [refreshSubsAndReloadNodes]);
+
   // Единый запуск модуля Smart (Rust `umiray-core::smart` через FFI/Kotlin):
   // одни и те же правила допуска, глубины, проверки маршрута и отката в UI и фоне.
   const runSmartSelection = useCallback(
-    async (connectWinner: boolean, refreshSubsMode: "none" | "stale" | "force" = "none") => {
+    async (
+      connectWinner: boolean,
+      refreshSubsMode: "none" | "stale" | "force" = "none",
+      triggerOverride?: "startup" | "manual-refresh",
+    ) => {
       if (compatNodes.length === 0) {
         notifyErr(t("Add a subscription using the + button first", undefined, "ru"));
         return;
@@ -2040,29 +2246,38 @@ export default function MobileAppV2() {
         }, 450);
 
         smartPolls.current.add(pollId);
-        const trigger = refreshSubsMode === "force" ? "manual-refresh" : "startup";
+        const trigger =
+          triggerOverride ?? (refreshSubsMode === "force" ? "manual-refresh" : "startup");
         const result = await runNativeSmartSelection(trigger);
         if (request !== smartRequest.current || epoch !== actionEpochRef.current) return;
         setSnapshot(result.snapshot);
         setSmartState(result.state);
         getSmartPoolCache().then(setPoolCache).catch(() => {});
 
-        const dec = result.state.last_decision;
-        if (dec.kind === "failed") {
-          setLastError(dec.message);
-          notifyErr(dec.message);
-        } else if (dec.kind === "backoff") {
-          notifyErr(dec.reason);
-        } else if (dec.kind === "rolled-back") {
-          notifyErr(t("Rolled back to previous server: {reason}", { reason: dec.reason }, "ru"));
-        } else if (dec.kind === "wait-for-network") {
-          notifyErr(t("No active network to check servers", undefined, "ru"));
+        const selectionStillActive = result.state.phase !== "idle";
+        if (!selectionStillActive) {
+          const dec = result.state.last_decision;
+          if (dec.kind === "failed") {
+            setLastError(dec.message);
+            notifyErr(dec.message);
+          } else if (dec.kind === "backoff") {
+            notifyErr(dec.reason);
+          } else if (dec.kind === "rolled-back") {
+            notifyErr(t("Rolled back to previous server: {reason}", { reason: dec.reason }, "ru"));
+          } else if (dec.kind === "wait-for-network") {
+            notifyErr(t("No active network to check servers", undefined, "ru"));
+          }
+          getDnsState().then(setDnsState).catch(() => {});
         }
-        getDnsState().then(setDnsState).catch(() => {});
         // Смена ревизии подписок во время проверки отменила бы подбор.
         if (refreshSubsMode === "stale") {
-          setSmartPhase(null);
-          await refreshSubsAndReloadNodes(true, request);
+          if (selectionStillActive) {
+            pendingStaleSubRefreshRef.current = true;
+          } else {
+            pendingStaleSubRefreshRef.current = false;
+            setSmartPhase(null);
+            await refreshSubsAndReloadNodes(true, request);
+          }
         }
       } catch (e) {
         if (request !== smartRequest.current || epoch !== actionEpochRef.current) return;
@@ -2160,6 +2375,15 @@ export default function MobileAppV2() {
       defaultTrafficRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
     }, 40);
     window.setTimeout(() => setHighlightDefaultTraffic(false), 1400);
+  };
+
+  const jumpToLteFilterSettings = () => {
+    setTab("settings");
+    setHighlightLteFilter(true);
+    window.setTimeout(() => {
+      lteFilterRef.current?.scrollIntoView({ behavior: "smooth", block: "center" });
+    }, 40);
+    window.setTimeout(() => setHighlightLteFilter(false), 1400);
   };
 
   const handleProbeDirectDns = async () => {
@@ -2262,12 +2486,26 @@ export default function MobileAppV2() {
           notifyErr(String(e));
         }
       } finally {
-        bumpActionEpoch();
+        const finalEpoch = bumpActionEpoch();
         setDisconnectingSync(false);
         const pending = pendingVpnStateDuringStopRef.current;
         pendingVpnStateDuringStopRef.current = null;
         if (pending !== null && pending !== "disconnected") {
           void syncServiceState({ hint: pending });
+        } else {
+          void getSmartState()
+            .then((st) => {
+              if (
+                st &&
+                mountedRef.current &&
+                finalEpoch === actionEpochRef.current &&
+                !disconnectingRef.current &&
+                !modePending.current
+              ) {
+                setSmartState(st);
+              }
+            })
+            .catch(() => {});
         }
       }
       return;
@@ -2312,7 +2550,8 @@ export default function MobileAppV2() {
     }
   };
 
-  const inlineSmartPhase = smartPhase || (smartState?.phase === "measuring_winner" ? smartState.phase_label : null);
+  const inlineSmartPhase =
+    smartPhase || (smartState && smartState.phase !== "idle" ? smartState.phase_label || null : null);
 
   const handleSelectNode = async (nodeId: string, from: ConnectMode) => {
     if (
@@ -2340,6 +2579,18 @@ export default function MobileAppV2() {
     let latestSnap: ServiceSnapshot | null = null;
     try {
       const targetNode = nodes.find((n) => n.id === nodeId);
+      const isNonCellular =
+        smartState?.network_kind === "wifi" || smartState?.network_kind === "ethernet";
+      if (
+        from === "manual" &&
+        lteFilterActive &&
+        isNonCellular &&
+        targetNode?.is_lte === true
+      ) {
+        notifyWarn(
+          t("LTE server selected on a wired or Wi-Fi network", undefined, "ru"),
+        );
+      }
       const label = targetNode ? stripLeadingFlag(targetNode.display_name ?? targetNode.name ?? nodeId) : nodeId;
       const next = await selectTarget(rev, { kind: "node", node_id: nodeId });
       if (actEpoch !== actionEpochRef.current || disconnectingRef.current) return;
@@ -2414,15 +2665,151 @@ export default function MobileAppV2() {
     }
   }, [connecting, disconnecting, notifyErr]);
 
-  const handleUpdateSmartSettings = async (patch: Partial<MobileSmartSettings>) => {
-    const next: MobileSmartSettings = { ...smartSettings, ...patch };
+  const saveSmartSettings = useCallback(
+    (
+      patchOrUpdater:
+        | Partial<MobileSmartSettings>
+        | ((current: MobileSmartSettings) => Partial<MobileSmartSettings> | null),
+    ): Promise<MobileSmartSettings | null> => {
+      if (!smartSettingsLoadedRef.current) {
+        notifyErr(
+          t("Could not load Smart settings. Please try again.", undefined, "ru"),
+        );
+        return Promise.resolve(null);
+      }
+      const run = async (): Promise<MobileSmartSettings | null> => {
+        if (!smartSettingsLoadedRef.current) {
+          notifyErr(
+            t("Could not load Smart settings. Please try again.", undefined, "ru"),
+          );
+          return null;
+        }
+        const current = smartSettingsRef.current;
+        const patch =
+          typeof patchOrUpdater === "function" ? patchOrUpdater(current) : patchOrUpdater;
+        if (patch === null) return current;
+        const lteChanged = patch.lte_filter !== undefined;
+        const next: MobileSmartSettings = {
+          ...current,
+          ...patch,
+          lte_filter: normalizeMobileLteFilter(patch.lte_filter ?? current.lte_filter),
+        };
+        try {
+          const saved = await setSmartSettings(next);
+          if (mountedRef.current) {
+            setSmartSettingsSync(saved);
+            if (lteChanged) {
+              setPoolCache((prev) => ({
+                ...EMPTY_SMART_POOL_CACHE,
+                manual_pings: prev.manual_pings,
+                manual_pings_updated_at_ms: prev.manual_pings_updated_at_ms,
+              }));
+            }
+          } else {
+            smartSettingsRef.current = saved;
+          }
+          const st = await getSmartState().catch(() => null);
+          if (st && mountedRef.current) setSmartState(st);
+          return saved;
+        } catch (e) {
+          if (mountedRef.current) notifyErr(String(e));
+          return null;
+        }
+      };
+      const task = smartSettingsQueueRef.current.then(run, run);
+      smartSettingsQueueRef.current = task.then(
+        () => undefined,
+        () => undefined,
+      );
+      return task;
+    },
+    [notifyErr, setSmartSettingsSync],
+  );
+
+  const handleUpdateSmartSettings = (patch: Partial<MobileSmartSettings>) =>
+    saveSmartSettings(patch);
+
+  const handleUpdateLteFilter = async (patch: Partial<MobileLteNodeFilter>) => {
+    const saved = await saveSmartSettings((current) => ({
+      lte_filter: normalizeMobileLteFilter({
+        ...normalizeMobileLteFilter(current.lte_filter),
+        ...patch,
+      }),
+    }));
+    if (!saved) return;
+    const nextNodes = await listNodes().catch(() => null);
+    if (nextNodes && mountedRef.current) setNodes(nextNodes);
+  };
+
+  const handleAddLteKeyword = async (e?: React.FormEvent) => {
+    if (e) e.preventDefault();
+    const cleaned = lteKeywordDraft.trim().toLowerCase();
+    if (!cleaned) return;
+    setLteKeywordDraft("");
+    const saved = await saveSmartSettings((current) => {
+      const curFilter = normalizeMobileLteFilter(current.lte_filter);
+      if (curFilter.keywords.some((k) => k.trim().toLowerCase() === cleaned)) {
+        return null;
+      }
+      if (curFilter.keywords.length >= 64) return null;
+      return {
+        lte_filter: {
+          ...curFilter,
+          keywords: [...curFilter.keywords, cleaned],
+        },
+      };
+    });
+    if (!saved) return;
+    const nextNodes = await listNodes().catch(() => null);
+    if (nextNodes && mountedRef.current) setNodes(nextNodes);
+  };
+
+  const handleRemoveLteKeyword = async (keyword: string) => {
+    const saved = await saveSmartSettings((current) => {
+      const curFilter = normalizeMobileLteFilter(current.lte_filter);
+      return {
+        lte_filter: {
+          ...curFilter,
+          keywords: curFilter.keywords.filter((k) => k !== keyword),
+        },
+      };
+    });
+    if (!saved) return;
+    const nextNodes = await listNodes().catch(() => null);
+    if (nextNodes && mountedRef.current) setNodes(nextNodes);
+  };
+
+  const handleResetLteKeywords = async () => {
+    setLteKeywordDraft("");
+    await handleUpdateLteFilter({ keywords: [...DEFAULT_MOBILE_LTE_KEYWORDS] });
+  };
+
+  const handleSetNodeLteOverride = async (
+    nodeId: string,
+    lteOverride: MobileLteNodeOverride | null,
+  ) => {
+    if (busyLteNodeId) return;
+    setBusyLteNodeId(nodeId);
     try {
-      const saved = await setSmartSettings(next);
-      setSmartSettingsState(saved);
-      const st = await getSmartState().catch(() => null);
-      if (st) setSmartState(st);
+      const nextSnap = await mobileSetNodeLteOverride(nodeId, lteOverride);
+      if (nextSnap && mountedRef.current) setSnapshot(nextSnap);
+      if (mountedRef.current) {
+        setPoolCache((prev) => ({
+          ...EMPTY_SMART_POOL_CACHE,
+          manual_pings: prev.manual_pings,
+          manual_pings_updated_at_ms: prev.manual_pings_updated_at_ms,
+        }));
+      }
+      const [nextNodes, nextState] = await Promise.all([
+        listNodes().catch(() => null),
+        getSmartState().catch(() => null),
+      ]);
+      if (nextNodes && mountedRef.current) setNodes(nextNodes);
+      if (nextState && mountedRef.current) setSmartState(nextState);
     } catch (e) {
       notifyErr(String(e));
+    } finally {
+      if (mountedRef.current) setBusyLteNodeId(null);
     }
   };
 
@@ -3530,10 +3917,11 @@ export default function MobileAppV2() {
                     aria-pressed={routing.adblock}
                   >
                     <span className="umm-sat-ring">
+                      <span className="umm-sat-led" aria-hidden="true" />
                       {routing.adblock ? (
-                        <ShieldCheck size={24} strokeWidth={1.9} />
+                        <ShieldCheck size={21} strokeWidth={1.75} />
                       ) : (
-                        <ShieldOff size={22} strokeWidth={1.85} />
+                        <ShieldOff size={20} strokeWidth={1.75} />
                       )}
                     </span>
                     <span className="umm-sat-label">AdBlock</span>
@@ -3547,7 +3935,8 @@ export default function MobileAppV2() {
                       onClick={jumpToDefaultTraffic}
                     >
                       <span className="umm-sat-ring">
-                        <Route size={23} strokeWidth={1.9} />
+                        <span className="umm-sat-led" aria-hidden="true" />
+                        <Route size={21} strokeWidth={1.75} />
                       </span>
                       <span className="umm-sat-label">Direct</span>
                     </button>
@@ -3560,10 +3949,11 @@ export default function MobileAppV2() {
                       aria-pressed={routing.ru_direct}
                     >
                       <span className="umm-sat-ring">
+                        <span className="umm-sat-led" aria-hidden="true" />
                         {routing.ru_direct ? (
-                          <Route size={23} strokeWidth={1.9} />
+                          <Route size={21} strokeWidth={1.75} />
                         ) : (
-                          <RouteOff size={22} strokeWidth={1.85} />
+                          <RouteOff size={20} strokeWidth={1.75} />
                         )}
                       </span>
                       <span className="umm-sat-label">{t("RU direct", undefined, "ru")}</span>
@@ -3692,12 +4082,17 @@ export default function MobileAppV2() {
                             <svg className="umm-spark-svg" viewBox="0 0 336 48" preserveAspectRatio="none">
                               <defs>
                                 <linearGradient id="ummWaveGrad" x1="0" y1="0" x2="0" y2="1">
-                                  <stop offset="0%" stopColor="#5aa8ff" stopOpacity="0.28" />
-                                  <stop offset="100%" stopColor="#3268be" stopOpacity="0.06" />
+                                  <stop offset="0%" stopColor="#7ab8ff" stopOpacity="0.14" />
+                                  <stop offset="100%" stopColor="#7ab8ff" stopOpacity="0.0" />
+                                </linearGradient>
+                                <linearGradient id="ummWaveStroke" x1="0" y1="0" x2="1" y2="0">
+                                  <stop offset="0%" stopColor="rgba(214, 228, 255, 0.16)" />
+                                  <stop offset="50%" stopColor="rgba(164, 216, 255, 0.48)" />
+                                  <stop offset="100%" stopColor="rgba(214, 228, 255, 0.16)" />
                                 </linearGradient>
                               </defs>
                               <path ref={waveAreaRef} fill="url(#ummWaveGrad)" d="M 0 44 L 336 44 L 336 48 L 0 48 Z" />
-                              <path ref={waveLineRef} fill="none" stroke="#6ab4ff" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" d="M 0 44 L 336 44" />
+                              <path ref={waveLineRef} fill="none" stroke="url(#ummWaveStroke)" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" d="M 0 44 L 336 44" />
                             </svg>
                           </div>
                         )}
@@ -3721,7 +4116,7 @@ export default function MobileAppV2() {
                                   disabled={connecting || disconnecting || isVisibleTransition || !!smartPhase}
                                   className="umm-cache-action"
                                   aria-label={poolMeta.source === "active-only" ? t("Select servers", undefined, "ru") : t("Refresh selection", undefined, "ru")}
-                                  onClick={() => void runSmartSelection(connected, "none")}
+                                  onClick={() => void runSmartSelection(connected, "none", "manual-refresh")}
                                 >
                                   <RefreshCw size={21} strokeWidth={2.6} aria-hidden="true" />
                                 </button>
@@ -3744,12 +4139,40 @@ export default function MobileAppV2() {
                             </button>
                           ) : smartPool.length === 0 && smartPhase ? (
                             <div className="umm-empty">{t("Waiting for first results…", undefined, "ru")}</div>
+                          ) : smartPool.length === 0 && smartState?.no_eligible_nodes === true ? (
+                            <div className="umm-placeholder">
+                              <div className="umm-ph-ico">
+                                <ShieldOff size={27} strokeWidth={2} aria-hidden="true" />
+                              </div>
+                              <div className="umm-ph-title">
+                                {t("No servers for this network", undefined, "ru")}
+                              </div>
+                              <div className="umm-ph-sub">
+                                {t("All available servers are marked as LTE", undefined, "ru")}
+                              </div>
+                              <div className="umm-ph-actions">
+                                <button
+                                  type="button"
+                                  className="umm-chip-btn is-on"
+                                  onClick={() => void handleSetConnectMode("manual")}
+                                >
+                                  {t("Select manually", undefined, "ru")}
+                                </button>
+                                <button
+                                  type="button"
+                                  className="umm-chip-btn"
+                                  onClick={jumpToLteFilterSettings}
+                                >
+                                  {t("Filter settings", undefined, "ru")}
+                                </button>
+                              </div>
+                            </div>
                           ) : smartPool.length === 0 ? (
                             <button
                               type="button"
                               disabled={connecting || disconnecting || isVisibleTransition || !!smartPhase}
                               className="umm-placeholder"
-                              onClick={() => void runSmartSelection(true)}
+                              onClick={() => void runSmartSelection(true, "none", "manual-refresh")}
                             >
                               <div className="umm-ph-ico is-smart">
                                 <Zap size={27} strokeWidth={2} aria-hidden="true" />
@@ -3769,31 +4192,26 @@ export default function MobileAppV2() {
                             </button>
                           ) : (() => {
                             let cursorY = 0;
-                            const layouts = smartPool.map((item) => {
+                            let winnerDividerY: number | null = null;
+                            const layouts = smartPool.map((item, idx) => {
+                              const isActive = connected && activeNode?.id === item.id;
+                              const servicesPending =
+                                showServices && !item.activeFallback &&
+                                areServiceChecksPending(smartSettings, item, smartState?.phase);
                               const okServices =
-                                showServices && !item.dead && item.stage === "done" && !item.activeFallback
+                                showServices && !item.activeFallback && !servicesPending
                                   ? getFreshOkServices(smartSettings, item)
                                   : [];
-                              const deadText = item.dead
-                                ? item.outcome === "stalled"
-                                  ? t("transfer stall", undefined, "ru")
-                                  : item.outcome === "incomplete"
-                                    ? t("incomplete transfer", undefined, "ru")
-                                    : t("no response", undefined, "ru")
-                                : null;
-                              const probingText =
-                                !item.dead && item.stage === "probing"
-                                  ? smartPhase ?? t("checking transfer…", undefined, "ru")
-                                  : null;
-                              const hasLeftSub = okServices.length > 0 || deadText !== null || probingText !== null;
-                              const hasRightSub =
-                                (!item.dead && item.stage === "probing") ||
-                                (!item.dead && item.stage === "done" && typeof item.kbps === "number");
+                              const hasLeftSub = okServices.length > 0;
+                              const hasRightSub = typeof item.kbps === "number";
                               const hasBottom = hasLeftSub || hasRightSub;
-                              const h = hasBottom ? ROW_H_TWO : ROW_H_ONE;
                               const y = cursorY;
-                              cursorY += h + ROW_GAP;
-                              return { item, okServices, deadText, probingText, hasLeftSub, hasBottom, y };
+                              const addDivider = isActive && idx < smartPool.length - 1;
+                              if (addDivider) {
+                                winnerDividerY = y + ROW_H_TWO + (ROW_GAP + WINNER_DIVIDER_GAP) / 2;
+                              }
+                              cursorY += ROW_H_TWO + ROW_GAP + (addDivider ? WINNER_DIVIDER_GAP : 0);
+                              return { item, isActive, okServices, hasLeftSub, hasBottom, y };
                             });
                             const totalH = Math.max(0, cursorY - ROW_GAP);
                             return (
@@ -3801,76 +4219,66 @@ export default function MobileAppV2() {
                                 className="umm-anim-list"
                                 style={{ height: `${totalH}em` }}
                               >
-                                {layouts.map(({ item, okServices, deadText, probingText, hasLeftSub, hasBottom, y }) => {
-                                  const isActive = connected && activeNode?.id === item.id && item.stage === "done";
+                                {winnerDividerY !== null && (
+                                  <div
+                                    className="umm-list-subdivider"
+                                    aria-hidden="true"
+                                    style={{ transform: `translate3d(0, ${winnerDividerY}em, 0)` }}
+                                  />
+                                )}
+                                {layouts.map(({ item, isActive, okServices, hasLeftSub, hasBottom, y }) => {
                                   return (
                                     <button
                                       type="button"
                                       disabled={!connected || isActive || connecting || disconnecting || isVisibleTransition || !!smartPhase ||
-                                        (smartState?.phase !== "idle" && smartState?.phase !== "measuring_winner") || item.dead ||
-                                        item.stage !== "done" || item.activeFallback || poolMeta.stale || poolMeta.networkChanged}
+                                        (smartState?.phase !== "idle" && smartState?.phase !== "measuring_winner") ||
+                                        item.activeFallback || poolMeta.stale || poolMeta.networkChanged}
                                       aria-pressed={isActive}
                                       onClick={() => void handleSelectNode(item.id, "smart")}
                                       key={item.id}
-                                      className={`umm-anim-row ${hasBottom ? "has-bottom" : "is-single-line"} ${isActive ? "is-winner" : ""} ${item.stage === "probing" ? "is-testing" : ""} ${item.dead ? "is-dead" : ""}`}
+                                      className={`umm-anim-row ${hasBottom ? "has-bottom" : "is-single-line"} ${isActive ? "is-winner" : ""}`}
                                       style={{ transform: `translate3d(0, ${y}em, 0)` }}
                                     >
-                                      <div className="umm-sr-left-col">
-                                        <div className="umm-sr-head">
+                                      <div className="umm-sr-media">
+                                        <span className="umm-sr-flag-wrap">
                                           {item.flag ? (
                                             <FlagSvg code={item.flag} className="umm-flag" />
                                           ) : (
-                                            <Globe size={15} className="umm-muted" />
+                                            <Globe size={16} className="umm-muted" />
                                           )}
-                                          <span className="umm-sr-name" title={item.name} aria-label={item.name}>
-                                            {item.name}
-                                          </span>
-                                        </div>
-                                        {hasLeftSub && (
-                                          <div className="umm-sr-sub">
-                                            {deadText ? (
-                                              <span>{deadText}</span>
-                                            ) : probingText ? (
-                                              <span>{probingText}</span>
-                                            ) : (
-                                              <ServiceMiniBadges services={okServices} />
+                                        </span>
+                                        <div className="umm-sr-left-col">
+                                          <div className="umm-sr-head">
+                                            <span className="umm-sr-name" title={item.name} aria-label={item.name}>
+                                              {item.name}
+                                            </span>
+                                            {lteFilterActive && nodeById.get(item.id)?.is_lte === true && (
+                                              <span className="umm-lte-badge">LTE</span>
                                             )}
                                           </div>
-                                        )}
+                                          {hasLeftSub && (
+                                            <div className="umm-sr-sub">
+                                              <ServiceMiniBadges services={okServices} />
+                                            </div>
+                                          )}
+                                        </div>
                                       </div>
                                       <div className="umm-sr-right">
-                                        {item.dead ? (
-                                          <span className="umm-ping-bad">
-                                            {item.outcome === "stalled" ? t("dropped", undefined, "ru") : t("failed", undefined, "ru")}
+                                        {typeof item.ping === "number" && (
+                                          <span
+                                            className="umm-ping-pill"
+                                            title={t("HTTPS {ms} ms", { ms: item.ping }, "ru")}
+                                            aria-label={t("HTTPS {ms} ms", { ms: item.ping }, "ru")}
+                                          >
+                                            <span
+                                              className={`umm-ping-dot ${pingToneClass(item.ping)}`}
+                                              aria-hidden="true"
+                                            />
+                                            <span>{item.ping} {t("ms", undefined, "ru")}</span>
                                           </span>
-                                        ) : item.stage === "probing" ? (
-                                          <>
-                                            {typeof item.ping === "number" && (
-                                              <span className={item.ping < 120 ? "umm-ping-good" : "umm-ping-warn"}>
-                                                HTTPS {item.ping} {t("ms", undefined, "ru")}
-                                              </span>
-                                            )}
-                                            <span className="umm-stage">{t("testing…", undefined, "ru")}</span>
-                                          </>
-                                        ) : (
-                                          <>
-                                            {typeof item.repeatFirstByteMs === "number" ? (
-                                              <span
-                                                className={item.repeatFirstByteMs < 85 ? "umm-ping-good" : "umm-ping-warn"}
-                                                title={t("Time to first byte of a repeat request on the same HTTPS connection", undefined, "ru")}
-                                                aria-label={t("Repeat HTTPS request, {ms} ms", { ms: item.repeatFirstByteMs }, "ru")}
-                                              >
-                                                {t("Repeat {ms} ms", { ms: item.repeatFirstByteMs }, "ru")}
-                                              </span>
-                                            ) : typeof item.ping === "number" && (
-                                              <span className={item.ping < 85 ? "umm-ping-good" : "umm-ping-warn"}>
-                                                HTTPS {item.ping} {t("ms", undefined, "ru")}
-                                              </span>
-                                            )}
-                                            {typeof item.kbps === "number" && (
-                                              <span className="umm-speed">{formatProbeRate(item.kbps)} {t("· 4 MiB", undefined, "ru")}</span>
-                                            )}
-                                          </>
+                                        )}
+                                        {typeof item.kbps === "number" && (
+                                          <span className="umm-speed">{formatProbeRate(item.kbps)} {t("· 4 MiB", undefined, "ru")}</span>
                                         )}
                                       </div>
                                     </button>
@@ -3937,37 +4345,47 @@ export default function MobileAppV2() {
                                         onClick={() => void handleSelectNode(n.id, "manual")}
                                         className={`umm-srv-row ${hasBottom ? "has-bottom" : "is-single-line"} ${isSel ? "is-selected" : ""} ${bad ? "is-disabled" : ""}`}
                                       >
-                                        <div className="umm-sr-left-col">
-                                          <div className="umm-sr-head">
+                                        <div className="umm-sr-media">
+                                          <span className="umm-sr-flag-wrap">
                                             {flag ? (
                                               <FlagSvg code={flag} className="umm-flag" />
                                             ) : (
-                                              <Globe size={15} className="umm-muted" />
+                                              <Globe size={16} className="umm-muted" />
                                             )}
-                                            <span className="umm-sr-name" title={name} aria-label={name}>
-                                              {name}
-                                            </span>
-                                          </div>
-                                          {hasLeftSub && (
-                                            <div className="umm-sr-sub">
-                                              {bad ? <span>{bad}</span> : <ServiceMiniBadges services={okServices} />}
+                                          </span>
+                                          <div className="umm-sr-left-col">
+                                            <div className="umm-sr-head">
+                                              <span className="umm-sr-name" title={name} aria-label={name}>
+                                                {name}
+                                              </span>
+                                              {lteFilterActive && n.is_lte === true && (
+                                                <span className="umm-lte-badge">LTE</span>
+                                              )}
                                             </div>
-                                          )}
+                                            {hasLeftSub && (
+                                              <div className="umm-sr-sub">
+                                                {bad ? <span>{bad}</span> : <ServiceMiniBadges services={okServices} />}
+                                              </div>
+                                            )}
+                                          </div>
                                         </div>
                                         <div className="umm-sr-right">
-                                          <span className="umm-sr-ping-row">
-                                            {isSel && <Check size={15} className="umm-check" />}
-                                            <span
-                                              className={
-                                                typeof lat !== "number"
-                                                  ? "umm-muted"
-                                                  : lat < 85
-                                                    ? "umm-ping-good"
-                                                    : "umm-ping-warn"
-                                              }
-                                            >
-                                              {typeof lat === "number" ? t("HTTPS {ms} ms", { ms: lat }, "ru") : "—"}
-                                            </span>
+                                          <span
+                                            className="umm-sr-ping-row"
+                                            title={typeof lat === "number" ? t("HTTPS {ms} ms", { ms: lat }, "ru") : undefined}
+                                            aria-label={typeof lat === "number" ? t("HTTPS {ms} ms", { ms: lat }, "ru") : undefined}
+                                          >
+                                            {typeof lat === "number" ? (
+                                              <>
+                                                <span
+                                                  className={`umm-ping-dot ${pingToneClass(lat)}`}
+                                                  aria-hidden="true"
+                                                />
+                                                <span>{lat} {t("ms", undefined, "ru")}</span>
+                                              </>
+                                            ) : (
+                                              <span className="umm-muted">—</span>
+                                            )}
                                           </span>
                                           {typeof spd === "number" && (
                                             <span className="umm-speed">{formatProbeRate(spd)} {t("· 4 MiB", undefined, "ru")}</span>
@@ -4476,6 +4894,133 @@ export default function MobileAppV2() {
                   {smartSettings.keep_high_ping ? t("On", undefined, "ru") : t("Off", undefined, "ru")}
                 </span>
               </button>
+
+              <div
+                ref={lteFilterRef}
+                className={`umm-setting-block ${highlightLteFilter ? "umm-lte-block-highlight" : ""}`}
+                data-lte-filter-block="true"
+              >
+                <div className="umm-sr-name">{t("Whitelists / LTE", undefined, "ru")}</div>
+                <div
+                  className="umm-chip-row"
+                  role="radiogroup"
+                  aria-label={t("LTE policy", undefined, "ru")}
+                >
+                  {(
+                    [
+                      { val: "off", label: t("Turned off", undefined, "ru") },
+                      { val: "cellular_only", label: t("Cellular only", undefined, "ru") },
+                      { val: "always_exclude", label: t("Always exclude", undefined, "ru") },
+                    ] as Array<{ val: MobileLteNodePolicy; label: string }>
+                  ).map((opt) => (
+                    <button
+                      key={opt.val}
+                      type="button"
+                      role="radio"
+                      aria-checked={lteFilter.policy === opt.val}
+                      className={`umm-chip-btn ${lteFilter.policy === opt.val ? "is-on" : ""}`}
+                      onClick={() => void handleUpdateLteFilter({ policy: opt.val })}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+                <div className="umm-sr-meta">
+                  {lteFilter.policy === "always_exclude"
+                    ? t("LTE nodes are excluded from Smart on all networks.", undefined, "ru")
+                    : lteFilter.policy === "cellular_only"
+                      ? t("LTE nodes are used in Smart only on mobile data.", undefined, "ru")
+                      : t("All servers participate in Smart selection regardless of network.", undefined, "ru")}
+                </div>
+
+                {lteFilter.policy !== "off" && (
+                  <>
+                    <div className="umm-site-excl-field">
+                      <div className="umm-lte-kw-head">
+                        <span className="umm-site-excl-sublabel">{t("Keywords", undefined, "ru")}</span>
+                        <button
+                          type="button"
+                          className="umm-lte-reset-btn"
+                          onClick={() => void handleResetLteKeywords()}
+                        >
+                          {t("Reset keywords", undefined, "ru")}
+                        </button>
+                      </div>
+                      {lteFilter.keywords.length > 0 ? (
+                        <div className="umm-chip-row">
+                          {lteFilter.keywords.map((kw) => (
+                            <span key={kw} className="umm-chip-btn umm-lte-kw-chip">
+                              <span>{kw}</span>
+                              <button
+                                type="button"
+                                className="umm-lte-kw-remove"
+                                aria-label={t("Remove keyword {keyword}", { keyword: kw }, "ru")}
+                                onClick={() => void handleRemoveLteKeyword(kw)}
+                              >
+                                <X size={13} aria-hidden="true" />
+                              </button>
+                            </span>
+                          ))}
+                        </div>
+                      ) : (
+                        <div className="umm-sr-meta">{t("No keywords configured.", undefined, "ru")}</div>
+                      )}
+                      <form className="umm-site-excl-row" onSubmit={(e) => void handleAddLteKeyword(e)}>
+                        <input
+                          type="text"
+                          className="umm-input"
+                          placeholder={t("Add keyword", undefined, "ru")}
+                          aria-label={t("Add keyword", undefined, "ru")}
+                          value={lteKeywordDraft}
+                          onChange={(e) => setLteKeywordDraft(e.target.value)}
+                        />
+                        <button
+                          type="submit"
+                          className="umm-site-add-btn"
+                          disabled={!lteKeywordDraft.trim() || lteFilter.keywords.length >= 64}
+                        >
+                          {t("Add", undefined, "ru")}
+                        </button>
+                      </form>
+                    </div>
+
+                    <button
+                      type="button"
+                      className="umm-setting-row"
+                      onClick={() =>
+                        void handleUpdateLteFilter({
+                          match_source_name: !lteFilter.match_source_name,
+                        })
+                      }
+                    >
+                      <div>
+                        <div className="umm-sr-name">{t("Match subscription name", undefined, "ru")}</div>
+                        <div className="umm-sr-meta">{t("Also detect LTE by subscription title", undefined, "ru")}</div>
+                      </div>
+                      <span className={`umm-pill-state ${lteFilter.match_source_name ? "is-on" : ""}`}>
+                        {lteFilter.match_source_name ? t("On", undefined, "ru") : t("Off", undefined, "ru")}
+                      </span>
+                    </button>
+
+                    <button
+                      type="button"
+                      className="umm-setting-row"
+                      onClick={() => {
+                        setLteSearch("");
+                        setSheetLteNodesOpen(true);
+                      }}
+                    >
+                      <div>
+                        <div className="umm-sr-name">{t("Select servers from subscriptions", undefined, "ru")}</div>
+                        <div className="umm-sr-meta">
+                          {t("LTE servers: {count}", { count: lteNodesCount }, "ru")}
+                        </div>
+                      </div>
+                      <ChevronRight size={17} className="umm-muted" aria-hidden="true" />
+                    </button>
+                  </>
+                )}
+              </div>
             </div>
 
             <div>
@@ -5502,6 +6047,132 @@ export default function MobileAppV2() {
                 </>
               );
             })()}
+          </div>
+        </div>
+      )}
+      {/* BOTTOM SHEET 5: LTE Node Classification Overrides */}
+      {sheetLteNodesOpen && (
+        <div className="umm-sheet-backdrop" onClick={() => setSheetLteNodesOpen(false)}>
+          <div className="umm-sheet umm-sheet-tall" onClick={(e) => e.stopPropagation()}>
+            <div className="umm-sheet-grab" />
+            <div className="umm-sheet-head">
+              <div>
+                <div className="umm-sheet-title">{t("LTE servers", undefined, "ru")}</div>
+                <div className="umm-sr-meta">
+                  {t("Override automatic detection for individual servers", undefined, "ru")}
+                </div>
+              </div>
+              <button
+                type="button"
+                className="umm-plus-ghost"
+                onClick={() => setSheetLteNodesOpen(false)}
+                aria-label={t("Close", undefined, "ru")}
+              >
+                <X size={18} />
+              </button>
+            </div>
+
+            <div className="umm-search-wrap">
+              <Search size={15} className="umm-search-ico" />
+              <input
+                type="search"
+                className="umm-input umm-search-input"
+                placeholder={t("Search servers or subscriptions…", undefined, "ru")}
+                value={lteSearch}
+                onChange={(e) => setLteSearch(e.target.value)}
+              />
+              {lteSearch && (
+                <button
+                  type="button"
+                  className="umm-search-clear"
+                  onClick={() => setLteSearch("")}
+                  aria-label={t("Clear search", undefined, "ru")}
+                >
+                  <X size={14} />
+                </button>
+              )}
+            </div>
+
+            <div className="umm-sheet-scroll">
+              {(() => {
+                const q = lteSearch.trim().toLowerCase();
+                const filteredGroups = groupedBySource
+                  .map((grp) => {
+                    const srcMatch = !q || grp.name.toLowerCase().includes(q);
+                    const matchedNodes = grp.nodes.filter((n) => {
+                      if (srcMatch) return true;
+                      const rawName = (n.display_name ?? n.name ?? n.id).toLowerCase();
+                      return rawName.includes(q);
+                    });
+                    return { ...grp, nodes: matchedNodes };
+                  })
+                  .filter((grp) => grp.nodes.length > 0);
+                if (filteredGroups.length === 0) {
+                  return <div className="umm-empty">{t("No matching servers", undefined, "ru")}</div>;
+                }
+                return filteredGroups.map((grp) => (
+                  <div key={grp.id} className="umm-sub-section">
+                    <div className="umm-sub-head">
+                      <span>{grp.name}</span>
+                      <span className="umm-mono-muted">{grp.nodes.length}</span>
+                    </div>
+                    {grp.nodes.map((n) => {
+                      const rawName = n.display_name ?? n.name ?? n.id;
+                      const name = stripLeadingFlag(rawName);
+                      const flag = extractFlagCode(rawName);
+                      const reason = lteClassificationReason(n);
+                      const currentOverride = n.lte_override ?? null;
+                      const isBusy = busyLteNodeId === n.id;
+                      return (
+                        <div key={n.id} className="umm-srv-row umm-lte-sheet-row">
+                          <div className="umm-sr-left-col">
+                            <div className="umm-sr-head">
+                              {flag ? (
+                                <FlagSvg code={flag} className="umm-flag" />
+                              ) : (
+                                <Globe size={15} className="umm-muted" />
+                              )}
+                              <span className="umm-sr-name" title={name} aria-label={name}>
+                                {name}
+                              </span>
+                              {n.is_lte === true && <span className="umm-lte-badge">LTE</span>}
+                            </div>
+                            {reason && <div className="umm-sr-sub">{reason}</div>}
+                          </div>
+                          <div
+                            className="umm-lte-seg"
+                            role="group"
+                            aria-label={t("Override for {name}", { name }, "ru")}
+                          >
+                            {(
+                              [
+                                { val: null as MobileLteNodeOverride | null, label: t("Auto", undefined, "ru") },
+                                { val: "lte" as MobileLteNodeOverride, label: "LTE" },
+                                { val: "regular" as MobileLteNodeOverride, label: t("Regular", undefined, "ru") },
+                              ]
+                            ).map((opt) => {
+                              const active = currentOverride === opt.val;
+                              return (
+                                <button
+                                  key={opt.val ?? "auto"}
+                                  type="button"
+                                  disabled={isBusy}
+                                  aria-pressed={active}
+                                  className={`umm-lte-seg-btn ${opt.val === "lte" ? "is-lte" : ""} ${active ? "is-on" : ""}`}
+                                  onClick={() => void handleSetNodeLteOverride(n.id, opt.val)}
+                                >
+                                  {opt.label}
+                                </button>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                ));
+              })()}
+            </div>
           </div>
         </div>
       )}

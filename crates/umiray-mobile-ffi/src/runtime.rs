@@ -12,6 +12,7 @@ use base64::Engine as _;
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::cell::RefCell;
 use std::collections::{hash_map::Entry, BTreeMap, BTreeSet, HashMap};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
@@ -19,7 +20,7 @@ use std::sync::{atomic::{AtomicBool, Ordering}, Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use umiray_core::crypto::{BackupKdfParams, StorageCipher};
 use umiray_core::domain::{
-    DnsAuthority, DnsPolicy, EngineKind, ProfileDocument, Revision, RouteProfile, Rule, RuleAction,
+    DnsAuthority, DnsPolicy, EngineKind, LteNodeOverride, ProfileDocument, Revision, RouteProfile, Rule, RuleAction,
     RuleMatcher, Source, SourceKind, SourceSubscriptionMetadata, SubscriptionUserinfo,
 };
 use umiray_core::parser::{
@@ -32,8 +33,9 @@ use umiray_core::settings::{
     AdvancedEngineSettings, DnsMode, InterceptMode, SettingsBundle, VpnSettings,
 };
 use umiray_core::smart::{
-    compare_shadow, EffectiveCheckDepth, LegacyCandidateSnapshot, NodeDescriptor, ProbeObservation,
-    SmartCommand, SmartEngine, SmartEvent, SmartSettings,
+    classify_lte_nodes, compare_shadow, smart_node_allowed, EffectiveCheckDepth, LegacyCandidateSnapshot,
+    LteClassification, LteClassificationSource, LteNodeFilter, LteNodePolicy, NetworkKind, NodeDescriptor,
+    ProbeObservation, SmartCommand, SmartEngine, SmartEvent, SmartSettings,
 };
 use umiray_core::storage::ProfileStore;
 use umiray_core::subscription::{
@@ -42,7 +44,7 @@ use umiray_core::subscription::{
 };
 use umiray_core::verify::sha256_hex;
 use umiray_core::view::{
-    ConnectionState, NodePingResult, RedactedNodeView, RedactedSourceView, ServiceSnapshot,
+    ConnectionState, NodePingResult, RedactedSourceView, ServiceSnapshot,
 };
 use url::{Host, Url};
 
@@ -331,6 +333,47 @@ struct StoredSmartSettings {
     settings: SmartSettings,
 }
 
+/// Обезличенный каталог Android с результатом классификации Smart.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RedactedNodeView {
+    pub id: String,
+    pub source_id: String,
+    pub display_name: String,
+    pub favorite: bool,
+    pub protocol: RedactedProtocolConfig,
+    #[serde(default)]
+    pub lte_override: Option<LteNodeOverride>,
+    #[serde(default)]
+    pub is_lte: bool,
+    #[serde(default)]
+    pub lte_source: LteClassificationSource,
+    #[serde(default)]
+    pub lte_matched_keyword: Option<String>,
+    #[serde(default)]
+    pub lte_via_node_name: Option<String>,
+}
+
+#[derive(Default)]
+struct LteCatalog {
+    revision: Option<Revision>,
+    filter: LteNodeFilter,
+    classifications: BTreeMap<String, LteClassification>,
+}
+
+impl LteCatalog {
+    // Прямые DNS и TCP не привязаны к Android Network.
+    fn allows_direct_probe(&self, node_id: &str) -> bool {
+        self.filter.policy == LteNodePolicy::Off
+            || self
+                .classifications
+                .get(node_id)
+                .is_some_and(|classification| !classification.is_lte)
+    }
+}
+
+const NO_ELIGIBLE_NODES: &str = "no_eligible_nodes";
+const NODE_SELECTION_REQUIRED: &str = "node_selection_required";
+
 pub struct MobileRuntime {
     store: ProfileStore,
     subscription_db: Option<Connection>,
@@ -348,6 +391,7 @@ pub struct MobileRuntime {
     /// Единый экземпляр модуля Smart (D-019, T-027); сетевой ввод-вывод выполняется вне FFI-блокировки.
     smart: SmartEngine,
     synced_smart_revision: Option<Revision>,
+    lte_catalog: RefCell<LteCatalog>,
     monotonic_origin: Instant,
 }
 
@@ -620,13 +664,49 @@ impl MobileRuntime {
         u64::from_str_radix(&hex[..16], 16).expect("SHA-256 hex prefix")
     }
 
+    fn lte_catalog(&self) -> std::cell::Ref<'_, LteCatalog> {
+        let filter = &self.smart.settings().lte_filter;
+        {
+            let mut catalog = self.lte_catalog.borrow_mut();
+            if catalog.revision != Some(self.doc.revision) || &catalog.filter != filter {
+                catalog.classifications = classify_lte_nodes(&self.doc.nodes, &self.doc.sources, filter);
+                catalog.revision = Some(self.doc.revision);
+                catalog.filter = filter.clone();
+            }
+        }
+        self.lte_catalog.borrow()
+    }
+
+    fn smart_manual_mode(&mut self) -> bool {
+        self.smart.state_view(self.now_monotonic_ms()).manual_mode
+    }
+
+    fn lte_node_allowed(&self, node_id: &str, network: NetworkKind, manual_mode: bool) -> bool {
+        let catalog = self.lte_catalog();
+        catalog.classifications.get(node_id).is_some_and(|classification| {
+            smart_node_allowed(
+                &NodeDescriptor {
+                    id: node_id.to_owned(),
+                    revision: 0,
+                    is_ru: false,
+                    compatible: true,
+                    is_lte: classification.is_lte,
+                },
+                if manual_mode { Default::default() } else { catalog.filter.policy },
+                network,
+            )
+        })
+    }
+
     fn build_smart_node_descriptors(&self) -> Vec<NodeDescriptor> {
         let outbounds = xray_config::managed_outbounds(&self.doc);
+        let lte = self.lte_catalog();
         self.doc
             .nodes
             .iter()
             .map(|n| {
                 NodeDescriptor {
+                    is_lte: lte.classifications.get(&n.id).is_some_and(|entry| entry.is_lte),
                     id: n.id.clone(),
                     revision: Self::node_param_revision(n),
                     is_ru: Self::is_ru_node_name(n.effective_display_name()),
@@ -709,6 +789,7 @@ impl MobileRuntime {
             custom_hwid,
             smart: SmartEngine::new(smart_settings.settings.normalized()),
             synced_smart_revision: None,
+            lte_catalog: RefCell::default(),
             monotonic_origin: Instant::now(),
         };
         if changed {
@@ -966,17 +1047,24 @@ impl MobileRuntime {
     }
 
     pub fn list_nodes(&self) -> Vec<RedactedNodeView> {
+        let lte = self.lte_catalog();
         self.doc
             .nodes
             .iter()
             .map(|n| {
                 let effective = n.effective_protocol();
+                let lte = lte.classifications.get(&n.id).cloned().unwrap_or_default();
                 RedactedNodeView {
                     id: n.id.clone(),
                     source_id: n.source_id.clone(),
                     display_name: n.display_name.clone(),
                     favorite: n.favorite,
                     protocol: RedactedProtocolConfig::from(&effective),
+                    lte_override: n.override_cfg.as_ref().and_then(|cfg| cfg.lte_classification),
+                    is_lte: lte.is_lte,
+                    lte_source: lte.source,
+                    lte_matched_keyword: lte.matched_keyword,
+                    lte_via_node_name: lte.via_node_name,
                 }
             })
             .collect()
@@ -1307,8 +1395,15 @@ impl MobileRuntime {
     }
 
     pub fn compile_xray_config(&self) -> Result<CompiledXrayPayload, String> {
+        self.compile_config_for_network(None).map(|(config, _)| config)
+    }
+
+    fn compile_config_for_network(
+        &self,
+        network: Option<(NetworkKind, bool)>,
+    ) -> Result<(CompiledXrayPayload, bool), String> {
         if let Some(payload) = self.compile_full_profile()? {
-            return Ok(payload);
+            return Ok((payload, false));
         }
         let conn = self.doc.active_connection().ok_or("Нет активного профиля подключения")?;
         let default_direct = self.get_mobile_routing().default_direct;
@@ -1316,6 +1411,20 @@ impl MobileRuntime {
             &self.doc,
             &self.rulesets_dir,
             default_direct,
+            |active, outbounds| {
+                let Some((kind, manual_mode)) = network else { return Ok(None) };
+                if manual_mode || self.lte_node_allowed(&active.id, kind, false) {
+                    return Ok(None);
+                }
+                let candidate = self.doc.nodes.iter().find(|node| {
+                    matches!(outbounds.get(node.id.as_str()), Some(Ok(_)))
+                        && self.lte_node_allowed(&node.id, kind, false)
+                }).ok_or(NO_ELIGIBLE_NODES)?;
+                if !self.smart.settings().auto_switch_enabled {
+                    return Err(NODE_SELECTION_REQUIRED.to_owned());
+                }
+                Ok(Some(candidate))
+            },
         ).map_err(|error| {
             if conn.active_target.is_none() && !self.doc.nodes.is_empty() {
                 let outbounds = xray_config::managed_outbounds(&self.doc);
@@ -1331,7 +1440,7 @@ impl MobileRuntime {
         let config_sha256 = sha256_hex(config_json.as_bytes());
         let active_node_tag = Some(format!("node_{}", managed.active.id));
 
-        Ok(CompiledXrayPayload {
+        Ok((CompiledXrayPayload {
             config_json,
             config_sha256,
             mixed_port: conn.vpn_settings.mixed_port,
@@ -1346,7 +1455,7 @@ impl MobileRuntime {
             default_direct,
             full_profile: false,
             profile_target: None,
-        })
+        }, managed.temporary_target))
     }
 
     pub(crate) fn compile_full_profile(&self) -> Result<Option<CompiledXrayPayload>, String> {
@@ -1381,12 +1490,17 @@ impl MobileRuntime {
         Some(server)
     }
 
-    pub(crate) fn prepare_ping_targets(&self, node_ids: &[String]) -> (Vec<(String, String, u16)>, usize) {
+    pub(crate) fn prepare_ping_targets(
+        &self,
+        node_ids: &[String],
+    ) -> (Vec<(String, String, u16)>, usize) {
+        let catalog = self.lte_catalog();
         let targets: Vec<(String, String, u16)> = self
             .doc
             .nodes
             .iter()
             .filter(|n| node_ids.is_empty() || node_ids.iter().any(|id| id == &n.id))
+            .filter(|n| catalog.allows_direct_probe(&n.id))
             .map(|n| {
                 let eff = n.effective_protocol();
                 (n.id.clone(), eff.server, eff.port)
@@ -1506,10 +1620,12 @@ impl MobileRuntime {
     }
 
     pub(crate) fn prepare_speed_targets(&self, node_ids: &[String]) -> Vec<(String, String, u16)> {
+        let catalog = self.lte_catalog();
         self.doc
             .nodes
             .iter()
             .filter(|n| node_ids.iter().any(|id| id == &n.id))
+            .filter(|n| catalog.allows_direct_probe(&n.id))
             .take(8)
             .map(|n| {
                 let eff = n.effective_protocol();
@@ -1893,7 +2009,13 @@ impl MobileRuntime {
         let mut failed = Vec::new();
         let mut failure_codes = Vec::new();
         for (mut prep, outcome) in fetched {
-            cancellation.check()?;
+            if let Err(error) = cancellation.check() {
+                if self.doc.revision == expected_revision {
+                    return Err(error);
+                }
+                // Уже применённые изменения могут потребовать пересмотра маршрута.
+                break;
+            }
             // Следующая запись выполняется поверх принятых результатов этой же пачки.
             prep.expected_revision = self.doc.revision;
             let name = prep.source_name.clone();
@@ -1914,148 +2036,6 @@ impl MobileRuntime {
             failure_codes,
         })
         .map_err(|e| e.to_string())
-    }
-
-    fn ping_nodes_impl(&self, node_ids: &[String]) -> NodesPingResult {
-        let targets: Vec<(String, String, u16)> = self
-            .doc
-            .nodes
-            .iter()
-            .filter(|n| node_ids.is_empty() || node_ids.iter().any(|id| id == &n.id))
-            .map(|n| {
-                let eff = n.effective_protocol();
-                (n.id.clone(), eff.server, eff.port)
-            })
-            .collect();
-
-        let throttled = targets.len().saturating_sub(MAX_PING_BATCH);
-        let batch: Vec<_> = targets.into_iter().take(MAX_PING_BATCH).collect();
-
-        let results: Vec<NodePingResult> = std::thread::scope(|s| {
-            let handles: Vec<_> = batch
-                .into_iter()
-                .map(|(node_id, server, port)| {
-                    s.spawn(move || {
-                        let addr_str = format!("{server}:{port}");
-                        let started = Instant::now();
-                        let resolved: Result<Vec<SocketAddr>, _> =
-                            addr_str.to_socket_addrs().map(|it| it.collect());
-                        match resolved {
-                            Ok(addrs) if !addrs.is_empty() => {
-                                match TcpStream::connect_timeout(&addrs[0], PING_TIMEOUT) {
-                                    Ok(_) => NodePingResult {
-                                        node_id,
-                                        latency_ms: Some(
-                                            started.elapsed().as_millis().clamp(1, u32::MAX as u128)
-                                                as u32,
-                                        ),
-                                        error: None,
-                                    },
-                                    Err(e) => NodePingResult {
-                                        node_id,
-                                        latency_ms: None,
-                                        error: Some(e.kind().to_string()),
-                                    },
-                                }
-                            }
-                            Ok(_) => NodePingResult {
-                                node_id,
-                                latency_ms: None,
-                                error: Some("dns_empty".to_string()),
-                            },
-                            Err(e) => NodePingResult {
-                                node_id,
-                                latency_ms: None,
-                                error: Some(e.kind().to_string()),
-                            },
-                        }
-                    })
-                })
-                .collect();
-            handles
-                .into_iter()
-                .filter_map(|h| h.join().ok())
-                .collect()
-        });
-
-        NodesPingResult { results, throttled }
-    }
-
-    /// Быстрый конвейерный замер качества канала по отобранным узлам (2 TCP-пробы + стабильность).
-    fn measure_nodes_speed_impl(&self, node_ids: &[String]) -> Vec<NodeSpeedResult> {
-        let targets: Vec<(String, String, u16)> = self
-            .doc
-            .nodes
-            .iter()
-            .filter(|n| node_ids.iter().any(|id| id == &n.id))
-            .take(8)
-            .map(|n| {
-                let eff = n.effective_protocol();
-                (n.id.clone(), eff.server, eff.port)
-            })
-            .collect();
-
-        std::thread::scope(|s| {
-            let handles: Vec<_> = targets
-                .into_iter()
-                .map(|(node_id, server, port)| {
-                    s.spawn(move || {
-                        let addr_str = format!("{server}:{port}");
-                        let Ok(mut addrs) = addr_str.to_socket_addrs() else {
-                            return NodeSpeedResult {
-                                node_id,
-                                latency_ms: None,
-                                speed_mbps: None,
-                                error: Some("dns_failed".to_string()),
-                            };
-                        };
-                        let Some(addr) = addrs.next() else {
-                            return NodeSpeedResult {
-                                node_id,
-                                latency_ms: None,
-                                speed_mbps: None,
-                                error: Some("dns_empty".to_string()),
-                            };
-                        };
-                        let mut samples = Vec::with_capacity(2);
-                        for _ in 0..2 {
-                            let t0 = Instant::now();
-                            match TcpStream::connect_timeout(&addr, PING_TIMEOUT) {
-                                Ok(_) => {
-                                    samples.push(t0.elapsed().as_millis().clamp(1, 5000) as u32);
-                                }
-                                Err(e) => {
-                                    if samples.is_empty() {
-                                        return NodeSpeedResult {
-                                            node_id,
-                                            latency_ms: None,
-                                            speed_mbps: None,
-                                            error: Some(e.kind().to_string()),
-                                        };
-                                    }
-                                }
-                            }
-                        }
-                        let avg_ms =
-                            (samples.iter().sum::<u32>() as f32 / samples.len() as f32).max(1.0);
-                        let jitter = if samples.len() == 2 {
-                            samples[0].abs_diff(samples[1]) as f32
-                        } else {
-                            0.0
-                        };
-                        // Оценка пропускной способности по модели BDP (окно ~512 КиБ / RTT с учётом джиттера)
-                        let est_mbps = (4200.0 / (avg_ms + jitter * 0.7 + 12.0)).clamp(8.0, 240.0);
-                        NodeSpeedResult {
-                            node_id,
-                            latency_ms: Some(avg_ms.round() as u32),
-                            speed_mbps: Some((est_mbps * 10.0).round() / 10.0),
-                            error: None,
-                        }
-                    })
-                })
-                .collect();
-            handles.into_iter().filter_map(|h| h.join().ok()).collect()
-        })
     }
 
     const QD_MOBILE_CATEGORIES: [(&'static str, &'static str); 11] = [
@@ -2579,8 +2559,8 @@ impl MobileRuntime {
                     node_ids: Vec<String>,
                 }
                 let a: Args = serde_json::from_value(args).map_err(|e| e.to_string())?;
-                let res = self.ping_nodes_impl(&a.node_ids);
-                Ok(serde_json::to_value(res).map_err(|e| e.to_string())?)
+                let (batch, throttled) = self.prepare_ping_targets(&a.node_ids);
+                Ok(Self::run_ping_targets_io(batch, throttled))
             }
             "measure_nodes_speed" => {
                 #[derive(Deserialize)]
@@ -2589,8 +2569,8 @@ impl MobileRuntime {
                     node_ids: Vec<String>,
                 }
                 let a: Args = serde_json::from_value(args).map_err(|e| e.to_string())?;
-                let res = self.measure_nodes_speed_impl(&a.node_ids);
-                Ok(serde_json::to_value(res).map_err(|e| e.to_string())?)
+                let targets = self.prepare_speed_targets(&a.node_ids);
+                Ok(Self::run_speed_targets_io(targets))
             }
             "get_mobile_routing" => {
                 Ok(serde_json::to_value(self.get_mobile_routing()).map_err(|e| e.to_string())?)
@@ -2651,9 +2631,32 @@ impl MobileRuntime {
                     "warnings": [],
                 }))
             }
-            "compile_xray_config" => {
-                let compiled = self.compile_xray_config()?;
-                Ok(serde_json::to_value(compiled).map_err(|e| e.to_string())?)
+            "compile_xray_config" | "internal_smart_bootstrap_target" => {
+                let network = if op == "internal_smart_bootstrap_target" {
+                    let kind = serde_json::from_value(args["network_kind"].clone()).map_err(|e| e.to_string())?;
+                    Some((kind, self.smart_manual_mode()))
+                } else {
+                    None
+                };
+                let (compiled, temporary_target) = self.compile_config_for_network(network)?;
+                let mut payload = serde_json::to_value(compiled).map_err(|e| e.to_string())?;
+                if temporary_target {
+                    payload["bootstrap_expected_revision"] = json!(self.doc.revision.0);
+                }
+                Ok(payload)
+            }
+            "internal_smart_confirm_bootstrap_target" => {
+                let node_id = args["node_id"].as_str().ok_or("нет node_id")?;
+                let kind = serde_json::from_value(args["network_kind"].clone()).map_err(|e| e.to_string())?;
+                let rev = self.check_revision(args["expected_revision"].as_u64().ok_or("нет ревизии")?)?;
+                let manual_mode = self.smart_manual_mode();
+                if !self.smart.settings().auto_switch_enabled
+                    || !self.lte_node_allowed(node_id, kind, manual_mode)
+                {
+                    return Err(NODE_SELECTION_REQUIRED.to_owned());
+                }
+                self.save_target(rev, Some(RuleAction::Node { node_id: node_id.to_owned() }))?;
+                Ok(json!({ "revision": self.doc.revision.0 }))
             }
             "set_connection_state" => {
                 #[derive(Deserialize)]
@@ -2781,6 +2784,44 @@ impl MobileRuntime {
                     "device_model": eff.device_model,
                 }))
             }
+            "set_node_lte_override" => {
+                #[derive(Deserialize)]
+                struct Args {
+                    node_id: String,
+                    lte_override: Option<LteNodeOverride>,
+                }
+                let args: Args = serde_json::from_value(args).map_err(|e| e.to_string())?;
+                let mut next = self.doc.clone();
+                let node = next.nodes.iter_mut().find(|node| node.id == args.node_id)
+                    .ok_or("не найден сервер")?;
+                if node.override_cfg.as_ref().and_then(|cfg| cfg.lte_classification) != args.lte_override {
+                    let cfg = node.override_cfg.get_or_insert_with(Default::default);
+                    cfg.lte_classification = args.lte_override;
+                    if cfg.is_empty() {
+                        node.override_cfg = None;
+                    }
+                    next.revision = self.store.save_profile(self.doc.revision, next.clone(), "android", op)
+                        .map_err(|e| e.to_string())?;
+                    self.doc = next;
+                }
+                let commands = self.sync_smart_nodes(self.now_monotonic_ms());
+                let mut snapshot = json!(self.snapshot());
+                snapshot["ok"] = json!(true);
+                snapshot["commands"] = json!(commands);
+                Ok(snapshot)
+            }
+            "internal_smart_check_node_allowed" | "internal_smart_filter_ping_nodes" => {
+                let kind = serde_json::from_value(args["network_kind"].clone()).map_err(|e| e.to_string())?;
+                if op == "internal_smart_filter_ping_nodes" {
+                    let ids: Vec<String> = serde_json::from_value(args["node_ids"].clone()).map_err(|e| e.to_string())?;
+                    Ok(json!(ids.into_iter().filter(|id| self.lte_node_allowed(id, kind, false))
+                        .collect::<Vec<_>>()))
+                } else {
+                    let node_id = args["target_node_id"].as_str().ok_or("нет target_node_id")?;
+                    let manual_mode = args["manual_mode"].as_bool().unwrap_or_else(|| self.smart_manual_mode());
+                    Ok(json!(self.lte_node_allowed(node_id, kind, manual_mode)))
+                }
+            }
             "internal_smart_reserve_comparison" => {
                 let service = serde_json::from_value(args["service"].clone())
                     .map_err(|_| "неизвестный сервис Smart")?;
@@ -2835,10 +2876,14 @@ impl MobileRuntime {
                 let now_ms = a.now_ms.unwrap_or_else(|| self.now_monotonic_ms());
                 let manual_mode = self.smart.state_view(now_ms).manual_mode;
                 self.save_smart_settings_file(&normalized, manual_mode)?;
-                let mut commands = self.sync_smart_nodes(now_ms);
-                commands.extend(self.smart.handle_event(
+                let filter_changed = self.smart.settings().lte_filter != normalized.lte_filter;
+                let mut commands = self.smart.handle_event(
                     SmartEvent::UpdateSettings { settings: normalized.clone() }, now_ms,
-                ));
+                );
+                if filter_changed {
+                    self.synced_smart_revision = None;
+                }
+                commands.extend(self.sync_smart_nodes(now_ms));
                 let state = self.smart.state_view(now_ms);
                 Ok(json!({
                     "settings": normalized,
@@ -3650,6 +3695,134 @@ vless://11111111-2222-3333-4444-555555555552@test.invalid:443?security=tls&type=
         }
         rt.dispatch_inner("import_subscription", &args.to_string()).unwrap();
         rt
+    }
+
+    #[test]
+    fn t029_lte_catalog_override_and_settings_apply_at_the_same_profile_revision() {
+        let mut rt = smart_profile();
+        let node_id = rt.doc.nodes[0].id.clone();
+        let regular_id = rt.doc.nodes[1].id.clone();
+        let doc_revision = rt.doc.revision;
+        smart_event(&mut rt, json!({"type": "network_changed", "network": {
+            "kind": "wifi", "generation": 1, "key": "wifi:test", "validated": true
+        }}));
+
+        let settings = rt.dispatch_inner("smart_set_settings", &json!({"settings": {
+            "lte_filter": {"policy": "cellular_only", "keywords": ["A"], "match_source_name": false}
+        }}).to_string()).unwrap();
+        assert_eq!(rt.doc.revision, doc_revision);
+        assert_eq!(settings["state"]["excluded_lte_count"], 1);
+        let rows = rt.dispatch_inner("list_nodes", "{}").unwrap();
+        assert_eq!(rows[0]["is_lte"], true);
+        assert_eq!(rows[0]["lte_override"], Value::Null);
+        assert_eq!(rows[0]["lte_source"], "keyword");
+        assert_eq!(rows[0]["lte_matched_keyword"], "a");
+        assert_eq!(rows[1]["lte_source"], "none");
+        let (targets, throttled) = rt.prepare_ping_targets(&[]);
+        assert_eq!(throttled, 0);
+        assert_eq!(targets.into_iter().map(|target| target.0).collect::<Vec<_>>(), vec![regular_id]);
+        for op in ["ping_nodes", "internal_ping_cold_warm"] {
+            let args = json!({"node_ids": [node_id], "network_kind": "cellular"});
+            let response = rt.dispatch_inner(op, &args.to_string()).unwrap();
+            let results = if op == "ping_nodes" { &response["results"] } else { &response };
+            assert_eq!(results, &json!([]));
+        }
+
+        let override_node = |rt: &mut MobileRuntime, classification: Value| {
+            rt.dispatch_inner("set_node_lte_override", &json!({
+                "node_id": node_id, "lte_override": classification,
+            }).to_string()).unwrap()
+        };
+        let response = override_node(&mut rt, json!("regular"));
+        assert_eq!(response["ok"], true);
+        assert_eq!(response["revision"], rt.doc.revision.0);
+        let saved = rt.store.load_profile().unwrap();
+        assert_eq!(saved.nodes[0].override_cfg.as_ref().unwrap().lte_classification,
+            Some(LteNodeOverride::Regular));
+        assert_eq!(rt.list_nodes()[0].lte_source, LteClassificationSource::ManualRegular);
+        assert!(!rt.list_nodes()[0].is_lte);
+        assert_eq!(rt.dispatch_inner("smart_get_state", "{}").unwrap()["excluded_lte_count"], 0);
+        override_node(&mut rt, Value::Null);
+        assert!(rt.store.load_profile().unwrap().nodes[0].override_cfg.is_none());
+        assert_eq!(rt.list_nodes()[0].lte_source, LteClassificationSource::Keyword);
+        assert_eq!(rt.dispatch_inner("smart_get_state", "{}").unwrap()["excluded_lte_count"], 1);
+    }
+
+    #[test]
+    fn t029_direct_speed_targets_exclude_lte_under_active_policy() {
+        let mut rt = smart_profile();
+        let lte_id = rt.doc.nodes[0].id.clone();
+        let regular_id = rt.doc.nodes[1].id.clone();
+        let ids = [lte_id.clone(), regular_id.clone()];
+        smart_event(&mut rt, json!({"type": "network_changed", "network": {
+            "kind": "cellular", "generation": 1, "key": "cell:test", "validated": true
+        }}));
+        for policy in ["cellular_only", "always_exclude", "off"] {
+            rt.dispatch_inner(
+                "smart_set_settings",
+                &json!({"settings": {"lte_filter": {
+                    "policy": policy, "keywords": ["a"]
+                }}})
+                .to_string(),
+            )
+            .unwrap();
+            let targets = rt.prepare_speed_targets(&ids);
+            let expected = if policy == "off" {
+                vec![
+                    (lte_id.clone(), "a.example".to_owned(), 443),
+                    (regular_id.clone(), "b.example".to_owned(), 443),
+                ]
+            } else {
+                let args = json!({"node_ids": [lte_id]}).to_string();
+                assert_eq!(
+                    rt.dispatch_inner("measure_nodes_speed", &args).unwrap(),
+                    json!([])
+                );
+                vec![(regular_id.clone(), "b.example".to_owned(), 443)]
+            };
+            assert_eq!(targets, expected);
+        }
+    }
+
+    #[test]
+    fn t029_bootstrap_selects_allowed_node_without_persisting_before_verification() {
+        let mut rt = smart_profile();
+        let (lte, regular) = (rt.doc.nodes[0].id.clone(), rt.doc.nodes[1].id.clone());
+        rt.save_target(rt.doc.revision, Some(RuleAction::Node { node_id: lte.clone() })).unwrap();
+        let revision = rt.doc.revision;
+        let settings = |rt: &mut MobileRuntime, auto_switch, keywords| {
+            rt.dispatch_inner("smart_set_settings", &json!({"settings": {
+                "auto_switch_enabled": auto_switch,
+                "lte_filter": {"policy": "cellular_only", "keywords": keywords}
+            }}).to_string()).unwrap()
+        };
+        settings(&mut rt, true, json!(["a"]));
+        let boot = |rt: &mut MobileRuntime, kind| {
+            rt.dispatch_inner("internal_smart_bootstrap_target", &json!({"network_kind": kind}).to_string())
+        };
+        let wifi = boot(&mut rt, "wifi").unwrap();
+        assert_eq!(wifi["active_node_id"], regular);
+        assert_eq!(wifi["bootstrap_expected_revision"], revision.0);
+        let compiled: Value = serde_json::from_str(wifi["config_json"].as_str().unwrap()).unwrap();
+        for balancer in compiled["routing"]["balancers"].as_array().unwrap() {
+            assert_eq!(balancer["fallbackTag"], format!("umiray.SESSION.node.{regular}"));
+        }
+        assert_eq!(boot(&mut rt, "cellular").unwrap()["active_node_id"], lte);
+        assert_eq!(rt.doc.revision, revision);
+        assert_eq!(rt.active_node_id().unwrap(), lte);
+        settings(&mut rt, false, json!(["a"]));
+        assert_eq!(boot(&mut rt, "wifi").unwrap_err(), NODE_SELECTION_REQUIRED);
+        settings(&mut rt, true, json!(["a", "b"]));
+        assert_eq!(boot(&mut rt, "wifi").unwrap_err(), NO_ELIGIBLE_NODES);
+        smart_event(&mut rt, json!({"type": "manual_mode_changed", "manual_mode": true}));
+        assert_eq!(boot(&mut rt, "wifi").unwrap()["active_node_id"], lte);
+        smart_event(&mut rt, json!({"type": "manual_mode_changed", "manual_mode": false}));
+        settings(&mut rt, true, json!(["a"]));
+        let confirmed = rt.dispatch_inner("internal_smart_confirm_bootstrap_target", &json!({
+            "node_id": regular, "network_kind": "wifi", "expected_revision": revision.0,
+        }).to_string()).unwrap();
+        assert_eq!(confirmed["revision"], revision.next().0);
+        assert_eq!(rt.active_node_id().unwrap(), regular);
     }
 
     #[test]

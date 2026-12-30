@@ -69,6 +69,9 @@ impl ObservationHistory {
         use_download: bool,
     ) -> ProbeOutcome {
         let outcome = classify_observation(&obs);
+        if outcome == ProbeOutcome::LocalFailure {
+            return outcome;
+        }
         let key = HistoryKey {
             network_gen: obs.network_gen,
             node_id: obs.node_id.clone(),
@@ -248,6 +251,7 @@ mod tests {
         let node = NodeDescriptor {
             id: "a".into(),
             revision: 1,
+            is_lte: false,
             compatible: true,
             is_ru: false,
         };
@@ -312,6 +316,7 @@ mod tests {
             body_window_us: None,
             elapsed_ms: elapsed,
             max_idle_ms: 50,
+            failure_stage: None,
             failure_reason: None,
         }
     }

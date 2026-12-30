@@ -46,6 +46,17 @@ class UmirayConfigPatcherTest {
         assertEquals(XrayDnsPath.BLOCK, result.dnsPolicy.path("ads.invalid"))
     }
 
+    @Test fun reusedTemplateUsesConfirmedNodeFromTheFirstPacket() {
+        val template = JSONObject(base)
+        template.getJSONArray("outbounds").put(JSONObject()
+            .put("tag", "umiray.SESSION.node.b").put("protocol", "vless"))
+        val result = patch(input.copy(baseConfigJson = template.toString(), activeNodeTag = "node_b"))
+        val rules = JSONObject(result.configJson).getJSONObject("routing")
+        val groups = rules.getJSONArray("balancers").objects()
+        assertEquals(listOf("umiray.42.live", "umiray.42.probe"), groups.map { it.getString("tag") })
+        assertTrue(groups.all { it.getString("fallbackTag") == "umiray.42.node.b" })
+    }
+
     @Test fun siteBlockStaysAfterVpnAppsAndOutOfMandatoryDnsBlocklist() {
         val cfg = JSONObject(base)
         val routing = cfg.getJSONObject("routing")

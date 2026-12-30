@@ -43,6 +43,21 @@ import java.util.WeakHashMap
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 
+internal fun filterSmartPoolCache(data: JSONObject, allowedNodes: (List<String>) -> List<String>) {
+    val rows = data.getJSONArray("nodes").objects()
+    val active = data.optString("active_node_id")
+    val manualPings = data.optJSONObject("manual_pings") ?: JSONObject()
+    val ids = rows.map { it.getString("node_id") } + active + manualPings.keys().asSequence().toList()
+    val allowed = allowedNodes(ids.filter(String::isNotBlank).distinct()).toSet()
+    data.put("nodes", JSONArray(rows.filter { it.getString("node_id") in allowed }))
+    if (active !in allowed) data.put("active_node_id", "")
+    val pingKeys = manualPings.keys()
+    while (pingKeys.hasNext()) {
+        if (pingKeys.next() !in allowed) pingKeys.remove()
+    }
+    data.put("manual_pings", manualPings)
+}
+
 @InvokeArg
 class CoreInvokeArgs {
     var op: String = ""
@@ -208,8 +223,21 @@ class UmirayAndroidPlugin(private val activity: Activity) : Plugin(activity) {
                         }
                         response
                     }
+                } else if (args.op == "set_node_lte_override") {
+                    UmiraySmartEngine.withSwitchLock {
+                        val response = UmirayNative.invoke(args.op, args.args_json)
+                        val decoded = JSONObject(response)
+                        if (decoded.optBoolean("ok")) {
+                            UmiraySmartEngine.handleSyncCommands(activity.applicationContext,
+                                decoded.optJSONObject("data")?.optJSONArray("commands"))
+                            UmirayVpnService.reloadSmartPolicy()
+                        }
+                        response
+                    }
                 } else {
-                    UmirayNative.invoke(args.op, args.args_json)
+                    UmirayNative.invoke(args.op, args.args_json).also { response ->
+                        handleSubscriptionUpdateResult(args.op, response, UmirayVpnService::reloadSmartPolicy)
+                    }
                 }
                 invoke.resolve(JSObject().put("raw_json", raw))
             } catch (e: Exception) {
@@ -449,7 +477,7 @@ class UmirayAndroidPlugin(private val activity: Activity) : Plugin(activity) {
             val rx = TrafficStats.getUidRxBytes(uid).coerceAtLeast(0L)
             val tx = TrafficStats.getUidTxBytes(uid).coerceAtLeast(0L)
             val running = UmirayVpnService.isRunning.get()
-            val serviceState = UmirayVpnService.tileState().name.lowercase()
+            val serviceState = UmirayVpnService.reportedState().name.lowercase()
             val overlay = UmiraySessionStore.getLiveTrafficOverlay(activity.applicationContext, running, rx, tx)
             val connectedSince = UmirayVpnService.connectedSinceMs.takeIf { it > 0L }
                 ?: overlay.optLong("session_started_at_ms", 0L)
@@ -478,7 +506,9 @@ class UmirayAndroidPlugin(private val activity: Activity) : Plugin(activity) {
     fun getSmartPoolCache(invoke: Invoke) {
         executor.execute {
             try {
-                val data = UmiraySessionStore.loadSmartPoolCache(activity.applicationContext)
+                val context = activity.applicationContext
+                val data = UmiraySessionStore.loadSmartPoolCache(context)
+                filterSmartPoolCache(data) { ids -> UmiraySmartEngine.filterLteNodes(context, ids) }
                 val raw = JSONObject().put("ok", true).put("data", data).toString()
                 invoke.resolve(JSObject().put("raw_json", raw))
             } catch (e: Exception) {
@@ -757,7 +787,7 @@ class UmirayAndroidPlugin(private val activity: Activity) : Plugin(activity) {
     fun getSmartSettings(invoke: Invoke) {
         executor.execute {
             try {
-                val s = UmiraySmartEngine.loadSettings(activity.applicationContext)
+                val s = UmiraySmartEngine.loadSettingsStrict(activity.applicationContext)
                 val raw = JSONObject().put("ok", true).put("data", s.toJson()).toString()
                 invoke.resolve(JSObject().put("raw_json", raw))
             } catch (e: Exception) {
@@ -773,13 +803,11 @@ class UmirayAndroidPlugin(private val activity: Activity) : Plugin(activity) {
         executor.execute {
             try {
                 val parsed = SmartSettings.fromJson(JSONObject(args.settings_json))
-                val saved = UmiraySmartEngine.saveSettings(activity.applicationContext, parsed)
-                UmiraySubUpdateJobService.syncSchedule(activity.applicationContext)
-                if (UmirayVpnService.isRunning.get()) {
-                    val intent = Intent(activity, UmirayVpnService::class.java)
-                        .setAction(UmirayVpnService.ACTION_RELOAD_SMART)
-                    activity.startService(intent)
+                val saved = UmiraySmartEngine.withSwitchLock {
+                    UmiraySmartEngine.saveSettings(activity.applicationContext, parsed)
                 }
+                UmiraySubUpdateJobService.syncSchedule(activity.applicationContext)
+                UmirayVpnService.reloadSmartPolicy()
                 val raw = JSONObject().put("ok", true).put("data", saved.toJson()).toString()
                 invoke.resolve(JSObject().put("raw_json", raw))
             } catch (e: Exception) {
@@ -860,7 +888,7 @@ class UmirayAndroidPlugin(private val activity: Activity) : Plugin(activity) {
         executor.execute {
             try {
                 if (!UmirayVpnService.isRunning.get()) {
-                    val phys = UmirayNetworkHelper.findValidatedPhysicalNetwork(activity.applicationContext)
+                    val phys = UmirayVpnService.currentPhysicalNetwork(activity.applicationContext)
                     UmiraySmartEngine.syncNetworkState(activity.applicationContext, phys)
                 }
                 val state = UmiraySmartEngine.getSmartState(activity.applicationContext)
@@ -882,6 +910,7 @@ class UmirayAndroidPlugin(private val activity: Activity) : Plugin(activity) {
                     activity.applicationContext,
                     args.manual_mode
                 )
+                if (!args.manual_mode) UmirayVpnService.reloadSmartPolicy()
                 val raw = JSONObject().put("ok", true).put("data", state).toString()
                 invoke.resolve(JSObject().put("raw_json", raw))
             } catch (e: Exception) {

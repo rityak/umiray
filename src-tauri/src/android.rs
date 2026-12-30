@@ -597,6 +597,18 @@ async fn copy_to_clipboard(
 }
 
 #[tauri::command]
+async fn mobile_set_node_lte_override(
+    bridge: State<'_, AndroidBridge<tauri::Wry>>,
+    node_id: String,
+    lte_override: Option<String>,
+) -> Result<Value, String> {
+    call_core(&bridge, "set_node_lte_override", json!({
+        "node_id": node_id,
+        "lte_override": lte_override,
+    })).await
+}
+
+#[tauri::command]
 async fn get_smart_settings(bridge: State<'_, AndroidBridge<tauri::Wry>>) -> Result<Value, String> {
     call_plugin_json(&bridge, "getSmartSettings", json!({})).await
 }
@@ -800,6 +812,7 @@ pub fn run() {
             pick_import_file,
             read_clipboard,
             copy_to_clipboard,
+            mobile_set_node_lte_override,
             get_smart_settings,
             set_smart_settings,
             smart_probe_ping,

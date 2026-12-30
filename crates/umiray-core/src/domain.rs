@@ -269,9 +269,18 @@ impl ProtocolConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LteNodeOverride {
+    Lte,
+    Regular,
+}
+
 /// Локальные правки узла, переживающие обновление подписки (T-005).
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct NodeOverride {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lte_classification: Option<LteNodeOverride>,
     #[serde(default)]
     pub display_name: Option<String>,
     #[serde(default)]
@@ -290,7 +299,8 @@ pub struct NodeOverride {
 
 impl NodeOverride {
     pub fn is_empty(&self) -> bool {
-        self.display_name.is_none()
+        self.lte_classification.is_none()
+            && self.display_name.is_none()
             && self.sni.is_none()
             && self.utls_fingerprint.is_none()
             && self.alpn.is_none()

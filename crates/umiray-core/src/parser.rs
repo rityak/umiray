@@ -2713,6 +2713,42 @@ proxies:
     }
 
     #[test]
+    fn reconcile_preserves_lte_override_on_rename_and_reorder() {
+        use crate::domain::LteNodeOverride;
+
+        let initial = parse_untrusted_payload(
+            "trojan://pw@a.invalid:443#First\ntrojan://pw@b.invalid:443#Second",
+        )
+        .unwrap();
+        let mut existing = reconcile_source_nodes("sub", &[], &initial.nodes, None).resulting_nodes;
+        let first = existing
+            .iter_mut()
+            .find(|node| node.display_name == "First")
+            .unwrap();
+        let id = first.id.clone();
+        let override_cfg = NodeOverride {
+            lte_classification: Some(LteNodeOverride::Regular),
+            ..Default::default()
+        };
+        assert!(!override_cfg.is_empty());
+        first.override_cfg = Some(override_cfg.clone());
+
+        let reordered = parse_untrusted_payload(
+            "trojan://pw@b.invalid:443#Second\ntrojan://pw@a.invalid:443#First%20LTE",
+        )
+        .unwrap();
+        let plan = reconcile_source_nodes("sub", &existing, &reordered.nodes, Some(&id));
+        assert!(plan.is_unambiguous());
+        let renamed = plan
+            .resulting_nodes
+            .iter()
+            .find(|node| node.id == id)
+            .unwrap();
+        assert_eq!(renamed.display_name, "First LTE");
+        assert_eq!(renamed.override_cfg, Some(override_cfg));
+    }
+
+    #[test]
     fn reconcile_preserves_id_and_overrides_on_rename_and_flags_missing_active() {
         let initial = parse_untrusted_payload(
             "vless://11111111-2222-3333-4444-555555555555@edge1.invalid:443?sni=cdn.invalid#OldName",

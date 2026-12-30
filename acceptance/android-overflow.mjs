@@ -526,13 +526,13 @@ async function checkServerRows(page, ctx, scenario) {
     const issues = [];
     for (const { kind, el } of all) {
       const box = el.getBoundingClientRect();
-      const flag = el.querySelector(".umm-sr-head > :first-child");
+      const flag = el.querySelector(".umm-sr-flag-wrap, .umm-sr-head > :first-child");
       const name = el.querySelector(".umm-sr-name");
       const sub = el.querySelector(".umm-sr-sub");
       const icons = [...el.querySelectorAll(".umm-svc-ic")];
       const badIcons = el.querySelectorAll(".umm-svc-ic.is-unknown, .umm-svc-ic.is-fail").length;
       const speed = el.querySelector(".umm-speed");
-      const ping = el.querySelector(".umm-sr-ping-row, .umm-sr-right > span:first-child");
+      const ping = el.querySelector(".umm-ping-pill, .umm-sr-ping-row, .umm-sr-right > span:first-child");
       if (/vless|trojan|vmess|socks|hysteria|64 КиБ/i.test(el.textContent || "")) {
         issues.push(`${kind}: forbidden protocol or 64 KiB text`);
       }
@@ -543,11 +543,11 @@ async function checkServerRows(page, ctx, scenario) {
       if (flag && name) {
         const flagR = flag.getBoundingClientRect();
         const nameR = name.getBoundingClientRect();
-        if (icons.length > 0 && Math.abs(icons[0].getBoundingClientRect().left - flagR.left) > 1.5) {
-          issues.push(`${kind}: icons not aligned flush with flag left edge`);
+        if (Math.abs((flagR.top + flagR.height / 2) - (box.top + box.height / 2)) > 2.5) {
+          issues.push(`${kind}: flag not vertically centered in row`);
         }
-        if (icons.length === 0 && Math.abs((flagR.top + flagR.height / 2) - (nameR.top + nameR.height / 2)) > 2.5) {
-          issues.push(`${kind}: name not centered on flag height`);
+        if (icons.length > 0 && Math.abs(icons[0].getBoundingClientRect().left - nameR.left) > 1.5) {
+          issues.push(`${kind}: icons not aligned flush with server name left edge`);
         }
         const clipped = name.scrollWidth > name.clientWidth + 1;
         if (clipped && getComputedStyle(name).textOverflow !== "ellipsis") {
@@ -779,6 +779,7 @@ try {
         await sp.goto("http://umi.test/?mobile=1");
         await sp.locator(".umm-anim-list").waitFor();
         await applyFontScale(sp, scale);
+        await waitForFiniteAnimations(sp);
         await checkServerRows(sp, { width, scale }, sc);
         await sp.close();
       }

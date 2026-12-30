@@ -92,7 +92,9 @@ class SmartExecutorTest {
             try { CountDownLatch(1).await() } finally { interrupted.countDown() }
             command()
         }
-        assertEquals("ping_timeout", queue.take().getString("failure_reason"))
+        val timeout = queue.take()
+        assertEquals("budget_exceeded", timeout.getString("failure_reason"))
+        assertEquals("select_outbound", timeout.getString("failure_stage"))
         assertTrue(interrupted.await(1, TimeUnit.SECONDS))
         queue.submit(command(attempt = 2)) { command(attempt = 2) }
         assertEquals(2, queue.take().getInt("attempt"))

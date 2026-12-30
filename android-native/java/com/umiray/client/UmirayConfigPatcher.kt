@@ -128,6 +128,15 @@ internal object UmirayConfigPatcher {
                 balancers.containsKey("${prefix}live") && balancers.containsKey("${prefix}probe")) {
                 "Xray: отсутствует выбранный узел или группа"
             }
+            // lastGood может переиспользовать шаблон, собранный до живой смены узла.
+            // С первого пакета live и probe должны указывать на уже проверенную цель.
+            for (group in listOf("live", "probe")) {
+                val pool = balancers.getValue("$prefix$group")
+                require((pool.opt("fallbackTag") as? String)?.isNotBlank() == true) {
+                    "Xray: балансировщику требуется fallbackTag"
+                }
+                pool.put("fallbackTag", "${prefix}node.$node")
+            }
             target("balancerTag", "${prefix}live")
         }
         val probe = if (input.fullProfile) live else target("balancerTag", "${prefix}probe")
