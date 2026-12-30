@@ -244,10 +244,14 @@ class SmartLtePolicyTest {
 
         assertTrue(canUseTunnelPlan(false, "lte", "cellular", false, ::allowed))
         assertFalse(canUseTunnelPlan(false, "lte", "wifi", false, ::allowed))
+        assertFalse(canUseTunnelPlan(true, "lte", "wifi", false, ::allowed))
+        assertTrue(canUseTunnelPlan(true, "regular", "wifi", false, ::allowed))
         assertTrue(canUseTunnelPlan(false, "regular", "wifi", true, ::allowed))
         manualMode = true
         assertTrue(canUseTunnelPlan(false, "lte", "wifi", false, ::allowed))
+        assertTrue(canUseTunnelPlan(true, "lte", "wifi", false, ::allowed))
         assertFalse(canUseTunnelPlan(false, "lte", "wifi", true, ::allowed))
+        assertFalse(canUseTunnelPlan(true, "lte", "wifi", true, ::allowed))
         assertFalse(requests.last().getBoolean("manual_mode"))
         assertFalse(smartNodeAllowed("lte", "wifi", false) { _, _ -> error("FFI unavailable") })
     }

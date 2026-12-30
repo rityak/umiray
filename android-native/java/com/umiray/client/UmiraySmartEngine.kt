@@ -29,7 +29,23 @@ import kotlin.concurrent.withLock
 
 data class SmartLteFilter(
     val policy: String = "off",
-    val keywords: List<String> = listOf("lte", "белые списки", "белый список", "white list", "whitelist"),
+    val keywords: List<String> = listOf(
+        "lte",
+        "4g",
+        "wl",
+        "бс",
+        "белые списки",
+        "белый список",
+        "белых списков",
+        "белого списка",
+        "белый интернет",
+        "white list",
+        "whitelist",
+        "мост",
+        "обход",
+        "антиглушилка",
+        "глушилка",
+    ),
     val matchSourceName: Boolean = false,
 ) {
     fun toJson(): JSONObject = JSONObject()

@@ -1037,6 +1037,7 @@ pub(crate) fn compile_managed<'a>(
     doc: &'a ProfileDocument,
     dir: &Path,
     default_direct: bool,
+    forced_active: Option<&'a Node>,
     bootstrap: impl FnOnce(
         &'a Node, &BTreeMap<&str, Result<Value, String>>,
     ) -> Result<Option<&'a Node>, String>,
@@ -1049,24 +1050,29 @@ pub(crate) fn compile_managed<'a>(
         Some(Err(reason)) => Err(reason.clone()),
         None => Err("Не найден узел локального правила Xray".to_owned()),
     };
-    let active = match &conn.active_target {
-        Some(RuleAction::Node { node_id }) => {
-            resolve_node(node_id)?;
-            doc.nodes.iter().find(|node| node.id == *node_id)
-        }
-        Some(RuleAction::Group { group_id }) => Some(group_node(doc, group_id, &by_id)
-            .ok_or("В выбранной группе нет совместимых узлов Xray")?),
-        _ => doc.nodes.iter().find(|node| matches!(by_id.get(node.id.as_str()), Some(Ok(_)))),
-    }.ok_or_else(|| {
-        if by_id.len() == 1 {
-            if let Some((_, Err(reason))) = by_id.first_key_value() {
-                return reason.clone();
+    let (active, temporary_target) = if let Some(forced) = forced_active {
+        resolve_node(&forced.id)?;
+        (forced, true)
+    } else {
+        let active = match &conn.active_target {
+            Some(RuleAction::Node { node_id }) => {
+                resolve_node(node_id)?;
+                doc.nodes.iter().find(|node| node.id == *node_id)
             }
-        }
-        "Нет совместимых управляемых узлов Xray".to_owned()
-    })?;
-    let bootstrap_target = bootstrap(active, &by_id)?;
-    let active = bootstrap_target.unwrap_or(active);
+            Some(RuleAction::Group { group_id }) => Some(group_node(doc, group_id, &by_id)
+                .ok_or("В выбранной группе нет совместимых узлов Xray")?),
+            _ => doc.nodes.iter().find(|node| matches!(by_id.get(node.id.as_str()), Some(Ok(_)))),
+        }.ok_or_else(|| {
+            if by_id.len() == 1 {
+                if let Some((_, Err(reason))) = by_id.first_key_value() {
+                    return reason.clone();
+                }
+            }
+            "Нет совместимых управляемых узлов Xray".to_owned()
+        })?;
+        let bootstrap_target = bootstrap(active, &by_id)?;
+        (bootstrap_target.unwrap_or(active), bootstrap_target.is_some())
+    };
     let mut rules = local_rules(doc, dir, |rule| {
         if rule.id.starts_with("mob-cat-smart-") || rule.id.starts_with(SITE_PROXY_RULE_PREFIX) {
             return Ok(json!({"balancerTag": LIVE}));
@@ -1101,7 +1107,7 @@ pub(crate) fn compile_managed<'a>(
         "tag": tag, "selector": [NODE_PREFIX], "fallbackTag": node_tag(&active.id),
         "strategy": {"type": "random"},
     }));
-    Ok(ManagedConfig { temporary_target: bootstrap_target.is_some(), active,
+    Ok(ManagedConfig { temporary_target, active,
         config: json!({
             "outbounds": outbounds,
             "umiray_local_rule_count": local_rule_count,

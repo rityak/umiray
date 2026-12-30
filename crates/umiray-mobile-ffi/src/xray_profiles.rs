@@ -938,6 +938,13 @@ pub(super) fn compile(rt: &MobileRuntime) -> Result<Option<CompiledXrayPayload>,
     let Some(id) = rt.active_node_id() else {
         return Ok(None);
     };
+    compile_node(rt, &id)
+}
+
+pub(super) fn compile_node(
+    rt: &MobileRuntime,
+    id: &str,
+) -> Result<Option<CompiledXrayPayload>, String> {
     let Some(n) = rt
         .doc
         .nodes
@@ -1018,7 +1025,7 @@ pub(super) fn compile(rt: &MobileRuntime) -> Result<Option<CompiledXrayPayload>,
         mtu: conn.vpn_settings.tun_mtu.unwrap_or(1500),
         rulesets_materialized: xray_config::rulesets_materialized(&rt.rulesets_dir),
         active_node_label: n.effective_display_name().into(),
-        active_node_id: Some(id.clone()),
+        active_node_id: Some(id.to_owned()),
         active_node_tag: Some(format!("node_{id}")),
         active_node_revision: Some(MobileRuntime::node_param_revision(n).to_string()),
         adblock_enabled: conn.vpn_settings.adblock_enabled,

@@ -382,6 +382,75 @@ describe("restoreSmartPoolView", () => {
     }
   });
 
+  it("не закрепляет исключённый LTE-узел первым при рассинхронизации active_target и smartState", () => {
+    const lteNodes: RedactedNodeView[] = [
+      { id: "n-lte", display_name: "LTE Белые списки", protocol: "xray-profile", is_lte: true },
+      { id: "n-de", display_name: "🇩🇪 Germany", protocol: "vless", is_lte: false },
+    ];
+    const res = restoreSmartPoolView({
+      smartState: makeSmartState({
+        connected: true,
+        active_node_id: "n-de",
+        lte_policy: "always_exclude",
+        excluded_lte_count: 1,
+        ranked_nodes: [
+          {
+            node_id: "n-de", ping_ms: 35, speed_kbps: null, transfer_64k_ms: 190,
+            transfer_256k_ms: null, ready_count: 2, sample_count: 2, services_passed: 0, services_total: 0,
+            last_outcome: "ready", tg_ok: null, yt_ok: null, ig_ok: null, openai_ok: null,
+            cf_ok: null, admitted: true, finalist: true,
+          },
+        ],
+      }),
+      cache: null,
+      compatNodes: lteNodes,
+      activeNodeId: "n-lte",
+      connected: true,
+      nowMs: 1_700_000_000_000,
+      helpers,
+    });
+    expect(res.rows.map((r) => r.id)).toEqual(["n-de"]);
+
+    // Устаревший кэш с исключённым LTE-узлом не должен выводить его в список и подставлять его ping.
+    const cachedRes = restoreSmartPoolView({
+      smartState: makeSmartState({
+        connected: true,
+        active_node_id: "n-de",
+        lte_policy: "always_exclude",
+        excluded_lte_count: 1,
+        ranked_nodes: [],
+      }),
+      cache: {
+        version: 1,
+        updated_at_ms: 1_700_000_000_000 - 30_000,
+        network_key: "wifi:wlan0",
+        network_kind: "wifi",
+        active_node_id: "n-lte",
+        nodes: [
+          {
+            node_id: "n-lte", ping_ms: 15, speed_kbps: null, tg_ok: null, yt_ok: null,
+            ig_ok: null, openai_ok: null, cf_ok: null, admitted: true, finalist: true,
+            last_outcome: "ready", checked_at_ms: 1_700_000_000_000 - 30_000,
+          },
+          {
+            node_id: "n-de", ping_ms: 48, speed_kbps: null, tg_ok: null, yt_ok: null,
+            ig_ok: null, openai_ok: null, cf_ok: null, admitted: true, finalist: true,
+            last_outcome: "ready", checked_at_ms: 1_700_000_000_000 - 30_000,
+          },
+        ],
+        manual_pings: { "n-lte": 15, "n-de": 48 },
+        manual_pings_updated_at_ms: 1_700_000_000_000 - 30_000,
+      },
+      compatNodes: lteNodes,
+      activeNodeId: "n-lte",
+      connected: true,
+      nowMs: 1_700_000_000_000,
+      helpers,
+    });
+    expect(cachedRes.rows.map((r) => r.id)).toEqual(["n-de"]);
+    expect(cachedRes.rows[0].ping).toBe(48);
+  });
+
   it("закрепляет активный узел на 1-й позиции во время подбора, measuring_winner и после завершения", () => {
     const ranked_nodes = [
       {

@@ -126,7 +126,21 @@ export function restoreSmartPoolView(params: {
   } = params;
   const nowMs = params.nowMs ?? Date.now();
   const byId = new Map(compatNodes.map((n) => [n.id, n]));
-  const activeMeta = activeNodeId ? byId.get(activeNodeId) ?? null : null;
+  const isNodeExcludedByLte = (node: RedactedNodeView | null | undefined): boolean => {
+    if (!node || smartState?.manual_mode || node.is_lte !== true) return false;
+    if (smartState?.lte_policy === "always_exclude") return true;
+    return smartState?.lte_policy === "cellular_only" && smartState?.network_kind !== "cellular";
+  };
+  const requestedMeta = activeNodeId ? byId.get(activeNodeId) ?? null : null;
+  const fallbackSmartMeta =
+    smartState?.active_node_id ? byId.get(smartState.active_node_id) ?? null : null;
+  const activeMeta =
+    requestedMeta && !isNodeExcludedByLte(requestedMeta)
+      ? requestedMeta
+      : fallbackSmartMeta && !isNodeExcludedByLte(fallbackSmartMeta)
+        ? fallbackSmartMeta
+        : null;
+  const effectiveActiveId = activeMeta?.id ?? null;
 
   const latencies: Record<string, number | null> = {};
   const speeds: Record<string, number | null> = {};
@@ -140,14 +154,16 @@ export function restoreSmartPoolView(params: {
     }
   }
 
-  const ranked = (smartState?.ranked_nodes ?? []).filter((n) => byId.has(n.node_id));
+  const ranked = (smartState?.ranked_nodes ?? []).filter(
+    (n) => byId.has(n.node_id) && !isNodeExcludedByLte(byId.get(n.node_id)),
+  );
   const isRunningNow = Boolean(params.isRunningNow || (smartState && smartState.phase !== "idle"));
   const hasLiveMeasurements = ranked.some(
     (nv) => nv.admitted || nv.last_outcome != null || nv.ping_ms != null ||
       nv.speed_kbps != null || nv.transfer_64k_ms != null,
   );
   const winnerRate = (node: { node_id: string; admitted: boolean; winner_speed_kbps?: number | null }) =>
-    connected && smartState?.network_kind === "wifi" && node.admitted && node.node_id === activeNodeId &&
+    connected && smartState?.network_kind === "wifi" && node.admitted && node.node_id === effectiveActiveId &&
     node.node_id === smartState.active_node_id && (node.winner_speed_kbps ?? 0) > 0
       ? node.winner_speed_kbps ?? null : null;
   const liveSummary = { ...surveySummary(ranked), total: compatNodes.length };
@@ -223,7 +239,7 @@ export function restoreSmartPoolView(params: {
       rows,
       activeMeta,
       connected,
-      ranked.find((nv) => nv.node_id === activeNodeId)?.ping_ms ?? null,
+      ranked.find((nv) => nv.node_id === effectiveActiveId)?.ping_ms ?? null,
       helpers,
     );
     return {
@@ -242,7 +258,9 @@ export function restoreSmartPoolView(params: {
   }
 
   // 2) Персистентный кэш с диска (после закрытия WebView, >10 мин TTL или рестарта).
-  const cachedValid = (cache?.nodes ?? []).filter((cn) => byId.has(cn.node_id));
+  const cachedValid = (cache?.nodes ?? []).filter(
+    (cn) => byId.has(cn.node_id) && !isNodeExcludedByLte(byId.get(cn.node_id)),
+  );
   if (cache && cachedValid.length > 0) {
     const rows: SmartPoolItem[] = [];
     const updatedAtMs = cache.updated_at_ms || 0;
@@ -296,7 +314,7 @@ export function restoreSmartPoolView(params: {
       rows,
       activeMeta,
       connected,
-      activeNodeId ? persistedManualPings[activeNodeId] ?? null : null,
+      effectiveActiveId ? persistedManualPings[effectiveActiveId] ?? null : null,
       helpers,
     );
     if (finalRows.length > 0 || cachedValid.some((cn) => cn.last_outcome != null)) {
@@ -323,7 +341,7 @@ export function restoreSmartPoolView(params: {
       [],
       activeMeta,
       true,
-      activeNodeId ? persistedManualPings[activeNodeId] ?? null : null,
+      effectiveActiveId ? persistedManualPings[effectiveActiveId] ?? null : null,
       helpers,
     );
     return {

@@ -1885,6 +1885,11 @@ export default function MobileAppV2() {
     () => nodes.filter((n) => n.is_lte === true).length,
     [nodes],
   );
+  const activeNodeExcludedByLte =
+    mode === "smart" &&
+    activeNode?.is_lte === true &&
+    (lteFilter.policy === "always_exclude" ||
+      (lteFilter.policy === "cellular_only" && smartState?.network_kind !== "cellular"));
 
   // Преобразование готового снимка модуля Smart (с fallback на персистентный кэш после
   // перезапуска WebView или истечения 10-минутного TTL). В React нет собственной логики допуска.
@@ -1894,7 +1899,8 @@ export default function MobileAppV2() {
       mode === "manual" && manualPing && manualPing.generation === smartState?.network_generation
         ? manualPing.values
         : null;
-    const activeNodeId = activeNode?.id ?? smartState?.active_node_id ?? null;
+    const activeNodeId =
+      (activeNodeExcludedByLte ? null : activeNode?.id) ?? smartState?.active_node_id ?? null;
     const isSelectingNow = Boolean(
       smartPhase || (smartState && smartState.phase !== "idle" && smartState.phase !== "measuring_winner"),
     );
@@ -2193,6 +2199,7 @@ export default function MobileAppV2() {
           return;
         }
         let tunnelUp = connectedRef.current;
+        let skipManagedSelection = false;
         if (connectWinner && !tunnelUp) {
           setSmartPhase(t("starting core…", undefined, "ru"));
           const bootSnap = await connectVpn(true, false);
@@ -2214,6 +2221,23 @@ export default function MobileAppV2() {
             connectedSinceRef.current = Date.now();
             // После подтверждения туннеля подбор больше не блокирует отключение VPN.
             setConnectingSync(false);
+            const bootTargetId =
+              bootSnap.active_target?.kind === "node" ? bootSnap.active_target.node_id : null;
+            if (bootTargetId) {
+              const latestNodes = await listNodes().catch(() => nodes);
+              if (
+                request !== smartRequest.current ||
+                epoch !== actionEpochRef.current ||
+                disconnectingRef.current
+              ) {
+                return;
+              }
+              setNodes(latestNodes);
+              const bootNode = latestNodes.find((n) => n.id === bootTargetId) ?? nodeById.get(bootTargetId);
+              if (bootNode?.protocol === "xray-profile") {
+                skipManagedSelection = true;
+              }
+            }
           }
         }
 
@@ -2230,43 +2254,48 @@ export default function MobileAppV2() {
           return;
         }
 
-        setSmartPhase(t("smart selection…", undefined, "ru"));
-        let polling = false;
-        pollId = window.setInterval(() => {
-          if (polling || document.visibilityState !== "visible") return;
-          polling = true;
-          void getSmartState()
-            .then((st) => {
-              if (!st || request !== smartRequest.current || pollId === null) return;
-              if (st.phase_label) setSmartPhase(st.phase_label);
-              setSmartState(st);
-            })
-            .catch(() => {})
-            .finally(() => { polling = false; });
-        }, 450);
+        let selectionStillActive = false;
+        if (!skipManagedSelection) {
+          setSmartPhase(t("smart selection…", undefined, "ru"));
+          let polling = false;
+          pollId = window.setInterval(() => {
+            if (polling || document.visibilityState !== "visible") return;
+            polling = true;
+            void getSmartState()
+              .then((st) => {
+                if (!st || request !== smartRequest.current || pollId === null) return;
+                if (st.phase_label) setSmartPhase(st.phase_label);
+                setSmartState(st);
+              })
+              .catch(() => {})
+              .finally(() => { polling = false; });
+          }, 450);
 
-        smartPolls.current.add(pollId);
-        const trigger =
-          triggerOverride ?? (refreshSubsMode === "force" ? "manual-refresh" : "startup");
-        const result = await runNativeSmartSelection(trigger);
-        if (request !== smartRequest.current || epoch !== actionEpochRef.current) return;
-        setSnapshot(result.snapshot);
-        setSmartState(result.state);
-        getSmartPoolCache().then(setPoolCache).catch(() => {});
+          smartPolls.current.add(pollId);
+          const trigger =
+            triggerOverride ?? (refreshSubsMode === "force" ? "manual-refresh" : "startup");
+          const result = await runNativeSmartSelection(trigger);
+          if (request !== smartRequest.current || epoch !== actionEpochRef.current) return;
+          setSnapshot(result.snapshot);
+          setSmartState(result.state);
+          getSmartPoolCache().then(setPoolCache).catch(() => {});
 
-        const selectionStillActive = result.state.phase !== "idle";
-        if (!selectionStillActive) {
-          const dec = result.state.last_decision;
-          if (dec.kind === "failed") {
-            setLastError(dec.message);
-            notifyErr(dec.message);
-          } else if (dec.kind === "backoff") {
-            notifyErr(dec.reason);
-          } else if (dec.kind === "rolled-back") {
-            notifyErr(t("Rolled back to previous server: {reason}", { reason: dec.reason }, "ru"));
-          } else if (dec.kind === "wait-for-network") {
-            notifyErr(t("No active network to check servers", undefined, "ru"));
+          selectionStillActive = result.state.phase !== "idle";
+          if (!selectionStillActive) {
+            const dec = result.state.last_decision;
+            if (dec.kind === "failed") {
+              setLastError(dec.message);
+              notifyErr(dec.message);
+            } else if (dec.kind === "backoff") {
+              notifyErr(dec.reason);
+            } else if (dec.kind === "rolled-back") {
+              notifyErr(t("Rolled back to previous server: {reason}", { reason: dec.reason }, "ru"));
+            } else if (dec.kind === "wait-for-network") {
+              notifyErr(t("No active network to check servers", undefined, "ru"));
+            }
+            getDnsState().then(setDnsState).catch(() => {});
           }
+        } else {
           getDnsState().then(setDnsState).catch(() => {});
         }
         // Смена ревизии подписок во время проверки отменила бы подбор.
@@ -2514,7 +2543,7 @@ export default function MobileAppV2() {
     if (import.meta.env.VITE_SMART_BASELINE === "1") {
       (window as Window & { UmirayBaselineTap?: { mark(): void } }).UmirayBaselineTap?.mark();
     }
-    if (mode === "smart" && activeNode?.protocol !== "xray-profile") {
+    if (mode === "smart" && (activeNode?.protocol !== "xray-profile" || activeNodeExcludedByLte)) {
       await runSmartSelection(true, "stale");
     } else {
       const request = ++smartRequest.current;

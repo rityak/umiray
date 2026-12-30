@@ -325,10 +325,14 @@ pub struct NodeSpeedResult {
     pub error: Option<String>,
 }
 
+const CURRENT_LTE_KEYWORDS_VERSION: u8 = 1;
+
 #[derive(Default, Deserialize, Serialize)]
 struct StoredSmartSettings {
     #[serde(default)]
     manual_mode: bool,
+    #[serde(default)]
+    lte_keywords_version: u8,
     #[serde(flatten)]
     settings: SmartSettings,
 }
@@ -622,10 +626,32 @@ impl MobileRuntime {
     }
 
     fn load_smart_settings(data_dir: Option<&Path>) -> StoredSmartSettings {
-        data_dir
+        let mut stored: StoredSmartSettings = data_dir
             .and_then(|d| std::fs::read(d.join("smart_settings.json")).ok())
             .and_then(|raw| serde_json::from_slice(&raw).ok())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        const LEGACY_LTE_KEYWORDS: [&str; 5] = [
+            "lte",
+            "белые списки",
+            "белый список",
+            "white list",
+            "whitelist",
+        ];
+        if stored.lte_keywords_version < CURRENT_LTE_KEYWORDS_VERSION
+            && stored.settings.lte_filter.keywords.len() == LEGACY_LTE_KEYWORDS.len()
+            && stored
+                .settings
+                .lte_filter
+                .keywords
+                .iter()
+                .zip(LEGACY_LTE_KEYWORDS)
+                .all(|(saved, legacy)| saved == legacy)
+        {
+            stored.settings.lte_filter.keywords =
+                umiray_core::smart::LteNodeFilter::default().keywords;
+        }
+        stored.lte_keywords_version = CURRENT_LTE_KEYWORDS_VERSION;
+        stored
     }
 
     fn save_smart_settings_file(&self, settings: &SmartSettings, manual_mode: bool) -> Result<(), String> {
@@ -637,6 +663,7 @@ impl MobileRuntime {
         let body = serde_json::to_vec(&StoredSmartSettings {
             settings: settings.clone(),
             manual_mode,
+            lte_keywords_version: CURRENT_LTE_KEYWORDS_VERSION,
         }).map_err(|e| format!("ошибка настроек Smart: {e}"))?;
         std::fs::write(&tmp, body)
             .and_then(|_| std::fs::rename(&tmp, &target))
@@ -679,6 +706,91 @@ impl MobileRuntime {
 
     fn smart_manual_mode(&mut self) -> bool {
         self.smart.state_view(self.now_monotonic_ms()).manual_mode
+    }
+
+    fn smart_state_view(&mut self, now_ms: u64) -> umiray_core::smart::SmartStateView {
+        let mut state = self.smart.state_view(now_ms);
+        if !state.manual_mode
+            && self.smart.settings().lte_filter.policy != umiray_core::smart::LteNodePolicy::Off
+        {
+            let outbounds = xray_config::managed_outbounds(&self.doc);
+            let mut has_any_compat = false;
+            let mut has_any_allowed = false;
+            for node in &self.doc.nodes {
+                let compat = node.protocol.protocol == "xray-profile"
+                    || matches!(outbounds.get(node.id.as_str()), Some(Ok(_)));
+                if !compat {
+                    continue;
+                }
+                has_any_compat = true;
+                if self.lte_node_allowed(&node.id, state.network_kind, false) {
+                    has_any_allowed = true;
+                    break;
+                }
+            }
+            state.no_eligible_nodes = has_any_compat && !has_any_allowed;
+        }
+        state
+    }
+
+    fn pick_preferred_target(
+        nodes: &[umiray_core::domain::Node],
+        sources: &[umiray_core::domain::Source],
+        lte_filter: &umiray_core::smart::LteNodeFilter,
+        outbounds: &BTreeMap<&str, Result<Value, String>>,
+        source_filter: Option<&str>,
+    ) -> Option<RuleAction> {
+        let lte_map = (lte_filter.policy != umiray_core::smart::LteNodePolicy::Off)
+            .then(|| classify_lte_nodes(nodes, sources, lte_filter));
+        let is_compat = |node: &umiray_core::domain::Node| {
+            node.protocol.protocol == "xray-profile"
+                || matches!(outbounds.get(node.id.as_str()), Some(Ok(_)))
+        };
+        let is_non_lte = |node: &umiray_core::domain::Node| {
+            lte_map
+                .as_ref()
+                .and_then(|map| map.get(&node.id))
+                .is_none_or(|c| !c.is_lte)
+        };
+        let candidates = || {
+            nodes
+                .iter()
+                .filter(|node| source_filter.is_none_or(|sid| node.source_id == sid))
+        };
+        candidates()
+            .find(|node| is_compat(node) && is_non_lte(node))
+            .or_else(|| candidates().find(|node| is_compat(node)))
+            .or_else(|| {
+                if source_filter.is_some() {
+                    candidates().next()
+                } else {
+                    None
+                }
+            })
+            .map(|node| RuleAction::Node {
+                node_id: node.id.clone(),
+            })
+    }
+
+    fn find_bootstrap_candidate<'a>(
+        &'a self,
+        kind: NetworkKind,
+        outbounds: &BTreeMap<&str, Result<Value, String>>,
+    ) -> Option<(&'a umiray_core::domain::Node, bool)> {
+        if let Some(node) = self.doc.nodes.iter().find(|node| {
+            matches!(outbounds.get(node.id.as_str()), Some(Ok(_)))
+                && self.lte_node_allowed(&node.id, kind, false)
+        }) {
+            return Some((node, false));
+        }
+        self.doc
+            .nodes
+            .iter()
+            .find(|node| {
+                node.protocol.protocol == "xray-profile"
+                    && self.lte_node_allowed(&node.id, kind, false)
+            })
+            .map(|node| (node, true))
     }
 
     fn lte_node_allowed(&self, node_id: &str, network: NetworkKind, manual_mode: bool) -> bool {
@@ -1326,17 +1438,13 @@ impl MobileRuntime {
             || next_doc.active_connection().is_some_and(|conn| conn.active_target.is_none())
         {
             let outbounds = xray_config::managed_outbounds(&next_doc);
-            let candidates = || {
-                next_doc.nodes.iter().filter(|node| !plan.active_node_missing || node.source_id == source_id)
-            };
-            let target = candidates().find(|node| {
-                node.protocol.protocol == "xray-profile"
-                    || matches!(outbounds.get(node.id.as_str()), Some(Ok(_)))
-            }).or_else(|| {
-                // При явной замене локального набора оставляем выбор в том же
-                // источнике, чтобы компиляция сообщила причину несовместимости.
-                if plan.active_node_missing { candidates().next() } else { None }
-            }).map(|node| RuleAction::Node { node_id: node.id.clone() });
+            let target = Self::pick_preferred_target(
+                &next_doc.nodes,
+                &next_doc.sources,
+                &self.smart.settings().lte_filter,
+                &outbounds,
+                plan.active_node_missing.then_some(source_id),
+            );
             if let Some(conn) = next_doc.connection_profiles.iter_mut()
                 .find(|conn| conn.id == next_doc.active_connection_id)
             {
@@ -1402,15 +1510,53 @@ impl MobileRuntime {
         &self,
         network: Option<(NetworkKind, bool)>,
     ) -> Result<(CompiledXrayPayload, bool), String> {
-        if let Some(payload) = self.compile_full_profile()? {
-            return Ok((payload, false));
+        let mut forced_managed_active: Option<&umiray_core::domain::Node> = None;
+        if let Some(active_id) = self.active_node_id() {
+            let active_node = self.doc.nodes.iter().find(|n| n.id == active_id);
+            let active_is_full_profile = active_node
+                .is_some_and(|n| n.protocol.protocol == "xray-profile");
+            let excluded_by_lte = active_node.is_some()
+                && network.is_some_and(|(kind, manual_mode)| {
+                    !manual_mode && !self.lte_node_allowed(&active_id, kind, false)
+                });
+            if active_is_full_profile && !excluded_by_lte {
+                if let Some(payload) = self.compile_full_profile()? {
+                    return Ok((payload, false));
+                }
+            } else if excluded_by_lte {
+                if let Some((kind, _)) = network {
+                    let outbounds = xray_config::managed_outbounds(&self.doc);
+                    // Preserve incompatibility error for incompatible managed active nodes.
+                    if !active_is_full_profile {
+                        if let Some(Err(reason)) = outbounds.get(active_id.as_str()) {
+                            return Err(reason.clone());
+                        }
+                    }
+                    let Some((candidate, is_full_profile)) =
+                        self.find_bootstrap_candidate(kind, &outbounds)
+                    else {
+                        return Err(NO_ELIGIBLE_NODES.to_owned());
+                    };
+                    if !self.smart.settings().auto_switch_enabled {
+                        return Err(NODE_SELECTION_REQUIRED.to_owned());
+                    }
+                    if is_full_profile {
+                        if let Some(payload) = profiles::compile_node(self, &candidate.id)? {
+                            return Ok((payload, true));
+                        }
+                    } else {
+                        forced_managed_active = Some(candidate);
+                    }
+                }
+            }
         }
         let conn = self.doc.active_connection().ok_or("Нет активного профиля подключения")?;
         let default_direct = self.get_mobile_routing().default_direct;
-        let managed = xray_config::compile_managed(
+        let managed = match xray_config::compile_managed(
             &self.doc,
             &self.rulesets_dir,
             default_direct,
+            forced_managed_active,
             |active, outbounds| {
                 let Some((kind, manual_mode)) = network else { return Ok(None) };
                 if manual_mode || self.lte_node_allowed(&active.id, kind, false) {
@@ -1425,17 +1571,34 @@ impl MobileRuntime {
                 }
                 Ok(Some(candidate))
             },
-        ).map_err(|error| {
-            if conn.active_target.is_none() && !self.doc.nodes.is_empty() {
-                let outbounds = xray_config::managed_outbounds(&self.doc);
-                if outbounds.values().all(Result::is_err) {
-                    if let Some(Err(reason)) = outbounds.get(self.doc.nodes[0].id.as_str()) {
-                        return reason.clone();
+        ) {
+            Ok(managed) => managed,
+            Err(error) if error == NO_ELIGIBLE_NODES => {
+                if let Some((kind, false)) = network {
+                    let outbounds = xray_config::managed_outbounds(&self.doc);
+                    if let Some((candidate, true)) = self.find_bootstrap_candidate(kind, &outbounds) {
+                        if !self.smart.settings().auto_switch_enabled {
+                            return Err(NODE_SELECTION_REQUIRED.to_owned());
+                        }
+                        if let Some(payload) = profiles::compile_node(self, &candidate.id)? {
+                            return Ok((payload, true));
+                        }
                     }
                 }
+                return Err(error);
             }
-            error
-        })?;
+            Err(error) => {
+                if conn.active_target.is_none() && !self.doc.nodes.is_empty() {
+                    let outbounds = xray_config::managed_outbounds(&self.doc);
+                    if outbounds.values().all(Result::is_err) {
+                        if let Some(Err(reason)) = outbounds.get(self.doc.nodes[0].id.as_str()) {
+                            return Err(reason.clone());
+                        }
+                    }
+                }
+                return Err(error);
+            }
+        };
         let config_json = managed.config.to_string();
         let config_sha256 = sha256_hex(config_json.as_bytes());
         let active_node_tag = Some(format!("node_{}", managed.active.id));
@@ -2412,17 +2575,31 @@ impl MobileRuntime {
                 }
                 next.nodes.retain(|n| n.source_id != a.source_id);
                 let active_id = next.active_connection_id.clone();
-                if let Some(conn) = next
+                let need_new_target = next
                     .connection_profiles
-                    .iter_mut()
+                    .iter()
                     .find(|c| c.id == active_id)
-                {
-                    if let Some(RuleAction::Node { node_id }) = &conn.active_target {
-                        if !next.nodes.iter().any(|n| n.id == *node_id) {
-                            conn.active_target = next.nodes.first().map(|n| RuleAction::Node {
-                                node_id: n.id.clone(),
-                            });
+                    .is_some_and(|conn| match &conn.active_target {
+                        Some(RuleAction::Node { node_id }) => {
+                            !next.nodes.iter().any(|n| n.id == *node_id)
                         }
+                        _ => false,
+                    });
+                if need_new_target {
+                    let outbounds = xray_config::managed_outbounds(&next);
+                    let replacement = Self::pick_preferred_target(
+                        &next.nodes,
+                        &next.sources,
+                        &self.smart.settings().lte_filter,
+                        &outbounds,
+                        None,
+                    );
+                    if let Some(conn) = next
+                        .connection_profiles
+                        .iter_mut()
+                        .find(|c| c.id == active_id)
+                    {
+                        conn.active_target = replacement;
                     }
                 }
                 next.revision = self.store.save_profile(rev, next.clone(), "android", "delete_source")
@@ -2859,7 +3036,7 @@ impl MobileRuntime {
                     success: true, revision_conflict: false, error: None,
                 }, now_ms);
                 Ok(json!({ "revision": self.doc.revision.0, "commands": commands,
-                    "state": self.smart.state_view(now_ms) }))
+                    "state": self.smart_state_view(now_ms) }))
             }
             "smart_get_settings" => {
                 Ok(serde_json::to_value(self.smart.settings()).map_err(|e| e.to_string())?)
@@ -2884,7 +3061,7 @@ impl MobileRuntime {
                     self.synced_smart_revision = None;
                 }
                 commands.extend(self.sync_smart_nodes(now_ms));
-                let state = self.smart.state_view(now_ms);
+                let state = self.smart_state_view(now_ms);
                 Ok(json!({
                     "settings": normalized,
                     "commands": commands,
@@ -2899,7 +3076,7 @@ impl MobileRuntime {
                 }
                 let a: Args = serde_json::from_value(args).map_err(|e| e.to_string())?;
                 let now_ms = a.now_ms.unwrap_or_else(|| self.now_monotonic_ms());
-                let state = self.smart.state_view(now_ms);
+                let state = self.smart_state_view(now_ms);
                 Ok(serde_json::to_value(state).map_err(|e| e.to_string())?)
             }
             "smart_dispatch_event" => {
@@ -2937,7 +3114,7 @@ impl MobileRuntime {
                     // Наблюдатель читает только команды. Рейтинг нужен окну и исполнителю проб.
                     return Ok(json!({ "commands": commands }));
                 }
-                let state = self.smart.state_view(now_ms);
+                let state = self.smart_state_view(now_ms);
                 Ok(json!({
                     "commands": commands,
                     "state": state,
@@ -3823,6 +4000,306 @@ vless://11111111-2222-3333-4444-555555555552@test.invalid:443?security=tls&type=
         }).to_string()).unwrap();
         assert_eq!(confirmed["revision"], revision.next().0);
         assert_eq!(rt.active_node_id().unwrap(), regular);
+    }
+
+    #[test]
+    fn t029_bootstrap_excludes_lte_full_profile_when_always_exclude_or_wifi() {
+        let mut rt = smart_profile();
+        let regular = rt.doc.nodes[1].id.clone();
+        let full_json = json!({
+            "remarks": "LTE белые списки",
+            "outbounds": [
+                {
+                    "tag": "edge",
+                    "protocol": "vless",
+                    "settings": {"vnext": [{"address": "lte-prof.invalid", "port": 443, "users": [{"id": "11111111-2222-3333-4444-555555555555", "encryption": "none"}]}]},
+                    "streamSettings": {"network": "xhttp", "security": "tls", "xhttpSettings": {"path": "/lte", "mode": "auto"}}
+                },
+                {"tag": "direct", "protocol": "freedom"}
+            ],
+            "routing": {
+                "balancers": [{"tag": "pool", "selector": ["edge"], "strategy": {"type": "leastPing"}}],
+                "rules": [{"network": "tcp,udp", "balancerTag": "pool"}]
+            },
+            "observatory": {"subjectSelector": ["edge"], "probeURL": "https://lte-prof.invalid", "probeInterval": "30s"}
+        });
+        rt.dispatch_inner(
+            "import_subscription",
+            &json!({
+                "expected_revision": rt.doc.revision.0,
+                "source_id": "src-full-lte",
+                "source_name": "FullSub",
+                "raw_payload": full_json.to_string(),
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let lte_profile = rt
+            .doc
+            .nodes
+            .iter()
+            .find(|n| n.protocol.protocol == "xray-profile")
+            .unwrap()
+            .id
+            .clone();
+        rt.save_target(
+            rt.doc.revision,
+            Some(RuleAction::Node {
+                node_id: lte_profile.clone(),
+            }),
+        )
+        .unwrap();
+        let revision = rt.doc.revision;
+        let set_policy = |rt: &mut MobileRuntime, policy: &str, auto_switch: bool| {
+            rt.dispatch_inner(
+                "smart_set_settings",
+                &json!({"settings": {
+                    "auto_switch_enabled": auto_switch,
+                    "lte_filter": {"policy": policy}
+                }})
+                .to_string(),
+            )
+            .unwrap()
+        };
+        let boot = |rt: &mut MobileRuntime, kind: &str| {
+            rt.dispatch_inner(
+                "internal_smart_bootstrap_target",
+                &json!({"network_kind": kind}).to_string(),
+            )
+        };
+
+        // AlwaysExclude: must never connect to LTE full profile on Wi-Fi OR Cellular.
+        set_policy(&mut rt, "always_exclude", true);
+        for kind in ["wifi", "cellular"] {
+            let compiled = boot(&mut rt, kind).unwrap();
+            assert_eq!(compiled["full_profile"], false, "kind={kind}");
+            assert_ne!(compiled["active_node_id"], lte_profile, "kind={kind}");
+            assert_eq!(compiled["bootstrap_expected_revision"], revision.0, "kind={kind}");
+        }
+
+        // CellularOnly: excluded on Wi-Fi, allowed on Cellular.
+        set_policy(&mut rt, "cellular_only", true);
+        let wifi = boot(&mut rt, "wifi").unwrap();
+        assert_eq!(wifi["full_profile"], false);
+        assert_ne!(wifi["active_node_id"], lte_profile);
+        let cell = boot(&mut rt, "cellular").unwrap();
+        assert_eq!(cell["full_profile"], true);
+        assert_eq!(cell["active_node_id"], lte_profile);
+
+        // auto_switch_enabled=false must ask user instead of silently connecting to LTE profile.
+        set_policy(&mut rt, "always_exclude", false);
+        assert_eq!(boot(&mut rt, "wifi").unwrap_err(), NODE_SELECTION_REQUIRED);
+
+        // Manual mode keeps explicit LTE full profile allowed.
+        smart_event(&mut rt, json!({"type": "manual_mode_changed", "manual_mode": true}));
+        let manual = boot(&mut rt, "wifi").unwrap();
+        assert_eq!(manual["full_profile"], true);
+        assert_eq!(manual["active_node_id"], lte_profile);
+
+        // Confirming bootstrap target switches active_target away from LTE full profile.
+        smart_event(&mut rt, json!({"type": "manual_mode_changed", "manual_mode": false}));
+        set_policy(&mut rt, "always_exclude", true);
+        let confirmed = rt
+            .dispatch_inner(
+                "internal_smart_confirm_bootstrap_target",
+                &json!({
+                    "node_id": regular,
+                    "network_kind": "wifi",
+                    "expected_revision": revision.0,
+                })
+                .to_string(),
+            )
+            .unwrap();
+        assert_eq!(confirmed["revision"], revision.next().0);
+        assert_eq!(rt.active_node_id().unwrap(), regular);
+    }
+
+    #[test]
+    fn t029_bidirectional_bootstrap_no_eligible_nodes_and_delete_source_compatibility() {
+        let mut rt = MobileRuntime::open_in_memory(PathBuf::from("/tmp/nonexistent-rulesets"))
+            .expect("open in memory");
+        // 1) Only an excluded LTE full profile -> no_eligible_nodes = true
+        let lte_full = json!({
+            "remarks": "LTE белые списки",
+            "outbounds": [
+                {
+                    "tag": "edge",
+                    "protocol": "vless",
+                    "settings": {"vnext": [{"address": "lte-only.invalid", "port": 443, "users": [{"id": "11111111-2222-3333-4444-555555555555", "encryption": "none"}]}]},
+                    "streamSettings": {"network": "xhttp", "security": "tls", "xhttpSettings": {"path": "/lte", "mode": "auto"}}
+                },
+                {"tag": "direct", "protocol": "freedom"}
+            ],
+            "routing": {
+                "balancers": [{"tag": "pool", "selector": ["edge"], "strategy": {"type": "leastPing"}}],
+                "rules": [{"network": "tcp,udp", "balancerTag": "pool"}]
+            },
+            "observatory": {"subjectSelector": ["edge"], "probeURL": "https://lte-only.invalid", "probeInterval": "30s"}
+        });
+        rt.dispatch_inner(
+            "import_subscription",
+            &json!({
+                "expected_revision": rt.doc.revision.0,
+                "source_id": "src-lte-full",
+                "source_name": "LteFull",
+                "raw_payload": lte_full.to_string(),
+            })
+            .to_string(),
+        )
+        .unwrap();
+        rt.dispatch_inner(
+            "smart_set_settings",
+            &json!({"settings": {"lte_filter": {"policy": "always_exclude"}}}).to_string(),
+        )
+        .unwrap();
+        assert_eq!(
+            rt.dispatch_inner("smart_get_state", "{}").unwrap()["no_eligible_nodes"],
+            true
+        );
+
+        // 2) Add a managed LTE node + a regular full profile -> managed LTE bootstraps to regular full profile,
+        // and no_eligible_nodes becomes false.
+        rt.dispatch_inner(
+            "import_subscription",
+            &json!({
+                "expected_revision": rt.doc.revision.0,
+                "source_id": "src-managed-lte",
+                "source_name": "ManagedLte",
+                "raw_payload": "trojan://pw@lte-managed.invalid:443#LTE-Managed",
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let regular_full = json!({
+            "remarks": "Sweden Full",
+            "outbounds": [
+                {
+                    "tag": "edge",
+                    "protocol": "vless",
+                    "settings": {"vnext": [{"address": "se-full.invalid", "port": 443, "users": [{"id": "11111111-2222-3333-4444-555555555556", "encryption": "none"}]}]},
+                    "streamSettings": {"network": "xhttp", "security": "tls", "xhttpSettings": {"path": "/se", "mode": "auto"}}
+                },
+                {"tag": "direct", "protocol": "freedom"}
+            ],
+            "routing": {
+                "balancers": [{"tag": "pool", "selector": ["edge"], "strategy": {"type": "leastPing"}}],
+                "rules": [{"network": "tcp,udp", "balancerTag": "pool"}]
+            },
+            "observatory": {"subjectSelector": ["edge"], "probeURL": "https://se-full.invalid", "probeInterval": "30s"}
+        });
+        rt.dispatch_inner(
+            "import_subscription",
+            &json!({
+                "expected_revision": rt.doc.revision.0,
+                "source_id": "src-reg-full",
+                "source_name": "RegFull",
+                "raw_payload": regular_full.to_string(),
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let managed_lte_id = rt
+            .doc
+            .nodes
+            .iter()
+            .find(|n| n.source_id == "src-managed-lte")
+            .unwrap()
+            .id
+            .clone();
+        let reg_full_id = rt
+            .doc
+            .nodes
+            .iter()
+            .find(|n| n.source_id == "src-reg-full")
+            .unwrap()
+            .id
+            .clone();
+        rt.save_target(
+            rt.doc.revision,
+            Some(RuleAction::Node {
+                node_id: managed_lte_id.clone(),
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            rt.dispatch_inner("smart_get_state", "{}").unwrap()["no_eligible_nodes"],
+            false
+        );
+        let compiled = rt
+            .dispatch_inner(
+                "internal_smart_bootstrap_target",
+                &json!({"network_kind": "wifi"}).to_string(),
+            )
+            .unwrap();
+        assert_eq!(compiled["full_profile"], true);
+        assert_eq!(compiled["active_node_id"], reg_full_id);
+
+        // With auto_switch_enabled=false, must return NODE_SELECTION_REQUIRED (not NO_ELIGIBLE_NODES).
+        rt.dispatch_inner(
+            "smart_set_settings",
+            &json!({"settings": {"auto_switch_enabled": false, "lte_filter": {"policy": "always_exclude"}}}).to_string(),
+        )
+        .unwrap();
+        assert_eq!(
+            rt.dispatch_inner(
+                "internal_smart_bootstrap_target",
+                &json!({"network_kind": "wifi"}).to_string(),
+            )
+            .unwrap_err(),
+            NODE_SELECTION_REQUIRED
+        );
+
+        // 3) delete_source skips incompatible TUIC and LTE, choosing compatible regular VLESS.
+        let mut rt2 = MobileRuntime::open_in_memory(PathBuf::from("/tmp/nonexistent-rulesets"))
+            .expect("open in memory");
+        rt2.dispatch_inner(
+            "smart_set_settings",
+            &json!({"settings": {"lte_filter": {"policy": "always_exclude"}}}).to_string(),
+        )
+        .unwrap();
+        rt2.dispatch_inner(
+            "import_subscription",
+            &json!({
+                "expected_revision": rt2.doc.revision.0,
+                "source_id": "src-active",
+                "source_name": "Active",
+                "raw_payload": "trojan://pw@active.invalid:443#Germany-Active",
+            })
+            .to_string(),
+        )
+        .unwrap();
+        rt2.dispatch_inner(
+            "import_subscription",
+            &json!({
+                "expected_revision": rt2.doc.revision.0,
+                "source_id": "src-rest",
+                "source_name": "Rest",
+                "raw_payload": "\
+trojan://pw@lte.invalid:443#LTE-Node\n\
+tuic://11111111-2222-3333-4444-555555555555:pw@tuic.invalid:443#Regular-TUIC\n\
+trojan://pw@reg.invalid:443#Finland-Regular",
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let finland_id = rt2
+            .doc
+            .nodes
+            .iter()
+            .find(|n| n.display_name == "Finland-Regular")
+            .unwrap()
+            .id
+            .clone();
+        rt2.dispatch_inner(
+            "delete_source",
+            &json!({
+                "expected_revision": rt2.doc.revision.0,
+                "source_id": "src-active",
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(rt2.active_node_id().unwrap(), finland_id);
     }
 
     #[test]

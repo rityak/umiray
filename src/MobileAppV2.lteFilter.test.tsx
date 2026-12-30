@@ -481,7 +481,7 @@ describe("MobileAppV2 LTE filter (T-029 S-2)", () => {
         },
       },
       smartState: {
-        network_kind: "wifi",
+        network_kind: "cellular",
         lte_policy: "cellular_only",
         ranked_nodes: ranked,
       },
@@ -1028,6 +1028,82 @@ describe("MobileAppV2 LTE filter (T-029 S-2)", () => {
       expect(vi.mocked(api.getSmartState).mock.calls.length).toBeGreaterThan(callsBeforeDisconnect);
       const placeholder = el.querySelector<HTMLElement>(".umm-placeholder");
       expect(placeholder?.textContent).toContain(t("No servers for this network", undefined, "ru"));
+    } finally {
+      await act(async () => root.unmount());
+    }
+  });
+
+  it("runs Smart selection on Connect when active xray-profile is excluded by always_exclude", async () => {
+    const lteFullProfile: api.RedactedNodeView = {
+      id: "n-lte-profile",
+      source_id: "sub-1",
+      display_name: "LTE \u0431\u0435\u043b\u044b\u0435 \u0441\u043f\u0438\u0441\u043a\u0438",
+      protocol: "xray-profile",
+      is_lte: true,
+      lte_source: "keyword",
+      lte_matched_keyword: "lte",
+      lte_override: null,
+    };
+    const regularNode: api.RedactedNodeView = {
+      id: "n-reg",
+      source_id: "sub-1",
+      display_name: "Sweden 2",
+      protocol: "vless",
+      is_lte: false,
+      lte_source: "none",
+      lte_override: null,
+    };
+    setupMocks({
+      nodes: [lteFullProfile, regularNode],
+      smartSettings: {
+        lte_filter: {
+          policy: "always_exclude",
+          keywords: [...api.DEFAULT_MOBILE_LTE_KEYWORDS],
+          match_source_name: false,
+        },
+      },
+      smartState: {
+        connected: false,
+        manual_mode: false,
+        active_node_id: "n-lte-profile",
+        network_kind: "wifi",
+        lte_policy: "always_exclude",
+        excluded_lte_count: 1,
+        ranked_nodes: [],
+      },
+    });
+    vi.mocked(api.initialSnapshot).mockResolvedValue(
+      baseSnapshot({
+        active_target: { kind: "node", node_id: "n-lte-profile" },
+        connection: { state: "disconnected" },
+      }),
+    );
+    vi.mocked(api.connectVpn).mockResolvedValue(
+      baseSnapshot({
+        active_target: { kind: "node", node_id: "n-reg" },
+        connection: {
+          state: "connected",
+          engine: "xray",
+          pid: 1,
+          mixed_port: 2080,
+          config_sha256: "abc",
+          rulesets_materialized: true,
+        },
+      }),
+    );
+
+    const { el, root } = await renderApp();
+    try {
+      const powerBtn = el.querySelector<HTMLButtonElement>(".umm-power-row")!;
+      await act(async () => {
+        powerBtn.click();
+        await Promise.resolve();
+      });
+      await act(async () => {
+        await Promise.resolve();
+      });
+      expect(api.connectVpn).toHaveBeenCalledWith(true, false);
+      expect(api.runSmartSelection).toHaveBeenCalledWith("startup");
     } finally {
       await act(async () => root.unmount());
     }

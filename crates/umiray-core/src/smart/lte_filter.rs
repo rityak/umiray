@@ -32,10 +32,20 @@ impl Default for LteNodeFilter {
             policy: LteNodePolicy::Off,
             keywords: [
                 "lte",
+                "4g",
+                "wl",
+                "бс",
                 "белые списки",
                 "белый список",
+                "белых списков",
+                "белого списка",
+                "белый интернет",
                 "white list",
                 "whitelist",
+                "мост",
+                "обход",
+                "антиглушилка",
+                "глушилка",
             ]
             .map(str::to_owned)
             .to_vec(),
@@ -93,8 +103,8 @@ fn normalize(value: &str) -> String {
 
 fn matches_phrase(tokens: &[&str], phrase: &[&str]) -> bool {
     let short_mark = phrase.len() == 1
-        && (2..=4).contains(&phrase[0].len())
-        && phrase[0].bytes().all(|b| b.is_ascii_lowercase());
+        && (2..=4).contains(&phrase[0].chars().count())
+        && phrase[0].chars().all(char::is_alphabetic);
     tokens.windows(phrase.len()).any(|window| {
         window == phrase
             || (short_mark
@@ -260,6 +270,18 @@ mod tests {
             "ⓁⓉⒺ",
             "ＬＴＥ",
             "🟣ＬＴＥ０１",
+            "Обход белых списков",
+            "Обход белого списка",
+            "Белый интернет",
+            "DE | БС",
+            "БС01",
+            "NL WL-1",
+            "WL02",
+            "РФ Мост",
+            "DE 4G",
+            "Антиглушилка",
+            "Глушилка",
+            "Обход ограничений",
         ];
         let regular = [
             "Filter Germany",
@@ -269,6 +291,10 @@ mod tests {
             "Unlimited",
             "LTE01a",
             "white other list",
+            "Абсолют",
+            "Обслуживание",
+            "Мостовая",
+            "DE 40G",
         ];
         let nodes: Vec<_> = lte
             .iter()

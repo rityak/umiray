@@ -180,13 +180,13 @@ internal class VpnSessionLifecycle {
 }
 
 internal fun canUseTunnelPlan(
-    fullProfile: Boolean,
+    @Suppress("UNUSED_PARAMETER") fullProfile: Boolean,
     nodeId: String,
     networkKind: String,
     automatic: Boolean,
     allowed: (String, String, Boolean?) -> Boolean,
-): Boolean = fullProfile || (nodeId.isNotBlank() &&
-    allowed(nodeId, networkKind, if (automatic) false else null))
+): Boolean = nodeId.isNotBlank() &&
+    allowed(nodeId, networkKind, if (automatic) false else null)
 
 internal data class TunnelProbeBinding(val generation: Long, val networkKey: String, val networkKind: String) {
     fun matches(generation: Long, networkKey: String?, networkKind: String?): Boolean =
