@@ -8,7 +8,9 @@
 //! - смена поколения сети мгновенно делает прошлые наблюдения неактуальными.
 
 use crate::smart::policy::{classify_observation, OBSERVATION_TTL_MS};
-use crate::smart::types::{NodeDescriptor, ProbeObservation, ProbeOutcome, ProbeTarget};
+use crate::smart::types::{
+    NetworkKind, NodeDescriptor, ProbeObservation, ProbeOutcome, ProbeTarget,
+};
 use std::collections::{BTreeMap, VecDeque};
 
 const WINDOW_SIZE: usize = 3;
@@ -30,9 +32,19 @@ pub struct StoredObservation {
     cloudflare_download: bool,
 }
 
+/// Один последний результат на узел. Переживает смену VPN-сессии в процессе.
+#[derive(Debug, Clone)]
+struct Reputation {
+    revision: u64,
+    network: NetworkKind,
+    at_ms: u64,
+    ready: bool,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct ObservationHistory {
     entries: BTreeMap<HistoryKey, BTreeMap<u64, StoredObservation>>,
+    reputation: BTreeMap<String, Reputation>,
     byte_ledger: VecDeque<(u64, u64)>,
     winner_ledger: VecDeque<(u64, u64)>,
 }
@@ -107,7 +119,46 @@ impl ObservationHistory {
         outcome
     }
 
+    pub(super) fn record_reputation(
+        &mut self,
+        node_id: &str,
+        revision: u64,
+        network: NetworkKind,
+        outcome: ProbeOutcome,
+        now_ms: u64,
+    ) {
+        if outcome != ProbeOutcome::LocalFailure {
+            self.reputation.insert(
+                node_id.to_owned(),
+                Reputation {
+                    revision,
+                    network,
+                    at_ms: now_ms,
+                    ready: outcome == ProbeOutcome::Ready,
+                },
+            );
+        }
+    }
+
+    pub(super) fn reputation(
+        &self,
+        node: &NodeDescriptor,
+        network: NetworkKind,
+        now_ms: u64,
+    ) -> Option<bool> {
+        self.reputation
+            .get(&node.id)
+            .filter(|entry| entry.revision == node.revision && entry.network == network)
+            .filter(|entry| now_ms.saturating_sub(entry.at_ms) <= OBSERVATION_TTL_MS)
+            .map(|entry| entry.ready)
+    }
+
     pub(super) fn retain_nodes(&mut self, nodes: &[NodeDescriptor]) {
+        self.reputation.retain(|id, entry| {
+            nodes
+                .iter()
+                .any(|node| node.compatible && node.id == *id && node.revision == entry.revision)
+        });
         self.entries.retain(|key, _| {
             nodes.iter().any(|node| {
                 node.compatible && node.id == key.node_id && node.revision == key.node_revision

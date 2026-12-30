@@ -980,27 +980,29 @@ class UmirayVpnService : VpnService() {
         var lastSent = TrafficStats.getUidTxBytes(uid)
         bgTask = smartScheduler.scheduleWithFixedDelay(
             {
-                if (sessionGen.get() != gen || !isRunning.get()) return@scheduleWithFixedDelay
-                try {
-                    val sent = TrafficStats.getUidTxBytes(uid)
-                    if (!SmartTrafficGate.allowScheduled(lastSent, sent, pm?.isDeviceIdleMode == true)) {
-                        return@scheduleWithFixedDelay
-                    }
-                    // Начинаем следующее окно после запроса, чтобы не считать его собственные байты.
-                    UmiraySmartEngine.runSmartSelection(
-                        context = applicationContext,
-                        trigger = "background-tick",
-                        isSessionAlive = { sessionGen.get() == gen && isRunning.get() },
-                        onSwitched = { newId, newName ->
-                            if (sessionGen.get() == gen && isRunning.get()) {
-                                handleLiveActiveNodeChanged(newId, newName, "smart_switch")
-                            }
+                UmiraySmartEngine.healthExecutor.execute {
+                    if (sessionGen.get() != gen || !isRunning.get()) return@execute
+                    try {
+                        val sent = TrafficStats.getUidTxBytes(uid)
+                        if (!SmartTrafficGate.allowScheduled(lastSent, sent, pm?.isDeviceIdleMode == true)) {
+                            return@execute
                         }
-                    )
-                } catch (_: Exception) {
-                    Log.w(TAG, "Ошибка фоновой проверки Smart, повтор по расписанию")
-                } finally {
-                    lastSent = TrafficStats.getUidTxBytes(uid)
+                        // Начинаем следующее окно после запроса, чтобы не считать его собственные байты.
+                        UmiraySmartEngine.runSmartSelection(
+                            context = applicationContext,
+                            trigger = "background-tick",
+                            isSessionAlive = { sessionGen.get() == gen && isRunning.get() },
+                            onSwitched = { newId, newName ->
+                                if (sessionGen.get() == gen && isRunning.get()) {
+                                    handleLiveActiveNodeChanged(newId, newName, "smart_switch")
+                                }
+                            }
+                        )
+                    } catch (_: Exception) {
+                        Log.w(TAG, "Ошибка фоновой проверки Smart, повтор по расписанию")
+                    } finally {
+                        lastSent = TrafficStats.getUidTxBytes(uid)
+                    }
                 }
             },
             periodMin,
@@ -1133,7 +1135,6 @@ class UmirayVpnService : VpnService() {
         dnsMaintenanceTask = networkScheduler.scheduleWithFixedDelay(
             {
                 if (sessionGen.get() != gen || !isRunning.get() || destroyed.get()) return@scheduleWithFixedDelay
-                if (UmiraySmartEngine.isSmartRunActive()) return@scheduleWithFixedDelay
                 val phys = findPhysicalNetwork() ?: return@scheduleWithFixedDelay
                 val curNetKey = phys.networkKey
                 val curNetKind = phys.networkKind
@@ -1632,7 +1633,7 @@ class UmirayVpnService : VpnService() {
             scheduleBackgroundSmartMonitor(generation)
             syncProgressWatcher(smart.optBoolean("progress_watch_enabled"))
             if (!smart.optBoolean("manual_mode")) {
-                smartScheduler.execute {
+                UmiraySmartEngine.discoveryExecutor.execute {
                     val alive = { isPublishedSession(generation) && !prepared.token.isCancelled() }
                     if (alive()) runCatching {
                         UmiraySmartEngine.runSmartSelection(applicationContext, "startup", alive)

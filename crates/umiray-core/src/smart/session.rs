@@ -194,6 +194,10 @@ pub struct SmartEngine {
     phase_deadline_ms: u64,
     startup_limit_ms: Option<u64>,
     startup_deadline_ms: Option<u64>,
+    // Первый резерв подтверждён, оставшиеся пробы выполняются с низким приоритетом.
+    discovery_ready: bool,
+    // Очередь сохраняется до подтверждения и фиксации нового рабочего маршрута.
+    discovery_queue: VecDeque<NodeDescriptor>,
     optional_service_deadline_ms: Option<u64>,
     run_profile_revision: u64,
     run_trigger: Option<SelectionTrigger>,
@@ -207,6 +211,7 @@ pub struct SmartEngine {
     pending_probes: BTreeMap<u64, PendingProbe>,
     history: ObservationHistory,
     startup_transfer: Option<(u64, ProbeObservation)>,
+    recovered_initial_route: bool,
     consecutive_active_failures: u8,
     mass_failure_streak: u8,
     cooldown_until_ms: u64,
@@ -256,6 +261,8 @@ impl SmartEngine {
                 _ => Some(30_000),
             },
             startup_deadline_ms: None,
+            discovery_ready: false,
+            discovery_queue: VecDeque::new(),
             optional_service_deadline_ms: None,
             run_profile_revision: 0,
             run_trigger: None,
@@ -269,6 +276,7 @@ impl SmartEngine {
             pending_probes: BTreeMap::new(),
             history: ObservationHistory::new(),
             startup_transfer: None,
+            recovered_initial_route: false,
             consecutive_active_failures: 0,
             mass_failure_streak: 0,
             cooldown_until_ms: 0,
@@ -316,7 +324,8 @@ impl SmartEngine {
                 let previous_depth = effective_depth(previous.check_depth, self.network.kind);
                 let background_disabled = previous.auto_check_enabled
                     && !self.settings.auto_check_enabled
-                    && self.run_trigger.is_some_and(Self::is_background_trigger);
+                    && (self.discovery_ready
+                        || self.run_trigger.is_some_and(Self::is_background_trigger));
                 let rights_revoked =
                     previous.auto_switch_enabled && !self.settings.auto_switch_enabled;
                 let automatic_speed_disabled = previous.auto_winner_speed_test
@@ -447,6 +456,7 @@ impl SmartEngine {
                     || self.active_node_id != active_node_id;
                 if new_session {
                     self.end_session_run("новая сессия VPN", &mut cmds);
+                    self.recovered_initial_route = false;
                     self.next_partial_check_ms = 0;
                     self.history.clear_samples();
                     self.consecutive_active_failures = 0;
@@ -484,6 +494,7 @@ impl SmartEngine {
             }
             SmartEvent::VpnDisconnected => {
                 self.startup_transfer = None;
+                self.recovered_initial_route = false;
                 self.connected = false;
                 self.end_session_run("туннель остановлен", &mut cmds);
                 self.consecutive_active_failures = 0;
@@ -892,6 +903,8 @@ impl SmartEngine {
 
     fn end_session_run(&mut self, reason: &str, cmds: &mut Vec<SmartCommand>) {
         self.retry = None;
+        self.discovery_ready = false;
+        self.discovery_queue.clear();
         if let Some(run_id) = self.phase.run_id() {
             cmds.push(SmartCommand::CancelInflightProbes {
                 run_id,
@@ -952,6 +965,7 @@ impl SmartEngine {
             return false;
         }
         let reason = "истёк срок подбора после подключения";
+        let ready = self.discovery_ready;
         self.end_session_run(reason, cmds);
         self.ping_backlog.clear();
         if let Some(active) = self.active_node_id.clone() {
@@ -965,7 +979,9 @@ impl SmartEngine {
                 .take(4)
                 .map(|candidate| candidate.node_id)
                 .collect();
-            self.keep(active, reason);
+            if !ready {
+                self.keep(active, reason);
+            }
             let run_id = self.alloc_run_id();
             self.measure_winner(run_id, now_ms, cmds);
         }
@@ -980,6 +996,12 @@ impl SmartEngine {
             return;
         }
         let reason = "истекло время ожидания исполнителя";
+        if self.discovery_ready {
+            self.end_session_run(reason, cmds);
+            let replacement = self.alloc_run_id();
+            self.measure_winner(replacement, now_ms, cmds);
+            return;
+        }
         match self.phase {
             Phase::MeasuringWinner { .. } => self.end_session_run(reason, cmds),
             Phase::EnhancedChecks {
@@ -1067,11 +1089,14 @@ impl SmartEngine {
         // После реального возобновления передачи новое зависание проверяем сразу.
         // Не принимаем трафик собственных проб за прогресс приложения.
         if rx_delta >= TRANSFER_64K_BYTES as u64
-            && sample.progress.zip(prev.progress).is_some_and(|(new, old)| {
-                new.probe_epoch == old.probe_epoch
-                    && new.session_gen == old.session_gen
-                    && new.network_gen == old.network_gen
-            })
+            && sample
+                .progress
+                .zip(prev.progress)
+                .is_some_and(|(new, old)| {
+                    new.probe_epoch == old.probe_epoch
+                        && new.session_gen == old.session_gen
+                        && new.network_gen == old.network_gen
+                })
         {
             self.healthy_route = HealthyRoute::default();
         }
@@ -1098,7 +1123,7 @@ impl SmartEngine {
             && now_ms >= self.cooldown_until_ms;
         if (stalled || recheck)
             && !self.healthy_route.waiting(now_ms)
-            && matches!(self.phase, Phase::Idle)
+            && (matches!(self.phase, Phase::Idle) || self.discovery_ready)
             && now_ms >= self.backoff_until_ms
         {
             self.stalled_traffic_ticks = 0;
@@ -1157,7 +1182,7 @@ impl SmartEngine {
         }
         let is_bg = Self::is_background_trigger(trigger);
         if is_bg {
-            if !matches!(self.phase, Phase::Idle)
+            if (!matches!(self.phase, Phase::Idle) && !self.discovery_ready)
                 || now_ms < self.backoff_until_ms
                 || self.healthy_route.waiting(now_ms)
                 || !allows_background_checks(
@@ -1170,6 +1195,9 @@ impl SmartEngine {
                     && self.effective_depth() != EffectiveCheckDepth::Enhanced)
             {
                 return;
+            }
+            if self.discovery_ready {
+                self.end_session_run("проверка рабочего маршрута", cmds);
             }
         } else {
             self.cancel_inflight_if_needed("новый запуск подбора", now_ms, cmds);
@@ -1256,12 +1284,12 @@ impl SmartEngine {
             SelectionTrigger::Startup | SelectionTrigger::ManualRefresh
         ) {
             self.finalists.clear();
-            self.ping_backlog.extend(
-                queue
-                    .iter()
-                    .filter(|n| {
-                        trigger == SelectionTrigger::ManualRefresh
-                            || self
+            self.ping_backlog = queue
+                .iter()
+                .filter(|n| {
+                    trigger == SelectionTrigger::ManualRefresh
+                        || (!self.direct_startup_transfer(n, now_ms)
+                            && self
                                 .history
                                 .latest(
                                     self.network.generation,
@@ -1270,13 +1298,13 @@ impl SmartEngine {
                                     ProbeTarget::Ping,
                                     now_ms,
                                 )
-                                .is_none()
-                    })
-                    .cloned(),
-            );
+                                .is_none())
+                })
+                .cloned()
+                .collect();
         }
         // Только первый запуск в той же сессии, на той же сети и версии узла.
-        // HTTPS-задержку всё ещё измеряем, но повторять тело 64 КиБ не нужно.
+        // Задержку и прогресс берём из уже выполненного GET.
         if let Some((at, mut obs)) = self.startup_transfer.take() {
             if trigger == SelectionTrigger::Startup
                 && matches!(self.network.kind, NetworkKind::Cellular | NetworkKind::Wifi)
@@ -1293,6 +1321,13 @@ impl SmartEngine {
                 obs.run_id = run_id;
                 obs.attempt = self.alloc_attempt();
                 self.checked_nodes.insert(obs.node_id.clone());
+                self.history.record_reputation(
+                    &obs.node_id,
+                    obs.node_revision,
+                    self.network.kind,
+                    classify_observation(&obs),
+                    at,
+                );
                 self.history.record_prepaid(obs, at);
                 queue.remove(0);
                 if queue.is_empty() {
@@ -1309,6 +1344,11 @@ impl SmartEngine {
             now_ms,
             cmds,
         );
+    }
+
+    fn direct_startup_transfer(&self, node: &NodeDescriptor, now_ms: u64) -> bool {
+        self.active_node_id.as_ref() == Some(&node.id)
+            || self.history.reputation(node, self.network.kind, now_ms) == Some(true)
     }
 
     fn candidate_queue(
@@ -1329,17 +1369,20 @@ impl SmartEngine {
             self.settings.lte_filter.policy,
             self.network.kind,
         );
-        // Помним отказы за пределами TTL наблюдений, чтобы повторный запуск расширил охват
-        // даже после длинной паузы и изменения порядка подписки.
         queue.sort_by_key(|node| {
+            let reputation = self.history.reputation(node, self.network.kind, now_ms);
             (
                 self.active_node_id.as_ref() != Some(&node.id),
                 self.last_failed_attempts.get(&node.id).copied(),
+                match reputation {
+                    Some(true) if trigger == SelectionTrigger::Startup => 0,
+                    Some(false) => 2,
+                    _ => 1,
+                },
                 node.is_ru,
-                // Следующий запуск добирает узлы, которые не вошли в предыдущий лимит.
                 matches!(
                     trigger,
-                    SelectionTrigger::ManualRefresh | SelectionTrigger::Startup
+                    SelectionTrigger::Startup | SelectionTrigger::ManualRefresh
                 ) && self
                     .history
                     .latest(
@@ -1420,7 +1463,11 @@ impl SmartEngine {
     pub fn reserve_service_comparison(&mut self, service: ServiceKind, now_ms: u64) -> bool {
         if !self.connected
             || !matches!(self.phase, Phase::Idle)
-            || !self.settings.services().enabled_services().contains(&service)
+            || !self
+                .settings
+                .services()
+                .enabled_services()
+                .contains(&service)
         {
             return false;
         }
@@ -1447,10 +1494,12 @@ impl SmartEngine {
     }
 
     fn can_spend_run_probe(&mut self, cost: u64, follow_up: u64, now_ms: u64) -> bool {
-        let recovery = self.run_trigger.is_some_and(|trigger| {
-            trigger == SelectionTrigger::InitialVerifyFailed
-                || (Self::is_background_trigger(trigger) && self.consecutive_active_failures > 0)
-        });
+        let recovery = !self.discovery_ready
+            && self.run_trigger.is_some_and(|trigger| {
+                trigger == SelectionTrigger::InitialVerifyFailed
+                    || (Self::is_background_trigger(trigger)
+                        && self.consecutive_active_failures > 0)
+            });
         // В Recovery проверяем доступность каждой пробы по фактическому остатку.
         // Полную стоимость Verify и отката проверяем перед применением кандидата.
         let follow_up = if recovery { 0 } else { follow_up };
@@ -1549,6 +1598,17 @@ impl SmartEngine {
         }
 
         let mut queue = std::mem::take(queue);
+        // Выход с подтверждённой историей в голове очереди начинает GET сразу.
+        if trigger == SelectionTrigger::Startup
+            && queue
+                .front()
+                .is_some_and(|node| self.direct_startup_transfer(node, now_ms))
+        {
+            if let Phase::ProbingTransfer { queue: current, .. } = &mut self.phase {
+                *current = queue;
+            }
+            return true;
+        }
         self.fill_ping_slots(run_id, now_ms, cmds);
         let waiting = |node: &NodeDescriptor| {
             self.ping_backlog.iter().any(|n| n.id == node.id)
@@ -1605,9 +1665,15 @@ impl SmartEngine {
                         .is_some_and(|entry| entry.outcome == ProbeOutcome::Ready)
                 });
             }
-            // Не подменяем текущий выход по признаку страны при проверке его доступности.
-            ordered
-                .sort_by_key(|node| node.is_ru && self.active_node_id.as_ref() != Some(&node.id));
+            ordered.sort_by_key(|node| {
+                (
+                    trigger == SelectionTrigger::Startup
+                        && !self.direct_startup_transfer(node, now_ms),
+                    trigger == SelectionTrigger::Startup
+                        && self.history.reputation(node, self.network.kind, now_ms) == Some(false),
+                    node.is_ru && self.active_node_id.as_ref() != Some(&node.id),
+                )
+            });
             queue.extend(ordered);
             queue.extend(delayed);
         }
@@ -1628,17 +1694,57 @@ impl SmartEngine {
             ..
         } = self.phase
         {
-            if self.checked_nodes.len() >= 5 {
+            if self.startup_deadline_ms.is_some() || self.checked_nodes.len() >= 5 {
                 let ready = self.checked_evaluations(depth, now_ms);
+                let reserves: Vec<_> = ready
+                    .iter()
+                    .filter(|e| {
+                        self.active_node_id.as_ref() != Some(&e.node_id)
+                            && e.is_confirmed_for_failover(depth)
+                    })
+                    .map(|e| e.node_id.clone())
+                    .take(4)
+                    .collect();
+                let active = ready
+                    .iter()
+                    .find(|e| self.active_node_id.as_ref() == Some(&e.node_id));
+                let reserve = ready.iter().find(|e| reserves.first() == Some(&e.node_id));
+                if self.startup_deadline_ms.is_some() && !self.discovery_ready {
+                    if let Some((active, reserve)) = active.zip(reserve) {
+                        if active.latest_64k_outcome == Some(ProbeOutcome::Ready)
+                            && (!self.switch_authorized()
+                                || ((!active.is_ru || reserve.is_ru)
+                                    && (self.network.kind != NetworkKind::Cellular
+                                        || Self::active_is_close(active, reserve))))
+                        {
+                            self.discovery_ready = true;
+                            self.last_decision = SmartDecisionSummary::Keep {
+                                node_id: active.node_id.clone(),
+                                reason: "подтверждён первый резерв".into(),
+                            };
+                        } else if self.switch_authorized() {
+                            let Phase::ProbingTransfer { queue, .. } = &mut self.phase else {
+                                unreachable!()
+                            };
+                            let queue = std::mem::take(queue);
+                            self.start_enhanced_or_decide(
+                                run_id,
+                                mode,
+                                SelectionTrigger::Startup,
+                                depth,
+                                queue,
+                                now_ms,
+                                cmds,
+                            );
+                            return;
+                        }
+                    }
+                }
+                if self.discovery_ready {
+                    self.finalists = reserves.iter().cloned().collect();
+                }
                 let full = if self.startup_deadline_ms.is_some() {
-                    ready
-                        .iter()
-                        .filter(|e| {
-                            self.active_node_id.as_ref() != Some(&e.node_id)
-                                && e.is_confirmed_for_failover(depth)
-                        })
-                        .count()
-                        >= 4
+                    reserves.len() >= 4
                 } else {
                     ready.iter().any(|e| {
                         self.active_node_id.as_ref() == Some(&e.node_id)
@@ -1704,7 +1810,7 @@ impl SmartEngine {
 
             let is_active = self.active_node_id.as_ref() == Some(&desc.id);
             let mut follow_up = 0;
-            if !is_active && self.switch_authorized() {
+            if !is_active && !self.discovery_ready && self.switch_authorized() {
                 if self.evaluation(&desc, now_ms, &[]).transfer_64k_ready_count == 0 {
                     follow_up += TRANSFER_64K_BYTES as u64;
                 }
@@ -1714,7 +1820,8 @@ impl SmartEngine {
                 }
             }
             let experiment_pair = experiment_pair_variant().filter(|_| {
-                depth == EffectiveCheckDepth::Enhanced
+                !self.discovery_ready
+                    && depth == EffectiveCheckDepth::Enhanced
                     && matches!(
                         trigger,
                         SelectionTrigger::Startup | SelectionTrigger::ManualRefresh
@@ -1836,7 +1943,8 @@ impl SmartEngine {
                 max_idle_ms,
             });
         } else {
-            let verify_active_route = self.run_trigger.is_some_and(Self::is_background_trigger)
+            let verify_active_route = !self.discovery_ready
+                && self.run_trigger.is_some_and(Self::is_background_trigger)
                 && self.active_node_id.as_ref() == Some(&node_id)
                 && target.is_heavy_transfer();
             cmds.push(SmartCommand::RunProbe {
@@ -1977,6 +2085,7 @@ impl SmartEngine {
         }
         let attempt = obs.attempt;
         let target = obs.target;
+        let node_revision = obs.node_revision;
         let Some(outcome) = self.accept_observation(obs, false, prepaid, now_ms) else {
             if self.phase.run_id() == Some(run_id) {
                 self.expire_phase(now_ms, cmds);
@@ -1987,6 +2096,15 @@ impl SmartEngine {
         if target == ProbeTarget::WinnerSpeed {
             self.phase = Phase::Idle;
             return;
+        }
+        if target == ProbeTarget::Transfer64K {
+            self.history.record_reputation(
+                &node_id,
+                node_revision,
+                self.network.kind,
+                outcome,
+                now_ms,
+            );
         }
         if outcome != ProbeOutcome::LocalFailure && target == ProbeTarget::Transfer64K {
             if outcome == ProbeOutcome::Ready {
@@ -2068,7 +2186,10 @@ impl SmartEngine {
                         if trigger == SelectionTrigger::StallSuspected {
                             if self.healthy_route.bulk_is_fresh(now_ms) {
                                 self.healthy_route.confirmed(now_ms, false);
-                                self.keep(node_id, "передача подтверждена, большая проверка ещё актуальна");
+                                self.keep(
+                                    node_id,
+                                    "передача подтверждена, большая проверка ещё актуальна",
+                                );
                                 return;
                             }
                             if !self.can_spend_run_probe(
@@ -2131,7 +2252,7 @@ impl SmartEngine {
                 } else if !is_active && outcome == ProbeOutcome::Ready {
                     let eval = self.evaluation(&desc, now_ms, &[]);
                     let mut follow_up = 0;
-                    if self.switch_authorized() {
+                    if !self.discovery_ready && self.switch_authorized() {
                         follow_up += self.switch_check_cost();
                         if self.require_extended {
                             follow_up += ProbeTarget::Transfer256K.expected_bytes() as u64;
@@ -2492,6 +2613,42 @@ impl SmartEngine {
                     .saturating_add(250)
     }
 
+    fn continue_discovery(
+        &mut self,
+        run_id: u64,
+        queue: VecDeque<NodeDescriptor>,
+        now_ms: u64,
+        cmds: &mut Vec<SmartCommand>,
+    ) -> bool {
+        if queue.is_empty()
+            || self
+                .startup_deadline_ms
+                .is_some_and(|deadline| now_ms >= deadline)
+        {
+            return false;
+        }
+        let depth = self.effective_depth();
+        if self.run_trigger.is_some_and(Self::is_background_trigger) {
+            self.optional_service_deadline_ms = None;
+        }
+        // Режим очереди меняется, а происхождение запуска сохраняется для замера победителя.
+        self.run_profile_revision = self.profile_revision;
+        self.startup_deadline_ms
+            .get_or_insert(now_ms.saturating_add(30_000));
+        self.require_extended = false;
+        self.discovery_ready = true;
+        self.start_transfer_phase(
+            run_id,
+            RunMode::StartupOrRefresh,
+            SelectionTrigger::Startup,
+            depth,
+            queue,
+            now_ms,
+            cmds,
+        );
+        true
+    }
+
     fn finalize_decision(
         &mut self,
         run_id: u64,
@@ -2501,6 +2658,22 @@ impl SmartEngine {
         now_ms: u64,
         cmds: &mut Vec<SmartCommand>,
     ) {
+        if self.discovery_ready {
+            self.finalists = self
+                .checked_evaluations(depth, now_ms)
+                .into_iter()
+                .filter(|e| {
+                    self.active_node_id.as_ref() != Some(&e.node_id)
+                        && e.is_confirmed_for_failover(depth)
+                })
+                .take(4)
+                .map(|e| e.node_id)
+                .collect();
+            self.discovery_ready = false;
+            self.phase = Phase::Idle;
+            self.measure_winner(run_id, now_ms, cmds);
+            return;
+        }
         let evals = self.checked_evaluations(depth, now_ms);
         let Some(best) = evals.iter().find(|e| {
             self.is_eligible(e, mode, depth)
@@ -2508,7 +2681,9 @@ impl SmartEngine {
                     || self.run_trigger == Some(SelectionTrigger::InitialVerifyFailed)
                     || self.finalists.contains(&e.node_id))
         }) else {
-            if mode == RunMode::BackgroundFailover && !remaining_queue.is_empty() {
+            if (mode == RunMode::BackgroundFailover || self.startup_deadline_ms.is_some())
+                && !remaining_queue.is_empty()
+            {
                 let trigger = self.run_trigger.unwrap_or(SelectionTrigger::BackgroundTick);
                 self.start_transfer_phase(
                     run_id,
@@ -2536,7 +2711,9 @@ impl SmartEngine {
         {
             if current.node_id == best.node_id {
                 self.keep(current.node_id.clone(), "текущий сервер прошёл проверку");
-                self.measure_winner(run_id, now_ms, cmds);
+                if !self.continue_discovery(run_id, remaining_queue, now_ms, cmds) {
+                    self.measure_winner(run_id, now_ms, cmds);
+                }
                 return;
             }
             if mode == RunMode::StartupOrRefresh
@@ -2553,7 +2730,9 @@ impl SmartEngine {
                     <= best.services_checked.saturating_sub(best.services_passed)
             {
                 self.keep(current.node_id.clone(), "текущий рабочий выход сохранён");
-                self.measure_winner(run_id, now_ms, cmds);
+                if !self.continue_discovery(run_id, remaining_queue, now_ms, cmds) {
+                    self.measure_winner(run_id, now_ms, cmds);
+                }
                 return;
             }
         }
@@ -2581,6 +2760,7 @@ impl SmartEngine {
         else {
             return;
         };
+        self.discovery_queue = remaining_queue;
         self.begin_switch(
             run_id,
             candidate,
@@ -2597,6 +2777,7 @@ impl SmartEngine {
     fn measure_winner(&mut self, run_id: u64, now_ms: u64, cmds: &mut Vec<SmartCommand>) {
         if !self.settings.auto_winner_speed_test
             || !allows_winner_speed(&self.network, self.connected, self.manual_mode)
+            || (self.recovered_initial_route && self.run_trigger == Some(SelectionTrigger::Startup))
             || !matches!(
                 self.run_trigger,
                 Some(SelectionTrigger::Startup | SelectionTrigger::ManualRefresh)
@@ -2635,7 +2816,8 @@ impl SmartEngine {
             || self.active_node_id.as_deref() != Some(node_id)
             || self.profile_revision != profile_revision
             || (!explicit && !self.finalists.iter().any(|id| id == node_id))
-            || !matches!(self.phase, Phase::Idle | Phase::MeasuringWinner { .. })
+            || !(matches!(self.phase, Phase::Idle | Phase::MeasuringWinner { .. })
+                || explicit && self.discovery_ready)
         {
             return;
         }
@@ -2706,8 +2888,8 @@ impl SmartEngine {
         {
             return;
         }
-        if matches!(self.phase, Phase::MeasuringWinner { .. }) {
-            self.cancel_inflight_if_needed("смена выбранного сервера Smart", now_ms, cmds);
+        if self.discovery_ready || matches!(self.phase, Phase::MeasuringWinner { .. }) {
+            self.cancel_inflight_if_needed("явный замер выбранного сервера Smart", now_ms, cmds);
         }
         let run_id = self.alloc_run_id();
         self.run_trigger = Some(trigger);
@@ -2825,6 +3007,8 @@ impl SmartEngine {
         if obs.run_id != run_id || obs.node_id != node_id {
             return;
         }
+        let startup_sample =
+            (self.run_trigger == Some(SelectionTrigger::InitialVerifyFailed)).then(|| obs.clone());
         let Some(outcome) = self.accept_observation(obs, true, false, now_ms) else {
             self.expire_phase(now_ms, cmds);
             return;
@@ -2839,6 +3023,10 @@ impl SmartEngine {
             return;
         };
         if self.switch_authorized() && matches!(outcome, ProbeOutcome::Ready | ProbeOutcome::Slow) {
+            if let Some(mut sample) = startup_sample {
+                sample.target = ProbeTarget::Transfer64K;
+                self.startup_transfer = Some((now_ms, sample));
+            }
             self.phase_deadline_ms = now_ms.saturating_add(EXECUTOR_TIMEOUT_MS);
             self.phase = Phase::PersistingSwitch {
                 run_id,
@@ -2888,6 +3076,10 @@ impl SmartEngine {
         if let Some(revision) =
             new_revision.filter(|&revision| success && revision > self.run_profile_revision)
         {
+            // После публикации VpnService снова запускает Startup в той же сессии.
+            if self.run_trigger == Some(SelectionTrigger::InitialVerifyFailed) {
+                self.recovered_initial_route = true;
+            }
             self.profile_revision = revision;
             self.active_node_id = Some(candidate_id.clone());
             self.healthy_route = HealthyRoute::default();
@@ -2905,7 +3097,10 @@ impl SmartEngine {
                 category: "smart".to_string(),
                 message: format!("активный выход обновлён: {candidate_id} ({reason})"),
             });
-            self.measure_winner(run_id, now_ms, cmds);
+            let reserves = std::mem::take(&mut self.discovery_queue);
+            if !self.continue_discovery(run_id, reserves, now_ms, cmds) {
+                self.measure_winner(run_id, now_ms, cmds);
+            }
             return;
         }
 
@@ -2924,6 +3119,8 @@ impl SmartEngine {
         now_ms: u64,
         cmds: &mut Vec<SmartCommand>,
     ) {
+        self.discovery_queue.clear();
+        self.startup_transfer = None;
         if let Some(current) = self
             .active_node_id
             .clone()

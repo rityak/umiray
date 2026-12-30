@@ -187,18 +187,128 @@ class SmartExecutorTest {
     }
 
     @Test(timeout = 5000)
-    fun surveyDeadlineCancelsTransferAndReleasesSelectorForDnsWithBytes() {
+    fun activeRouteVerificationHasItsOwnWorkerWhileCandidateOwnsProbeSelector() {
         val queue = UmiraySmartEngine.ProbeQueue()
-        val token = DnsCancelToken()
+        val candidateHoldingSelector = CountDownLatch(1)
+        val releaseCandidate = CountDownLatch(1)
+        val target = JSONObject().put("kind", "transfer64-k")
+        try {
+            queue.submit(command().put("target", target)) {
+                UmiraySmartEngine.withProbeLock {
+                    candidateHoldingSelector.countDown()
+                    check(releaseCandidate.await(2, TimeUnit.SECONDS))
+                    JSONObject().put("channel", "probe-in")
+                }
+            }
+            assertTrue(candidateHoldingSelector.await(1, TimeUnit.SECONDS))
+            queue.submit(command(attempt = 2).put("target", target).put("verify_active_route", true)) {
+                JSONObject().put("channel", "verify-in")
+            }
+            val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(1)
+            assertEquals("verify-in", queue.takeUntil(deadline)?.getString("channel"))
+            releaseCandidate.countDown()
+            assertEquals("probe-in", queue.take().getString("channel"))
+        } finally {
+            releaseCandidate.countDown()
+            queue.cancel()
+        }
+    }
+
+    @Test(timeout = 5000)
+    fun healthRunCancelsDiscoveryAndStartsBeforeItsStalledTransferReturns() {
+        val engine = UmiraySmartEngine
+        val trafficGate = SmartTrafficGate()
+        val runs = UmiraySmartEngine.ProbeRuns()
+        val discovery = UmiraySmartEngine.ProbeQueue()
+        val health = UmiraySmartEngine.ProbeQueue()
+        val callers = java.util.concurrent.Executors.newFixedThreadPool(2)
+        val discoveryStarted = CountDownLatch(1)
+        val cancellationStarted = CountDownLatch(1)
+        val releaseDiscovery = CountDownLatch(1)
+        val reportLateBytes = CountDownLatch(1)
+        val probe = UmiraySmartEngine.CancellableProbe()
+        probe.token.register {
+            cancellationStarted.countDown()
+            check(releaseDiscovery.await(4, TimeUnit.SECONDS))
+        }
+        val target = JSONObject().put("kind", "transfer64-k")
+        val discoveryCommand = command().put("target", target)
+        val healthCommand = command().put("target", target).put("run_id", 13)
+            .put("verify_active_route", true)
+
+        try {
+            val discoveryLoop = callers.submit {
+                runs.execute {
+                    discovery.submit(discoveryCommand, probe) {
+                        runs.runProbe(12, probe) {
+                            engine.withProbeLock {
+                                engine.trackProbeTraffic {
+                                    discoveryStarted.countDown()
+                                    check(releaseDiscovery.await(4, TimeUnit.SECONDS))
+                                    JSONObject().put("bytes_read", 8192)
+                                }
+                            }
+                        }
+                    }
+                    assertNull(discovery.takeUntil(null) { runs.cancelledThrough.get() >= 12 })
+                    discovery.cancel {
+                        if (it.optInt("bytes_read") == 8192) reportLateBytes.countDown()
+                    }
+                }
+            }
+
+            assertTrue(discoveryStarted.await(1, TimeUnit.SECONDS))
+            assertNull(engine.quietProbeEpoch())
+            val healthResult = callers.submit<JSONObject> {
+                runs.execute {
+                    runs.cancelThrough(12)
+                    assertNotNull(engine.quietProbeEpoch())
+                    health.submit(healthCommand) {
+                        engine.trackProbeTraffic {
+                            assertNull(engine.quietProbeEpoch())
+                            JSONObject().put("channel", "verify-in")
+                        }
+                    }
+                    health.take()
+                }
+            }
+            assertEquals("verify-in", healthResult.get(1, TimeUnit.SECONDS).getString("channel"))
+            assertTrue(cancellationStarted.await(1, TimeUnit.SECONDS))
+            discoveryLoop.get(1, TimeUnit.SECONDS)
+            assertEquals(1L, releaseDiscovery.count)
+            assertEquals(1L, reportLateBytes.count)
+
+            val quietEpoch = engine.quietProbeEpoch()
+            assertNotNull(quietEpoch)
+            assertFalse(trafficGate.quietWindow(quietEpoch))
+            assertFalse(trafficGate.needsConnections(100, 100, idle = false))
+            assertTrue(trafficGate.quietWindow(engine.quietProbeEpoch()))
+            assertTrue(trafficGate.needsConnections(100, 900, idle = false))
+            assertTrue(SmartTrafficGate.hasRequiredFlowEvidence(required = true, count = 1))
+
+            releaseDiscovery.countDown()
+            assertTrue(reportLateBytes.await(1, TimeUnit.SECONDS))
+            assertEquals(quietEpoch, engine.quietProbeEpoch())
+        } finally {
+            releaseDiscovery.countDown()
+            callers.shutdownNow()
+        }
+    }
+
+    @Test(timeout = 5000)
+    fun surveyDeadlineCancelsTransferAndReleasesSelectorForAnotherProbeWithBytes() {
+        val queue = UmiraySmartEngine.ProbeQueue()
+        val probe = UmiraySmartEngine.CancellableProbe()
+        val token = probe.token
         val started = CountDownLatch(1)
         val stopped = CountDownLatch(1)
         val accounted = CountDownLatch(1)
-        val dns = java.util.concurrent.Executors.newSingleThreadExecutor()
+        val nextProbe = java.util.concurrent.Executors.newSingleThreadExecutor()
         var selected = "dns"
         val unregister = token.register { stopped.countDown() }
         try {
             val transfer = command().put("target", JSONObject().put("kind", "transfer64-k"))
-            queue.submit(transfer, token) {
+            queue.submit(transfer, probe) {
                 val result = UmiraySmartEngine.withProbeLock {
                     verifiedSelectorProbe("candidate", { selected }, { _, it -> selected = it; true }) {
                         started.countDown()
@@ -210,20 +320,20 @@ class SmartExecutorTest {
                 JSONObject().put("bytes_read", result.value)
             }
             assertTrue(started.await(1, TimeUnit.SECONDS))
-            val dnsSelection = dns.submit<String> { UmiraySmartEngine.withProbeLock { selected } }
+            val remainingSelection = nextProbe.submit<String> { UmiraySmartEngine.withProbeLock { selected } }
             assertNull(queue.takeUntil(System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(20)))
-            assertFalse(dnsSelection.isDone)
+            assertFalse(remainingSelection.isDone)
             queue.cancel {
                 assertEquals(8192, it.getInt("bytes_read"))
                 accounted.countDown()
             }
             assertFalse(queue.isNotEmpty())
-            assertEquals("dns", dnsSelection.get(1, TimeUnit.SECONDS))
+            assertEquals("dns", remainingSelection.get(1, TimeUnit.SECONDS))
             assertTrue(accounted.await(1, TimeUnit.SECONDS))
         } finally {
             token.cancel()
             unregister()
-            dns.shutdownNow()
+            nextProbe.shutdownNow()
         }
     }
 

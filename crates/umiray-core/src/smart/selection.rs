@@ -237,6 +237,15 @@ pub fn evaluate_node(
         now_ms,
     );
     let latest_64k_outcome = recent_64k.first().map(|e| e.outcome);
+    let ping_ms = ping_ms.or_else(|| {
+        let run_id = recent_64k.first()?.obs.run_id;
+        recent_64k
+            .iter()
+            .rev()
+            .filter(|entry| entry.obs.run_id == run_id)
+            .filter(|entry| matches!(entry.outcome, ProbeOutcome::Ready | ProbeOutcome::Slow))
+            .find_map(|entry| entry.obs.first_byte_ms.filter(|ms| *ms > 0))
+    });
     let mut ready_times: Vec<u32> = recent_64k
         .iter()
         .filter(|e| e.outcome == ProbeOutcome::Ready)

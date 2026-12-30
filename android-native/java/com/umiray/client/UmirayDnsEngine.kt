@@ -880,21 +880,6 @@ object UmirayDnsEngine {
         return if (DnsPacketCodec.validateResponse(query, resp.body).validPacket) resp.body else null
     }
 
-    private fun exchangeDoHViaProbeProxy(
-        candidate: DnsCandidate,
-        query: ByteArray,
-        timeoutMs: Int = 3500,
-        cancelToken: DnsCancelToken? = null,
-        credsOverride: SessionCredentials? = null,
-    ): ByteArray? = exchangeDoHViaProxyPort(
-        candidate = candidate,
-        query = query,
-        timeoutMs = timeoutMs,
-        proxyPortOverride = null,
-        cancelToken = cancelToken,
-        credsOverride = credsOverride,
-    )
-
     private fun exchangeSystemLocal(
         query: ByteArray,
         network: Network?,
@@ -1222,8 +1207,8 @@ object UmirayDnsEngine {
     }
 
     /**
-     * Подбор Proxy DNS через текущий активный выход VPN (`probe-in` с проверенным `probe`).
-     * - Проверяет успех выбора `probe` до и после замера и обязательно восстанавливает его.
+     * Подбор Proxy DNS через текущий активный выход VPN (`dns-in → live`).
+     * - Проверяет, что сессия, сеть и рабочий выход сохраняются на протяжении замера.
      * - Проверяет актуальность сессии/сети/узла ([isStillValid]) до применения и перед сохранением.
      * - При частичном замере НЕ переносит устаревшего победителя под новый ключ/срок!
      * - При пустом результате НЕ продлевает старый кэш.
@@ -1243,7 +1228,6 @@ object UmirayDnsEngine {
         if (cancelToken?.isCancelled() == true) return prev
         val creds = UmiraySessionAuth.current() ?: return prev
         if (!UmiraySmartEngine.isXrayAlive(creds)) return prev
-        val fullProfile = UmirayVpnService.usesFullProfile(creds.generation)
         val effectiveNodeId = activeNodeId.ifBlank { UmiraySmartEngine.getCurrentActiveNodeId(context) }
         val targetTag = if (effectiveNodeId.isNotBlank()) "node_$effectiveNodeId" else ""
         val coalesceKey = "${creds.generation}|$networkKey|$effectiveNodeId"
@@ -1266,93 +1250,54 @@ object UmirayDnsEngine {
         }
 
         try {
-            // Синхронизируем и ПРОВЕРЯЕМ probe под общим probeLock, чтобы конкуренция со Smart
-            // не могла исказить или подменить выход во время замера Proxy DNS.
+            val route = UmiraySmartEngine.liveRoute(creds, targetTag)
+            fun current() = cancelToken?.isCancelled() != true && isStillValid?.invoke() != false &&
+                route?.current() == true
             val results = mutableListOf<DnsProbeResult>()
             val proxyStartNs = System.nanoTime()
-            var selectorVerified = false
-            UmiraySmartEngine.withProbeLock {
-                if (isStillValid != null && !isStillValid()) return@withProbeLock
-                if (UmiraySessionAuth.current()?.generation != creds.generation || targetTag.isBlank()) return@withProbeLock
-                if (!fullProfile && UmiraySmartEngine.getSelectedXrayOutbound("live", creds) != targetTag) return@withProbeLock
-                val prevSel = if (fullProfile) null else UmiraySmartEngine.getSelectedXrayOutbound("probe", creds)
-                    ?: return@withProbeLock
+            if (current()) {
                 val batchCancel = DnsCancelToken()
                 val detachCancel = cancelToken?.register { batchCancel.cancel() }
                 try {
-                    if (!fullProfile) {
-                        val setOk = UmiraySmartEngine.selectXrayGroup("probe", targetTag, creds)
-                        val confirmedBefore = setOk &&
-                            UmiraySmartEngine.getSelectedXrayOutbound("probe", creds) == targetTag
-                        if (!confirmedBefore) {
-                            UmiraySmartEngine.appendLog(
-                                context,
-                                "dns",
-                                "Proxy DNS: не удалось переключить probe на $targetTag — замер отменён"
-                            )
-                            return@withProbeLock
-                        }
-                    }
                     UmiraySmartEngine.appendLog(
                         context,
                         "dns",
-                        "подбор Proxy DNS через текущий выход (${effectiveNodeId.ifBlank { "default" }}, сеть=${networkKey.ifBlank { "?" }}, кандидатов=${PROXY_CANDIDATES.size})"
+                        "подбор Proxy DNS через текущий выход ($effectiveNodeId, сеть=$networkKey, кандидатов=${PROXY_CANDIDATES.size})"
                     )
-
                     val testDomains = listOf("api.telegram.org", "www.youtube.com")
-                    val tasks = PROXY_CANDIDATES.map { cand ->
+                    val tasks = PROXY_CANDIDATES.map { candidate ->
                         Callable<DnsProbeResult?> {
                             var ok = 0
                             var msSum = 0L
-                            for (dom in testDomains) {
-                                if (Thread.currentThread().isInterrupted || UmiraySessionAuth.current()?.generation != creds.generation || cancelToken?.isCancelled() == true) return@Callable null
-                                if (isStillValid != null && !isStillValid()) return@Callable null
-                                val q = buildDnsAQuery(dom)
-                                val t0 = System.nanoTime()
-                                val resp = exchangeDoHViaProbeProxy(cand, q, 3500, batchCancel, creds)
-                                val dt = ((System.nanoTime() - t0) / 1_000_000L).coerceAtLeast(1L)
-                                if (resp != null && DnsPacketCodec.validateResponse(q, resp).isValidProbeAnswer()) {
+                            for (domain in testDomains) {
+                                if (Thread.currentThread().isInterrupted || !current()) return@Callable null
+                                val query = buildDnsAQuery(domain)
+                                val startedNs = System.nanoTime()
+                                val response = exchangeDoHViaProxyPort(
+                                    candidate, query, 3500, creds.dnsInPort, creds, batchCancel,
+                                )
+                                val elapsedMs = ((System.nanoTime() - startedNs) / 1_000_000L).coerceAtLeast(1L)
+                                if (response != null && DnsPacketCodec.validateResponse(query, response).isValidProbeAnswer()) {
                                     ok++
-                                    msSum += dt
+                                    msSum += elapsedMs
                                 }
                             }
-                            if (ok == 0) return@Callable null
-                            DnsProbeResult(cand, (msSum / ok).toInt().coerceAtLeast(1), ok, testDomains.size)
+                            if (ok == 0) null
+                            else DnsProbeResult(candidate, (msSum / ok).toInt().coerceAtLeast(1), ok, testDomains.size)
                         }
                     }
 
-                    val futures = probePool.invokeAll(tasks, 12, TimeUnit.SECONDS)
-                    for (f in futures) {
-                        try {
-                            if (!f.isCancelled) f.get()?.let { results.add(it) }
-                        } catch (_: Exception) {
-                        }
-                    }
-
-                    val confirmedAfter = fullProfile ||
-                        (UmiraySmartEngine.getSelectedXrayOutbound("probe", creds) == targetTag &&
-                            UmiraySmartEngine.getSelectedXrayOutbound("live", creds) == targetTag)
-                    selectorVerified = confirmedAfter
-                    if (!confirmedAfter) {
-                        UmiraySmartEngine.appendLog(
-                            context,
-                            "dns",
-                            "Proxy DNS: probe изменился во время замера — результат отброшен"
-                        )
+                    for (future in probePool.invokeAll(tasks, 12, TimeUnit.SECONDS)) {
+                        if (!future.isCancelled) runCatching { future.get() }.getOrNull()?.let { results.add(it) }
                     }
                 } finally {
                     batchCancel.cancel()
                     detachCancel?.invoke()
-                    val restored = prevSel == null || (
-                        UmiraySmartEngine.selectXrayGroup("probe", prevSel, creds) &&
-                            UmiraySmartEngine.getSelectedXrayOutbound("probe", creds) == prevSel
-                    )
-                    selectorVerified = selectorVerified && restored && UmiraySessionAuth.current()?.generation == creds.generation
                 }
             }
 
             val netKindStr = inferNetworkKind(networkKey).ifEmpty { "unknown" }
-            if (!selectorVerified || UmiraySessionAuth.current()?.generation != creds.generation || cancelToken?.isCancelled() == true) {
+            if (!current() || route?.confirmed() != true) {
                 SmartDevDiagnostics.recordDnsEvent(
                     context, creds.generation, UmiraySmartEngine.currentNetworkGeneration(),
                     "proxy", netKindStr, networkKey, effectiveNodeId,
@@ -1364,24 +1309,6 @@ object UmirayDnsEngine {
                 newFuture.complete(cur)
                 return cur
             }
-            if (isStillValid != null && !isStillValid()) {
-                UmiraySmartEngine.appendLog(
-                    context,
-                    "dns",
-                    "Proxy DNS: сеть/узел/сессия изменились во время замера — поздний результат отброшен"
-                )
-                SmartDevDiagnostics.recordDnsEvent(
-                    context, creds.generation, UmiraySmartEngine.currentNetworkGeneration(),
-                    "proxy", netKindStr, networkKey, effectiveNodeId,
-                    outcome = "stale",
-                    elapsedMs = ((System.nanoTime() - proxyStartNs) / 1_000_000L).toInt().coerceAtLeast(0),
-                    count = results.size,
-                )
-                val cur = loadState(context)
-                newFuture.complete(cur)
-                return cur
-            }
-
             // Пустой замер НИКОГДА не продлевает старый 7-дневный кэш!
             if (results.isEmpty()) {
                 UmiraySmartEngine.appendLog(
@@ -1389,12 +1316,13 @@ object UmirayDnsEngine {
                     "dns",
                     "Proxy DNS: ни один DoH-кандидат не ответил через текущий выход (кэш не продлён)"
                 )
-                val updatedFail = synchronized(stateLock) {
-                    val latest = loadState(context)
-                    if (cancelToken?.isCancelled() == true || isStillValid?.invoke() == false ||
-                        UmiraySessionAuth.current()?.generation != creds.generation) latest
-                    else applyProxyProbeFailure(latest, networkKey, effectiveNodeId, clockMs())
-                        .also { saveState(context, it) }
+                val updatedFail = UmiraySmartEngine.withSwitchLock {
+                    synchronized(stateLock) {
+                        val latest = loadState(context)
+                        if (!current() || route?.confirmed() != true) latest
+                        else applyProxyProbeFailure(latest, networkKey, effectiveNodeId, clockMs())
+                            .also { saveState(context, it) }
+                    }
                 }
                 SmartDevDiagnostics.recordDnsEvent(
                     context, creds.generation, UmiraySmartEngine.currentNetworkGeneration(),
@@ -1407,14 +1335,14 @@ object UmirayDnsEngine {
                 return updatedFail
             }
 
-            val next = synchronized(stateLock) {
-                val latest = loadState(context)
-                val stillValid = cancelToken?.isCancelled() != true &&
-                    isStillValid?.invoke() != false &&
-                    UmiraySessionAuth.current()?.generation == creds.generation
-                if (!stillValid) latest
-                else applyProxyProbeSuccess(latest, networkKey, effectiveNodeId, results, clockMs(), stillValid)
-                    .also { saveState(context, it) }
+            val next = UmiraySmartEngine.withSwitchLock {
+                synchronized(stateLock) {
+                    val latest = loadState(context)
+                    val stillValid = current() && route?.confirmed() == true
+                    if (!stillValid) latest
+                    else applyProxyProbeSuccess(latest, networkKey, effectiveNodeId, results, clockMs(), stillValid)
+                        .also { saveState(context, it) }
+                }
             }
 
             UmiraySmartEngine.appendLog(
